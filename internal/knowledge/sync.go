@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -62,12 +63,11 @@ type Syncer struct {
 	embedFn  EmbedFunc
 }
 
-// NewSyncer constructs a Syncer backed by st. By default it uses whitespace normalization;
-// T15 plugs in the CJK+ASCII tokenizer via WithTokenizer.
+// NewSyncer constructs a Syncer backed by st using the pure-Go CJK+ASCII Tokenize function by default.
 func NewSyncer(st *store.Store, opts ...SyncOption) *Syncer {
 	s := &Syncer{
 		store:    st,
-		tokenize: normalizeWhitespaceTokens,
+		tokenize: Tokenize,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -75,6 +75,19 @@ func NewSyncer(st *store.Store, opts ...SyncOption) *Syncer {
 		}
 	}
 	return s
+}
+
+// NewConfiguredSyncer constructs a Syncer wired with pure-Go Tokenize and an optional
+// Fail-Open Embedder when cfg.Embedding.Enabled is true.
+func NewConfiguredSyncer(st *store.Store, cfg config.KnowledgeConfig, opts ...SyncOption) *Syncer {
+	allOpts := make([]SyncOption, 0, len(opts)+2)
+	allOpts = append(allOpts, WithTokenizer(Tokenize))
+	if cfg.Embedding.Enabled {
+		emb := NewEmbedder(cfg.Embedding, st)
+		allOpts = append(allOpts, WithEmbedder(emb.SyncHook()))
+	}
+	allOpts = append(allOpts, opts...)
+	return NewSyncer(st, allOpts...)
 }
 
 // SyncVault scans vault, skips unchanged notes by (file_mtime_ns, content_sha256) unless rebuild is true,
@@ -231,7 +244,7 @@ func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize Tokeniz
 
 	tokFn := tokenize
 	if tokFn == nil {
-		tokFn = normalizeWhitespaceTokens
+		tokFn = Tokenize
 	}
 	tokens := store.KBNoteFTSTokens{
 		TitleTok:   tokFn(title),
@@ -240,10 +253,6 @@ func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize Tokeniz
 		BodyTok:    tokFn(doc.Body),
 	}
 	return note, tokens
-}
-
-func normalizeWhitespaceTokens(text string) string {
-	return strings.Join(strings.Fields(strings.ToLower(text)), " ")
 }
 
 func extractFirstMarkdownHeading(body string) string {

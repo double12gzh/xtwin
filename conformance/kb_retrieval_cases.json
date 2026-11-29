@@ -1,0 +1,256 @@
+{
+  "version": "1",
+  "suite": "kb_retrieval",
+  "tokenizer_cases": [
+    {
+      "name": "cjk_heavy_stopwords_stripped_around_target",
+      "input": "如何的在是容器内存泄漏了吗",
+      "expect_tokens_include": [
+        "容器",
+        "器内",
+        "内存",
+        "存泄",
+        "泄漏",
+        "容器内",
+        "器内存",
+        "内存泄",
+        "存泄漏"
+      ],
+      "expect_tokens_exclude": [
+        "如何",
+        "在是",
+        "是容",
+        "漏了",
+        "了吗",
+        "的",
+        "了",
+        "吗"
+      ]
+    },
+    {
+      "name": "cjk_technical_terms_not_broken",
+      "input": "在线升级 存在锁 一致性 不可用",
+      "expect_tokens_include": [
+        "在线",
+        "升级",
+        "存在",
+        "在锁",
+        "存在锁",
+        "一致",
+        "致性",
+        "一致性",
+        "不可",
+        "可用",
+        "不可用"
+      ]
+    },
+    {
+      "name": "cjk_isolated_single_non_stopword_rune",
+      "input": "锁",
+      "expect_tokens_include": [
+        "锁"
+      ]
+    },
+    {
+      "name": "ascii_dash_underscore_bidirectional_and_fused",
+      "input": "HTTP-502 busy_timeout",
+      "expect_tokens_include": [
+        "http-502",
+        "http_502",
+        "http502",
+        "http",
+        "502",
+        "busy_timeout",
+        "busy-timeout",
+        "busytimeout",
+        "busy",
+        "timeout"
+      ]
+    },
+    {
+      "name": "ascii_camelcase_identifier_subtokens",
+      "input": "ErrBudgetExceeded",
+      "expect_tokens_include": [
+        "errbudgetexceeded",
+        "err",
+        "budget",
+        "exceeded"
+      ]
+    },
+    {
+      "name": "punctuation_only_yields_empty_fts5_query",
+      "input": "--- / : * () ???",
+      "expect_fts5_query_empty": true
+    },
+    {
+      "name": "fts5_reserved_operators_quoted_safely",
+      "input": "AND OR NOT NEAR (HTTP-502) title:foo*",
+      "expect_fts5_query_empty": false,
+      "expect_fts5_contains": [
+        "\"http-502\"",
+        "\"http_502\"",
+        "\"http502\"",
+        "\"foo\"",
+        " OR "
+      ]
+    }
+  ],
+  "search_cases": [
+    {
+      "name": "empty_query_returns_param_missing",
+      "query": "   \t\n",
+      "expect_error_code": 1001
+    },
+    {
+      "name": "cjk_query_matches_db_pool_timeout",
+      "query": "数据库连接池超时",
+      "expect_top_rel_path": "01-Notes/db-pool-timeout.md",
+      "expect_deep_link_prefix": "obsidian://open?vault=OpsVault&file="
+    },
+    {
+      "name": "cjk_heavy_stopword_query_matches_oom_note",
+      "query": "如何的在是容器内存泄漏了吗",
+      "expect_top_rel_path": "01-Notes/cjk-stopwords.md"
+    },
+    {
+      "name": "cjk_single_char_lock_query_matches_distributed_lock",
+      "query": "锁",
+      "expect_top_rel_path": "01-Notes/distributed-lock.md"
+    },
+    {
+      "name": "ascii_underscore_query_matches_dash_identifier",
+      "query": "HTTP_502",
+      "expect_top_rel_path": "01-Notes/gateway-errors.md"
+    },
+    {
+      "name": "ascii_camelcase_query_matches_gateway_errors",
+      "query": "ErrBudgetExceeded",
+      "expect_top_rel_path": "01-Notes/gateway-errors.md"
+    },
+    {
+      "name": "natural_language_filler_words_still_match_target",
+      "query": "how to execute ETCD_QUORUM_STEP_1",
+      "expect_top_rel_path": "01-Notes/etcd-quorum.md"
+    },
+    {
+      "name": "hard_filters_default_exclude_archived_superseded_expired_raw",
+      "query": "FilterAuditMarker",
+      "top_k": 10,
+      "today": "2026-06-01",
+      "expect_rel_paths_include": [
+        "01-Notes/active.md",
+        "01-Notes/curated.md"
+      ],
+      "expect_rel_paths_exclude": [
+        "00-Drafts/raw.md",
+        "99-Archive/archived.md",
+        "99-Archive/superseded.md",
+        "01-Notes/expired.md"
+      ],
+      "expect_draft_banner_for": {
+        "01-Notes/active.md": "",
+        "01-Notes/curated.md": "[Draft - 待人工核验]"
+      }
+    },
+    {
+      "name": "hard_filters_include_drafts_surfaces_raw_but_keeps_archived_superseded_expired_out",
+      "query": "FilterAuditMarker",
+      "top_k": 10,
+      "today": "2026-06-01",
+      "include_drafts": true,
+      "expect_rel_paths_include": [
+        "01-Notes/active.md",
+        "01-Notes/curated.md",
+        "00-Drafts/raw.md"
+      ],
+      "expect_rel_paths_exclude": [
+        "99-Archive/archived.md",
+        "99-Archive/superseded.md",
+        "01-Notes/expired.md"
+      ],
+      "expect_draft_banner_for": {
+        "00-Drafts/raw.md": "[Draft - 待人工核验]"
+      }
+    },
+    {
+      "name": "exclude_curated_drafts_hides_curated_while_keeping_published",
+      "query": "FilterAuditMarker",
+      "top_k": 10,
+      "today": "2026-06-01",
+      "exclude_curated_drafts": true,
+      "expect_rel_paths_include": [
+        "01-Notes/active.md"
+      ],
+      "expect_rel_paths_exclude": [
+        "01-Notes/curated.md",
+        "00-Drafts/raw.md",
+        "99-Archive/archived.md",
+        "99-Archive/superseded.md",
+        "01-Notes/expired.md"
+      ]
+    },
+    {
+      "name": "tag_filter_narrows_hits",
+      "query": "FilterAuditMarker",
+      "tags": [
+        "curated-tag"
+      ],
+      "top_k": 10,
+      "today": "2026-06-01",
+      "expect_rel_paths_include": [
+        "01-Notes/curated.md"
+      ],
+      "expect_rel_paths_exclude": [
+        "01-Notes/active.md"
+      ]
+    }
+  ],
+  "fail_open_cases": [
+    {
+      "name": "embedding_http_500_fails_open",
+      "mode": "http_500",
+      "query": "ETCD_QUORUM_STEP_1",
+      "expect_top_rel_path": "01-Notes/etcd-quorum.md",
+      "expect_vector_used": false,
+      "expect_vector_fallback": true
+    },
+    {
+      "name": "embedding_malformed_json_fails_open",
+      "mode": "malformed_json",
+      "query": "ETCD_QUORUM_STEP_1",
+      "expect_top_rel_path": "01-Notes/etcd-quorum.md",
+      "expect_vector_used": false,
+      "expect_vector_fallback": true
+    },
+    {
+      "name": "embedding_timeout_fails_open",
+      "mode": "timeout",
+      "query": "ETCD_QUORUM_STEP_1",
+      "expect_top_rel_path": "01-Notes/etcd-quorum.md",
+      "expect_vector_used": false,
+      "expect_vector_fallback": true
+    }
+  ],
+  "frontmatter_wikilink_cases": [
+    {
+      "name": "preserves_unknown_keys_order_and_ignores_fenced_wikilinks",
+      "markdown": "---\ntitle: Gateway Runbook\ncustom_owner: sre-platform\nstatus: draft\ncuration_tier: raw_candidate\ntags:\n  - gateway\n  - http\n---\n\nSee [[00-Drafts/target-note#Section|Target]] for details.\n\n```markdown\n[[00-Drafts/target-note]]\n```\n\nInline `[[00-Drafts/target-note]]` stays untouched.\n",
+      "set_fields": {
+        "status": "published",
+        "curation_tier": "published"
+      },
+      "rewrite_old": "00-Drafts/target-note",
+      "rewrite_new": "01-Notes/target-note",
+      "expect_extracted_targets": [
+        "00-Drafts/target-note"
+      ],
+      "expect_output_contains": [
+        "custom_owner: sre-platform",
+        "status: published",
+        "[[01-Notes/target-note#Section|Target]]",
+        "```markdown\n[[00-Drafts/target-note]]\n```",
+        "`[[00-Drafts/target-note]]`"
+      ]
+    }
+  ]
+}

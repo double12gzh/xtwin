@@ -305,3 +305,392 @@ func encodeFloat32LE(vec []float32) []byte {
 	}
 	return buf
 }
+
+func TestSearchKBNotesFTSWeightsAndHardFilters(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed notes testing BM25 column weights and hard filter boundaries.
+	seed := []struct {
+		note   KBNote
+		tokens KBNoteFTSTokens
+	}{
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "01-Notes/body-only.md",
+				ContentSHA256: "sha-body",
+				Title:         "General Ops",
+				Status:        KBStatusPublished,
+				CurationTier:  KBTierPublished,
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "general ops",
+				BodyTok:  "filterauditmarker troubleshoot guide",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "01-Notes/title-hit.md",
+				ContentSHA256: "sha-title",
+				Title:         "FilterAuditMarker Runbook",
+				Status:        KBStatusPublished,
+				CurationTier:  KBTierPublished,
+				ValidUntil:    "2026-06-01",
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "filterauditmarker runbook",
+				BodyTok:  "steps",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "01-Notes/curated-draft.md",
+				ContentSHA256: "sha-curated",
+				Title:         "Curated Checklist",
+				Status:        KBStatusDraft,
+				CurationTier:  KBTierCurated,
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "curated checklist",
+				BodyTok:  "filterauditmarker check",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "00-Drafts/raw.md",
+				ContentSHA256: "sha-raw",
+				Title:         "Raw Candidate",
+				Status:        KBStatusDraft,
+				CurationTier:  KBTierRawCandidate,
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "filterauditmarker raw candidate",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "99-Archive/archived.md",
+				ContentSHA256: "sha-arch",
+				Title:         "FilterAuditMarker Archived",
+				Status:        KBStatusArchived,
+				CurationTier:  KBTierPublished,
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "filterauditmarker archived",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "99-Archive/superseded.md",
+				ContentSHA256: "sha-sup",
+				Title:         "FilterAuditMarker Superseded",
+				Status:        KBStatusSuperseded,
+				CurationTier:  KBTierSuperseded,
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "filterauditmarker superseded",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v1",
+				RelPath:       "01-Notes/expired.md",
+				ContentSHA256: "sha-exp",
+				Title:         "FilterAuditMarker Expired",
+				Status:        KBStatusPublished,
+				CurationTier:  KBTierPublished,
+				ValidUntil:    "2026-05-31",
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "filterauditmarker expired",
+			},
+		},
+		{
+			note: KBNote{
+				VaultID:       "v2",
+				RelPath:       "01-Notes/other-vault.md",
+				ContentSHA256: "sha-v2",
+				Title:         "FilterAuditMarker V2",
+				Status:        KBStatusPublished,
+				CurationTier:  KBTierPublished,
+			},
+			tokens: KBNoteFTSTokens{
+				TitleTok: "filterauditmarker v2",
+			},
+		},
+	}
+
+	for _, item := range seed {
+		if _, err := st.UpsertKBNote(ctx, item.note, item.tokens); err != nil {
+			t.Fatalf("seed UpsertKBNote(%s): %v", item.note.RelPath, err)
+		}
+	}
+
+	// Empty query returns nil cleanly without calling FTS5 MATCH.
+	emptyRes, err := st.SearchKBNotesFTS(ctx, "   ", KBSearchFilter{VaultID: "v1"})
+	if err != nil || len(emptyRes) != 0 {
+		t.Fatalf("expected nil, nil on empty query, got len=%d err=%v", len(emptyRes), err)
+	}
+
+	// Default filter on v1 today=2026-06-01: includes title-hit (valid_until == today), body-only, curated-draft;
+	// excludes raw, archived, superseded, expired, and v2.
+	hits, err := st.SearchKBNotesFTS(ctx, `"filterauditmarker"`, KBSearchFilter{
+		VaultID: "v1",
+		Today:   "2026-06-01",
+		Limit:   10,
+	})
+	if err != nil {
+		t.Fatalf("SearchKBNotesFTS default failed: %v", err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("expected 3 hits (title-hit, curated-draft, body-only), got %d: %+v", len(hits), hits)
+	}
+	if hits[0].Note.RelPath != "01-Notes/title-hit.md" {
+		t.Fatalf("expected title-hit.md ranked first by weighted bm25, got %q", hits[0].Note.RelPath)
+	}
+	if hits[0].BM25Score <= hits[2].BM25Score {
+		t.Fatalf("expected positive title BM25Score (%f) > body BM25Score (%f)", hits[0].BM25Score, hits[2].BM25Score)
+	}
+
+	// Hard filters must run before LIMIT: Limit=1 must return title-hit.md, not archived/superseded/expired.
+	limitedHits, err := st.SearchKBNotesFTS(ctx, `"filterauditmarker"`, KBSearchFilter{
+		VaultID:              "v1",
+		ExcludeCuratedDrafts: true,
+		Today:                "2026-06-01",
+		Limit:                1,
+	})
+	if err != nil || len(limitedHits) != 1 || limitedHits[0].Note.RelPath != "01-Notes/title-hit.md" {
+		t.Fatalf("expected Limit=1 to return title-hit.md after hard filters, got err=%v hits=%+v", err, limitedHits)
+	}
+
+	// ExcludeCuratedDrafts=true drops curated-draft.md as well.
+	strictHits, err := st.SearchKBNotesFTS(ctx, `"filterauditmarker"`, KBSearchFilter{
+		VaultID:              "v1",
+		ExcludeCuratedDrafts: true,
+		Today:                "2026-06-01",
+		Limit:                10,
+	})
+	if err != nil || len(strictHits) != 2 {
+		t.Fatalf("expected 2 published hits with ExcludeCuratedDrafts=true, got err=%v len=%d", err, len(strictHits))
+	}
+
+	// IncludeDrafts=true surfaces raw.md + curated-draft.md while keeping archived/superseded/expired excluded.
+	draftHits, err := st.SearchKBNotesFTS(ctx, `"filterauditmarker"`, KBSearchFilter{
+		VaultID:       "v1",
+		IncludeDrafts: true,
+		Today:         "2026-06-01",
+		Limit:         10,
+	})
+	if err != nil || len(draftHits) != 4 {
+		t.Fatalf("expected 4 hits with IncludeDrafts=true, got err=%v len=%d", err, len(draftHits))
+	}
+
+	// ListEligibleKBNotes enforces identical hard filters.
+	eligibleDefault, err := st.ListEligibleKBNotes(ctx, KBSearchFilter{
+		VaultID: "v1",
+		Today:   "2026-06-01",
+	})
+	if err != nil || len(eligibleDefault) != 3 {
+		t.Fatalf("expected 3 eligible notes on default filter, got err=%v len=%d", err, len(eligibleDefault))
+	}
+	eligibleStrict, err := st.ListEligibleKBNotes(ctx, KBSearchFilter{
+		VaultID:              "v1",
+		ExcludeCuratedDrafts: true,
+		Today:                "2026-06-01",
+	})
+	if err != nil || len(eligibleStrict) != 2 {
+		t.Fatalf("expected 2 eligible notes with ExcludeCuratedDrafts=true, got err=%v len=%d", err, len(eligibleStrict))
+	}
+}
+
+func TestSearchKBNotesFTSTagsFilterBeforeLimit(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed 60 high-BM25 notes with ["legacy"] tag matching in title.
+	for i := 0; i < 60; i++ {
+		if _, err := st.UpsertKBNote(ctx, KBNote{
+			VaultID:       "v1",
+			RelPath:       fmt.Sprintf("01-Notes/legacy-%03d.md", i),
+			ContentSHA256: fmt.Sprintf("sha-legacy-%03d", i),
+			Title:         fmt.Sprintf("TagStarveNeedle Legacy %03d", i),
+			Status:        KBStatusPublished,
+			CurationTier:  KBTierPublished,
+			TagsJSON:      `["legacy"]`,
+		}, KBNoteFTSTokens{
+			TitleTok: fmt.Sprintf("tagstarveneedle legacy %03d", i),
+			TagsTok:  "legacy",
+		}); err != nil {
+			t.Fatalf("UpsertKBNote legacy %d: %v", i, err)
+		}
+	}
+
+	// Seed 1 note with ["k8s_prod"] tag matching only in body (lower BM25).
+	if _, err := st.UpsertKBNote(ctx, KBNote{
+		VaultID:       "v1",
+		RelPath:       "01-Notes/k8s-target.md",
+		ContentSHA256: "sha-k8s-target",
+		Title:         "Cluster Ingress Guide",
+		Status:        KBStatusPublished,
+		CurationTier:  KBTierPublished,
+		TagsJSON:      `["k8s_prod"]`,
+	}, KBNoteFTSTokens{
+		TitleTok: "cluster ingress guide",
+		TagsTok:  "k8s_prod k8s-prod",
+		BodyTok:  "padding words tagstarveneedle deep in body",
+	}); err != nil {
+		t.Fatalf("UpsertKBNote k8s-target: %v", err)
+	}
+
+	// Also ensure invalid JSON in tags_json does not break json_each filter.
+	if _, err := st.UpsertKBNote(ctx, KBNote{
+		VaultID:       "v1",
+		RelPath:       "01-Notes/bad-tags-json.md",
+		ContentSHA256: "sha-bad-tags",
+		Title:         "TagStarveNeedle Bad Tags",
+		Status:        KBStatusPublished,
+		CurationTier:  KBTierPublished,
+		TagsJSON:      `not-json`,
+	}, KBNoteFTSTokens{
+		TitleTok: "tagstarveneedle bad tags",
+	}); err != nil {
+		t.Fatalf("UpsertKBNote bad-tags-json: %v", err)
+	}
+
+	// Normalized Tags filter ("K8S-Prod" matches "k8s_prod") must apply before LIMIT 10.
+	hits, err := st.SearchKBNotesFTS(ctx, `"tagstarveneedle"`, KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"K8S-Prod"},
+		Limit:   10,
+	})
+	if err != nil {
+		t.Fatalf("SearchKBNotesFTS with Tags failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Note.RelPath != "01-Notes/k8s-target.md" {
+		t.Fatalf("expected k8s-target.md via SQL Tags filter before LIMIT, got %+v", hits)
+	}
+
+	eligible, err := st.ListEligibleKBNotes(ctx, KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"k8s-prod"},
+	})
+	if err != nil {
+		t.Fatalf("ListEligibleKBNotes with Tags failed: %v", err)
+	}
+	if len(eligible) != 1 || eligible[0].RelPath != "01-Notes/k8s-target.md" {
+		t.Fatalf("expected 1 eligible k8s-target note, got %+v", eligible)
+	}
+
+	// Whitespace-only Tags acts as unfiltered.
+	unfiltered, err := st.SearchKBNotesFTS(ctx, `"tagstarveneedle"`, KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"   "},
+		Limit:   5,
+	})
+	if err != nil || len(unfiltered) != 5 {
+		t.Fatalf("expected 5 unfiltered hits when Tags are blank, got len=%d err=%v", len(unfiltered), err)
+	}
+}
+
+func TestSearchKBNotesFTSTagsJSONTypeAndWhitespaceParity(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cases := []struct {
+		relPath  string
+		tagsJSON string
+	}{
+		{"01-Notes/num-mixed.md", `[123, "k8s_prod"]`},
+		{"01-Notes/num-only.md", `[502]`},
+		{"01-Notes/obj-tags.md", `{"a":"k8s_prod"}`},
+		{"01-Notes/scalar-str.md", `"k8s_prod"`},
+		{"01-Notes/tab-ws.md", `["\tk8s_prod\n"]`},
+		{"01-Notes/cr-ws.md", `["\r  k8s_prod \t"]`},
+		{"01-Notes/null-mixed.md", `[null, "k8s_prod"]`},
+		{"01-Notes/bad-json.md", `{broken`},
+	}
+
+	for i, tc := range cases {
+		if _, err := st.UpsertKBNote(ctx, KBNote{
+			VaultID:       "v1",
+			RelPath:       tc.relPath,
+			ContentSHA256: fmt.Sprintf("sha-parity-%d", i),
+			Title:         "TagParityNeedle " + tc.relPath,
+			Status:        KBStatusPublished,
+			CurationTier:  KBTierPublished,
+			TagsJSON:      tc.tagsJSON,
+		}, KBNoteFTSTokens{
+			TitleTok: "tagparityneedle",
+		}); err != nil {
+			t.Fatalf("UpsertKBNote %s: %v", tc.relPath, err)
+		}
+	}
+
+	ftsHits, err := st.SearchKBNotesFTS(ctx, `"tagparityneedle"`, KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"k8s-prod"},
+		Limit:   20,
+	})
+	if err != nil {
+		t.Fatalf("SearchKBNotesFTS k8s-prod failed: %v", err)
+	}
+	gotFTS := make(map[string]bool, len(ftsHits))
+	for _, h := range ftsHits {
+		gotFTS[h.Note.RelPath] = true
+	}
+
+	for _, want := range []string{"01-Notes/num-mixed.md", "01-Notes/tab-ws.md", "01-Notes/cr-ws.md", "01-Notes/null-mixed.md"} {
+		if !gotFTS[want] {
+			t.Fatalf("expected %q in FTS tag results, got %v", want, gotFTS)
+		}
+	}
+	for _, unwanted := range []string{"01-Notes/num-only.md", "01-Notes/obj-tags.md", "01-Notes/scalar-str.md", "01-Notes/bad-json.md"} {
+		if gotFTS[unwanted] {
+			t.Fatalf("did not expect %q in FTS tag results, got %v", unwanted, gotFTS)
+		}
+	}
+
+	// Non-string JSON elements ([502], [123, "k8s_prod"]) must NOT match string tag queries "502" or "123".
+	for _, numTag := range []string{"502", "123"} {
+		numHits, err := st.SearchKBNotesFTS(ctx, `"tagparityneedle"`, KBSearchFilter{
+			VaultID: "v1",
+			Tags:    []string{numTag},
+			Limit:   20,
+		})
+		if err != nil {
+			t.Fatalf("SearchKBNotesFTS %s failed: %v", numTag, err)
+		}
+		if len(numHits) != 0 {
+			t.Fatalf("expected 0 hits for numeric-only JSON tag %q, got %+v", numTag, numHits)
+		}
+	}
+
+	eligible, err := st.ListEligibleKBNotes(ctx, KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"k8s-prod"},
+	})
+	if err != nil {
+		t.Fatalf("ListEligibleKBNotes k8s-prod failed: %v", err)
+	}
+	if len(eligible) != len(ftsHits) {
+		t.Fatalf("expected ListEligibleKBNotes count (%d) to match SearchKBNotesFTS (%d)", len(eligible), len(ftsHits))
+	}
+}
