@@ -503,6 +503,7 @@ func DynamicSlashCommands(cfg *config.Config) []SlashCommand {
 		{Command: "status", Description: "Inspect XTwin gate, executor, and health status (0-Token)"},
 		{Command: "help", Description: "List available XTwin commands"},
 		{Command: "gate", Description: "Inspect or switch approval gate (AUTO|AUTO_LOW_RISK|ALL_MANUAL)"},
+		{Command: "engine", Description: "Inspect or switch active executor backend (0-Token)"},
 	}
 	names := make([]string, 0, len(cfg.Agents))
 	for name := range cfg.Agents {

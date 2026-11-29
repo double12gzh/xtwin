@@ -191,6 +191,53 @@ func (c *Channel) GetComment(ctx context.Context, fileToken, fileType, commentID
 	return data, nil
 }
 
+// ReplyComment implements sdk.CommentReplyChannel by posting a reply to a Feishu Drive/Doc/Bitable comment,
+// automatically falling back to a full-document comment when Feishu rejects replies on whole-document comments.
+func (c *Channel) ReplyComment(ctx context.Context, fileToken, fileType, commentID, text string) error {
+	if strings.TrimSpace(fileToken) == "" {
+		return errcode.ErrParamMissing.WithMsg("ReplyComment requires file_token")
+	}
+	if strings.TrimSpace(fileType) == "" {
+		fileType = fileTypeDocx
+	}
+	payloadBytes, err := json.Marshal([]map[string]string{{"type": "text", "text": text}})
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	payload := string(payloadBytes)
+
+	if strings.TrimSpace(commentID) != "" {
+		_, err = c.runJSON(ctx, []string{
+			"drive", "+add-reply", "--as", "user",
+			"--token", fileToken, "--type", fileType, "--comment-id", commentID, "--content", "-", "--json",
+		}, payload)
+		if err == nil {
+			return nil
+		}
+		if !isWholeCommentError(err) {
+			return err
+		}
+	}
+	_, err = c.runJSON(ctx, []string{
+		"drive", "+add-comment", "--as", "user",
+		"--doc", fileToken, "--type", fileType, "--full-comment", "--content", "-", "--json",
+	}, payload)
+	return err
+}
+
+func isWholeCommentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	low := strings.ToLower(s)
+	return strings.Contains(low, "is_whole") ||
+		strings.Contains(low, "whole") ||
+		strings.Contains(s, "全文评论") ||
+		strings.Contains(low, "does not allow replies") ||
+		strings.Contains(low, "not allow replies")
+}
+
 // FetchDocMarkdown downloads a Feishu Docx/Wiki page as Markdown via `lark-cli docs +fetch`.
 func (c *Channel) FetchDocMarkdown(ctx context.Context, docRef string) (string, error) {
 	res, err := c.runJSON(ctx, []string{

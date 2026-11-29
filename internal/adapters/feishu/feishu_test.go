@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -261,5 +262,80 @@ func TestFeishuCommentNoticeDocEnrichmentAndProgressCards(t *testing.T) {
 	}
 	if !strings.Contains(calls[2], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[2], `\"template\":\"red\"`) || !strings.Contains(payloads[2], "gate blocked") {
 		t.Fatalf("unexpected FinishProgress error call=%q payload=%q", calls[2], payloads[2])
+	}
+}
+
+func TestFeishuDraftCardReplyCommentFallbackAndTokenUpdate(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Draft reply card renders 3 buttons with both approval_id and draft_id.
+	draftCard := BuildApprovalCard(sdk.ApprovalCard{
+		ApprovalID: "APR-007",
+		Kind:       "draft_reply",
+		Subject:    "Check feed limit",
+		AgentName:  "triage",
+		Summary:    "limit is clamped to [1, 100]",
+		Metadata: map[string]string{
+			"source_url":    "https://demo.feishu.cn/docx/dox_1",
+			"original_text": "What happens if limit=-5?",
+		},
+	})
+	rawCard, _ := json.Marshal(draftCard)
+	cardStr := string(rawCard)
+	for _, want := range []string{`"blue"`, `"send_draft_reply"`, `"convert_draft_to_task"`, `"ignore_draft"`, `"draft_id":"APR-007"`} {
+		if !strings.Contains(cardStr, want) {
+			t.Fatalf("expected %s in draft card JSON: %s", want, cardStr)
+		}
+	}
+
+	// 2. ParseCardActionEvent accepts draft_id-only payloads.
+	flatDraftAction := `{"operator_id":"ou_owner","token":"tok-drf","chat_id":"oc_1","action_value":{"action":"send_draft_reply","draft_id":"DRF-009"}}`
+	act, ok := ParseCardActionEvent(flatDraftAction)
+	if !ok || act.ApprovalID != "DRF-009" || act.Action != "send_draft_reply" || act.CallbackToken != "tok-drf" {
+		t.Fatalf("unexpected parsed draft card action: ok=%v act=%#v", ok, act)
+	}
+
+	// 3. ReplyComment falls back to full-document comment on is_whole errors.
+	var calls []string
+	ch := NewChannel(config.FeishuChannelConfig{Enabled: true, AppID: "cli_demo"})
+	ch.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "+add-reply") {
+			return `{"ok":false,"error":"is_whole comment does not allow replies"}`, "", errors.New("is_whole comment does not allow replies")
+		}
+		return `{"ok":true,"data":{"comment_id":"cmt_new"}}`, "", nil
+	}
+	if err := ch.ReplyComment(ctx, "dox_1", "docx", "cmt_whole", "[XTwin]\nhello"); err != nil {
+		t.Fatalf("ReplyComment fallback failed: %v", err)
+	}
+	if len(calls) != 2 || !strings.Contains(calls[0], "drive +add-reply") || !strings.Contains(calls[1], "drive +add-comment --as user --doc dox_1 --type docx --full-comment") {
+		t.Fatalf("expected +add-reply then +add-comment fallback, got: %#v", calls)
+	}
+
+	// 4. UpdateCallbackCard embeds open_ids inside card object for /open-apis/interactive/v1/card/update.
+	var updateBody string
+	ch.execFn = func(_ context.Context, _ string, _ []string, stdin string) (string, string, error) {
+		updateBody = stdin
+		return `{"ok":true}`, "", nil
+	}
+	err := ch.UpdateCallbackCard(ctx, "tok-drf", sdk.ActionOutcome{
+		ApprovalID: "APR-007",
+		Status:     "sent",
+		Title:      "Reply Sent | APR-007",
+		Theme:      "green",
+		Body:       "Delivered cleanly",
+	}, "ou_owner")
+	if err != nil {
+		t.Fatalf("UpdateCallbackCard failed: %v", err)
+	}
+	var parsed map[string]any
+	if jErr := json.Unmarshal([]byte(updateBody), &parsed); jErr != nil {
+		t.Fatalf("invalid UpdateCallbackCard JSON: %v", jErr)
+	}
+	cardObj, _ := parsed["card"].(map[string]any)
+	openIDs, _ := cardObj["open_ids"].([]any)
+	if len(openIDs) != 1 || openIDs[0] != "ou_owner" {
+		t.Fatalf("expected open_ids inside card object, got: %s", updateBody)
 	}
 }

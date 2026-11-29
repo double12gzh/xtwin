@@ -14,7 +14,12 @@ import (
 )
 
 // BuildApprovalCard constructs a Feishu interactive approval card bound to a canonical ApprovalID.
+// When card.Kind == "draft_reply", it renders the 3-button draft confirmation card
+// (Send Reply / Convert to Task / Ignore).
 func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
+	if strings.EqualFold(strings.TrimSpace(card.Kind), "draft_reply") {
+		return buildDraftReplyCard(card)
+	}
 	title := strings.TrimSpace(card.Title)
 	if title == "" {
 		title = fmt.Sprintf("Approval Required | %s", card.ApprovalID)
@@ -74,6 +79,80 @@ func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 	}
 }
 
+func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
+	title := strings.TrimSpace(card.Title)
+	if title == "" {
+		title = fmt.Sprintf("Draft Reply Confirmation | %s", card.ApprovalID)
+	}
+	mdLines := []string{
+		fmt.Sprintf("**Draft ID**: `%s`", card.ApprovalID),
+		fmt.Sprintf("**Subject**: %s", card.Subject),
+	}
+	if card.AgentName != "" {
+		mdLines = append(mdLines, fmt.Sprintf("**Agent**: `%s`", card.AgentName))
+	}
+	if card.Metadata != nil {
+		if srcURL := strings.TrimSpace(card.Metadata["source_url"]); srcURL != "" {
+			mdLines = append(mdLines, fmt.Sprintf("**Source**: %s", srcURL))
+		}
+		if orig := strings.TrimSpace(card.Metadata["original_text"]); orig != "" {
+			mdLines = append(mdLines, "", "**Original Message**:", "> "+orig)
+		}
+	}
+	if strings.TrimSpace(card.Summary) != "" {
+		mdLines = append(mdLines, "", "**Proposed Reply**:", card.Summary)
+	}
+
+	actions := make([]any, 0, 3)
+	if strings.TrimSpace(card.Summary) != "" {
+		actions = append(actions, map[string]any{
+			"tag":  "button",
+			"type": "primary",
+			"text": map[string]any{"tag": "plain_text", "content": "Send Reply"},
+			"value": map[string]any{
+				"action":      "send_draft_reply",
+				"approval_id": card.ApprovalID,
+				"draft_id":    card.ApprovalID,
+			},
+		})
+	}
+	actions = append(actions,
+		map[string]any{
+			"tag":  "button",
+			"type": "default",
+			"text": map[string]any{"tag": "plain_text", "content": "Convert to Task"},
+			"value": map[string]any{
+				"action":      "convert_draft_to_task",
+				"approval_id": card.ApprovalID,
+				"draft_id":    card.ApprovalID,
+			},
+		},
+		map[string]any{
+			"tag":  "button",
+			"type": "danger",
+			"text": map[string]any{"tag": "plain_text", "content": "Ignore"},
+			"value": map[string]any{
+				"action":      "ignore_draft",
+				"approval_id": card.ApprovalID,
+				"draft_id":    card.ApprovalID,
+			},
+		},
+	)
+
+	return map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": "blue",
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+		},
+		"elements": []any{
+			map[string]any{"tag": "markdown", "content": strings.Join(mdLines, "\n")},
+			map[string]any{"tag": "hr"},
+			map[string]any{"tag": "action", "actions": actions},
+		},
+	}
+}
+
 // SendApprovalCard implements sdk.InteractiveChannel by delivering an interactive approval card.
 func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
 	target := strings.TrimSpace(threadID)
@@ -117,19 +196,29 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 	if strings.TrimSpace(callbackToken) == "" {
 		return nil
 	}
-	card := BuildProgressCard(ProgressCardOpts{
-		Title:       outcome.Title,
-		Agent:       outcome.ApprovalID,
-		StatusLabel: outcome.Status,
-		Template:    outcome.Theme,
-		Body:        outcome.Body,
-	})
+	tmpl := strings.TrimSpace(outcome.Theme)
+	if tmpl == "" {
+		tmpl = "green"
+	}
+	card := map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": outcome.Title},
+			"template": tmpl,
+		},
+		"elements": []any{
+			map[string]any{
+				"tag":  "div",
+				"text": map[string]any{"tag": "lark_md", "content": outcome.Body},
+			},
+		},
+	}
+	if op := strings.TrimSpace(operatorID); op != "" {
+		card["open_ids"] = []string{op}
+	}
 	payload := map[string]any{
 		"token": callbackToken,
 		"card":  card,
-	}
-	if strings.TrimSpace(operatorID) != "" {
-		payload["open_ids"] = []string{operatorID}
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -174,6 +263,9 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 	}
 	action, _ := valMap["action"].(string)
 	approvalID, _ := valMap["approval_id"].(string)
+	if strings.TrimSpace(approvalID) == "" {
+		approvalID, _ = valMap["draft_id"].(string)
+	}
 	if strings.TrimSpace(approvalID) == "" {
 		approvalID, _ = valMap["task_id"].(string)
 	}
