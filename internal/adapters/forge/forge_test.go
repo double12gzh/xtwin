@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -445,5 +446,27 @@ func TestSanitizeForgeMarkdown(t *testing.T) {
 	second, secondBlocked := SanitizeForgeMarkdown(sanitized)
 	if second != sanitized || len(secondBlocked) != 0 {
 		t.Fatalf("expected idempotent second pass, got (%q, %v)", second, secondBlocked)
+	}
+}
+
+func TestForgeHTTPErrorSnippetUTF8SafeTruncation(t *testing.T) {
+	// Place a 3-byte UTF-8 rune ("中") straddling the 240-byte boundary.
+	body := strings.Repeat("a", 239) + strings.Repeat("中", 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	client := NewGitHub("tok", "GITHUB_TOKEN", srv.URL)
+	_, err := client.ListPRs(context.Background(), "acme", "demo", "open", 10)
+	if err == nil {
+		t.Fatal("expected HTTP 400 error")
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("expected valid UTF-8 error message, got %q", err.Error())
+	}
+	if !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("expected truncated error snippet ending with ..., got %q", err.Error())
 	}
 }
