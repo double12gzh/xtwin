@@ -42,7 +42,7 @@ func TestMigrateReliabilityIdempotentAndTables(t *testing.T) {
 		t.Fatalf("idempotent migrateReliability failed: %v", err)
 	}
 
-	for _, table := range []string{"inbound_dedup", "effects", "deferred_events"} {
+	for _, table := range []string{"inbound_dedup", "effects", "deferred_events", "web_login_tickets"} {
 		var name string
 		err := st.db.QueryRowContext(
 			ctx,
@@ -852,5 +852,170 @@ func TestMultiProcessColdStartOpenHelper(t *testing.T) {
 	}
 	if _, err := st.FinalizeEffect(ctx, eff.ID, EffectStatusSucceeded, `{"ok":true}`); err != nil {
 		t.Fatalf("child proc %s FinalizeEffect failed: %v", procID, err)
+	}
+}
+
+func TestWebLoginTicketsLifecycleConcurrencyAndExpiry(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := mustParseTime(t, "2026-11-29T12:00:00Z")
+	raw1, exp1, err := st.createWebLoginTicketAt(ctx, 30*time.Second, t0)
+	if err != nil {
+		t.Fatalf("createWebLoginTicketAt failed: %v", err)
+	}
+	if len(raw1) < 32 || exp1 != "2026-11-29T12:00:30Z" {
+		t.Fatalf("unexpected ticket raw=%q exp=%q", raw1, exp1)
+	}
+
+	// Verify only SHA-256 hex hash is stored, never plaintext rawTicket.
+	var storedHash string
+	if err := st.db.QueryRowContext(ctx, `SELECT ticket_hash FROM web_login_tickets`).Scan(&storedHash); err != nil {
+		t.Fatalf("query ticket_hash failed: %v", err)
+	}
+	if storedHash == raw1 || len(storedHash) != 64 {
+		t.Fatalf("expected 64-char SHA-256 hash != rawTicket, got %q", storedHash)
+	}
+
+	// Empty / unknown tickets are rejected.
+	if ok, err := st.consumeWebLoginTicketAt(ctx, "  ", t0); err != nil || ok {
+		t.Fatalf("expected empty ticket rejected, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.consumeWebLoginTicketAt(ctx, "bogus-ticket", t0); err != nil || ok {
+		t.Fatalf("expected unknown ticket rejected, got ok=%v err=%v", ok, err)
+	}
+
+	// Single-use consume succeeds once, replay fails.
+	if ok, err := st.consumeWebLoginTicketAt(ctx, raw1, t0.Add(10*time.Second)); err != nil || !ok {
+		t.Fatalf("expected first consume to succeed, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.consumeWebLoginTicketAt(ctx, raw1, t0.Add(11*time.Second)); err != nil || ok {
+		t.Fatalf("expected replay consume to fail, got ok=%v err=%v", ok, err)
+	}
+
+	// Expiry rejection.
+	rawExp, _, err := st.createWebLoginTicketAt(ctx, 30*time.Second, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.consumeWebLoginTicketAt(ctx, rawExp, t0.Add(30*time.Second)); err != nil || ok {
+		t.Fatalf("expected expired ticket at exact boundary to fail, got ok=%v err=%v", ok, err)
+	}
+
+	// Creating a new ticket at t0+60s prunes expired tickets.
+	rawRace, _, err := st.createWebLoginTicketAt(ctx, 0, t0.Add(60*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_login_tickets`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected expired tickets pruned on CreateWebLoginTicket, got count=%d", count)
+	}
+
+	// Concurrent double-consume safety under -race.
+	const workers = 12
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	wins := make(chan bool, workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			ok, cErr := st.consumeWebLoginTicketAt(ctx, rawRace, t0.Add(65*time.Second))
+			if cErr != nil {
+				t.Errorf("concurrent consume failed: %v", cErr)
+				return
+			}
+			if ok {
+				wins <- true
+			}
+		}()
+	}
+	wg.Wait()
+	close(wins)
+	if len(wins) != 1 {
+		t.Fatalf("expected exactly 1 winner for concurrent ticket consume, got %d", len(wins))
+	}
+}
+
+func TestReadWebMetricsZeroPIIAndOptionalKB(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := mustParseTime(t, "2026-11-29T12:00:00Z")
+	eff, _, err := st.reserveEffectAt(ctx, "channel.send", "m-unk-1", `{"secret":"PII_PAYLOAD"}`, 1, false, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.finalizeEffectAt(ctx, eff.ID, EffectStatusUnknown, `timeout`, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.enqueueDeferredEventAt(ctx, "cli", "m-def-1", `{"text":"PII_DEF"}`, "outage", time.Hour, 50, t0.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordAudit(ctx, AuditEntry{
+		Actor:   "secret-actor-pii",
+		Action:  "event.execute",
+		Target:  "secret-target-pii",
+		Status:  "ok",
+		Summary: "secret summary text",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := st.readWebMetricsAt(ctx, t0.Add(20*time.Second))
+	if err != nil {
+		t.Fatalf("readWebMetricsAt failed: %v", err)
+	}
+	if snap.OutboxUnknownCount != 1 || snap.OutboxUnknownOldestAgeSec != 20 {
+		t.Fatalf("expected 1 unknown effect age 20s, got count=%d age=%v", snap.OutboxUnknownCount, snap.OutboxUnknownOldestAgeSec)
+	}
+	if snap.DeferredPending != 1 || snap.DeferredOldestAgeSec != 15 {
+		t.Fatalf("expected 1 pending deferred age 15s, got count=%d age=%v", snap.DeferredPending, snap.DeferredOldestAgeSec)
+	}
+	if snap.KBNotesTotal != 0 || snap.KBSearchHitsTotal != 0 || snap.KBSearchQueriesTotal != 0 {
+		t.Fatalf("expected 0 KB metrics when M4 tables absent, got %+v", snap)
+	}
+	if len(snap.AuditCounts) != 1 || snap.AuditCounts[0].Action != "event.execute" || snap.AuditCounts[0].Status != "ok" || snap.AuditCounts[0].Count != 1 {
+		t.Fatalf("unexpected audit counts: %+v", snap.AuditCounts)
+	}
+
+	// Reconciling clears unknown count and oldest age.
+	if _, err := st.ReconcileEffect(ctx, eff.ID, EffectStatusSucceeded, "verified", "op-1"); err != nil {
+		t.Fatal(err)
+	}
+	snapAfter, err := st.readWebMetricsAt(ctx, t0.Add(25*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapAfter.OutboxUnknownCount != 0 || snapAfter.OutboxUnknownOldestAgeSec != 0 {
+		t.Fatalf("expected 0 unknown after reconcile, got count=%d age=%v", snapAfter.OutboxUnknownCount, snapAfter.OutboxUnknownOldestAgeSec)
+	}
+
+	// Optional M4 KB tables when present are queried safely.
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE TABLE kb_notes (id TEXT PRIMARY KEY);
+		INSERT INTO kb_notes (id) VALUES ('n1'), ('n2');
+		CREATE TABLE kb_telemetry (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL);
+		INSERT INTO kb_telemetry (request_id) VALUES ('r1'), ('r1'), ('r2');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	snapKB, err := st.readWebMetricsAt(ctx, t0.Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapKB.KBNotesTotal != 2 || snapKB.KBSearchHitsTotal != 3 || snapKB.KBSearchQueriesTotal != 2 {
+		t.Fatalf("unexpected KB metrics: %+v", snapKB)
 	}
 }

@@ -4,8 +4,13 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,11 +18,13 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -43,7 +50,35 @@ var staticFiles embed.FS
 const (
 	DefaultAddr         = "127.0.0.1:8080"
 	defaultAuthTokenEnv = "XTWIN_WEB_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
+	sessionCookieName   = "xtwin_session"
+	csrfCookieName      = "xtwin_csrf"
+	csrfHeaderName      = "X-XTwin-CSRF"
+	sessionMaxAgeSec    = 8 * 3600
+	metricOtherValue    = "other"
+	routeHealthz        = "/healthz"
+	routeConsoleLogin   = "/console/login"
+	routeMetrics        = "/metrics"
+	routeV1Effects      = "/api/v1/effects"
+	routeV1Deferred     = "/api/v1/deferred"
 )
+
+type allowedHostRule struct {
+	host      string
+	hostPort  string
+	exactPort bool
+}
+
+type httpMetricKey struct {
+	Method string
+	Route  string
+	Status string
+}
+
+type sessionClaims struct {
+	Exp      int64  `json:"exp"`
+	CSRFHash string `json:"csrf_hash"`
+	Nonce    string `json:"nonce"`
+}
 
 // Options bundles runtime dependencies injected into the embedded Web Console server.
 type Options struct {
@@ -59,10 +94,15 @@ type Options struct {
 
 // Server exposes the embedded Web UI and structured JSON control-plane API.
 type Server struct {
-	opts      Options
-	addr      string
-	authToken string
-	handler   http.Handler
+	opts          Options
+	addr          string
+	authToken     string
+	isLoopback    bool
+	expectedHosts []allowedHostRule
+	sessionKey    []byte
+	handler       http.Handler
+	metricsMu     sync.Mutex
+	httpRequests  map[httpMetricKey]int64
 }
 
 // New constructs a validated Web Console Server.
@@ -93,10 +133,19 @@ func New(opts Options) (*Server, error) {
 			WithHint(fmt.Sprintf("bind to 127.0.0.1:8080 or export %s in workspace .env", tokenEnv))
 	}
 
+	sessionKey := make([]byte, 32)
+	if _, err := rand.Read(sessionKey); err != nil {
+		return nil, errcode.ErrInternal.WithMsg("failed to initialize web session key").Wrap(err)
+	}
+
 	s := &Server{
-		opts:      opts,
-		addr:      addr,
-		authToken: token,
+		opts:          opts,
+		addr:          addr,
+		authToken:     token,
+		isLoopback:    isLoopbackAddr(addr),
+		expectedHosts: parseAllowedHostRules(opts.Config.Web.ExpectedHosts),
+		sessionKey:    sessionKey,
+		httpRequests:  make(map[httpMetricKey]int64),
 	}
 	s.handler = s.buildRouter()
 	return s, nil
@@ -155,14 +204,20 @@ func (s *Server) buildRouter() http.Handler {
 	}
 
 	// Unauthenticated health probe (minimal metadata only).
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+routeHealthz, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(r.Context(), w, http.StatusOK, map[string]any{
 			"status":        "ok",
 			"auth_required": s.authToken != "",
 		})
 	})
 
-	// Control-plane JSON API routes (protected by authMiddleware when token configured).
+	// Single-use 30s ticket exchange -> HttpOnly SameSite=Strict session + readable CSRF cookies.
+	mux.HandleFunc("GET "+routeConsoleLogin, s.handleConsoleLogin)
+
+	// Zero-PII Prometheus metrics endpoint (protected by authMiddleware).
+	mux.Handle("GET "+routeMetrics, s.authMiddleware(http.HandlerFunc(s.handleMetrics)))
+
+	// Control-plane JSON API routes (protected by authMiddleware + CSRF on cookie writes).
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/overview", s.handleOverview)
 	apiMux.HandleFunc("GET /api/doctor", s.handleDoctor)
@@ -176,10 +231,14 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET /api/audit", s.handleAuditList)
 	apiMux.HandleFunc("GET /api/jobs", s.handleJobsList)
 	apiMux.HandleFunc("POST /api/jobs/{name}/run", s.handleJobRun)
+	apiMux.HandleFunc("GET "+routeV1Effects, s.handleEffectsList)
+	apiMux.HandleFunc("POST /api/v1/effects/{id}/reconcile", s.handleEffectReconcile)
+	apiMux.HandleFunc("GET "+routeV1Deferred, s.handleDeferredList)
+	apiMux.HandleFunc("POST /api/v1/deferred/replay", s.handleDeferredReplay)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 
-	return s.securityHeadersMiddleware(s.requestIDMiddleware(mux))
+	return s.securityHeadersMiddleware(s.requestIDMiddleware(s.hostGuardMiddleware(s.httpMetricsMiddleware(mux))))
 }
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
@@ -195,31 +254,104 @@ func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+
+func applySecurityHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+}
+
+type securityHeaderResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *securityHeaderResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *securityHeaderResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		applySecurityHeaders(w.Header())
+		if code < 100 || code >= 200 {
+			w.wroteHeader = true
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *securityHeaderResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		applySecurityHeaders(w.Header())
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
+		applySecurityHeaders(w.Header())
+		sw := &securityHeaderResponseWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+	})
+}
+
+func (s *Server) hostGuardMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqHost, reqHostPort, ok := parseHostHeader(r.Host)
+		if !ok || !s.isAllowedHost(reqHost, reqHostPort) {
+			writeFail(r.Context(), w, http.StatusForbidden, errcode.ErrUnauthorized.WithMsg("host header not allowed"))
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.authToken == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
 		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		token := ""
 		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			token = strings.TrimSpace(authHeader[7:])
+			token := strings.TrimSpace(authHeader[7:])
+			if s.authToken != "" {
+				if len(token) != len(s.authToken) || subtle.ConstantTimeCompare([]byte(token), []byte(s.authToken)) != 1 {
+					writeFail(r.Context(), w, http.StatusUnauthorized, errcode.ErrUnauthorized.WithMsg("valid Bearer token required for web console API"))
+					return
+				}
+				// Bearer Token clients remain CSRF-exempt.
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
-		if len(token) != len(s.authToken) || subtle.ConstantTimeCompare([]byte(token), []byte(s.authToken)) != 1 {
-			writeFail(r.Context(), w, http.StatusUnauthorized, errcode.ErrUnauthorized.WithMsg("valid Bearer token required for web console API"))
+
+		claims, cookiePresent, cookieValid := s.verifySessionCookie(r)
+		if s.authToken != "" && !cookieValid {
+			writeFail(r.Context(), w, http.StatusUnauthorized, errcode.ErrUnauthorized.WithMsg("valid Bearer token or session cookie required for web console API"))
 			return
 		}
+		if s.authToken == "" && cookiePresent && !cookieValid {
+			writeFail(r.Context(), w, http.StatusUnauthorized, errcode.ErrUnauthorized.WithMsg("invalid or expired session cookie"))
+			return
+		}
+
+		if isMutatingMethod(r.Method) {
+			if cookieValid {
+				if !checkSameOrigin(r, true) {
+					writeFail(r.Context(), w, http.StatusForbidden, errcode.ErrUnauthorized.WithMsg("cross-origin or missing Origin/Referer header rejected"))
+					return
+				}
+				if !s.verifyCSRF(r, claims) {
+					writeFail(r.Context(), w, http.StatusForbidden, errcode.ErrUnauthorized.WithMsg("invalid or missing CSRF token"))
+					return
+				}
+			} else if !checkSameOrigin(r, false) {
+				writeFail(r.Context(), w, http.StatusForbidden, errcode.ErrUnauthorized.WithMsg("cross-origin Origin/Referer header rejected"))
+				return
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }
@@ -635,6 +767,10 @@ func httpStatusForError(err error) int {
 			return http.StatusConflict
 		case ec.Code == errcode.ErrTaskNotFound.Code:
 			return http.StatusNotFound
+		case ec.Code == errcode.ErrEffectUncertain.Code || ec.Code == errcode.ErrFingerprintMismatch.Code:
+			return http.StatusConflict
+		case ec.Code == errcode.ErrEffectRejected.Code:
+			return http.StatusUnprocessableEntity
 		}
 	}
 	return http.StatusInternalServerError
@@ -661,4 +797,614 @@ func isLoopbackAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func isWildcardAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsUnspecified()
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseHostHeader(raw string) (host, hostPort string, ok bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || strings.ContainsAny(trimmed, "/\\?#@ \t\r\n") {
+		return "", "", false
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		h = strings.TrimSpace(h)
+		p = strings.TrimSpace(p)
+		if h == "" || p == "" {
+			return "", "", false
+		}
+		portNum, pErr := strconv.Atoi(p)
+		if pErr != nil || portNum <= 0 || portNum > 65535 {
+			return "", "", false
+		}
+		return h, net.JoinHostPort(h, strconv.Itoa(portNum)), true
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		inner := trimmed[1 : len(trimmed)-1]
+		if ip := net.ParseIP(inner); ip != nil {
+			return inner, inner, true
+		}
+		return "", "", false
+	}
+	if strings.Contains(trimmed, ":") {
+		if ip := net.ParseIP(trimmed); ip != nil {
+			return trimmed, trimmed, true
+		}
+		return "", "", false
+	}
+	return trimmed, trimmed, true
+}
+
+func parseAllowedHostRules(entries []string) []allowedHostRule {
+	if len(entries) == 0 {
+		return nil
+	}
+	rules := make([]allowedHostRule, 0, len(entries))
+	for _, entry := range entries {
+		h, hp, ok := parseHostHeader(entry)
+		if !ok {
+			continue
+		}
+		rules = append(rules, allowedHostRule{
+			host:      h,
+			hostPort:  hp,
+			exactPort: hp != h,
+		})
+	}
+	return rules
+}
+
+func (s *Server) isAllowedHost(reqHost, reqHostPort string) bool {
+	for _, rule := range s.expectedHosts {
+		if rule.exactPort {
+			if reqHostPort == rule.hostPort {
+				return true
+			}
+		} else if reqHost == rule.host {
+			return true
+		}
+	}
+	if s.isLoopback {
+		return isLoopbackHost(reqHost)
+	}
+	if len(s.expectedHosts) == 0 {
+		return true
+	}
+	if isWildcardAddr(s.addr) && isLoopbackHost(reqHost) {
+		return true
+	}
+	return false
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func isMutatingMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func checkSameOrigin(r *http.Request, requireHeader bool) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		return originMatchesHost(origin, r.Host)
+	}
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		return originMatchesHost(referer, r.Host)
+	}
+	return !requireHeader
+}
+
+func originMatchesHost(rawURL, reqHost string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	_, uHostPort, uOK := parseHostHeader(u.Host)
+	_, rHostPort, rOK := parseHostHeader(reqHost)
+	return uOK && rOK && strings.EqualFold(uHostPort, rHostPort)
+}
+
+func (s *Server) handleConsoleLogin(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if ticket == "" {
+		writeFail(ctx, w, http.StatusUnauthorized, errcode.ErrUnauthorized.WithMsg("login ticket is required"))
+		return
+	}
+	ok, err := s.opts.Store.ConsumeWebLoginTicket(ctx, ticket)
+	if err != nil {
+		writeFail(ctx, w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		writeFail(ctx, w, http.StatusUnauthorized, errcode.ErrUnauthorized.WithMsg("invalid, expired, or already used login ticket"))
+		return
+	}
+
+	csrfToken, err := randomURLToken(32)
+	if err != nil {
+		writeFail(ctx, w, http.StatusInternalServerError, errcode.ErrInternal.Wrap(err))
+		return
+	}
+	nonce, err := randomURLToken(12)
+	if err != nil {
+		writeFail(ctx, w, http.StatusInternalServerError, errcode.ErrInternal.Wrap(err))
+		return
+	}
+	claims := sessionClaims{
+		Exp:      time.Now().UTC().Add(time.Duration(sessionMaxAgeSec) * time.Second).Unix(),
+		CSRFHash: sha256Hex(csrfToken),
+		Nonce:    nonce,
+	}
+	sessionValue, err := s.signSessionClaims(claims)
+	if err != nil {
+		writeFail(ctx, w, http.StatusInternalServerError, errcode.ErrInternal.Wrap(err))
+		return
+	}
+
+	secureCookie := isHTTPSRequest(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sessionValue,
+		Path:     "/",
+		MaxAge:   sessionMaxAgeSec,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   secureCookie,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     csrfCookieName,
+		Value:    csrfToken,
+		Path:     "/",
+		MaxAge:   sessionMaxAgeSec,
+		HttpOnly: false,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   secureCookie,
+	})
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *Server) signSessionClaims(claims sessionClaims) (string, error) {
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, s.sessionKey)
+	_, _ = mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payload + "." + sig, nil
+}
+
+func (s *Server) verifySessionCookie(r *http.Request) (claims sessionClaims, present, valid bool) {
+	ck, err := r.Cookie(sessionCookieName)
+	if err != nil || strings.TrimSpace(ck.Value) == "" {
+		return sessionClaims{}, false, false
+	}
+	parts := strings.Split(ck.Value, ".")
+	if len(parts) != 2 {
+		return sessionClaims{}, true, false
+	}
+	payload, sigB64 := parts[0], parts[1]
+	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return sessionClaims{}, true, false
+	}
+	mac := hmac.New(sha256.New, s.sessionKey)
+	_, _ = mac.Write([]byte(payload))
+	expectedSig := mac.Sum(nil)
+	if !hmac.Equal(sig, expectedSig) {
+		return sessionClaims{}, true, false
+	}
+	rawClaims, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return sessionClaims{}, true, false
+	}
+	if err := json.Unmarshal(rawClaims, &claims); err != nil {
+		return sessionClaims{}, true, false
+	}
+	if claims.Exp <= time.Now().UTC().Unix() || claims.CSRFHash == "" {
+		return sessionClaims{}, true, false
+	}
+	return claims, true, true
+}
+
+func (s *Server) verifyCSRF(r *http.Request, claims sessionClaims) bool {
+	hdr := strings.TrimSpace(r.Header.Get(csrfHeaderName))
+	if hdr == "" {
+		return false
+	}
+	ck, err := r.Cookie(csrfCookieName)
+	if err != nil || strings.TrimSpace(ck.Value) == "" {
+		return false
+	}
+	cookieVal := strings.TrimSpace(ck.Value)
+	if len(hdr) != len(cookieVal) || subtle.ConstantTimeCompare([]byte(hdr), []byte(cookieVal)) != 1 {
+		return false
+	}
+	hdrHash := sha256Hex(hdr)
+	return len(hdrHash) == len(claims.CSRFHash) && subtle.ConstantTimeCompare([]byte(hdrHash), []byte(claims.CSRFHash)) == 1
+}
+
+func (s *Server) handleEffectsList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
+	items, err := s.opts.Store.ListEffects(ctx, status, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	outStatus := strings.ToLower(status)
+	if outStatus == "" {
+		outStatus = store.EffectFilterAll
+	}
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"status": outStatus,
+		"count":  len(items),
+		"items":  items,
+	})
+}
+
+func (s *Server) handleEffectReconcile(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	effectID := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		To       string `json:"to"`
+		Evidence string `json:"evidence"`
+		ActorID  string `json:"actor_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeFail(ctx, w, http.StatusBadRequest, err)
+		return
+	}
+	actor := strings.TrimSpace(req.ActorID)
+	if actor == "" {
+		actor = s.defaultOperatorID()
+	}
+
+	eff, err := s.opts.Store.ReconcileEffect(ctx, effectID, req.To, req.Evidence, actor)
+	if err != nil {
+		statusCode := httpStatusForError(err)
+		toNorm := strings.ToLower(strings.TrimSpace(req.To))
+		if (toNorm == store.EffectStatusSucceeded || toNorm == store.EffectStatusDropped) &&
+			strings.TrimSpace(req.Evidence) != "" &&
+			errors.Is(err, errcode.ErrParamInvalid) {
+			statusCode = http.StatusConflict
+		}
+		writeFail(ctx, w, statusCode, err)
+		return
+	}
+
+	_ = s.opts.Store.RecordAudit(ctx, store.AuditEntry{
+		RequestID: logger.RequestIDFromContext(ctx),
+		Actor:     eff.ReconciledBy,
+		Action:    "effect.reconcile",
+		Target:    eff.ID,
+		Status:    "ok",
+		Summary:   fmt.Sprintf("reconciled effect %s to %s: %s", eff.ID, eff.Status, logger.RedactSecrets(eff.ReconcileEvidence)),
+	})
+
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"effect": eff,
+	})
+}
+
+func (s *Server) handleDeferredList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
+	items, err := s.opts.Store.ListPendingDeferredEvents(ctx, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"count": len(items),
+		"items": items,
+	})
+}
+
+func (s *Server) handleDeferredReplay(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		DryRun bool `json:"dry_run"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeFail(ctx, w, http.StatusBadRequest, err)
+		return
+	}
+
+	var (
+		res sdk.JobResult
+		err error
+	)
+	if s.opts.Scheduler != nil {
+		res, err = s.opts.Scheduler.RunOnce(ctx, scheduler.JobDeferredReplayer, req.DryRun)
+	} else {
+		job := scheduler.NewDeferredReplayerJob(s.opts.Config, s.opts.Store, s.opts.Host, func(runCtx context.Context, ev sdk.Event) error {
+			_, handleErr := s.opts.Engine.HandleEvent(runCtx, ev)
+			return handleErr
+		})
+		res, err = job.Run(ctx, req.DryRun)
+		if res.JobName == "" {
+			res.JobName = scheduler.JobDeferredReplayer
+		}
+	}
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"dry_run":  req.DryRun,
+		"checked":  res.Checked,
+		"replayed": res.Changed,
+		"result":   res,
+	})
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (s *Server) httpMetricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		key := httpMetricKey{
+			Method: sanitizeHTTPMethod(r.Method),
+			Route:  classifyMetricRoute(r.URL.Path),
+			Status: strconv.Itoa(sw.status),
+		}
+		s.metricsMu.Lock()
+		s.httpRequests[key]++
+		s.metricsMu.Unlock()
+	})
+}
+
+func (s *Server) snapshotHTTPMetrics() map[httpMetricKey]int64 {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	out := make(map[httpMetricKey]int64, len(s.httpRequests))
+	for k, v := range s.httpRequests {
+		out[k] = v
+	}
+	return out
+}
+
+func sanitizeHTTPMethod(m string) string {
+	switch strings.ToUpper(strings.TrimSpace(m)) {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions:
+		return strings.ToUpper(strings.TrimSpace(m))
+	default:
+		return metricOtherValue
+	}
+}
+
+func classifyMetricRoute(rawPath string) string {
+	switch rawPath {
+	case "/", routeHealthz, routeConsoleLogin, routeMetrics,
+		"/api/overview", "/api/doctor", "/api/chat", "/api/gate",
+		"/api/approvals", "/api/usage", "/api/security/scan", "/api/audit", "/api/jobs",
+		routeV1Effects, routeV1Deferred, "/api/v1/deferred/replay":
+		return rawPath
+	}
+	switch {
+	case strings.HasPrefix(rawPath, "/api/approvals/") && strings.HasSuffix(rawPath, "/decide"):
+		return "/api/approvals/decide"
+	case strings.HasPrefix(rawPath, "/api/jobs/") && strings.HasSuffix(rawPath, "/run"):
+		return "/api/jobs/run"
+	case strings.HasPrefix(rawPath, "/api/v1/effects/") && strings.HasSuffix(rawPath, "/reconcile"):
+		return "/api/v1/effects/reconcile"
+	case strings.HasPrefix(rawPath, "/api/"):
+		return "/api/other"
+	default:
+		return "/static"
+	}
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	snap, err := s.opts.Store.ReadWebMetrics(ctx)
+	if err != nil {
+		writeFail(ctx, w, http.StatusInternalServerError, err)
+		return
+	}
+	engSnap := s.opts.Engine.MetricsSnapshot()
+	httpSnap := s.snapshotHTTPMetrics()
+
+	var b strings.Builder
+	b.WriteString("# HELP xtwin_web_requests_total Total HTTP requests handled by the embedded Web Console.\n")
+	b.WriteString("# TYPE xtwin_web_requests_total counter\n")
+	httpKeys := make([]httpMetricKey, 0, len(httpSnap))
+	for k := range httpSnap {
+		httpKeys = append(httpKeys, k)
+	}
+	sort.Slice(httpKeys, func(i, j int) bool {
+		if httpKeys[i].Method != httpKeys[j].Method {
+			return httpKeys[i].Method < httpKeys[j].Method
+		}
+		if httpKeys[i].Route != httpKeys[j].Route {
+			return httpKeys[i].Route < httpKeys[j].Route
+		}
+		return httpKeys[i].Status < httpKeys[j].Status
+	})
+	for _, k := range httpKeys {
+		fmt.Fprintf(&b, "xtwin_web_requests_total{method=%q,route=%q,status=%q} %d\n", k.Method, k.Route, k.Status, httpSnap[k])
+	}
+
+	b.WriteString("# HELP xtwin_events_total Total inbound events processed by the kernel.\n")
+	b.WriteString("# TYPE xtwin_events_total counter\n")
+	if len(engSnap.EventsByChannelStatus) == 0 {
+		b.WriteString("xtwin_events_total{channel=\"default\",status=\"ok\"} 0\n")
+	} else {
+		evKeys := make([]kernel.EventMetricKey, 0, len(engSnap.EventsByChannelStatus))
+		for k := range engSnap.EventsByChannelStatus {
+			evKeys = append(evKeys, k)
+		}
+		sort.Slice(evKeys, func(i, j int) bool {
+			if evKeys[i].Channel != evKeys[j].Channel {
+				return evKeys[i].Channel < evKeys[j].Channel
+			}
+			return evKeys[i].Status < evKeys[j].Status
+		})
+		for _, k := range evKeys {
+			fmt.Fprintf(&b, "xtwin_events_total{channel=%q,status=%q} %d\n", sanitizePromLabel(k.Channel), sanitizePromLabel(k.Status), engSnap.EventsByChannelStatus[k])
+		}
+	}
+
+	b.WriteString("# HELP xtwin_admission_drops_total Total inbound events dropped by Stage-1 admission filter.\n")
+	b.WriteString("# TYPE xtwin_admission_drops_total counter\n")
+	var auditAdmissionIgnored int64
+	var auditObserveShadow int64
+	for _, ac := range snap.AuditCounts {
+		switch ac.Action {
+		case "event.admission_ignored":
+			auditAdmissionIgnored += ac.Count
+		case "event.observe_shadow":
+			auditObserveShadow += ac.Count
+		}
+	}
+	reasons := []string{"empty_message", "ignore_pattern", "min_length", "pure_ack"}
+	for _, reason := range reasons {
+		fmt.Fprintf(&b, "xtwin_admission_drops_total{reason=%q} %d\n", reason, engSnap.AdmissionDropsByReason[reason])
+	}
+	if extra := engSnap.AdmissionDropsByReason[metricOtherValue]; extra > 0 {
+		fmt.Fprintf(&b, "xtwin_admission_drops_total{reason=%q} %d\n", metricOtherValue, extra)
+	}
+
+	b.WriteString("# HELP xtwin_admission_ignored_total Total Stage-1 admission ignored events recorded in audit_logs.\n")
+	b.WriteString("# TYPE xtwin_admission_ignored_total counter\n")
+	fmt.Fprintf(&b, "xtwin_admission_ignored_total %d\n", auditAdmissionIgnored)
+
+	observeTotal := engSnap.ObserveShadowTotal
+	if auditObserveShadow > observeTotal {
+		observeTotal = auditObserveShadow
+	}
+	b.WriteString("# HELP xtwin_admission_observe_shadow_total Total events intercepted in observe shadow mode.\n")
+	b.WriteString("# TYPE xtwin_admission_observe_shadow_total counter\n")
+	fmt.Fprintf(&b, "xtwin_admission_observe_shadow_total %d\n", observeTotal)
+
+	b.WriteString("# HELP xtwin_audit_events_total Persisted audit event counts grouped strictly by action and status.\n")
+	b.WriteString("# TYPE xtwin_audit_events_total counter\n")
+	for _, ac := range snap.AuditCounts {
+		fmt.Fprintf(&b, "xtwin_audit_events_total{action=%q,status=%q} %d\n", sanitizePromLabel(ac.Action), sanitizePromLabel(ac.Status), ac.Count)
+	}
+
+	b.WriteString("# HELP xtwin_outbox_effects Current Outbox ledger effect counts by status.\n")
+	b.WriteString("# TYPE xtwin_outbox_effects gauge\n")
+	statuses := []string{
+		store.EffectStatusPending,
+		store.EffectStatusRunning,
+		store.EffectStatusSucceeded,
+		store.EffectStatusUnknown,
+		store.EffectStatusDropped,
+	}
+	for _, st := range statuses {
+		fmt.Fprintf(&b, "xtwin_outbox_effects{status=%q} %d\n", st, snap.EffectsByStatus[st])
+	}
+
+	b.WriteString("# HELP xtwin_outbox_unknown_effects Current number of Outbox effects in unknown state.\n")
+	b.WriteString("# TYPE xtwin_outbox_unknown_effects gauge\n")
+	fmt.Fprintf(&b, "xtwin_outbox_unknown_effects %d\n", snap.OutboxUnknownCount)
+
+	b.WriteString("# HELP xtwin_outbox_unknown_oldest_age_seconds Age in seconds of the oldest unknown Outbox effect.\n")
+	b.WriteString("# TYPE xtwin_outbox_unknown_oldest_age_seconds gauge\n")
+	fmt.Fprintf(&b, "xtwin_outbox_unknown_oldest_age_seconds %.3f\n", snap.OutboxUnknownOldestAgeSec)
+
+	b.WriteString("# HELP xtwin_deferred_events_pending Current number of pending unexpired deferred events.\n")
+	b.WriteString("# TYPE xtwin_deferred_events_pending gauge\n")
+	fmt.Fprintf(&b, "xtwin_deferred_events_pending %d\n", snap.DeferredPending)
+
+	b.WriteString("# HELP xtwin_deferred_events_oldest_age_seconds Age in seconds of the oldest pending deferred event.\n")
+	b.WriteString("# TYPE xtwin_deferred_events_oldest_age_seconds gauge\n")
+	fmt.Fprintf(&b, "xtwin_deferred_events_oldest_age_seconds %.3f\n", snap.DeferredOldestAgeSec)
+
+	b.WriteString("# HELP xtwin_kb_notes_total Total indexed knowledge base notes.\n")
+	b.WriteString("# TYPE xtwin_kb_notes_total gauge\n")
+	fmt.Fprintf(&b, "xtwin_kb_notes_total %d\n", snap.KBNotesTotal)
+
+	b.WriteString("# HELP xtwin_kb_search_queries_total Total knowledge base search queries recorded in telemetry.\n")
+	b.WriteString("# TYPE xtwin_kb_search_queries_total counter\n")
+	fmt.Fprintf(&b, "xtwin_kb_search_queries_total %d\n", snap.KBSearchQueriesTotal)
+
+	b.WriteString("# HELP xtwin_kb_search_hits_total Total knowledge base note hits recorded in telemetry.\n")
+	b.WriteString("# TYPE xtwin_kb_search_hits_total counter\n")
+	fmt.Fprintf(&b, "xtwin_kb_search_hits_total %d\n", snap.KBSearchHitsTotal)
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, b.String())
+}
+
+func sanitizePromLabel(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || len(trimmed) > 48 {
+		return metricOtherValue
+	}
+	for _, r := range trimmed {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '.' && r != '-' {
+			return metricOtherValue
+		}
+	}
+	return trimmed
+}
+
+func randomURLToken(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func sha256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }

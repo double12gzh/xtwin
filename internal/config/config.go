@@ -221,9 +221,10 @@ type ModelPricing struct {
 
 // WebConfig configures the optional embedded single-binary Web Console (`xtwin serve --web`).
 type WebConfig struct {
-	Enabled      bool   `json:"enabled" yaml:"enabled"`
-	Addr         string `json:"addr,omitempty" yaml:"addr,omitempty"`
-	AuthTokenEnv string `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
+	Enabled       bool     `json:"enabled" yaml:"enabled"`
+	Addr          string   `json:"addr,omitempty" yaml:"addr,omitempty"`
+	AuthTokenEnv  string   `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
+	ExpectedHosts []string `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
 }
 
 // BudgetConfig controls monthly cost attribution, soft warnings, and optional hard-stop circuit breaking.
@@ -680,6 +681,15 @@ func applyDefaults(cfg *Config) {
 	if strings.TrimSpace(cfg.Web.AuthTokenEnv) == "" {
 		cfg.Web.AuthTokenEnv = "XTWIN_WEB_TOKEN"
 	}
+	if len(cfg.Web.ExpectedHosts) > 0 {
+		cleaned := make([]string, 0, len(cfg.Web.ExpectedHosts))
+		for _, h := range cfg.Web.ExpectedHosts {
+			if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		cfg.Web.ExpectedHosts = cleaned
+	}
 
 	applyReliabilityAndKnowledgeDefaults(cfg)
 }
@@ -935,6 +945,11 @@ func (c *Config) Validate() error {
 	if c.Channels.DingTalk != nil {
 		if err := validatePositiveDuration("channels.dingtalk.max_command_age", c.Channels.DingTalk.MaxCommandAge); err != nil {
 			return err
+		}
+	}
+	for i, h := range c.Web.ExpectedHosts {
+		if strings.Contains(h, "://") || strings.ContainsAny(h, "/?#@ \t\r\n") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.expected_hosts[%d] %q must be a host or host:port without URL scheme or path", i, h))
 		}
 	}
 	return c.validateKnowledge()

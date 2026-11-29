@@ -103,12 +103,32 @@
     el.classList.remove("hidden");
   }
 
+  function getCookie(name) {
+    const prefix = name + "=";
+    const parts = document.cookie ? document.cookie.split(";") : [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i].trim();
+      if (part.startsWith(prefix)) {
+        return decodeURIComponent(part.slice(prefix.length));
+      }
+    }
+    return "";
+  }
+
   async function api(path, opts = {}) {
     const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     const token = sessionStorage.getItem("xtwin_web_token") || "";
-    if (token) headers["Authorization"] = "Bearer " + token;
+    if (token) {
+      headers["Authorization"] = "Bearer " + token;
+    } else {
+      const method = String(opts.method || "GET").toUpperCase();
+      if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+        const csrf = getCookie("xtwin_csrf");
+        if (csrf) headers["X-XTwin-CSRF"] = csrf;
+      }
+    }
 
-    const resp = await fetch(path, Object.assign({}, opts, { headers }));
+    const resp = await fetch(path, Object.assign({}, opts, { headers, credentials: "same-origin" }));
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
     if (resp.status === 401) {
       openTokenModal();
