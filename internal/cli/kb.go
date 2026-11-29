@@ -12,10 +12,17 @@ import (
 	"github.com/double12gzh/xtwin/pkg/response"
 )
 
+const (
+	errMsgKnowledgeDisabled  = "knowledge engine is disabled in workspace config"
+	errHintKnowledgeDisabled = "set knowledge.enabled: true and configure knowledge.vaults in config.yaml"
+	flagVault                = "vault"
+	jsonKeyVaultID           = "vault_id"
+)
+
 func (a *app) newKBCmd() *cobra.Command {
 	kbCmd := &cobra.Command{
 		Use:   "kb",
-		Short: "Synchronize and search workspace Markdown/Obsidian knowledge vaults",
+		Short: "Synchronize, search, and lint workspace Markdown/Obsidian knowledge vaults",
 	}
 
 	var (
@@ -35,8 +42,8 @@ func (a *app) newKBCmd() *cobra.Command {
 
 			if !deps.cfg.Knowledge.Enabled {
 				return errcode.ErrConfigInvalid.
-					WithMsg("knowledge engine is disabled in workspace config").
-					WithHint("set knowledge.enabled: true and configure knowledge.vaults in config.yaml")
+					WithMsg(errMsgKnowledgeDisabled).
+					WithHint(errHintKnowledgeDisabled)
 			}
 
 			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
@@ -84,12 +91,12 @@ func (a *app) newKBCmd() *cobra.Command {
 				"duration_ms": totalDuration,
 			}
 			if len(results) == 1 {
-				payload["vault_id"] = results[0].VaultID
+				payload[jsonKeyVaultID] = results[0].VaultID
 			}
 			return response.OK(ctx, payload)
 		},
 	}
-	syncCmd.Flags().StringVar(&syncVaultID, "vault", "", "Optional vault ID to synchronize (defaults to all configured vaults)")
+	syncCmd.Flags().StringVar(&syncVaultID, flagVault, "", "Optional vault ID to synchronize (defaults to all configured vaults)")
 	syncCmd.Flags().BoolVar(&rebuild, "rebuild", false, "Force full re-index even when file mtime and SHA-256 are unchanged")
 
 	var (
@@ -117,8 +124,8 @@ func (a *app) newKBCmd() *cobra.Command {
 
 			if !deps.cfg.Knowledge.Enabled {
 				return errcode.ErrConfigInvalid.
-					WithMsg("knowledge engine is disabled in workspace config").
-					WithHint("set knowledge.enabled: true and configure knowledge.vaults in config.yaml")
+					WithMsg(errMsgKnowledgeDisabled).
+					WithHint(errHintKnowledgeDisabled)
 			}
 
 			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
@@ -145,7 +152,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			}
 			return response.OK(ctx, map[string]any{
 				"query":           res.Query,
-				"vault_id":        res.VaultID,
+				jsonKeyVaultID:    res.VaultID,
 				"hits":            res.Hits,
 				"total":           res.Total,
 				"vector_used":     res.VectorUsed,
@@ -153,12 +160,75 @@ func (a *app) newKBCmd() *cobra.Command {
 			})
 		},
 	}
-	searchCmd.Flags().StringVar(&searchVaultID, "vault", "", "Optional vault ID filter")
+	searchCmd.Flags().StringVar(&searchVaultID, flagVault, "", "Optional vault ID filter")
 	searchCmd.Flags().IntVar(&topK, "top-k", 5, "Maximum number of ranked hits to return")
 	searchCmd.Flags().BoolVar(&includeDrafts, "include-drafts", false, "Include unverified draft notes in search results")
 	searchCmd.Flags().StringSliceVar(&rawTags, "tags", nil, "Optional comma-separated tag filter")
 
-	kbCmd.AddCommand(syncCmd, searchCmd)
+	var (
+		lintVaultID string
+		staleDays   int
+	)
+	lintCmd := &cobra.Command{
+		Use:   "lint",
+		Short: "Audit knowledge vaults for broken wikilinks, invalid frontmatter, expired notes, and zero-hit zombies",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if staleDays <= 0 || staleDays > knowledge.MaxLintStaleDays {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("stale-days must be between 1 and %d", knowledge.MaxLintStaleDays))
+			}
+
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return errcode.ErrConfigInvalid.
+					WithMsg(errMsgKnowledgeDisabled).
+					WithHint(errHintKnowledgeDisabled)
+			}
+
+			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			if err != nil {
+				return err
+			}
+			selected, err := filterVaultProviders(vaults, lintVaultID)
+			if err != nil {
+				return err
+			}
+
+			linter := knowledge.NewLinter(
+				deps.store,
+				knowledge.WithLintVaults(selected...),
+				knowledge.WithLintStaleDays(staleDays),
+			)
+			report, err := linter.Run(ctx, strings.TrimSpace(lintVaultID))
+			if err != nil {
+				return err
+			}
+
+			payload := map[string]any{
+				"vault_count": report.VaultCount,
+				"vaults":      report.Vaults,
+				"scanned":     report.Scanned,
+				"issue_count": report.IssueCount,
+				"issues":      report.Issues,
+				"summary":     report.Summary,
+				"stale_days":  staleDays,
+				"duration_ms": report.DurationMS,
+			}
+			if report.VaultID != "" {
+				payload[jsonKeyVaultID] = report.VaultID
+			}
+			return response.OK(ctx, payload)
+		},
+	}
+	lintCmd.Flags().StringVar(&lintVaultID, flagVault, "", "Optional vault ID to lint (defaults to all configured vaults)")
+	lintCmd.Flags().IntVar(&staleDays, "stale-days", knowledge.DefaultLintStaleDays, "Age threshold in days with zero retrieval hits before flagging zombie notes")
+
+	kbCmd.AddCommand(syncCmd, searchCmd, lintCmd)
 	return kbCmd
 }
 

@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -29,10 +31,20 @@ func TestKBCLI_DisabledAndErrorPaths(t *testing.T) {
 	if _, err := runCLIForTest(t, "kb", "search", "--workspace", ws, "redis"); !errors.Is(err, errcode.ErrConfigInvalid) {
 		t.Fatalf("expected ErrConfigInvalid when kb search disabled, got %v", err)
 	}
+	if _, err := runCLIForTest(t, "kb", "lint", "--workspace", ws); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid when kb lint disabled, got %v", err)
+	}
 
 	// Empty query returns ErrParamMissing (code 1001) even before config load.
 	if _, err := runCLIForTest(t, "kb", "search", "--workspace", ws, ""); !errors.Is(err, errcode.ErrParamMissing) {
 		t.Fatalf("expected ErrParamMissing (1001) for empty query, got %v", err)
+	}
+
+	// Invalid --stale-days returns ErrParamInvalid (code 1002).
+	for _, badDays := range []string{"0", "-3", "200000", strconv.Itoa(knowledge.MaxLintStaleDays + 1)} {
+		if _, err := runCLIForTest(t, "kb", "lint", "--workspace", ws, "--stale-days", badDays); !errors.Is(err, errcode.ErrParamInvalid) {
+			t.Fatalf("expected ErrParamInvalid for --stale-days %s, got %v", badDays, err)
+		}
 	}
 }
 
@@ -356,5 +368,183 @@ knowledge:
 	secondStr := string(rawSecond)
 	if !strings.Contains(secondStr, "LINE-2 check-limits") || !strings.Contains(secondStr, "mcp-pong:k8s") {
 		t.Fatalf("expected paginated kb__read and MCP tool outputs in turn 2:\n%s", secondStr)
+	}
+}
+
+func TestKBCLI_LintFlow(t *testing.T) {
+	const defaultVaultID = "default"
+
+	ws := filepath.Join(t.TempDir(), "kb-lint-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init solo failed: %v", err)
+	}
+
+	cfgPath := filepath.Join(ws, "config.yaml")
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbYAML := `
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: vault
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+`
+	if err := os.WriteFile(cfgPath, append(rawCfg, []byte(kbYAML)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vaultNotes := filepath.Join(ws, "vault", "01-Notes")
+	if err := os.MkdirAll(vaultNotes, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unknown vault returns ErrParamInvalid.
+	if _, err := runCLIForTest(t, "kb", "lint", "--workspace", ws, "--vault", "missing"); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for unknown vault, got %v", err)
+	}
+
+	// 2. Empty vault emits ok: true with non-nil empty "issues": [] slice.
+	emptyOut, err := runCLIForTest(t, "kb", "lint", "--workspace", ws, "--vault", defaultVaultID)
+	if err != nil {
+		t.Fatalf("kb lint empty vault failed: %v\nout=%s", err, emptyOut)
+	}
+	var emptyPayload struct {
+		OK         bool                  `json:"ok"`
+		Code       int                   `json:"code"`
+		IssueCount int                   `json:"issue_count"`
+		Issues     []knowledge.LintIssue `json:"issues"`
+	}
+	if err := json.Unmarshal([]byte(emptyOut), &emptyPayload); err != nil {
+		t.Fatalf("invalid lint JSON: %v\nout=%s", err, emptyOut)
+	}
+	if !emptyPayload.OK || emptyPayload.Code != 0 || emptyPayload.IssueCount != 0 || emptyPayload.Issues == nil || len(emptyPayload.Issues) != 0 {
+		t.Fatalf("expected non-nil empty issues array, got %#v\nout=%s", emptyPayload, emptyOut)
+	}
+
+	// 3. Populate vault with broken wikilink, bad frontmatter, expired note, and old zombie note.
+	if err := os.WriteFile(filepath.Join(vaultNotes, "real-target.md"), []byte("---\ntitle: Real Target\nstatus: published\n---\nTarget.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultNotes, "broken.md"), []byte("---\ntitle: Broken\nstatus: published\n---\nLinks [[real-target]] and [[missing-doc]].\n\n```markdown\n[[fake-fenced]]\n```\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultNotes, "bad-fm.md"), []byte("---\ntitle: [unclosed\n---\nBody.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultNotes, "expired.md"), []byte("---\ntitle: Expired\nstatus: published\nvalid_until: \"2020-01-01\"\n---\nExpired.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zombiePath := filepath.Join(vaultNotes, "zombie.md")
+	if err := os.WriteFile(zombiePath, []byte("---\ntitle: Zombie\nstatus: published\n---\nStale zero-hit note.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().UTC().Add(-120 * 24 * time.Hour)
+	if err := os.Chtimes(zombiePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLIForTest(t, "kb", "sync", "--workspace", ws, "--vault", defaultVaultID); err != nil {
+		t.Fatalf("kb sync failed: %v", err)
+	}
+
+	lintOut, err := runCLIForTest(t, "kb", "lint", "--workspace", ws, "--vault", defaultVaultID)
+	if err != nil {
+		t.Fatalf("kb lint failed (should return nil even with issues): %v\nout=%s", err, lintOut)
+	}
+	var lintPayload struct {
+		OK         bool                  `json:"ok"`
+		Code       int                   `json:"code"`
+		VaultID    string                `json:"vault_id"`
+		Scanned    int                   `json:"scanned"`
+		IssueCount int                   `json:"issue_count"`
+		Issues     []knowledge.LintIssue `json:"issues"`
+		Summary    knowledge.LintSummary `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(lintOut), &lintPayload); err != nil {
+		t.Fatalf("invalid lint JSON: %v\nout=%s", err, lintOut)
+	}
+	if !lintPayload.OK || lintPayload.Code != 0 || lintPayload.VaultID != defaultVaultID {
+		t.Fatalf("unexpected lint status envelope: %#v", lintPayload)
+	}
+	if lintPayload.Scanned != 5 || lintPayload.IssueCount != 4 || len(lintPayload.Issues) != 4 {
+		t.Fatalf("expected 5 scanned and 4 issues, got %#v\nout=%s", lintPayload, lintOut)
+	}
+	if strings.Contains(lintOut, "fake-fenced") {
+		t.Fatalf("expected fenced wikilink to be ignored, got:\n%s", lintOut)
+	}
+	for _, want := range []string{"missing-doc", "bad-fm.md", "expired.md", "zombie.md", `"hint":`} {
+		if !strings.Contains(lintOut, want) {
+			t.Fatalf("expected %q in lint output:\n%s", want, lintOut)
+		}
+	}
+}
+
+func TestKBCLI_LintEdgeCases(t *testing.T) {
+	const defaultVaultID = "default"
+
+	ws := filepath.Join(t.TempDir(), "kb-lint-edge-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init solo failed: %v", err)
+	}
+
+	cfgPath := filepath.Join(ws, "config.yaml")
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbYAML := `
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: vault
+`
+	if err := os.WriteFile(cfgPath, append(rawCfg, []byte(kbYAML)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	subDir := filepath.Join(ws, "vault", "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "doc.md"), []byte("# Doc\nTarget.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "vault", "root-links.md"), []byte("Links: [[sub/./doc]], [[other/../sub/doc]], [[missing.v2]], ![[diagram.png]].\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "vault", "bad-hr.md"), []byte("---\ntitle: [unclosed\n---\n---\n[[missing-between-hr]]\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLIForTest(t, "kb", "sync", "--workspace", ws, "--vault", defaultVaultID); err != nil {
+		t.Fatalf("kb sync failed: %v", err)
+	}
+
+	lintOut, err := runCLIForTest(t, "kb", "lint", "--workspace", ws, "--vault", defaultVaultID, "--stale-days", strconv.Itoa(knowledge.MaxLintStaleDays))
+	if err != nil {
+		t.Fatalf("kb lint failed: %v\nout=%s", err, lintOut)
+	}
+
+	var payload struct {
+		OK         bool                  `json:"ok"`
+		IssueCount int                   `json:"issue_count"`
+		Issues     []knowledge.LintIssue `json:"issues"`
+		Summary    knowledge.LintSummary `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(lintOut), &payload); err != nil {
+		t.Fatalf("invalid lint JSON: %v\nout=%s", err, lintOut)
+	}
+	if !payload.OK || payload.Summary.ZombieNotes != 0 || payload.Summary.InvalidFrontmatter != 1 || payload.Summary.BrokenWikiLinks != 2 || payload.IssueCount != 3 {
+		t.Fatalf("unexpected lint summary/issues: %#v\nout=%s", payload, lintOut)
+	}
+	if !strings.Contains(lintOut, "missing-between-hr") || !strings.Contains(lintOut, "missing.v2") {
+		t.Fatalf("expected missing-between-hr and missing.v2 in output:\n%s", lintOut)
 	}
 }
