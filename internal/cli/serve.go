@@ -119,7 +119,42 @@ func (a *app) newServeCmd() *cobra.Command {
 								handleInboundAction(hCtx, eng, channel, ev)
 								return
 							}
+							if enricher, ok := channel.(sdk.EventEnricher); ok {
+								enriched, keep := enricher.EnrichEvent(hCtx, ev)
+								if !keep {
+									return
+								}
+								ev = enriched
+							}
+							route := eng.ParseRoute(ev.Text)
+							var (
+								progressCh sdk.ProgressChannel
+								cardRef    string
+							)
+							if !eng.HasSeenEvent(ev.ID) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
+								if pc, ok := channel.(sdk.ProgressChannel); ok {
+									progressCh = pc
+									if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {
+										cardRef = ref
+										if ev.Metadata == nil {
+											ev.Metadata = make(map[string]string, 2)
+										}
+										ev.Metadata["progress_card_message_id"] = cardRef
+									}
+								}
+							}
 							res, handleErr := eng.HandleEvent(hCtx, ev)
+							if cardRef != "" && progressCh != nil {
+								var disp sdk.DispatchResult
+								if res.Dispatch != nil {
+									disp = *res.Dispatch
+								} else {
+									disp.Output = res.Reply
+								}
+								if finishErr := progressCh.FinishProgress(hCtx, ev, cardRef, route.AgentName, disp, handleErr); finishErr == nil {
+									return
+								}
+							}
 							if handleErr != nil {
 								logger.Warn(hCtx, "event handling failed",
 									zap.String("channel", channel.Name()),
