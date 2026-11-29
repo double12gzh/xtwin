@@ -666,3 +666,42 @@ func TestLintDottedNonEmbedWikiLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestLintScansAndResolvesDotMarkdownNotes(t *testing.T) {
+	ctx := context.Background()
+	vaultDir := filepath.Join(t.TempDir(), "vault")
+
+	files := map[string]string{
+		"01-Notes/target.markdown": "# Target\nValid markdown target.\n",
+		"01-Notes/source.markdown": "Valid: [[target]].\nBroken: [[missing-alt-link]].\n",
+	}
+	for rel, content := range files {
+		abs := filepath.Join(vaultDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	vault, err := NewLocalVault(config.VaultConfig{
+		ID:       "default",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := NewLinter(nil, WithLintVaults(vault)).Run(ctx, "default")
+	if err != nil {
+		t.Fatalf("lint failed: %v", err)
+	}
+	if report.Scanned != 2 || report.Summary.BrokenWikiLinks != 1 {
+		t.Fatalf("expected 2 .markdown notes scanned and 1 broken wikilink, got %#v", report)
+	}
+	if report.Issues[0].RelPath != "01-Notes/source.markdown" || report.Issues[0].Target != "missing-alt-link" {
+		t.Fatalf("unexpected lint issue: %#v", report.Issues[0])
+	}
+}

@@ -183,7 +183,11 @@ func (v *LocalVault) inspectWalkEntry(ctx context.Context, realRoot, currPath st
 		if statErr != nil || !targetInfo.Mode().IsRegular() {
 			return VaultFile{}, false
 		}
-		if !strings.EqualFold(filepath.Ext(name), markdownExtension) {
+		if !isMarkdownRelPath(name) {
+			return VaultFile{}, false
+		}
+		resolvedRel, relErr := filepath.Rel(realRoot, resolved)
+		if relErr != nil || validateReadableRelPath(filepath.ToSlash(resolvedRel), false) != nil {
 			return VaultFile{}, false
 		}
 		shaHex, hashErr := hashFileSHA256(resolved)
@@ -198,7 +202,7 @@ func (v *LocalVault) inspectWalkEntry(ctx context.Context, realRoot, currPath st
 		}, true
 	}
 
-	if d.IsDir() || !strings.EqualFold(filepath.Ext(name), markdownExtension) {
+	if d.IsDir() || !isMarkdownRelPath(name) {
 		return VaultFile{}, false
 	}
 
@@ -426,10 +430,7 @@ func (v *LocalVault) DeepLink(relPath string) string {
 	if v.obsidianVaultName == "" {
 		return cleanRel
 	}
-	stem := cleanRel
-	if len(stem) >= len(markdownExtension) && strings.EqualFold(stem[len(stem)-len(markdownExtension):], markdownExtension) {
-		stem = stem[:len(stem)-len(markdownExtension)]
-	}
+	stem := trimMarkdownExtension(cleanRel)
 	encVault := strings.ReplaceAll(url.QueryEscape(v.obsidianVaultName), "+", "%20")
 	encFile := strings.ReplaceAll(url.QueryEscape(stem), "+", "%20")
 	return "obsidian://open?vault=" + encVault + "&file=" + encFile

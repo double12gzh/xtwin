@@ -232,3 +232,47 @@ func TestSyncVaultFenceAwareFallbackHeading(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncVaultIndexesDotMarkdownExtensionAndStemTitle(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	vaultDir := filepath.Join(wsDir, "vault")
+
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	vault, err := NewLocalVault(config.VaultConfig{
+		ID:       "default",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	notesDir := filepath.Join(vaultDir, "01-Notes")
+	if err := os.MkdirAll(notesDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "alt-note.markdown"), []byte("Body without heading or frontmatter title.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := NewSyncer(st).SyncVault(ctx, vault, false)
+	if err != nil {
+		t.Fatalf("SyncVault failed: %v", err)
+	}
+	if stats.Scanned != 1 || stats.Indexed != 1 {
+		t.Fatalf("expected 1 scanned and 1 indexed .markdown note, got %+v", stats)
+	}
+	got, ok, err := st.GetKBNote(ctx, "default", "01-Notes/alt-note.markdown")
+	if err != nil || !ok {
+		t.Fatalf("expected 01-Notes/alt-note.markdown in kb_notes, ok=%v err=%v", ok, err)
+	}
+	if got.Title != "alt-note" {
+		t.Fatalf("expected fallback stem title %q, got %q", "alt-note", got.Title)
+	}
+}

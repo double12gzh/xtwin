@@ -509,12 +509,15 @@ func (p *ToolProvider) callProposeDraft(ctx context.Context, argsJSON string) (s
 		return sdk.ToolCallResult{Content: content}, nil
 	}
 
-	redactedTitle := strings.TrimSpace(logger.RedactSecrets(req.Title))
-	redactedSummary := strings.TrimSpace(logger.RedactSecrets(req.Summary))
-	redactedBody := strings.TrimRight(logger.RedactSecrets(req.MarkdownBody), "\r\n") + "\n"
+	redactedTitle := strings.TrimSpace(sanitizeDraftText(req.Title))
+	if redactedTitle == "" {
+		return sdk.ToolCallResult{}, errcode.ErrParamMissing.WithMsg("title is required")
+	}
+	redactedSummary := strings.TrimSpace(sanitizeDraftText(req.Summary))
+	redactedBody := strings.TrimRight(sanitizeDraftText(req.MarkdownBody), "\r\n") + "\n"
 	redactedTags := make([]string, 0, len(req.Tags))
 	for _, tag := range req.Tags {
-		cleaned := strings.TrimSpace(logger.RedactSecrets(tag))
+		cleaned := strings.TrimSpace(sanitizeDraftText(tag))
 		if cleaned != "" {
 			redactedTags = append(redactedTags, cleaned)
 		}
@@ -744,13 +747,24 @@ func formatInjectHit(rank int, h SearchHit) string {
 	}
 	b.WriteString(")")
 	snip := strings.TrimSpace(h.Snippet)
-	if summary := strings.Join(strings.Fields(h.Summary), " "); summary != "" && summary != snip && !strings.Contains(snip, summary) && !(snip != "" && strings.HasPrefix(summary, snip)) {
+	summary := strings.Join(strings.Fields(h.Summary), " ")
+	switch {
+	case summary != "" && snip != "" && strings.HasPrefix(summary, snip):
 		b.WriteByte('\n')
-		b.WriteString(summary)
-	}
-	if snip != "" {
-		b.WriteByte('\n')
-		b.WriteString(snip)
+		if utf8.RuneCountInString(snip) < maxSnippetRunes {
+			b.WriteString(summary)
+		} else {
+			b.WriteString(snip)
+		}
+	default:
+		if summary != "" && summary != snip && !strings.Contains(snip, summary) {
+			b.WriteByte('\n')
+			b.WriteString(summary)
+		}
+		if snip != "" {
+			b.WriteByte('\n')
+			b.WriteString(snip)
+		}
 	}
 	return b.String()
 }
