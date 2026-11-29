@@ -447,12 +447,12 @@ func TestEngineControlAliasesEngineSwitchAndDynamicHelp(t *testing.T) {
 		t.Fatalf("expected /pm radar update, got %#v err=%v", radarSet, err)
 	}
 
-	// Next dispatch uses hot-switched executor and receives enriched metadata including radar_mode.
-	dispRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ev-alt", Channel: "feishu", ActorID: "owner-1", Text: "/ops check"})
+	// Next dispatch uses hot-switched executor and receives enriched metadata including radar_mode and thread_id.
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ev-alt", Channel: "feishu", ActorID: "owner-1", ThreadID: "oc_demo_thread", Text: "/ops check"})
 	if err != nil || dispRes.Reply != "alt:check" {
 		t.Fatalf("expected dispatch on alt executor, got %#v err=%v", dispRes, err)
 	}
-	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" || alt.lastMeta["radar_mode"] != "AUTO_LOW_RISK" {
+	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" || alt.lastMeta["radar_mode"] != "AUTO_LOW_RISK" || alt.lastMeta["thread_id"] != "oc_demo_thread" {
 		t.Fatalf("expected enriched metadata on dispatch, got %#v", alt.lastMeta)
 	}
 }
