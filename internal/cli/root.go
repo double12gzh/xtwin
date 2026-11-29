@@ -194,7 +194,9 @@ func mountConfiguredAdapters(cfg *config.Config, host *pluginhost.Host) {
 		host.MountExecutor(orca.New(*cfg.Executors.Orca), "adapter")
 	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
-		host.MountChannel(feishu.NewChannel(*cfg.Channels.Feishu), "adapter")
+		fc := feishu.NewChannel(*cfg.Channels.Feishu)
+		fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+		host.MountChannel(fc, "adapter")
 	}
 	if cfg.Channels.Telegram != nil && cfg.Channels.Telegram.Enabled {
 		host.MountChannel(telegram.NewChannel(*cfg.Channels.Telegram), "adapter")

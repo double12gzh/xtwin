@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -139,4 +140,126 @@ func parseMustTime(t *testing.T, s string) time.Time {
 		t.Fatal(err)
 	}
 	return parsed
+}
+
+func TestFeishuCommentNoticeDocEnrichmentAndProgressCards(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Parse drive.notice.comment_add_v1 events.
+	rawComment := `{"event_id":"ev-cmt-1","file_token":"dox_123","file_type":"docx","comment_id":"cmt_1","reply_id":"rep_2","from_open_id":"ou_alice","to_open_id":"ou_owner","is_mentioned":true}`
+	ev, ok := ParseInboundEventWithBot("drive.notice.comment_add_v1", rawComment, "ou_bot")
+	if !ok || ev.Kind != "comment_mention" || ev.ActorID != "ou_alice" || ev.Metadata["file_token"] != "dox_123" || ev.Metadata["reply_id"] != "rep_2" {
+		t.Fatalf("unexpected parsed comment notice: ok=%v ev=%#v", ok, ev)
+	}
+	unmentionedComment := `{"event_id":"ev-cmt-2","file_token":"dox_123","file_type":"docx","comment_id":"cmt_2","is_mentioned":false}`
+	if _, ok := ParseInboundEventWithBot("drive.notice.comment_add_v1", unmentionedComment, "ou_bot"); ok {
+		t.Fatalf("expected non-mentioned comment notice to be ignored")
+	}
+
+	// 2. Enrich comment event: fetch comment text + linked docx Markdown + source_url.
+	ch := NewChannel(config.FeishuChannelConfig{
+		Enabled:       true,
+		AppID:         "cli_demo",
+		DefaultChatID: "oc_demo",
+		TenantDomain:  "demo.feishu.cn",
+	})
+	ch.SetReplyPrefix("[XTwin]")
+	ch.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "+batch-query-comments"):
+			return `{"data":{"items":[{"reply_list":{"replies":[{"reply_id":"rep_2","content":{"elements":[{"text_run":{"text":"please check this API contract"}}]}}]}}]}}`, "", nil
+		case strings.Contains(joined, "docs +fetch"):
+			return `{"data":{"markdown":"# API Spec\nGET /v1/healthz"}}`, "", nil
+		default:
+			return `{"ok":true}`, "", nil
+		}
+	}
+
+	enriched, keep := ch.EnrichEvent(ctx, ev)
+	if !keep {
+		t.Fatalf("expected comment event to be kept")
+	}
+	if enriched.Text != "please check this API contract" || enriched.ThreadID != "oc_demo" {
+		t.Fatalf("unexpected enriched comment text/thread: %#v", enriched)
+	}
+	if enriched.Metadata["source_url"] != "https://demo.feishu.cn/docx/dox_123" {
+		t.Fatalf("unexpected source_url: %#v", enriched.Metadata)
+	}
+	if !strings.Contains(enriched.UntrustedPayload, "[Linked Feishu Doc (dox_123)]") || !strings.Contains(enriched.UntrustedPayload, "GET /v1/healthz") {
+		t.Fatalf("expected linked doc markdown in UntrustedPayload, got:\n%s", enriched.UntrustedPayload)
+	}
+
+	// 3. Self-reply loop breaker on comment starting with replyPrefix.
+	ch.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		if strings.Contains(strings.Join(args, " "), "+batch-query-comments") {
+			return `{"data":{"items":[{"reply_list":{"replies":[{"reply_id":"rep_2","content":{"elements":[{"text_run":{"text":"[XTwin] already replied"}}]}}]}}]}}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+	if _, keepSelf := ch.EnrichEvent(ctx, ev); keepSelf {
+		t.Fatalf("expected self-reply comment starting with reply prefix to be dropped")
+	}
+
+	// 4. IM message containing a Feishu Docx URL attaches linked doc Markdown.
+	ch.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		if strings.Contains(strings.Join(args, " "), "docs +fetch") {
+			return `{"data":{"document":{"markdown":"# Design Doc\nKey decision"}}}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+	imEv := sdk.Event{
+		ID:      "ev-im-doc",
+		Channel: "feishu",
+		Kind:    "im.message.receive_v1",
+		Text:    "Review https://demo.feishu.cn/docx/dox_999 please",
+	}
+	imEnriched, keepIM := ch.EnrichEvent(ctx, imEv)
+	if !keepIM || !strings.Contains(imEnriched.UntrustedPayload, "https://demo.feishu.cn/docx/dox_999") || !strings.Contains(imEnriched.UntrustedPayload, "Key decision") {
+		t.Fatalf("expected IM doc enrichment, keep=%v ev=%#v", keepIM, imEnriched)
+	}
+
+	// 5. Card 2.0 StartProgress + FinishProgress (success & error).
+	var calls []string
+	var payloads []string
+	ch.execFn = func(_ context.Context, _ string, args []string, stdin string) (string, string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		payloads = append(payloads, stdin)
+		return `{"data":{"message_id":"om_card_1"}}`, "", nil
+	}
+	progressEv := sdk.Event{
+		ID:       "ev-prog",
+		Channel:  "feishu",
+		ThreadID: "oc_demo",
+		Kind:     "im.message.receive_v1",
+		Metadata: map[string]string{"message_id": "om_parent"},
+	}
+	cardRef, err := ch.StartProgress(ctx, progressEv, "worker", "Investigate latency")
+	if err != nil || cardRef != "om_card_1" {
+		t.Fatalf("StartProgress failed: ref=%q err=%v", cardRef, err)
+	}
+	if !strings.Contains(calls[0], "POST /open-apis/im/v1/messages/om_parent/reply") || !strings.Contains(payloads[0], `\"template\":\"blue\"`) {
+		t.Fatalf("unexpected StartProgress call=%q payload=%q", calls[0], payloads[0])
+	}
+
+	err = ch.FinishProgress(ctx, progressEv, cardRef, "worker", sdk.DispatchResult{
+		Executor:   "multica",
+		ExternalID: "ACME-9",
+		Output:     "dispatched issue ACME-9",
+		Metadata:   map[string]string{"issue_url": "https://multica.ai/acme/issues/uuid-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("FinishProgress success failed: %v", err)
+	}
+	if !strings.Contains(calls[1], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[1], `\"template\":\"green\"`) || !strings.Contains(payloads[1], "ACME-9") {
+		t.Fatalf("unexpected FinishProgress success call=%q payload=%q", calls[1], payloads[1])
+	}
+
+	err = ch.FinishProgress(ctx, progressEv, cardRef, "worker", sdk.DispatchResult{}, errors.New("gate blocked"))
+	if err != nil {
+		t.Fatalf("FinishProgress error failed: %v", err)
+	}
+	if !strings.Contains(calls[2], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[2], `\"template\":\"red\"`) || !strings.Contains(payloads[2], "gate blocked") {
+		t.Fatalf("unexpected FinishProgress error call=%q payload=%q", calls[2], payloads[2])
+	}
 }

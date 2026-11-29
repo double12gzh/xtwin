@@ -43,10 +43,11 @@ type SlashCommand struct {
 
 // Channel implements sdk.ServeableChannel for Feishu using the native Go lark-cli sidecar.
 type Channel struct {
-	cfg      config.FeishuChannelConfig
-	bin      string
-	isNative bool
-	execFn   ExecFunc
+	cfg         config.FeishuChannelConfig
+	bin         string
+	isNative    bool
+	replyPrefix string
+	execFn      ExecFunc
 }
 
 // NewChannel creates a Feishu Channel bound to cfg.
@@ -294,6 +295,9 @@ func ParseInboundEvent(eventKey, rawLine string) (sdk.Event, bool) {
 // ParseInboundEventWithBot converts either flattened lark-cli NDJSON or nested Feishu Event v2 JSON
 // into a canonical sdk.Event, filtering bot self-messages and unmentioned group chatter.
 func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, bool) {
+	if eventKey == "drive.notice.comment_add_v1" {
+		return ParseCommentNoticeEvent(rawLine)
+	}
 	if eventKey == "card.action.trigger" {
 		if act, ok := ParseCardActionEvent(rawLine); ok {
 			return sdk.Event{
