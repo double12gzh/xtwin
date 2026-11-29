@@ -461,8 +461,9 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	approvalID := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
-		Action  string `json:"action"`
-		ActorID string `json:"actor_id"`
+		Action              string `json:"action"`
+		ActorID             string `json:"actor_id"`
+		ExpectedFingerprint string `json:"expected_fingerprint"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
@@ -472,11 +473,16 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	if actor == "" {
 		actor = s.defaultOperatorID()
 	}
+	var meta map[string]string
+	if fp := strings.TrimSpace(req.ExpectedFingerprint); fp != "" {
+		meta = map[string]string{"expected_fingerprint": fp}
+	}
 	outcome, err := s.opts.Engine.HandleAction(ctx, sdk.ActionEvent{
 		ApprovalID: approvalID,
 		Action:     strings.TrimSpace(req.Action),
 		ActorID:    actor,
 		Channel:    "web",
+		Metadata:   meta,
 	})
 	if err != nil {
 		writeFail(ctx, w, httpStatusForError(err), err)

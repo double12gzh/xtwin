@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -36,23 +39,95 @@ var reApprovalNum = regexp.MustCompile(`^APR-(\d+)$`)
 
 // Approval represents a persisted human-in-the-loop approval record.
 type Approval struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"` // task_dispatch | draft_reply | tool_approval | custom
-	Status      string `json:"status"`
-	TargetAgent string `json:"target_agent"`
-	Subject     string `json:"subject"`
-	PayloadJSON string `json:"payload_json"`
-	Channel     string `json:"channel,omitempty"`
-	ThreadID    string `json:"thread_id,omitempty"`
-	ExternalRef string `json:"external_ref,omitempty"`
-	DecidedBy   string `json:"decided_by,omitempty"`
-	DecidedAt   string `json:"decided_at,omitempty"`
-	RequestID   string `json:"request_id,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID                string `json:"id"`
+	Kind              string `json:"kind"` // task_dispatch | draft_reply | tool_approval | custom
+	Status            string `json:"status"`
+	TargetAgent       string `json:"target_agent"`
+	Subject           string `json:"subject"`
+	PayloadJSON       string `json:"payload_json"`
+	TargetFingerprint string `json:"target_fingerprint,omitempty"`
+	Channel           string `json:"channel,omitempty"`
+	ThreadID          string `json:"thread_id,omitempty"`
+	ExternalRef       string `json:"external_ref,omitempty"`
+	DecidedBy         string `json:"decided_by,omitempty"`
+	DecidedAt         string `json:"decided_at,omitempty"`
+	RequestID         string `json:"request_id,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
 }
 
-const controlLoopMigrationErrMsg = "control-loop migration failed"
+const approvalSelectColumns = `id, kind, status, target_agent, subject, payload_json, target_fingerprint, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at`
+
+const (
+	controlLoopMigrationErrMsg = "control-loop migration failed"
+	defaultApprovalKind        = "task_dispatch"
+)
+
+// ApprovalPayload is the standard JSON body stored inside Approval.PayloadJSON.
+type ApprovalPayload struct {
+	TaskID          string            `json:"task_id,omitempty"`
+	Prompt          string            `json:"prompt,omitempty"`
+	Repo            string            `json:"repo,omitempty"`
+	Branch          string            `json:"branch,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
+	SourceKind      string            `json:"source_kind,omitempty"` // im_group | doc_comment | comment_mention
+	SourceChatID    string            `json:"source_chat_id,omitempty"`
+	SourceMessageID string            `json:"source_message_id,omitempty"`
+	FileToken       string            `json:"file_token,omitempty"`
+	FileType        string            `json:"file_type,omitempty"`
+	CommentID       string            `json:"comment_id,omitempty"`
+	SourceURL       string            `json:"source_url,omitempty"`
+	OriginalText    string            `json:"original_text,omitempty"`
+	DraftReply      string            `json:"draft_reply,omitempty"`
+}
+
+// ComputeApprovalTargetFingerprint computes a deterministic 32-char lowercase hex SHA-256 digest
+// over the canonical approval target fields (excluding volatile metadata like request_id).
+func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload ApprovalPayload) string {
+	normKind := strings.ToLower(strings.TrimSpace(firstNonEmpty(kind, defaultApprovalKind)))
+	normAgent := strings.TrimSpace(targetAgent)
+	normRepo := strings.TrimSpace(firstNonEmpty(payload.Repo, payload.Metadata["repo"]))
+	normBranch := strings.TrimSpace(firstNonEmpty(payload.Branch, payload.Metadata["branch"]))
+	normDraftPath := strings.TrimSpace(payload.Metadata["draft_rel_path"])
+	normTargetPath := strings.TrimSpace(payload.Metadata["target_rel_path"])
+
+	bodyMaterial := strings.TrimSpace(payload.Prompt) + "\x00" + strings.TrimSpace(payload.DraftReply)
+	bodySum := sha256.Sum256([]byte(bodyMaterial))
+	bodyHex := hex.EncodeToString(bodySum[:])
+
+	canonical := strings.Join([]string{
+		normKind,
+		normAgent,
+		strings.TrimSpace(payload.TaskID),
+		strings.TrimSpace(payload.SourceKind),
+		strings.TrimSpace(payload.SourceChatID),
+		strings.TrimSpace(payload.SourceMessageID),
+		strings.TrimSpace(payload.FileToken),
+		strings.TrimSpace(payload.FileType),
+		strings.TrimSpace(payload.CommentID),
+		strings.TrimSpace(payload.SourceURL),
+		normRepo,
+		normBranch,
+		normDraftPath,
+		normTargetPath,
+		bodyHex,
+	}, "\x00")
+
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:16])
+}
+
+// ComputeApprovalTargetFingerprintFromJSON parses payloadJSON as ApprovalPayload and computes
+// its canonical 32-char lowercase hex target fingerprint.
+func ComputeApprovalTargetFingerprintFromJSON(kind, targetAgent, payloadJSON string) (string, error) {
+	var payload ApprovalPayload
+	if raw := strings.TrimSpace(payloadJSON); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return "", err
+		}
+	}
+	return ComputeApprovalTargetFingerprint(kind, targetAgent, payload), nil
+}
 
 func (s *Store) migrateControlLoop(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -116,7 +191,66 @@ CREATE TABLE IF NOT EXISTS alert_cooldowns (
 	if err := ensureColumnTx(ctx, tx, "gate_state", "radar_mode", "TEXT NOT NULL DEFAULT 'DM_DRAFT'"); err != nil {
 		return err
 	}
+	hadTargetFingerprint, err := hasColumnTx(ctx, tx, "approvals", "target_fingerprint")
+	if err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "approvals", "target_fingerprint", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if !hadTargetFingerprint {
+		if err := backfillApprovalTargetFingerprintsTx(ctx, tx); err != nil {
+			return err
+		}
+	}
 	return migrateUsageTx(ctx, tx)
+}
+
+func backfillApprovalTargetFingerprintsTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT id, kind, target_agent, payload_json FROM approvals WHERE TRIM(target_fingerprint) = ''`,
+	)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
+	}
+	type legacyRow struct {
+		id          string
+		kind        string
+		targetAgent string
+		payloadJSON string
+	}
+	var toUpdate []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if scanErr := rows.Scan(&r.id, &r.kind, &r.targetAgent, &r.payloadJSON); scanErr != nil {
+			_ = rows.Close()
+			return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(scanErr)
+		}
+		toUpdate = append(toUpdate, r)
+	}
+	rowsErr := rows.Err()
+	if closeErr := rows.Close(); closeErr != nil && rowsErr == nil {
+		rowsErr = closeErr
+	}
+	if rowsErr != nil {
+		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(rowsErr)
+	}
+	for _, r := range toUpdate {
+		fp, fpErr := ComputeApprovalTargetFingerprintFromJSON(r.kind, r.targetAgent, r.payloadJSON)
+		if fpErr != nil {
+			continue
+		}
+		if _, updErr := tx.ExecContext(
+			ctx,
+			`UPDATE approvals SET target_fingerprint = ? WHERE id = ? AND TRIM(target_fingerprint) = ''`,
+			fp,
+			r.id,
+		); updErr != nil {
+			return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(updErr)
+		}
+	}
+	return nil
 }
 
 func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
@@ -255,10 +389,15 @@ func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, err
 	}
 	now := nowRFC3339()
 	if req.Kind == "" {
-		req.Kind = "task_dispatch"
+		req.Kind = defaultApprovalKind
 	}
 	if req.PayloadJSON == "" {
 		req.PayloadJSON = "{}"
+	}
+	if strings.TrimSpace(req.TargetFingerprint) == "" {
+		if fp, fpErr := ComputeApprovalTargetFingerprintFromJSON(req.Kind, req.TargetAgent, req.PayloadJSON); fpErr == nil {
+			req.TargetFingerprint = fp
+		}
 	}
 	if req.RequestID == "" {
 		req.RequestID = logger.RequestIDFromContext(ctx)
@@ -270,9 +409,9 @@ func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, err
 
 	_, err = s.db.ExecContext(
 		ctx,
-		`INSERT INTO approvals (id, kind, status, target_agent, subject, payload_json, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`,
-		req.ID, req.Kind, req.Status, req.TargetAgent, req.Subject, req.PayloadJSON,
+		`INSERT INTO approvals (id, kind, status, target_agent, subject, payload_json, target_fingerprint, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`,
+		req.ID, req.Kind, req.Status, req.TargetAgent, req.Subject, req.PayloadJSON, req.TargetFingerprint,
 		req.Channel, req.ThreadID, req.ExternalRef, req.RequestID, req.CreatedAt, req.UpdatedAt,
 	)
 	if err != nil {
@@ -307,17 +446,11 @@ func (s *Store) nextApprovalID(ctx context.Context) (string, error) {
 
 // GetApproval fetches one Approval by ID.
 func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
-	var a Approval
-	err := s.db.QueryRowContext(
+	a, err := scanApprovalRow(s.db.QueryRowContext(
 		ctx,
-		`SELECT id, kind, status, target_agent, subject, payload_json, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
-		 FROM approvals WHERE id = ?`,
+		`SELECT `+approvalSelectColumns+` FROM approvals WHERE id = ?`,
 		id,
-	).Scan(
-		&a.ID, &a.Kind, &a.Status, &a.TargetAgent, &a.Subject, &a.PayloadJSON,
-		&a.Channel, &a.ThreadID, &a.ExternalRef, &a.DecidedBy, &a.DecidedAt,
-		&a.RequestID, &a.CreatedAt, &a.UpdatedAt,
-	)
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("approval %q not found", id))
 	}
@@ -339,15 +472,13 @@ func (s *Store) ListApprovals(ctx context.Context, status string, limit int) ([]
 	if strings.TrimSpace(status) != "" {
 		rows, err = s.db.QueryContext(
 			ctx,
-			`SELECT id, kind, status, target_agent, subject, payload_json, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
-			 FROM approvals WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
+			`SELECT `+approvalSelectColumns+` FROM approvals WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
 			status, limit,
 		)
 	} else {
 		rows, err = s.db.QueryContext(
 			ctx,
-			`SELECT id, kind, status, target_agent, subject, payload_json, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
-			 FROM approvals ORDER BY created_at DESC, id DESC LIMIT ?`,
+			`SELECT `+approvalSelectColumns+` FROM approvals ORDER BY created_at DESC, id DESC LIMIT ?`,
 			limit,
 		)
 	}
@@ -358,17 +489,27 @@ func (s *Store) ListApprovals(ctx context.Context, status string, limit int) ([]
 
 	out := make([]Approval, 0, limit)
 	for rows.Next() {
-		var a Approval
-		if scanErr := rows.Scan(
-			&a.ID, &a.Kind, &a.Status, &a.TargetAgent, &a.Subject, &a.PayloadJSON,
-			&a.Channel, &a.ThreadID, &a.ExternalRef, &a.DecidedBy, &a.DecidedAt,
-			&a.RequestID, &a.CreatedAt, &a.UpdatedAt,
-		); scanErr != nil {
+		a, scanErr := scanApprovalRow(rows)
+		if scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+type approvalRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanApprovalRow(s approvalRowScanner) (Approval, error) {
+	var a Approval
+	err := s.Scan(
+		&a.ID, &a.Kind, &a.Status, &a.TargetAgent, &a.Subject, &a.PayloadJSON, &a.TargetFingerprint,
+		&a.Channel, &a.ThreadID, &a.ExternalRef, &a.DecidedBy, &a.DecidedAt,
+		&a.RequestID, &a.CreatedAt, &a.UpdatedAt,
+	)
+	return a, err
 }
 
 // TransitionApproval atomically moves an approval from pending to newStatus.

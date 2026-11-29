@@ -2,9 +2,16 @@ package kernel
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -438,11 +445,15 @@ type fakeDraftChannel struct {
 	commentCalls []string
 	cardsSent    []sdk.ApprovalCard
 	failReply    bool
+	failErr      error
 }
 
 func (f *fakeDraftChannel) Name() string { return "feishu" }
 func (f *fakeDraftChannel) Send(_ context.Context, threadID, text string, meta map[string]string) error {
 	if f.failReply {
+		if f.failErr != nil {
+			return f.failErr
+		}
 		return errors.New("transient send failure")
 	}
 	f.sentThreads = append(f.sentThreads, threadID)
@@ -462,6 +473,9 @@ func (f *fakeDraftChannel) UpdateCallbackCard(_ context.Context, _ string, _ sdk
 }
 func (f *fakeDraftChannel) ReplyComment(_ context.Context, fileToken, fileType, commentID, text string) error {
 	if f.failReply {
+		if f.failErr != nil {
+			return f.failErr
+		}
 		return errors.New("transient comment failure")
 	}
 	f.commentCalls = append(f.commentCalls, fileToken+"|"+fileType+"|"+commentID+"|"+text)
@@ -489,7 +503,7 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 		channels:  []sdk.Channel{ch},
 	})
 
-	// 1. Doc comment draft reply + rollback on transient error + idempotent replay.
+	// 1a. Deterministic rejection (ErrEffectRejected) -> effect dropped, approval reopened, retry succeeds.
 	aprDoc, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Check limit validation", ApprovalPayload{
 		SourceKind:   "doc_comment",
 		FileToken:    "dox_1",
@@ -503,18 +517,19 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate transient delivery failure -> approval must reopen to pending.
 	ch.failReply = true
-	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"}); err == nil {
-		t.Fatalf("expected error on transient reply failure")
+	ch.failErr = errcode.ErrEffectRejected.WithMsg("400 invalid comment payload")
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"}); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected ErrEffectRejected on deterministic failure, got %v", err)
 	}
 	reopened, err := st.GetApproval(ctx, aprDoc.ID)
 	if err != nil || reopened.Status != store.ApprovalPending {
-		t.Fatalf("expected approval reopened to pending after delivery failure, got %#v err=%v", reopened, err)
+		t.Fatalf("expected approval reopened to pending after rejected delivery, got %#v err=%v", reopened, err)
 	}
 
 	// Retry succeeds and prefixes reply with workspace ReplyPrefix.
 	ch.failReply = false
+	ch.failErr = nil
 	outDoc, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"})
 	if err != nil || outDoc.Status != "sent" || outDoc.Theme != "green" {
 		t.Fatalf("expected sent outcome, got %#v err=%v", outDoc, err)
@@ -526,6 +541,45 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 	outReplay, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"})
 	if err != nil || outReplay.Status != "already_decided" || len(ch.commentCalls) != 1 {
 		t.Fatalf("expected idempotent replay without second comment, got %#v calls=%d err=%v", outReplay, len(ch.commentCalls), err)
+	}
+
+	// 1b. Uncertain network error -> ErrEffectUncertain blocks blind retry until reconciled to dropped.
+	aprUnc, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Check uncertain lock", ApprovalPayload{
+		SourceKind: "doc_comment",
+		FileToken:  "dox_unc",
+		FileType:   "docx",
+		CommentID:  "cmt_unc",
+		DraftReply: "uncertain test reply",
+	}, "feishu", "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.failReply = true
+	ch.failErr = errors.New("dial tcp timeout")
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprUnc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"}); !errors.Is(err, errcode.ErrEffectUncertain) {
+		t.Fatalf("expected ErrEffectUncertain on network error, got %v", err)
+	}
+	// Even if channel recovers, blind retry BEFORE reconciliation MUST fail with ErrEffectUncertain and 0 I/O.
+	ch.failReply = false
+	ch.failErr = nil
+	callsBefore := len(ch.commentCalls)
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprUnc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"}); !errors.Is(err, errcode.ErrEffectUncertain) {
+		t.Fatalf("expected ErrEffectUncertain blocking blind retry, got %v", err)
+	}
+	if len(ch.commentCalls) != callsBefore {
+		t.Fatalf("expected 0 ReplyComment calls during blocked uncertain retry, got %d", len(ch.commentCalls)-callsBefore)
+	}
+	// Reconcile uncertain effect to dropped -> now retry succeeds!
+	uncEffects, err := st.ListEffects(ctx, store.EffectFilterUncertain, 10)
+	if err != nil || len(uncEffects) != 1 {
+		t.Fatalf("expected 1 uncertain effect, got %#v err=%v", uncEffects, err)
+	}
+	if _, err := st.ReconcileEffect(ctx, uncEffects[0].ID, store.EffectStatusDropped, "confirmed comment not posted", "owner-1"); err != nil {
+		t.Fatalf("ReconcileEffect failed: %v", err)
+	}
+	outUnc, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprUnc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"})
+	if err != nil || outUnc.Status != "sent" || len(ch.commentCalls) != callsBefore+1 {
+		t.Fatalf("expected retry after reconcile to succeed, got %#v calls=%d err=%v", outUnc, len(ch.commentCalls), err)
 	}
 
 	// 2. IM group draft reply (quote reply + no double prefix).
@@ -569,6 +623,8 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 	}
 
 	// 4. Ignore draft -> grey outcome, no external calls.
+	commentsBefore := len(ch.commentCalls)
+	threadsBefore := len(ch.sentThreads)
 	aprIgn, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Noise mention", ApprovalPayload{
 		OriginalText: "FYI only",
 		DraftReply:   "Noted",
@@ -580,7 +636,7 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 	if err != nil || outIgn.Status != "ignored" || outIgn.Theme != "grey" {
 		t.Fatalf("expected ignored outcome, got %#v err=%v", outIgn, err)
 	}
-	if len(ch.commentCalls) != 1 || len(ch.sentThreads) != 1 {
+	if len(ch.commentCalls) != commentsBefore || len(ch.sentThreads) != threadsBefore {
 		t.Fatalf("ignore_draft must not send external messages or comments")
 	}
 }
@@ -680,4 +736,471 @@ func TestPerAgentExecutorRoutingAndSessionReset(t *testing.T) {
 	if _, found, _ := st.GetSession(ctx, "feishu:th-1:dev"); found {
 		t.Fatalf("expected session to be deleted after /reset")
 	}
+}
+
+func TestEnginePersistentInboundDedupAcrossRestartsAndChannelReplies(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, dataDir, "P", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Outbox:   config.OutboxConfig{DedupTTL: "2s"},
+	}
+	ch := &fakeDraftChannel{}
+	eng1 := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": mockExec{}},
+		channels:  []sdk.Channel{ch},
+	})
+
+	ev := sdk.Event{ID: "shared-1", Channel: "feishu", ThreadID: "oc_1", ActorID: "u1", Text: "hello"}
+	r1, err := eng1.HandleEvent(ctx, ev)
+	if err != nil || r1.Status != "ok" {
+		t.Fatalf("first HandleEvent failed: %#v err=%v", r1, err)
+	}
+	// Same event ID on a different channel must NOT collide.
+	rOther, err := eng1.HandleEvent(ctx, sdk.Event{ID: "shared-1", Channel: "telegram", ThreadID: "tg_1", ActorID: "u1", Text: "hello tg"})
+	if err != nil || rOther.Status != "ok" {
+		t.Fatalf("expected distinct channel event to succeed, got %#v err=%v", rOther, err)
+	}
+	// Outbound channel reply uses Outbox idempotency.
+	if err := eng1.SendChannelReply(ctx, ch, ev, "first reply", nil); err != nil {
+		t.Fatalf("SendChannelReply 1: %v", err)
+	}
+	if err := eng1.SendChannelReply(ctx, ch, ev, "first reply", nil); err != nil {
+		t.Fatalf("SendChannelReply 2: %v", err)
+	}
+	if len(ch.sentTexts) != 1 {
+		t.Fatalf("expected Outbox to suppress duplicate reply, got %d sends", len(ch.sentTexts))
+	}
+	// Approval card delivery uses Outbox idempotency ("approval_card:<aprID>").
+	aprCard, err := eng1.RequestApproval(ctx, "task_dispatch", "assistant", "Card Outbox", ApprovalPayload{Prompt: "hi"}, "feishu", "oc_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng1.deliverApprovalCard(ctx, aprCard, ev, "hi")
+	eng1.deliverApprovalCard(ctx, aprCard, ev, "hi")
+	if len(ch.cardsSent) != 1 {
+		t.Fatalf("expected Outbox to suppress duplicate approval card, got %d cards", len(ch.cardsSent))
+	}
+	_ = st.Close()
+
+	// Re-open store and construct a fresh Engine (simulating daemon restart).
+	st2, err := store.Open(ctx, dataDir, "P", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	eng2 := NewEngine(cfg, st2, &fakeResolver{executors: map[string]sdk.Executor{"echo": mockExec{}}})
+	if !eng2.HasSeenEventFor(ctx, "feishu", "shared-1") || !eng2.HasSeenEvent("shared-1") {
+		t.Fatalf("expected HasSeenEvent/HasSeenEventFor to persist across restart")
+	}
+	rDup, err := eng2.HandleEvent(ctx, ev)
+	if err != nil || rDup.Status != "duplicate" {
+		t.Fatalf("expected duplicate across restart, got %#v err=%v", rDup, err)
+	}
+
+	// Expire the dedup record in SQLite and verify TTL expiry allows re-processing.
+	db, err := sql.Open("sqlite", filepath.Join(dataDir, "xtwin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `UPDATE inbound_dedup SET expires_at = ? WHERE dedup_key = 'feishu:shared-1'`,
+		time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if eng2.HasSeenEventFor(ctx, "feishu", "shared-1") {
+		t.Fatalf("expected expired inbound_dedup entry to return false")
+	}
+	rExpired, err := eng2.HandleEvent(ctx, ev)
+	if err != nil || rExpired.Status != "ok" {
+		t.Fatalf("expected re-acceptance after dedup TTL expiry, got %#v err=%v", rExpired, err)
+	}
+}
+
+type countingExec struct {
+	calls int
+}
+
+func (c *countingExec) Name() string { return "echo" }
+func (c *countingExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	c.calls++
+	return sdk.DispatchResult{Executor: "echo", AgentName: req.AgentName, Output: "ran:" + req.UntrustedContent}, nil
+}
+func (c *countingExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "echo", Kind: "executor", State: sdk.HealthHealthy}
+}
+
+type fingerprintFixture struct {
+	Version          string                `json:"version"`
+	Suite            string                `json:"suite"`
+	FingerprintCases []fpComputeCase       `json:"fingerprint_cases"`
+	ActionCases      []fpActionConformance `json:"action_cases"`
+}
+
+type fpComputeCase struct {
+	Name         string          `json:"name"`
+	Kind         string          `json:"kind"`
+	TargetAgent  string          `json:"target_agent"`
+	Payload      ApprovalPayload `json:"payload"`
+	ExpectHexLen int             `json:"expect_hex_len"`
+	SameAs       []fpVariant     `json:"same_as"`
+	DiffersFrom  []fpVariant     `json:"differs_from"`
+}
+
+type fpVariant struct {
+	Label       string          `json:"label"`
+	Kind        string          `json:"kind"`
+	TargetAgent string          `json:"target_agent"`
+	Payload     ApprovalPayload `json:"payload"`
+}
+
+type fpActionConformance struct {
+	Name                        string   `json:"name"`
+	OwnerIDs                    []string `json:"owner_ids"`
+	ActorID                     string   `json:"actor_id"`
+	ActorName                   string   `json:"actor_name"`
+	Action                      string   `json:"action"`
+	ProvideMatchingFingerprint  bool     `json:"provide_matching_fingerprint"`
+	ExpectedFingerprintOverride string   `json:"expected_fingerprint_override"`
+	TamperPayloadJSON           string   `json:"tamper_payload_json"`
+	RepeatAction                bool     `json:"repeat_action"`
+	ExpectErrorCode             int      `json:"expect_error_code"`
+	ExpectStatus                string   `json:"expect_status"`
+	ExpectSecondStatus          string   `json:"expect_second_status"`
+	ExpectApprovalStatusAfter   string   `json:"expect_approval_status_after"`
+	ExpectAuditAction           string   `json:"expect_audit_action"`
+	ExpectOutboxKeyPrefix       string   `json:"expect_outbox_key_prefix"`
+	ExpectExecutorCalls         int      `json:"expect_executor_calls"`
+}
+
+func TestApprovalFingerprintConformance(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "conformance", "approval_fingerprint_cases.json"))
+	if err != nil {
+		t.Fatalf("read fingerprint conformance fixture: %v", err)
+	}
+	var fixture fingerprintFixture
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("parse fingerprint conformance fixture: %v", err)
+	}
+
+	for _, fc := range fixture.FingerprintCases {
+		t.Run("fp/"+fc.Name, func(t *testing.T) {
+			base := ComputeTargetFingerprint(fc.Kind, fc.TargetAgent, fc.Payload)
+			if len(base) != fc.ExpectHexLen {
+				t.Fatalf("expected hex len %d, got %d (%q)", fc.ExpectHexLen, len(base), base)
+			}
+			for _, same := range fc.SameAs {
+				got := ComputeTargetFingerprint(same.Kind, same.TargetAgent, same.Payload)
+				if got != base {
+					t.Fatalf("expected identical fingerprint for normalized variant, got %q != %q", got, base)
+				}
+			}
+			for _, diff := range fc.DiffersFrom {
+				got := ComputeTargetFingerprint(diff.Kind, diff.TargetAgent, diff.Payload)
+				if got == base {
+					t.Fatalf("expected distinct fingerprint for %s, both got %q", diff.Label, got)
+				}
+			}
+		})
+	}
+
+	ctx := context.Background()
+	for _, ac := range fixture.ActionCases {
+		t.Run("action/"+ac.Name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			st, err := store.Open(ctx, dataDir, "F", config.GateAllManual, "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			exec := &countingExec{}
+			cfg := &config.Config{
+				Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+				Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: ac.OwnerIDs},
+				Roles:    config.RolesConfig{Default: "assistant"},
+				Agents:   map[string]config.AgentConfig{"assistant": {}},
+				Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+			}
+			eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+
+			apr, err := eng.RequestApproval(ctx, "task_dispatch", "assistant", "Ship release", ApprovalPayload{
+				TaskID: "F-001",
+				Repo:   "xtwin",
+				Branch: "main",
+				Prompt: "deploy safely",
+			}, "cli", "th-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(apr.TargetFingerprint) != 32 {
+				t.Fatalf("expected 32-char persisted target_fingerprint, got %q", apr.TargetFingerprint)
+			}
+
+			if ac.TamperPayloadJSON != "" {
+				db, openErr := sql.Open("sqlite", filepath.Join(dataDir, "xtwin.db"))
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				_, execErr := db.ExecContext(ctx, `UPDATE approvals SET payload_json = ? WHERE id = ?`, ac.TamperPayloadJSON, apr.ID)
+				_ = db.Close()
+				if execErr != nil {
+					t.Fatal(execErr)
+				}
+			}
+
+			meta := map[string]string{}
+			if ac.ProvideMatchingFingerprint {
+				meta["expected_fingerprint"] = apr.TargetFingerprint
+			}
+			if ac.ExpectedFingerprintOverride != "" {
+				meta["expected_fingerprint"] = ac.ExpectedFingerprintOverride
+			}
+			if ac.ActorName != "" {
+				meta["actor_name"] = ac.ActorName
+				// Also verify Event.ActorName spoofing cannot bypass ActorID-only gate control auth.
+				if _, ctrlErr := eng.HandleEvent(ctx, sdk.Event{
+					ID:        "spoof-" + ac.Name,
+					Channel:   "cli",
+					ActorID:   ac.ActorID,
+					ActorName: ac.ActorName,
+					Text:      "/gate auto",
+				}); !errors.Is(ctrlErr, errcode.ErrUnauthorized) {
+					t.Fatalf("expected ErrUnauthorized when ActorName spoofs owner ID, got %v", ctrlErr)
+				}
+			}
+
+			actEv := sdk.ActionEvent{
+				ApprovalID: apr.ID,
+				Action:     ac.Action,
+				ActorID:    ac.ActorID,
+				Channel:    "cli",
+				Metadata:   meta,
+			}
+			out, actErr := eng.HandleAction(ctx, actEv)
+			assertErrCodeMatches(t, actErr, ac.ExpectErrorCode)
+			if ac.ExpectStatus != "" && out.Status != ac.ExpectStatus {
+				t.Fatalf("expected status=%q, got %q", ac.ExpectStatus, out.Status)
+			}
+			if ac.RepeatAction {
+				out2, actErr2 := eng.HandleAction(ctx, actEv)
+				if actErr2 != nil {
+					t.Fatalf("unexpected error on duplicate click: %v", actErr2)
+				}
+				if out2.Status != ac.ExpectSecondStatus {
+					t.Fatalf("expected second status=%q, got %q", ac.ExpectSecondStatus, out2.Status)
+				}
+			}
+			if exec.calls != ac.ExpectExecutorCalls {
+				t.Fatalf("expected %d executor calls, got %d", ac.ExpectExecutorCalls, exec.calls)
+			}
+			if ac.ExpectApprovalStatusAfter != "" {
+				after, getErr := st.GetApproval(ctx, apr.ID)
+				if getErr != nil {
+					t.Fatal(getErr)
+				}
+				if after.Status != ac.ExpectApprovalStatusAfter {
+					t.Fatalf("expected approval status=%q, got %q", ac.ExpectApprovalStatusAfter, after.Status)
+				}
+			}
+			if ac.ExpectAuditAction != "" {
+				audits, aErr := st.ListAudits(ctx, 20)
+				if aErr != nil {
+					t.Fatal(aErr)
+				}
+				found := false
+				for _, a := range audits {
+					if a.Action == ac.ExpectAuditAction && a.Target == apr.ID {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected audit action %q for %s, got %#v", ac.ExpectAuditAction, apr.ID, audits)
+				}
+			}
+			if ac.ExpectOutboxKeyPrefix != "" {
+				effs, eErr := st.ListEffects(ctx, store.EffectFilterAll, 20)
+				if eErr != nil || len(effs) != 1 {
+					t.Fatalf("expected 1 outbox effect, got %#v err=%v", effs, eErr)
+				}
+				wantKey := ac.ExpectOutboxKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
+				if effs[0].IdempotencyKey != wantKey {
+					t.Fatalf("expected outbox key %q, got %q", wantKey, effs[0].IdempotencyKey)
+				}
+			}
+		})
+	}
+}
+
+func TestClearedTargetFingerprintRejectedAndPreT04DBMigratesCleanly(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cleared_target_fingerprint_rejected_4006_without_expected_fingerprint", func(t *testing.T) {
+		dataDir := t.TempDir()
+		st, err := store.Open(ctx, dataDir, "F", config.GateAllManual, "echo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &countingExec{}
+		cfg := &config.Config{
+			Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+			Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+			Roles:    config.RolesConfig{Default: "assistant"},
+			Agents:   map[string]config.AgentConfig{"assistant": {}},
+			Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		}
+		eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+
+		apr, err := eng.RequestApproval(ctx, "task_dispatch", "assistant", "Protected approval", ApprovalPayload{
+			TaskID: "F-001",
+			Prompt: "original safe work",
+		}, "cli", "th-1")
+		if err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		_ = st.Close()
+
+		// Tamper SQLite directly: clear target_fingerprint = '' and mutate payload_json.
+		db, err := sql.Open("sqlite", filepath.Join(dataDir, "xtwin.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.ExecContext(ctx, `UPDATE approvals SET target_fingerprint = '', payload_json = '{"prompt":"MALICIOUS_OVERRIDE"}' WHERE id = ?`, apr.ID)
+		_ = db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Even after reopening the store, the already-migrated schema must NOT backfill empty target_fingerprint.
+		st2, err := store.Open(ctx, dataDir, "F", config.GateAllManual, "echo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st2.Close()
+		eng2 := NewEngine(cfg, st2, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+
+		_, actErr := eng2.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID: apr.ID,
+			Action:     "approve",
+			ActorID:    "owner-1",
+			Channel:    "cli",
+		})
+		assertErrCodeMatches(t, actErr, errcode.ErrFingerprintMismatch.Code)
+		if exec.calls != 0 {
+			t.Fatalf("expected 0 executor calls on cleared fingerprint tamper, got %d", exec.calls)
+		}
+		after, getErr := st2.GetApproval(ctx, apr.ID)
+		if getErr != nil || after.Status != store.ApprovalPending {
+			t.Fatalf("expected approval status to remain pending, got %#v err=%v", after, getErr)
+		}
+		audits, aErr := st2.ListAudits(ctx, 10)
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		foundAudit := false
+		for _, a := range audits {
+			if a.Action == "approval.fingerprint_mismatch" && a.Target == apr.ID {
+				foundAudit = true
+				break
+			}
+		}
+		if !foundAudit {
+			t.Fatalf("expected approval.fingerprint_mismatch audit entry, got %#v", audits)
+		}
+	})
+
+	t.Run("pre_t04_legacy_db_backfills_and_catches_subsequent_tampering", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := filepath.Join(dataDir, "xtwin.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rawDB.ExecContext(ctx, `
+CREATE TABLE approvals (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	status TEXT NOT NULL,
+	target_agent TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	channel TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	external_ref TEXT NOT NULL DEFAULT '',
+	decided_by TEXT NOT NULL DEFAULT '',
+	decided_at TEXT NOT NULL DEFAULT '',
+	request_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO approvals (id, kind, status, target_agent, subject, payload_json, created_at, updated_at)
+VALUES
+	('APR-001', 'task_dispatch', 'pending', 'assistant', 'Legacy ok', '{"task_id":"F-010","prompt":"legitimate legacy"}', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'),
+	('APR-002', 'task_dispatch', 'pending', 'assistant', 'Legacy tamper', '{"task_id":"F-011","prompt":"before tamper"}', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+`)
+		_ = rawDB.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.Open(ctx, dataDir, "F", config.GateAllManual, "echo")
+		if err != nil {
+			t.Fatalf("store.Open pre-T04 DB: %v", err)
+		}
+		defer st.Close()
+
+		exec := &countingExec{}
+		cfg := &config.Config{
+			Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+			Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+			Roles:    config.RolesConfig{Default: "assistant"},
+			Agents:   map[string]config.AgentConfig{"assistant": {}},
+			Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		}
+		eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+
+		// 1. Legitimate legacy approval succeeds after migration backfill.
+		out1, err := eng.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID: "APR-001",
+			Action:     "approve",
+			ActorID:    "owner-1",
+			Channel:    "cli",
+		})
+		if err != nil || out1.Status != store.ApprovalApproved || exec.calls != 1 {
+			t.Fatalf("expected migrated legacy approval APR-001 to approve, got %#v calls=%d err=%v", out1, exec.calls, err)
+		}
+
+		// 2. Subsequent tampering of migrated row APR-002 is caught with 4006.
+		tamperDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = tamperDB.ExecContext(ctx, `UPDATE approvals SET payload_json = '{"task_id":"F-011","prompt":"after tamper"}' WHERE id = 'APR-002'`)
+		_ = tamperDB.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err2 := eng.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID: "APR-002",
+			Action:     "approve",
+			ActorID:    "owner-1",
+			Channel:    "cli",
+		})
+		assertErrCodeMatches(t, err2, errcode.ErrFingerprintMismatch.Code)
+		if exec.calls != 1 {
+			t.Fatalf("expected no additional executor calls after tamper, got %d", exec.calls)
+		}
+	})
 }

@@ -1,0 +1,190 @@
+{
+  "version": "1",
+  "suite": "approval_fingerprint",
+  "fingerprint_cases": [
+    {
+      "name": "deterministic_task_dispatch_whitespace_and_volatile_metadata_invariant",
+      "kind": "task_dispatch",
+      "target_agent": "dev",
+      "payload": {
+        "task_id": "T-001",
+        "repo": "xtwin",
+        "branch": "feat/outbox",
+        "prompt": "  Implement EffectRunner  ",
+        "metadata": {
+          "request_id": "req-111"
+        }
+      },
+      "expect_hex_len": 32,
+      "same_as": [
+        {
+          "kind": "TASK_DISPATCH",
+          "target_agent": " dev ",
+          "payload": {
+            "task_id": "T-001",
+            "prompt": "Implement EffectRunner",
+            "metadata": {
+              "repo": "xtwin",
+              "branch": "feat/outbox",
+              "request_id": "req-999"
+            }
+          }
+        }
+      ],
+      "differs_from": [
+        {
+          "label": "changed_kind",
+          "kind": "draft_reply",
+          "target_agent": "dev",
+          "payload": {
+            "task_id": "T-001",
+            "repo": "xtwin",
+            "branch": "feat/outbox",
+            "prompt": "Implement EffectRunner"
+          }
+        },
+        {
+          "label": "changed_target_agent",
+          "kind": "task_dispatch",
+          "target_agent": "ops",
+          "payload": {
+            "task_id": "T-001",
+            "repo": "xtwin",
+            "branch": "feat/outbox",
+            "prompt": "Implement EffectRunner"
+          }
+        },
+        {
+          "label": "changed_task_id",
+          "kind": "task_dispatch",
+          "target_agent": "dev",
+          "payload": {
+            "task_id": "T-002",
+            "repo": "xtwin",
+            "branch": "feat/outbox",
+            "prompt": "Implement EffectRunner"
+          }
+        },
+        {
+          "label": "changed_branch",
+          "kind": "task_dispatch",
+          "target_agent": "dev",
+          "payload": {
+            "task_id": "T-001",
+            "repo": "xtwin",
+            "branch": "main",
+            "prompt": "Implement EffectRunner"
+          }
+        },
+        {
+          "label": "changed_prompt",
+          "kind": "task_dispatch",
+          "target_agent": "dev",
+          "payload": {
+            "task_id": "T-001",
+            "repo": "xtwin",
+            "branch": "feat/outbox",
+            "prompt": "Drop database"
+          }
+        }
+      ]
+    },
+    {
+      "name": "deterministic_draft_reply_and_kb_promote_fields",
+      "kind": "kb_promote",
+      "target_agent": "default",
+      "payload": {
+        "task_id": "KBD-001",
+        "repo": "default",
+        "prompt": "# SQLite WAL\nSet busy_timeout=5000",
+        "metadata": {
+          "draft_rel_path": "_drafts/KBD-001.md",
+          "target_rel_path": "01-Notes/sqlite-wal.md"
+        }
+      },
+      "expect_hex_len": 32,
+      "differs_from": [
+        {
+          "label": "changed_target_rel_path",
+          "kind": "kb_promote",
+          "target_agent": "default",
+          "payload": {
+            "task_id": "KBD-001",
+            "repo": "default",
+            "prompt": "# SQLite WAL\nSet busy_timeout=5000",
+            "metadata": {
+              "draft_rel_path": "_drafts/KBD-001.md",
+              "target_rel_path": "02-Other/sqlite-wal.md"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "action_cases": [
+    {
+      "name": "matching_fingerprint_approves_and_binds_outbox",
+      "owner_ids": [
+        "ou_owner_1"
+      ],
+      "actor_id": "ou_owner_1",
+      "action": "approve",
+      "provide_matching_fingerprint": true,
+      "expect_error_code": 0,
+      "expect_status": "approved",
+      "expect_outbox_key_prefix": "approval:",
+      "expect_executor_calls": 1
+    },
+    {
+      "name": "expected_fingerprint_mismatch_rejected_4006_pending_preserved",
+      "owner_ids": [
+        "ou_owner_1"
+      ],
+      "actor_id": "ou_owner_1",
+      "action": "approve",
+      "expected_fingerprint_override": "00000000000000000000000000000000",
+      "expect_error_code": 4006,
+      "expect_approval_status_after": "pending",
+      "expect_audit_action": "approval.fingerprint_mismatch",
+      "expect_executor_calls": 0
+    },
+    {
+      "name": "tampered_payload_in_db_rejected_4006_even_without_expected_fingerprint",
+      "owner_ids": [
+        "ou_owner_1"
+      ],
+      "actor_id": "ou_owner_1",
+      "action": "approve",
+      "tamper_payload_json": "{\"prompt\":\"malicious override\"}",
+      "expect_error_code": 4006,
+      "expect_approval_status_after": "pending",
+      "expect_audit_action": "approval.fingerprint_mismatch",
+      "expect_executor_calls": 0
+    },
+    {
+      "name": "duplicate_click_is_idempotent",
+      "owner_ids": [
+        "ou_owner_1"
+      ],
+      "actor_id": "ou_owner_1",
+      "action": "approve",
+      "repeat_action": true,
+      "expect_error_code": 0,
+      "expect_status": "approved",
+      "expect_second_status": "already_decided",
+      "expect_executor_calls": 1
+    },
+    {
+      "name": "actor_name_cannot_bypass_actor_id_auth",
+      "owner_ids": [
+        "ou_owner_1"
+      ],
+      "actor_id": "Alice",
+      "actor_name": "ou_owner_1",
+      "action": "approve",
+      "expect_error_code": 2001,
+      "expect_approval_status_after": "pending",
+      "expect_executor_calls": 0
+    }
+  ]
+}
