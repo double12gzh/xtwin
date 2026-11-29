@@ -764,7 +764,11 @@ func scanLineWikiLinks(
 						}
 						if rewrite && wl.Target == oldNorm {
 							replacementTarget := newNorm
-							if strings.HasSuffix(strings.ToLower(strings.TrimSpace(rawTarget)), markdownExtension) {
+							trimmedRawTarget := strings.ToLower(strings.TrimSpace(rawTarget))
+							switch {
+							case strings.HasSuffix(trimmedRawTarget, markdownAltExtension):
+								replacementTarget += markdownAltExtension
+							case strings.HasSuffix(trimmedRawTarget, markdownExtension):
 								replacementTarget += markdownExtension
 							}
 							var rebuilt strings.Builder
@@ -857,9 +861,5 @@ func normalizeWikiTarget(raw string) string {
 	for strings.HasPrefix(s, "./") {
 		s = strings.TrimPrefix(s, "./")
 	}
-	s = strings.TrimSpace(s)
-	if len(s) >= len(markdownExtension) && strings.EqualFold(s[len(s)-len(markdownExtension):], markdownExtension) {
-		s = s[:len(s)-len(markdownExtension)]
-	}
-	return s
+	return trimMarkdownExtension(strings.TrimSpace(s))
 }
