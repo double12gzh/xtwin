@@ -121,10 +121,14 @@ type HookPayload struct {
 
 // HookDecision is the verdict returned by a Hook plugin.
 type HookDecision struct {
-	Allow       bool              `json:"allow"`
-	DenyReason  string            `json:"deny_reason,omitempty"`
-	MutatedText string            `json:"mutated_text,omitempty"`
-	ExtraMeta   map[string]string `json:"extra_meta,omitempty"`
+	Allow              bool              `json:"allow"`
+	DenyReason         string            `json:"deny_reason,omitempty"`
+	MutatedText        string            `json:"mutated_text,omitempty"`
+	ExtraMeta          map[string]string `json:"extra_meta,omitempty"`
+	ShortCircuit       bool              `json:"short_circuit,omitempty"`
+	ShortCircuitStatus string            `json:"short_circuit_status,omitempty"`
+	ShortCircuitReply  string            `json:"short_circuit_reply,omitempty"`
+	OverrideAgent      string            `json:"override_agent,omitempty"`
 }
 
 // PluginKind categorizes what extension point a plugin implements.

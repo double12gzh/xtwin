@@ -370,6 +370,16 @@ func (h *Host) EvaluateHooks(ctx context.Context, stage sdk.HookStage, payload s
 		for k, v := range dec.ExtraMeta {
 			combined.ExtraMeta[k] = v
 		}
+		if override := strings.TrimSpace(dec.OverrideAgent); override != "" {
+			combined.OverrideAgent = override
+			current.AgentName = override
+		}
+		if dec.ShortCircuit {
+			combined.ShortCircuit = true
+			combined.ShortCircuitStatus = strings.TrimSpace(dec.ShortCircuitStatus)
+			combined.ShortCircuitReply = dec.ShortCircuitReply
+			return combined, nil
+		}
 	}
 	return combined, nil
 }
