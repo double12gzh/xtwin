@@ -110,6 +110,26 @@ func TestFeishuChannelSendParseAndDynamicCommands(t *testing.T) {
 	if state != sdk.HealthWarning || !strings.Contains(detail, "expiring") {
 		t.Fatalf("expected OAuth warning within 48h, got state=%s detail=%q", state, detail)
 	}
+
+	// Verify flattened native lark-cli NDJSON parsing, bot self-filter, and group mention guard.
+	flatIM := `{"event_id":"ev-flat-1","message_id":"om_flat","chat_id":"oc_grp","chat_type":"group","sender_id":"ou_alice","sender_type":"user","content":"@XTwin /status","mentions":[{"id":"ou_bot","name":"XTwin"}]}`
+	evFlat, ok := ParseInboundEventWithBot("im.message.receive_v1", flatIM, "ou_bot")
+	if !ok || evFlat.ActorID != "ou_alice" || evFlat.Text != "/status" || evFlat.ThreadID != "oc_grp" {
+		t.Fatalf("unexpected flattened IM parse: ok=%v ev=%#v", ok, evFlat)
+	}
+	flatUnmentioned := `{"event_id":"ev-flat-2","message_id":"om_flat2","chat_id":"oc_grp","chat_type":"group","sender_id":"ou_alice","sender_type":"user","content":"casual chatter","mentions":[]}`
+	if _, ok := ParseInboundEventWithBot("im.message.receive_v1", flatUnmentioned, "ou_bot"); ok {
+		t.Fatalf("expected unmentioned group message to be ignored")
+	}
+	flatBotSelf := `{"event_id":"ev-flat-3","message_id":"om_flat3","chat_id":"oc_p2p","chat_type":"p2p","sender_id":"ou_bot","sender_type":"bot","content":"echo"}`
+	if _, ok := ParseInboundEventWithBot("im.message.receive_v1", flatBotSelf, "ou_bot"); ok {
+		t.Fatalf("expected bot self-message to be ignored")
+	}
+	flatCard := `{"operator_id":"ou_owner","token":"tok-flat","chat_id":"oc_1","action_value":{"action":"approve","approval_id":"APR-002"}}`
+	actFlat, ok := ParseCardActionEvent(flatCard)
+	if !ok || actFlat.ApprovalID != "APR-002" || actFlat.Action != "approve" || actFlat.ActorID != "ou_owner" {
+		t.Fatalf("unexpected flattened card action: ok=%v act=%#v", ok, actFlat)
+	}
 }
 
 func parseMustTime(t *testing.T, s string) time.Time {

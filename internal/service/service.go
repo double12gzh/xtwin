@@ -210,6 +210,8 @@ func loadService(ctx context.Context, spec Spec) error {
 
 func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
 	logPath := filepath.Join(logDir, "daemon.log")
+	home, _ := os.UserHomeDir()
+	pathEnv := buildServicePath()
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -225,6 +227,17 @@ func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
   </array>
   <key>WorkingDirectory</key>
   <string>%s</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>%s</string>
+    <key>PATH</key>
+    <string>%s</string>
+    <key>LARKSUITE_CLI_NO_UPDATE_NOTIFIER</key>
+    <string>1</string>
+    <key>LARKSUITE_CLI_NO_SKILLS_NOTIFIER</key>
+    <string>1</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -235,7 +248,30 @@ func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
   <string>%s</string>
 </dict>
 </plist>
-`, xmlEscape(label), xmlEscape(binPath), xmlEscape(wsDir), xmlEscape(wsDir), xmlEscape(logPath), xmlEscape(logPath))
+`, xmlEscape(label), xmlEscape(binPath), xmlEscape(wsDir), xmlEscape(wsDir), xmlEscape(home), xmlEscape(pathEnv), xmlEscape(logPath), xmlEscape(logPath))
+}
+
+func buildServicePath() string {
+	seen := make(map[string]struct{})
+	parts := make([]string, 0, 12)
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		if _, ok := seen[dir]; ok {
+			return
+		}
+		seen[dir] = struct{}{}
+		parts = append(parts, dir)
+	}
+	for _, seg := range strings.Split(os.Getenv("PATH"), string(os.PathListSeparator)) {
+		add(seg)
+	}
+	for _, fallback := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		add(fallback)
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
 }
 
 func renderSystemdUnit(label, binPath, wsDir, logDir string) string {
