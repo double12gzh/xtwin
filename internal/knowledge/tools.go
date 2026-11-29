@@ -68,15 +68,20 @@ type DraftProposeResult struct {
 // DraftProposer overrides or extends draft creation (used by governed kb_promote workflows).
 type DraftProposer func(ctx context.Context, req DraftProposeRequest) (DraftProposeResult, error)
 
-// NewVaultProvider constructs a VaultProvider for vCfg, rejecting unsupported modes cleanly.
-func NewVaultProvider(vCfg config.VaultConfig) (VaultProvider, error) {
+// NewVaultProvider constructs a VaultProvider for vCfg (supporting local and git modes),
+// rejecting unsupported modes cleanly.
+func NewVaultProvider(vCfg config.VaultConfig, opts ...GitVaultOption) (VaultProvider, error) {
 	mode := strings.ToLower(strings.TrimSpace(vCfg.Mode))
-	if mode == "" || mode == config.VaultModeLocal {
+	switch mode {
+	case "", config.VaultModeLocal:
 		return NewLocalVault(vCfg)
+	case config.VaultModeGit:
+		return NewGitVault(vCfg, opts...)
+	default:
+		return nil, errcode.ErrConfigInvalid.
+			WithMsg(fmt.Sprintf("knowledge vault %q mode %q is not supported (expected %q or %q)", vCfg.ID, vCfg.Mode, config.VaultModeLocal, config.VaultModeGit)).
+			WithHint("set knowledge.vaults[].mode to 'local' or 'git'")
 	}
-	return nil, errcode.ErrConfigInvalid.
-		WithMsg(fmt.Sprintf("knowledge vault %q mode %q is not supported yet (only %q is supported)", vCfg.ID, vCfg.Mode, config.VaultModeLocal)).
-		WithHint("set knowledge.vaults[].mode to 'local'")
 }
 
 // BuildLocalVaults constructs configured local VaultProviders and normalized VaultConfig map.
@@ -89,7 +94,32 @@ func BuildLocalVaults(cfg config.KnowledgeConfig) ([]VaultProvider, map[string]c
 	vaults := make([]VaultProvider, 0, len(cfg.Vaults))
 	for _, rawVCfg := range cfg.Vaults {
 		vCfg := normalizeVaultConfig(rawVCfg)
-		v, err := NewVaultProvider(vCfg)
+		if vCfg.Mode != config.VaultModeLocal {
+			return nil, nil, errcode.ErrConfigInvalid.
+				WithMsg(fmt.Sprintf("knowledge vault %q mode %q is not supported yet (only %q is supported)", vCfg.ID, rawVCfg.Mode, config.VaultModeLocal)).
+				WithHint("set knowledge.vaults[].mode to 'local'")
+		}
+		v, err := NewLocalVault(vCfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		vaults = append(vaults, v)
+		cfgMap[v.ID()] = vCfg
+	}
+	return vaults, cfgMap, nil
+}
+
+// BuildVaults constructs all configured VaultProviders (local and git modes) and returns the normalized VaultConfig map.
+// When cfg.Enabled is false it returns empty slices without error.
+func BuildVaults(cfg config.KnowledgeConfig, opts ...GitVaultOption) ([]VaultProvider, map[string]config.VaultConfig, error) {
+	cfgMap := make(map[string]config.VaultConfig)
+	if !cfg.Enabled {
+		return nil, cfgMap, nil
+	}
+	vaults := make([]VaultProvider, 0, len(cfg.Vaults))
+	for _, rawVCfg := range cfg.Vaults {
+		vCfg := normalizeVaultConfig(rawVCfg)
+		v, err := NewVaultProvider(vCfg, opts...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -764,6 +794,13 @@ func normalizeVaultConfig(vc config.VaultConfig) config.VaultConfig {
 	}
 	if strings.TrimSpace(vc.PublishedDir) == "" {
 		vc.PublishedDir = defaultPublishedDir
+	}
+	if strings.TrimSpace(vc.GitDefaultBranch) == "" {
+		vc.GitDefaultBranch = gitDefaultBranchName
+	}
+	vc.GitWriteStrategy = strings.ToLower(strings.TrimSpace(vc.GitWriteStrategy))
+	if vc.GitWriteStrategy == "" && vc.Mode == config.VaultModeGit {
+		vc.GitWriteStrategy = config.GitWritePRBranch
 	}
 	return vc
 }

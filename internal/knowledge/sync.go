@@ -106,6 +106,21 @@ func (s *Syncer) SyncVault(ctx context.Context, vault VaultProvider, rebuild boo
 		Rebuild: rebuild,
 	}
 
+	var (
+		inboundSyncer InboundSyncer
+		inboundState  InboundSyncState
+		hasInbound    bool
+	)
+	if is, ok := vault.(InboundSyncer); ok {
+		inboundSyncer = is
+		state, prepErr := is.PrepareInboundSync(ctx, rebuild)
+		if prepErr != nil {
+			return stats, prepErr
+		}
+		inboundState = state
+		hasInbound = true
+	}
+
 	existingNotes, err := s.store.ListKBNotes(ctx, vault.ID())
 	if err != nil {
 		return stats, err
@@ -183,6 +198,11 @@ func (s *Syncer) SyncVault(ctx context.Context, vault VaultProvider, rebuild boo
 	deleted, err := s.store.DeleteMissingKBNotes(ctx, vault.ID(), activeRelPaths)
 	if err != nil {
 		return stats, err
+	}
+	if hasInbound {
+		if commitErr := inboundSyncer.CommitInboundSync(ctx, inboundState); commitErr != nil {
+			return stats, commitErr
+		}
 	}
 	stats.Deleted = int(deleted)
 	stats.DurationMS = time.Since(start).Milliseconds()

@@ -517,7 +517,7 @@ func (j *KBVaultSyncJob) Name() string { return JobKBVaultSync }
 // Interval returns the polling period (<= 60m to preserve sync_freshness).
 func (j *KBVaultSyncJob) Interval() time.Duration { return j.interval }
 
-// Run incrementally syncs all configured local vaults (or no-ops cleanly when knowledge.enabled is false).
+// Run incrementally syncs all configured local and git vaults (or no-ops cleanly when knowledge.enabled is false).
 func (j *KBVaultSyncJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
 	if j.cfg == nil || !j.cfg.Knowledge.Enabled {
 		return sdk.JobResult{Summary: "knowledge engine disabled; skipped"}, nil
@@ -525,7 +525,11 @@ func (j *KBVaultSyncJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, e
 	if j.store == nil {
 		return sdk.JobResult{Summary: "store not configured"}, nil
 	}
-	vaults, _, err := knowledge.BuildLocalVaults(j.cfg.Knowledge)
+	vaults, _, err := knowledge.BuildVaults(
+		j.cfg.Knowledge,
+		knowledge.WithGitStore(j.store),
+		knowledge.WithGitDataDir(j.cfg.Workspace.DataDir),
+	)
 	if err != nil {
 		return sdk.JobResult{}, err
 	}
