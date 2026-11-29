@@ -54,6 +54,29 @@ type ProgressChannel interface {
 	FinishProgress(ctx context.Context, ev Event, cardRef, agentName string, res DispatchResult, dispatchErr error) error
 }
 
+// ProgressFunc receives live status lines emitted by streaming executors (such as Pi / OMP).
+type ProgressFunc func(status string)
+
+type progressFuncKey struct{}
+
+// WithProgressFunc attaches an optional streaming progress callback to ctx.
+func WithProgressFunc(ctx context.Context, fn ProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, progressFuncKey{}, fn)
+}
+
+// ReportProgress invokes any ProgressFunc attached to ctx.
+func ReportProgress(ctx context.Context, status string) {
+	if ctx == nil || status == "" {
+		return
+	}
+	if fn, ok := ctx.Value(progressFuncKey{}).(ProgressFunc); ok && fn != nil {
+		fn(status)
+	}
+}
+
 // CommentReplyChannel is an optional Channel extension for posting replies directly back
 // to external document or table comment threads (e.g. Feishu Drive/Doc/Bitable comments).
 type CommentReplyChannel interface {

@@ -574,3 +574,100 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 		t.Fatalf("ignore_draft must not send external messages or comments")
 	}
 }
+
+type recordReqExec struct {
+	name    string
+	lastReq sdk.DispatchRequest
+	costUSD float64
+}
+
+func (r *recordReqExec) Name() string { return r.name }
+func (r *recordReqExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	r.lastReq = req
+	return sdk.DispatchResult{
+		Executor:  r.name,
+		AgentName: req.AgentName,
+		Output:    r.name + ":" + req.UntrustedContent,
+		Usage: &sdk.UsageMetrics{
+			PromptTokens:     100,
+			CompletionTokens: 25,
+			TotalTokens:      125,
+			CostUSD:          r.costUSD,
+		},
+	}, nil
+}
+func (r *recordReqExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: r.name, Kind: "executor", State: sdk.HealthHealthy}
+}
+
+func TestPerAgentExecutorRoutingAndSessionReset(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "P", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	piExec := &recordReqExec{name: "pi", costUSD: 0.042}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents: map[string]config.AgentConfig{
+			"triage": {RoutePrefix: "/triage"},
+			"dev": {
+				RoutePrefix: "/dev",
+				Executor:    "pi",
+				CWD:         "/tmp/repo",
+				Model:       "claude-sonnet-4-5",
+				Tools:       []string{"read", "bash"},
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{
+			"echo": mockExec{},
+			"pi":   piExec,
+		},
+	})
+
+	// Default agent stays on workspace executor ("echo").
+	res1, err := eng.HandleEvent(ctx, sdk.Event{ID: "e-triage", Channel: "feishu", ThreadID: "th-1", ActorID: "owner-1", Text: "hello"})
+	if err != nil || res1.Dispatch == nil || res1.Dispatch.Executor != "echo" {
+		t.Fatalf("expected triage to use echo, got %#v err=%v", res1, err)
+	}
+
+	// Specialist agent routes to its configured executor ("pi") with CWD, Model, ThreadID, ToolsAllowlist.
+	res2, err := eng.HandleEvent(ctx, sdk.Event{ID: "e-dev", Channel: "feishu", ThreadID: "th-1", ActorID: "owner-1", Text: "/dev fix bug"})
+	if err != nil || res2.Dispatch == nil || res2.Dispatch.Executor != "pi" {
+		t.Fatalf("expected dev to use pi, got %#v err=%v", res2, err)
+	}
+	if piExec.lastReq.ThreadID != "th-1" || piExec.lastReq.CWD != "/tmp/repo" || piExec.lastReq.Model != "claude-sonnet-4-5" || len(piExec.lastReq.ToolsAllowlist) != 2 {
+		t.Fatalf("unexpected DispatchRequest forwarded to pi: %#v", piExec.lastReq)
+	}
+
+	// Reported CostUSD fallback is persisted into usage_logs even without budget.pricing.
+	sum, err := st.MonthlyUsageSummary(ctx, "", 10.0, 80.0)
+	if err != nil || sum.TotalCostUSD < 0.041 || sum.TotalCostUSD > 0.043 {
+		t.Fatalf("expected UsageMetrics.CostUSD fallback recorded (~0.042), got %#v err=%v", sum, err)
+	}
+
+	// Seed a thread session and clear it via /reset.
+	if err := st.UpsertSession(ctx, store.AgentSession{
+		SessionKey: "feishu:th-1:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "sess-xyz",
+		CWD:        "/tmp/repo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resetRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "e-reset", Channel: "feishu", ThreadID: "th-1", ActorID: "owner-1", Text: "/reset"})
+	if err != nil || resetRes.Status != "control" || !strings.Contains(resetRes.Reply, "cleared 1 active session") {
+		t.Fatalf("unexpected /reset response: %#v err=%v", resetRes, err)
+	}
+	if _, found, _ := st.GetSession(ctx, "feishu:th-1:dev"); found {
+		t.Fatalf("expected session to be deleted after /reset")
+	}
+}

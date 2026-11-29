@@ -63,6 +63,10 @@ type AgentConfig struct {
 	MemoryFile  string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
 	RoutePrefix string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
 	RouteLabel  string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	Executor    string            `json:"executor,omitempty" yaml:"executor,omitempty"`
+	CWD         string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	Model       string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools       []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
 	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
@@ -260,6 +264,37 @@ type OrcaExecutorConfig struct {
 	Sender  string `json:"sender,omitempty" yaml:"sender,omitempty"`
 }
 
+// PiExecutorConfig configures the optional Pi / Oh-My-Pi (omp) CLI execution backend.
+type PiExecutorConfig struct {
+	Enabled      bool              `json:"enabled" yaml:"enabled"`
+	CLIBin       string            `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Dialect      string            `json:"dialect,omitempty" yaml:"dialect,omitempty"` // auto | pi | omp
+	Mode         string            `json:"mode,omitempty" yaml:"mode,omitempty"`       // json (Phase 1)
+	Model        string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Thinking     string            `json:"thinking,omitempty" yaml:"thinking,omitempty"`
+	CWD          string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	SessionDir   string            `json:"session_dir,omitempty" yaml:"session_dir,omitempty"`
+	SessionTTL   string            `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty"`
+	Timeout      string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Tools        []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	ExcludeTools []string          `json:"exclude_tools,omitempty" yaml:"exclude_tools,omitempty"`
+	NoExtensions bool              `json:"no_extensions,omitempty" yaml:"no_extensions,omitempty"`
+	ApprovalMode string            `json:"approval_mode,omitempty" yaml:"approval_mode,omitempty"` // omp: yolo | write | always-ask | always-ask-cached
+	MaxCostUSD   float64           `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`   // omp: per-run cost guardrail
+	ExtraArgs    []string          `json:"extra_args,omitempty" yaml:"extra_args,omitempty"`
+	Env          map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+// TimeoutDuration parses PiExecutorConfig.Timeout with a 10m coding-agent default.
+func (p PiExecutorConfig) TimeoutDuration() time.Duration {
+	return ParseDurationOr(p.Timeout, 10*time.Minute)
+}
+
+// SessionTTLDuration parses PiExecutorConfig.SessionTTL with a 24h default.
+func (p PiExecutorConfig) SessionTTLDuration() time.Duration {
+	return ParseDurationOr(p.SessionTTL, 24*time.Hour)
+}
+
 // HybridExecutorConfig maps event kinds to specific executor names.
 type HybridExecutorConfig struct {
 	Enabled     bool              `json:"enabled" yaml:"enabled"`
@@ -271,6 +306,7 @@ type HybridExecutorConfig struct {
 type ExecutorsConfig struct {
 	Multica *MulticaExecutorConfig `json:"multica,omitempty" yaml:"multica,omitempty"`
 	Orca    *OrcaExecutorConfig    `json:"orca,omitempty" yaml:"orca,omitempty"`
+	Pi      *PiExecutorConfig      `json:"pi,omitempty" yaml:"pi,omitempty"`
 	Hybrid  *HybridExecutorConfig  `json:"hybrid,omitempty" yaml:"hybrid,omitempty"`
 }
 
@@ -453,7 +489,23 @@ func applyDefaults(cfg *Config) {
 		if agent.MemoryFile != "" {
 			agent.MemoryFile = resolveRelPath(cfg.WorkspaceRoot, agent.MemoryFile, "")
 		}
+		if agent.CWD != "" {
+			agent.CWD = resolveRelPath(cfg.WorkspaceRoot, agent.CWD, "")
+		}
+		if agent.Executor != "" {
+			agent.Executor = strings.ToLower(strings.TrimSpace(agent.Executor))
+		}
 		cfg.Agents[name] = agent
+	}
+	if cfg.Executors.Pi != nil {
+		if cfg.Executors.Pi.CWD != "" {
+			cfg.Executors.Pi.CWD = resolveRelPath(cfg.WorkspaceRoot, cfg.Executors.Pi.CWD, "")
+		}
+		if cfg.Executors.Pi.SessionDir != "" {
+			cfg.Executors.Pi.SessionDir = resolveRelPath(cfg.WorkspaceRoot, cfg.Executors.Pi.SessionDir, "")
+		} else {
+			cfg.Executors.Pi.SessionDir = filepath.Join(cfg.Workspace.DataDir, "pi-sessions")
+		}
 	}
 	if cfg.Roles.Default == "" {
 		for name := range cfg.Agents {
@@ -541,6 +593,11 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Executors.Multica.CLIBin = v
 		}
 	}
+	if cfg.Executors.Pi != nil {
+		if v := strings.TrimSpace(os.Getenv("PI_CLI_COMMAND")); v != "" {
+			cfg.Executors.Pi.CLIBin = v
+		}
+	}
 	for name, repo := range cfg.Repos {
 		if repo.Path != "" {
 			repo.Path = resolveRelPath(cfg.WorkspaceRoot, repo.Path, "")
@@ -570,6 +627,34 @@ func (c *Config) ResolveRepo(keyOrShort string) (string, RepoConfig, bool) {
 		}
 	}
 	return "", RepoConfig{}, false
+}
+
+// HasAgentUsingExecutor returns true if any configured agent explicitly targets executorName.
+func (c *Config) HasAgentUsingExecutor(executorName string) bool {
+	needle := strings.ToLower(strings.TrimSpace(executorName))
+	if needle == "" {
+		return false
+	}
+	for _, agent := range c.Agents {
+		if strings.EqualFold(strings.TrimSpace(agent.Executor), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// EventTimeoutDuration computes a safe per-event daemon execution deadline covering active executors.
+func (c *Config) EventTimeoutDuration() time.Duration {
+	best := 90 * time.Second
+	if d := c.Executor.TimeoutDuration(); d > best {
+		best = d
+	}
+	if c.Executors.Pi != nil && (c.Executors.Pi.Enabled || c.Executor.Type == "pi" || c.HasAgentUsingExecutor("pi")) {
+		if d := c.Executors.Pi.TimeoutDuration(); d > best {
+			best = d
+		}
+	}
+	return best
 }
 
 // Validate checks critical configuration invariants.

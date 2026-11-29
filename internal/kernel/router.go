@@ -26,6 +26,7 @@ const (
 	ActionEngineSet = "engine_set"
 	ActionPause     = "pause"
 	ActionResume    = "resume"
+	ActionReset     = "reset"
 	ActionInvalid   = "invalid"
 )
 
@@ -63,6 +64,7 @@ var (
 	reEngine = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
 	rePause  = regexp.MustCompile(`(?i)^/pause$`)
 	reResume = regexp.MustCompile(`(?i)^/resume$`)
+	reReset  = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
 	rePrefix = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
 
 	gateAliases = map[string]string{
@@ -203,6 +205,9 @@ func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
 	}
 	if reResume.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionResume, Cleaned: cleaned}, true
+	}
+	if reReset.MatchString(cleaned) {
+		return RouteResult{Mode: RouteModeControl, Action: ActionReset, Cleaned: cleaned}, true
 	}
 	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))

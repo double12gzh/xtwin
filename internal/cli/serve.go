@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -113,7 +112,7 @@ func (a *app) newServeCmd() *cobra.Command {
 									)
 								}
 							}()
-							hCtx, cancel := context.WithTimeout(evCtx, 90*time.Second)
+							hCtx, cancel := context.WithTimeout(evCtx, deps.cfg.EventTimeoutDuration())
 							defer cancel()
 							if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
 								handleInboundAction(hCtx, eng, channel, ev)

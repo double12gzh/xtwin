@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -100,22 +101,42 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host
 		}
 	}
 
-	// 4. Active executor & external hook plugins check.
+	// 4. Active workspace & per-agent executors + external hook plugins check.
 	if host != nil {
-		if ex, ok := host.ResolveExecutor(cfg.Executor.Type); ok {
-			checks = append(checks, ex.Health(ctx))
-		} else {
-			checks = append(checks, sdk.HealthReport{
-				Name:       "active_executor",
-				Kind:       "executor",
-				State:      sdk.HealthDanger,
-				Detail:     fmt.Sprintf("configured executor %q is not registered", cfg.Executor.Type),
-				ActionHint: "set executor.type to echo, openai, cli, or install the matching plugin",
-			})
+		checkedExecutors := make(map[string]struct{}, len(cfg.Agents)+1)
+		executorNames := make([]string, 0, len(cfg.Agents)+1)
+		if defExec := strings.ToLower(strings.TrimSpace(cfg.Executor.Type)); defExec != "" {
+			checkedExecutors[defExec] = struct{}{}
+			executorNames = append(executorNames, defExec)
+		}
+		extraExecs := make([]string, 0, len(cfg.Agents))
+		for _, agent := range cfg.Agents {
+			if ae := strings.ToLower(strings.TrimSpace(agent.Executor)); ae != "" {
+				if _, seen := checkedExecutors[ae]; !seen {
+					checkedExecutors[ae] = struct{}{}
+					extraExecs = append(extraExecs, ae)
+				}
+			}
+		}
+		sort.Strings(extraExecs)
+		executorNames = append(executorNames, extraExecs...)
+
+		for _, execName := range executorNames {
+			if ex, ok := host.ResolveExecutor(execName); ok {
+				checks = append(checks, ex.Health(ctx))
+			} else {
+				checks = append(checks, sdk.HealthReport{
+					Name:       "executor:" + execName,
+					Kind:       "executor",
+					State:      sdk.HealthDanger,
+					Detail:     fmt.Sprintf("configured executor %q is not registered", execName),
+					ActionHint: "set executor.type / agents.<name>.executor to echo, openai, cli, pi, or install the matching plugin",
+				})
+			}
 		}
 		for _, rep := range host.HealthReports(ctx) {
 			if rep.Kind == string(sdk.PluginKindExecutor) {
-				continue // Active executor already checked above; avoid flagging unused built-ins.
+				continue // Active executors already checked above; avoid flagging unused built-ins.
 			}
 			checks = append(checks, rep)
 		}

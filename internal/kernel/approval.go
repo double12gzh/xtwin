@@ -306,10 +306,11 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		return sdk.ActionOutcome{}, err
 	}
 
-	execName := nonEmpty(e.cfg.Executor.Type, "echo")
-	if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil && strings.TrimSpace(gs.ExecutorType) != "" {
-		execName = gs.ExecutorType
+	var gateExec string
+	if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+		gateExec = gs.ExecutorType
 	}
+	execName := e.resolveExecutorName(apr.TargetAgent, gateExec)
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.
@@ -370,9 +371,15 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		}
 	}
 
+	agentCfg := e.cfg.Agents[apr.TargetAgent]
 	dispRes, err := execImpl.Execute(ctx, sdk.DispatchRequest{
 		RequestID:        meta["request_id"],
 		AgentName:        apr.TargetAgent,
+		Channel:          apr.Channel,
+		ThreadID:         apr.ThreadID,
+		CWD:              agentCfg.CWD,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   agentCfg.Tools,
 		SystemPrompt:     sysPrompt,
 		Instruction:      instruction,
 		UntrustedContent: untrusted,

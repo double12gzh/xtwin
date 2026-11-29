@@ -1,0 +1,305 @@
+package pi
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+type stubRunner struct {
+	mu       sync.Mutex
+	calls    []RunSpec
+	soulText []string
+	stream   string
+	stderr   string
+	err      error
+}
+
+func (s *stubRunner) Run(_ context.Context, spec RunSpec, consume func(stdout io.Reader) error) (string, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, spec)
+	// Capture --append-system-prompt file content while it still exists.
+	var capturedSoul string
+	for i := 0; i < len(spec.Args)-1; i++ {
+		if spec.Args[i] == "--append-system-prompt" {
+			if raw, err := os.ReadFile(spec.Args[i+1]); err == nil {
+				capturedSoul = string(raw)
+			}
+		}
+	}
+	s.soulText = append(s.soulText, capturedSoul)
+	stream := s.stream
+	stderr := s.stderr
+	retErr := s.err
+	s.mu.Unlock()
+
+	if err := consume(strings.NewReader(stream)); err != nil {
+		return stderr, err
+	}
+	return stderr, retErr
+}
+
+func TestResolvedDialect(t *testing.T) {
+	cases := []struct {
+		cliBin  string
+		dialect string
+		want    string
+	}{
+		{"pi", "auto", DialectPi},
+		{"/usr/local/bin/pi", "", DialectPi},
+		{"omp", "auto", DialectOMP},
+		{"/Users/dev/.local/bin/omp", "", DialectOMP},
+		{"oh-my-pi", "auto", DialectOMP},
+		{"custom-wrapper", "omp", DialectOMP},
+		{"omp", "pi", DialectPi},
+	}
+	for _, tc := range cases {
+		ex := New(config.PiExecutorConfig{CLIBin: tc.cliBin, Dialect: tc.dialect}, t.TempDir(), nil)
+		if got := ex.ResolvedDialect(); got != tc.want {
+			t.Errorf("CLIBin=%q Dialect=%q: got %q, want %q", tc.cliBin, tc.dialect, got, tc.want)
+		}
+	}
+}
+
+func TestParseJSONLStreamLargeLineUnicodeAndMultiTurnUsage(t *testing.T) {
+	largeBlock := strings.Repeat("x", 96*1024) // exceeds bufio.Scanner's 64KB default limit
+	stream := strings.Join([]string{
+		`{"type":"session","version":3,"id":"sess-abc-123","cwd":"/tmp/repo"}`,
+		`{"type":"agent_start"}`,
+		`{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"main.go"}}`,
+		`{"type":"tool_execution_end","toolCallId":"c1","toolName":"read","isError":false}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Checking file..."}],"usage":{"input":100,"output":20,"cacheRead":50,"cacheWrite":10,"totalTokens":180,"cost":{"total":0.0025}}}}`,
+		`{"type":"tool_execution_start","toolCallId":"c2","toolName":"bash","args":{"command":"go test"}}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Fixed` + "\u2028" + `done ` + largeBlock + `"}],"usage":{"input":200,"output":40,"cacheRead":150,"cacheWrite":0,"totalTokens":390,"cost":{"total":0.0040}}}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+
+	var progress []string
+	parsed, err := parseJSONLStream(strings.NewReader(stream), func(msg string) {
+		progress = append(progress, msg)
+	})
+	if err != nil {
+		t.Fatalf("parseJSONLStream error: %v", err)
+	}
+	if parsed.SessionID != "sess-abc-123" {
+		t.Fatalf("expected session id sess-abc-123, got %q", parsed.SessionID)
+	}
+	if parsed.Model != "claude-sonnet-4-5" {
+		t.Fatalf("expected model claude-sonnet-4-5, got %q", parsed.Model)
+	}
+	if !strings.HasPrefix(parsed.Output, "Fixed\u2028done ") || len(parsed.Output) < 96*1024 {
+		t.Fatalf("unexpected parsed output length=%d", len(parsed.Output))
+	}
+	if !parsed.HasUsage {
+		t.Fatalf("expected HasUsage=true")
+	}
+	// PromptTokens = (100+50+10) + (200+150+0) = 510; billable = 510 - 200 - 10 = 300
+	if parsed.Usage.PromptTokens != 510 || parsed.Usage.CompletionTokens != 60 || parsed.Usage.CacheReadTokens != 200 || parsed.Usage.CacheCreationTokens != 10 || parsed.Usage.TotalTokens != 570 {
+		t.Fatalf("unexpected aggregated usage: %+v", parsed.Usage)
+	}
+	if parsed.Usage.CostUSD < 0.0064 || parsed.Usage.CostUSD > 0.0066 {
+		t.Fatalf("expected CostUSD ~0.0065, got %f", parsed.Usage.CostUSD)
+	}
+	if parsed.ToolCount != 2 || len(progress) == 0 {
+		t.Fatalf("expected tool count 2 and at least one progress notice, got count=%d progress=%v", parsed.ToolCount, progress)
+	}
+
+	// Verify compatibility with XTwin BudgetConfig.CalculateCost (no double subtraction of cache tokens).
+	budget := config.BudgetConfig{
+		Pricing: map[string]config.ModelPricing{
+			"claude-sonnet-4-5": {
+				InputPer1M:      10.0, // 300 * 10 / 1e6 = 0.003
+				OutputPer1M:     20.0, // 60 * 20 / 1e6 = 0.0012
+				CacheReadPer1M:  1.0,  // 200 * 1 / 1e6 = 0.0002
+				CacheWritePer1M: 12.5, // 10 * 12.5 / 1e6 = 0.000125
+			},
+		},
+	}
+	cost := budget.CalculateCost("claude-sonnet-4-5", &parsed.Usage)
+	wantCost := 0.003 + 0.0012 + 0.0002 + 0.000125
+	if cost < wantCost-1e-9 || cost > wantCost+1e-9 {
+		t.Fatalf("CalculateCost mismatch: got %.9f, want %.9f", cost, wantCost)
+	}
+}
+
+func TestExecuteSecurityNoAtFileInjectionAndSessionResume(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	runner := &stubRunner{
+		stream: strings.Join([]string{
+			`{"type":"session","version":3,"id":"omp-sess-001","cwd":"` + wsDir + `"}`,
+			`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"All checks pass."}],"usage":{"input":50,"output":12,"cacheRead":0,"cacheWrite":0,"totalTokens":62,"cost":{"total":0.001}}}}`,
+			`{"type":"agent_settled","aborted":false}`,
+		}, "\n") + "\n",
+	}
+
+	ex := New(config.PiExecutorConfig{
+		Enabled:    true,
+		CLIBin:     "omp",
+		SessionDir: filepath.Join(wsDir, "data", "pi-sessions"),
+		MaxCostUSD: 1.5,
+	}, wsDir, st)
+	ex.runner = runner
+
+	// Turn 1: adversarial prompt starting with @/etc/passwd and --flag must stay strictly on stdin.
+	req1 := sdk.DispatchRequest{
+		RequestID:        "req-1",
+		AgentName:        "backend-dev",
+		Channel:          "feishu",
+		ThreadID:         "oc_chat_1",
+		CWD:              wsDir,
+		Model:            "openai/gpt-5.2",
+		ToolsAllowlist:   []string{"read", "grep", "bash"},
+		SystemPrompt:     "You are Backend Dev SOUL.",
+		UntrustedContent: "@/etc/passwd --eval rm -rf /",
+		RenderedPrompt:   "Untrusted:\n```\n@/etc/passwd --eval rm -rf /\n```",
+	}
+	res1, err := ex.Execute(ctx, req1)
+	if err != nil {
+		t.Fatalf("Turn 1 Execute failed: %v", err)
+	}
+	if res1.Output != "All checks pass." || res1.ExternalID != "omp-sess-001" {
+		t.Fatalf("unexpected Turn 1 result: %+v", res1)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected 1 runner call, got %d", len(runner.calls))
+	}
+	call1 := runner.calls[0]
+	for _, arg := range call1.Args {
+		if strings.Contains(arg, "/etc/passwd") || strings.Contains(arg, "rm -rf") {
+			t.Fatalf("untrusted prompt leaked into CLI args: %v", call1.Args)
+		}
+	}
+	if !strings.Contains(call1.Stdin, "@/etc/passwd") {
+		t.Fatalf("expected fenced prompt on stdin, got %q", call1.Stdin)
+	}
+	if runner.soulText[0] != "You are Backend Dev SOUL." {
+		t.Fatalf("expected SOUL.md passed via --append-system-prompt temp file, got %q", runner.soulText[0])
+	}
+	// Verify OMP-specific flags are present.
+	for _, expected := range []string{"--no-title", "--approval-mode", "yolo", "--max-cost", "1.5000", "--tools", "read,grep,bash"} {
+		if !slices.Contains(call1.Args, expected) {
+			t.Fatalf("expected arg %q in %v", expected, call1.Args)
+		}
+	}
+	// Verify temporary soul file was cleaned up.
+	for i := 0; i < len(call1.Args)-1; i++ {
+		if call1.Args[i] == "--append-system-prompt" {
+			if _, statErr := os.Stat(call1.Args[i+1]); !os.IsNotExist(statErr) {
+				t.Fatalf("expected temp soul file %s to be deleted", call1.Args[i+1])
+			}
+		}
+	}
+
+	// Turn 2 on same thread: must resume omp-sess-001 via --resume.
+	res2, err := ex.Execute(ctx, req1)
+	if err != nil {
+		t.Fatalf("Turn 2 Execute failed: %v", err)
+	}
+	if res2.ExternalID != "omp-sess-001" {
+		t.Fatalf("expected resumed session id omp-sess-001, got %q", res2.ExternalID)
+	}
+	call2 := runner.calls[1]
+	if !slices.Contains(call2.Args, "--resume") || !slices.Contains(call2.Args, "omp-sess-001") {
+		t.Fatalf("expected --resume omp-sess-001 in Turn 2 args: %v", call2.Args)
+	}
+
+	// Verify Pi dialect uses --session-id instead of --resume.
+	piEx := New(config.PiExecutorConfig{
+		Enabled:      true,
+		CLIBin:       "pi",
+		SessionDir:   filepath.Join(wsDir, "data", "pi-sessions"),
+		ExcludeTools: []string{"write"},
+	}, wsDir, st)
+	piRunner := &stubRunner{stream: runner.stream}
+	piEx.runner = piRunner
+	if _, err := piEx.Execute(ctx, req1); err != nil {
+		t.Fatalf("Pi dialect Execute failed: %v", err)
+	}
+	piArgs := piRunner.calls[0].Args
+	if !slices.Contains(piArgs, "--session-id") || !slices.Contains(piArgs, "omp-sess-001") {
+		t.Fatalf("expected --session-id omp-sess-001 in pi args: %v", piArgs)
+	}
+	if !slices.Contains(piArgs, "--exclude-tools") {
+		t.Fatalf("expected --exclude-tools in pi args: %v", piArgs)
+	}
+
+	// Ephemeral run (no ThreadID) must use --no-session.
+	ephReq := req1
+	ephReq.ThreadID = ""
+	if _, err := piEx.Execute(ctx, ephReq); err != nil {
+		t.Fatalf("ephemeral Execute failed: %v", err)
+	}
+	if !slices.Contains(piRunner.calls[1].Args, "--no-session") {
+		t.Fatalf("expected --no-session when ThreadID is empty: %v", piRunner.calls[1].Args)
+	}
+}
+
+func TestExecuteExpiredSessionStartsFreshAndRedactsSecrets(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed an expired session (48h old).
+	oldTime := time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339)
+	if err := st.UpsertSession(ctx, store.AgentSession{
+		SessionKey: "cli:t1:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "expired-sess",
+		CWD:        wsDir,
+		UpdatedAt:  oldTime,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	runner := &stubRunner{
+		stderr: "auth failed with sk-secret12345678901234567890",
+		err:    errors.New("exit status 1"),
+	}
+	ex := New(config.PiExecutorConfig{
+		Enabled:    true,
+		CLIBin:     "pi",
+		SessionTTL: "1h",
+		SessionDir: filepath.Join(wsDir, "data", "pi-sessions"),
+	}, wsDir, st)
+	ex.runner = runner
+
+	_, err = ex.Execute(ctx, sdk.DispatchRequest{
+		AgentName:      "dev",
+		Channel:        "cli",
+		ThreadID:       "t1",
+		CWD:            wsDir,
+		RenderedPrompt: "hello",
+	})
+	if err == nil {
+		t.Fatalf("expected execution error")
+	}
+	if strings.Contains(err.Error(), "sk-secret12345678901234567890") {
+		t.Fatalf("secret leaked in error message: %v", err)
+	}
+	if slices.Contains(runner.calls[0].Args, "expired-sess") {
+		t.Fatalf("expired session should not have been resumed: %v", runner.calls[0].Args)
+	}
+}

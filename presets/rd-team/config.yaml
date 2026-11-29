@@ -42,10 +42,18 @@ agents:
     route_label: QA Verification
 
 executor:
-  type: echo # Switch to multica | orca | openai | cli
+  type: echo # Switch to pi | multica | orca | openai | cli
   render_mode: markdown
 
 executors:
+  pi:
+    enabled: false
+    cli_bin: omp # pi | omp
+    dialect: auto # auto | pi | omp
+    mode: json
+    session_ttl: 24h
+    timeout: 10m
+    approval_mode: yolo # omp headless mode (guarded upstream by XTwin gate)
   multica:
     enabled: false
     cli_bin: multica

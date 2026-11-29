@@ -247,12 +247,12 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}, err
 	}
 
-	execName := nonEmpty(gate.ExecutorType, nonEmpty(e.cfg.Executor.Type, "echo"))
+	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		return HandleResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("executor %q is not registered", execName)).
-			WithHint("configure executor.type to echo, openai, cli, or a loaded plugin name")
+			WithHint("configure executor.type to echo, openai, cli, pi, or a loaded plugin name")
 	}
 
 	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
@@ -273,9 +273,15 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 			}
 		}
 	}
+	agentCfg := e.cfg.Agents[route.AgentName]
 	req := sdk.DispatchRequest{
 		RequestID:        ev.RequestID,
 		AgentName:        route.AgentName,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		CWD:              agentCfg.CWD,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   agentCfg.Tools,
 		SystemPrompt:     systemPrompt,
 		Instruction:      instruction,
 		UntrustedContent: untrusted,
@@ -360,7 +366,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /pause, /resume%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /pause, /resume, /reset%s",
 			e.cfg.Identity.ReplyPrefix, routes)
 	case ActionGateSet:
 		gate, err = e.store.SetGateMode(ctx, route.GateMode, ev.ActorID)
@@ -395,6 +401,18 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		}
 		reply = fmt.Sprintf("%s workspace resumed", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.resume", "workspace", "ok", reply, time.Since(start).Milliseconds())
+	case ActionReset:
+		cleared, resetErr := e.store.DeleteSessionsByThread(ctx, nonEmpty(ev.Channel, "default"), ev.ThreadID)
+		if resetErr != nil {
+			return HandleResult{}, resetErr
+		}
+		gate, _ = e.store.GetGateState(ctx)
+		if cleared > 0 {
+			reply = fmt.Sprintf("%s cleared %d active session(s) for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix, cleared)
+		} else {
+			reply = fmt.Sprintf("%s no active session found for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix)
+		}
+		e.recordAudit(ctx, ev.ActorID, "session.reset", nonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
 	default:
 		return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown control argument %q", route.Arg))
 	}
@@ -425,6 +443,15 @@ func (e *Engine) checkBudget(ctx context.Context, actor, target string, start ti
 	return nil
 }
 
+func (e *Engine) resolveExecutorName(agentName, gateExecutor string) string {
+	if agentCfg, ok := e.cfg.Agents[agentName]; ok {
+		if ex := strings.ToLower(strings.TrimSpace(agentCfg.Executor)); ex != "" {
+			return ex
+		}
+	}
+	return nonEmpty(gateExecutor, nonEmpty(e.cfg.Executor.Type, "echo"))
+}
+
 func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispRes sdk.DispatchResult) {
 	if e.store == nil || dispRes.Usage == nil {
 		return
@@ -434,6 +461,9 @@ func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispR
 		model = strings.TrimSpace(dispRes.Metadata["model"])
 	}
 	costUSD := e.cfg.Budget.CalculateCost(model, dispRes.Usage)
+	if costUSD == 0 && dispRes.Usage.CostUSD > 0 {
+		costUSD = dispRes.Usage.CostUSD
+	}
 	entry := store.UsageEntry{
 		RequestID:           logger.RequestIDFromContext(ctx),
 		Actor:               actor,

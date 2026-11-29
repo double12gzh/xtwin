@@ -13,6 +13,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/adapters/multica"
 	"github.com/double12gzh/xtwin/internal/adapters/orca"
+	piadapter "github.com/double12gzh/xtwin/internal/adapters/pi"
 	"github.com/double12gzh/xtwin/internal/adapters/telegram"
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
@@ -181,17 +182,20 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		_ = st.Close()
 		return nil, err
 	}
-	mountConfiguredAdapters(cfg, host)
+	mountConfiguredAdapters(cfg, st, host)
 
 	return &runtimeDeps{cfg: cfg, store: st, host: host, mcp: mcpMgr}, nil
 }
 
-func mountConfiguredAdapters(cfg *config.Config, host *pluginhost.Host) {
-	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica") {
+func mountConfiguredAdapters(cfg *config.Config, st *store.Store, host *pluginhost.Host) {
+	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica" || cfg.HasAgentUsingExecutor("multica")) {
 		host.MountExecutor(multica.New(*cfg.Executors.Multica), "adapter")
 	}
-	if cfg.Executors.Orca != nil && (cfg.Executors.Orca.Enabled || cfg.Executor.Type == "orca") {
+	if cfg.Executors.Orca != nil && (cfg.Executors.Orca.Enabled || cfg.Executor.Type == "orca" || cfg.HasAgentUsingExecutor("orca")) {
 		host.MountExecutor(orca.New(*cfg.Executors.Orca), "adapter")
+	}
+	if piCfg, mountPi := resolvePiMountConfig(cfg); mountPi {
+		host.MountExecutor(piadapter.New(piCfg, cfg.WorkspaceRoot, st), "adapter")
 	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
 		fc := feishu.NewChannel(*cfg.Channels.Feishu)
@@ -221,6 +225,20 @@ func mountConfiguredAdapters(cfg *config.Config, host *pluginhost.Host) {
 			seenForges[key] = struct{}{}
 		}
 	}
+}
+
+func resolvePiMountConfig(cfg *config.Config) (config.PiExecutorConfig, bool) {
+	wantsPi := cfg.Executor.Type == "pi" || cfg.HasAgentUsingExecutor("pi")
+	if cfg.Executors.Pi != nil {
+		if cfg.Executors.Pi.Enabled || wantsPi {
+			return *cfg.Executors.Pi, true
+		}
+		return config.PiExecutorConfig{}, false
+	}
+	if wantsPi {
+		return config.PiExecutorConfig{Enabled: true}, true
+	}
+	return config.PiExecutorConfig{}, false
 }
 
 func (a *app) newVersionCmd() *cobra.Command {

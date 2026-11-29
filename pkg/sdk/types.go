@@ -58,6 +58,11 @@ type ToolCallResult struct {
 type DispatchRequest struct {
 	RequestID        string            `json:"request_id"`
 	AgentName        string            `json:"agent_name"`
+	Channel          string            `json:"channel,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	CWD              string            `json:"cwd,omitempty"`
+	Model            string            `json:"model,omitempty"`
+	ToolsAllowlist   []string          `json:"tools_allowlist,omitempty"`
 	SystemPrompt     string            `json:"system_prompt,omitempty"`
 	Instruction      string            `json:"instruction"`
 	UntrustedContent string            `json:"untrusted_content"`
@@ -69,11 +74,12 @@ type DispatchRequest struct {
 
 // UsageMetrics records token consumption when reported by an Executor.
 type UsageMetrics struct {
-	PromptTokens        int `json:"prompt_tokens,omitempty"`
-	CompletionTokens    int `json:"completion_tokens,omitempty"`
-	CacheReadTokens     int `json:"cache_read_tokens,omitempty"`
-	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
-	TotalTokens         int `json:"total_tokens,omitempty"`
+	PromptTokens        int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens    int     `json:"completion_tokens,omitempty"`
+	CacheReadTokens     int     `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
+	TotalTokens         int     `json:"total_tokens,omitempty"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
 }
 
 // DispatchResult is returned by an Executor after handling a DispatchRequest.

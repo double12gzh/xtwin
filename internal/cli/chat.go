@@ -14,9 +14,10 @@ import (
 
 func (a *app) newChatCmd() *cobra.Command {
 	var (
-		actor   string
-		channel string
-		eventID string
+		actor    string
+		channel  string
+		threadID string
+		eventID  string
 	)
 	cmd := &cobra.Command{
 		Use:   "chat <message>",
@@ -41,6 +42,7 @@ func (a *app) newChatCmd() *cobra.Command {
 				RequestID: logger.RequestIDFromContext(ctx),
 				Channel:   channel,
 				ActorID:   actor,
+				ThreadID:  threadID,
 				Kind:      "cli",
 				Text:      text,
 			})
@@ -60,6 +62,7 @@ func (a *app) newChatCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&actor, "actor", "cli-user", "Actor ID for whitelist and audit tracking")
 	cmd.Flags().StringVar(&channel, "channel", "cli", "Source channel label")
+	cmd.Flags().StringVar(&threadID, "thread", "", "Optional conversation thread ID for stateful executor session continuity")
 	cmd.Flags().StringVar(&eventID, "event-id", "", "Optional idempotency event ID")
 	return cmd
 }

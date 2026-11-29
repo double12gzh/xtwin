@@ -189,3 +189,63 @@ func mustParseTime(t *testing.T, raw string) (parsed time.Time) {
 	}
 	return parsed
 }
+
+func TestAgentSessionsCRUD(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "S", "AUTO", "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, found, err := st.GetSession(ctx, "feishu:c1:dev"); err != nil || found {
+		t.Fatalf("expected missing session, found=%v err=%v", found, err)
+	}
+
+	if err := st.UpsertSession(ctx, AgentSession{
+		SessionKey: "feishu:c1:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "sess-1",
+		CWD:        "/tmp/a",
+	}); err != nil {
+		t.Fatalf("UpsertSession 1: %v", err)
+	}
+	if err := st.UpsertSession(ctx, AgentSession{
+		SessionKey: "feishu:c1:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "sess-1",
+		CWD:        "/tmp/a",
+	}); err != nil {
+		t.Fatalf("UpsertSession 2: %v", err)
+	}
+
+	got, found, err := st.GetSession(ctx, "feishu:c1:dev")
+	if err != nil || !found || got.TurnCount != 2 || got.SessionID != "sess-1" {
+		t.Fatalf("unexpected session after 2 upserts: %#v found=%v err=%v", got, found, err)
+	}
+
+	if err := st.UpsertSession(ctx, AgentSession{
+		SessionKey: "feishu:c2:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "sess-2",
+		CWD:        "/tmp/b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := st.ListSessions(ctx, 10)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 sessions, got %#v err=%v", all, err)
+	}
+
+	deleted, err := st.DeleteSessionsByThread(ctx, "feishu", "c1")
+	if err != nil || deleted != 1 {
+		t.Fatalf("expected 1 deleted session for c1, got %d err=%v", deleted, err)
+	}
+	if _, found, _ := st.GetSession(ctx, "feishu:c2:dev"); !found {
+		t.Fatalf("expected c2 session to remain intact")
+	}
+}
