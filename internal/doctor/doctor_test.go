@@ -2,7 +2,9 @@ package doctor
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
@@ -42,5 +44,40 @@ func TestDoctorHealthyWorkspace(t *testing.T) {
 	sum := Run(ctx, cfg, st, host)
 	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
 		t.Fatalf("expected healthy doctor summary, got %#v", sum)
+	}
+}
+
+func TestEvaluateCursorFreshnessSkipsOneShotTrackerRows(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	fresh := now.Add(-5 * time.Minute).Format(time.RFC3339)
+	stale := now.Add(-3 * time.Hour).Format(time.RFC3339)
+
+	// Stale one-shot tracker_row:* dedup markers must not trigger sync_freshness warning
+	// while periodic job:* cursors remain fresh.
+	rep := evaluateCursorFreshness([]store.SyncCursor{
+		{Key: "job:tracker_watcher", UpdatedAt: fresh},
+		{Key: "job:oauth_check", UpdatedAt: fresh},
+		{Key: "tracker_row:feishu_base:rec1", UpdatedAt: stale},
+		{Key: "tracker_row:feishu_base:rec2", UpdatedAt: stale},
+	}, now)
+	if rep.State != sdk.HealthHealthy || !strings.Contains(rep.Detail, "2 sync cursor(s) fresh") {
+		t.Fatalf("expected healthy sync_freshness skipping tracker_row cursors, got %#v", rep)
+	}
+
+	// Only one-shot tracker_row:* markers recorded -> still healthy.
+	repOnlyRows := evaluateCursorFreshness([]store.SyncCursor{
+		{Key: "tracker_row:feishu_base:rec1", UpdatedAt: stale},
+	}, now)
+	if repOnlyRows.State != sdk.HealthHealthy {
+		t.Fatalf("expected healthy when only tracker_row cursors exist, got %#v", repOnlyRows)
+	}
+
+	// Stale periodic job:* cursor must still warn.
+	repStaleJob := evaluateCursorFreshness([]store.SyncCursor{
+		{Key: "job:tracker_watcher", UpdatedAt: stale},
+		{Key: "job:oauth_check", UpdatedAt: fresh},
+	}, now)
+	if repStaleJob.State != sdk.HealthWarning || !strings.Contains(repStaleJob.Detail, "1/2") {
+		t.Fatalf("expected warning for stale job cursor, got %#v", repStaleJob)
 	}
 }
