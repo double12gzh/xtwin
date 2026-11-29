@@ -121,6 +121,10 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		_ = e.store.UpdateTaskStatus(ctx, payload.TaskID, store.TaskStatusInProgress, "", 0, "", "")
 	}
 
+	if err := e.checkBudget(ctx, act.ActorID, apr.TargetAgent, start); err != nil {
+		return sdk.ActionOutcome{}, err
+	}
+
 	execName := nonEmpty(e.cfg.Executor.Type, "echo")
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
@@ -196,6 +200,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, "error", err.Error(), time.Since(start).Milliseconds())
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)
 	}
+	e.recordUsage(ctx, act.ActorID, apr.TargetAgent, dispRes)
 
 	e.recordAudit(ctx, act.ActorID, "approval.approve", apr.ID, "ok", fmt.Sprintf("dispatched via %s to %s", dispRes.Executor, apr.TargetAgent), time.Since(start).Milliseconds())
 	refLine := ""

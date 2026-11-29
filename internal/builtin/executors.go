@@ -149,10 +149,12 @@ type chatCompletionResp struct {
 		Message chatMessage `json:"message"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens        int `json:"prompt_tokens"`
-		CompletionTokens    int `json:"completion_tokens"`
-		TotalTokens         int `json:"total_tokens"`
-		PromptTokensDetails struct {
+		PromptTokens             int `json:"prompt_tokens"`
+		CompletionTokens         int `json:"completion_tokens"`
+		TotalTokens              int `json:"total_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		PromptTokensDetails      struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
@@ -205,7 +207,12 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		lastID = parsed.ID
 		totalUsage.PromptTokens += parsed.Usage.PromptTokens
 		totalUsage.CompletionTokens += parsed.Usage.CompletionTokens
-		totalUsage.CacheReadTokens += parsed.Usage.PromptTokensDetails.CachedTokens
+		cacheRead := parsed.Usage.PromptTokensDetails.CachedTokens
+		if cacheRead == 0 {
+			cacheRead = parsed.Usage.CacheReadInputTokens
+		}
+		totalUsage.CacheReadTokens += cacheRead
+		totalUsage.CacheCreationTokens += parsed.Usage.CacheCreationInputTokens
 		totalUsage.TotalTokens += parsed.Usage.TotalTokens
 
 		if len(parsed.Choices) == 0 {
@@ -213,7 +220,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		}
 		assistantMsg := parsed.Choices[0].Message
 		if len(assistantMsg.ToolCalls) == 0 || o.tools == nil {
-			meta := map[string]string{}
+			meta := map[string]string{"model": model}
 			if toolCount > 0 {
 				meta["tool_calls_count"] = fmt.Sprintf("%d", toolCount)
 				meta["tools_used"] = strings.Join(toolsUsed, ",")

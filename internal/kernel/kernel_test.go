@@ -197,3 +197,84 @@ func TestEngineApprovalLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("expected idempotent already_decided on replay, got %#v err=%v", out2, err)
 	}
 }
+
+type meteredExec struct {
+	usage sdk.UsageMetrics
+	model string
+}
+
+func (m meteredExec) Name() string { return "metered" }
+func (m meteredExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	u := m.usage
+	return sdk.DispatchResult{
+		Executor:  "metered",
+		AgentName: req.AgentName,
+		Output:    "ok:" + req.UntrustedContent,
+		Metadata:  map[string]string{"model": m.model},
+		Usage:     &u,
+	}, nil
+}
+func (m meteredExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "metered", Kind: "executor", State: sdk.HealthHealthy}
+}
+
+func TestEngineBudgetTrackingAndHardStop(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "B", config.GateAuto, "metered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "metered", Model: "test-model", RenderMode: "markdown"},
+		Budget: config.BudgetConfig{
+			MonthlyLimitUSD: 1.0,
+			WarnPercent:     80,
+			HardStop:        true,
+			Pricing: map[string]config.ModelPricing{
+				"test-model": {
+					InputPer1M:      10.0,
+					OutputPer1M:     20.0,
+					CacheReadPer1M:  1.0,
+					CacheWritePer1M: 12.5,
+				},
+			},
+		},
+	}
+	// Prompt=100k (of which 50k cache read, 0 write -> 50k billable input):
+	// input = 0.05 * 10 = $0.50; cache_read = 0.05 * 1 = $0.05; output 25k = 0.025 * 20 = $0.50 => total $1.05 > $1.00.
+	exec := meteredExec{
+		model: "test-model",
+		usage: sdk.UsageMetrics{
+			PromptTokens:     100_000,
+			CacheReadTokens:  50_000,
+			CompletionTokens: 25_000,
+			TotalTokens:      125_000,
+		},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"metered": exec}})
+
+	// First call succeeds and records $1.05 cost.
+	res1, err := eng.HandleEvent(ctx, sdk.Event{ID: "b1", Channel: "cli", ActorID: "u1", Text: "first"})
+	if err != nil || res1.Status != "ok" {
+		t.Fatalf("first event should succeed, got %#v err=%v", res1, err)
+	}
+	sum, err := st.MonthlyUsageSummary(ctx, "", cfg.Budget.MonthlyLimitUSD, cfg.Budget.WarnPercent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalCostUSD != 1.05 || sum.RiskLevel != store.BudgetRiskDanger {
+		t.Fatalf("expected $1.05 danger usage, got %#v", sum)
+	}
+
+	// Second call must be blocked by ErrBudgetExceeded hard-stop guardrail.
+	_, err = eng.HandleEvent(ctx, sdk.Event{ID: "b2", Channel: "cli", ActorID: "u1", Text: "second"})
+	if !errors.Is(err, errcode.ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded on second call, got %v", err)
+	}
+}

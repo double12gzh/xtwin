@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -100,4 +101,91 @@ func TestStoreTasksSlotsAuditAndCursors(t *testing.T) {
 	if err != nil || should2 {
 		t.Fatalf("expected cooldown to suppress duplicate alert, got should=%v err=%v", should2, err)
 	}
+}
+
+func TestStoreUsageLedgerAndForecast(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "U", "AUTO", "openai")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.RecordUsage(ctx, UsageEntry{
+		RequestID:           "req-u1",
+		Actor:               "alice",
+		AgentName:           "coder",
+		Executor:            "openai",
+		Model:               "gpt-4o",
+		PromptTokens:        1000,
+		CompletionTokens:    500,
+		CacheReadTokens:     400,
+		CacheCreationTokens: 100,
+		CostUSD:             3.0,
+		CreatedAt:           "2026-11-10T08:00:00Z",
+	}); err != nil {
+		t.Fatalf("RecordUsage 1 failed: %v", err)
+	}
+	if err := st.RecordUsage(ctx, UsageEntry{
+		RequestID:        "req-u2",
+		Actor:            "bob",
+		AgentName:        "pm",
+		Executor:         "openai",
+		Model:            "gpt-4o",
+		PromptTokens:     500,
+		CompletionTokens: 200,
+		CostUSD:          1.0,
+		CreatedAt:        "2026-11-10T10:00:00Z",
+	}); err != nil {
+		t.Fatalf("RecordUsage 2 failed: %v", err)
+	}
+	// Different month should not pollute 2026-11.
+	if err := st.RecordUsage(ctx, UsageEntry{
+		RequestID: "req-prev",
+		AgentName: "pm",
+		CostUSD:   99.0,
+		CreatedAt: "2026-10-15T10:00:00Z",
+	}); err != nil {
+		t.Fatalf("RecordUsage prev month failed: %v", err)
+	}
+
+	// Day 10 of 30-day November: $4.0 spent -> linear projection $12.0 (>= $10 limit -> warning).
+	nov10 := mustParseTime(t, "2026-11-10T12:00:00Z")
+	sum, err := st.monthlyUsageSummaryAt(ctx, "2026-11", 10.0, 80.0, nov10)
+	if err != nil {
+		t.Fatalf("monthlyUsageSummaryAt failed: %v", err)
+	}
+	if sum.Calls != 2 || sum.TotalTokens != 2200 || sum.TotalCostUSD != 4.0 {
+		t.Fatalf("unexpected totals: %#v", sum)
+	}
+	if sum.ProjectedMonthUSD != 12.0 {
+		t.Fatalf("expected linear projection 12.0, got %v", sum.ProjectedMonthUSD)
+	}
+	if sum.RiskLevel != BudgetRiskWarning {
+		t.Fatalf("expected warning risk level from projection >= limit, got %q", sum.RiskLevel)
+	}
+	if len(sum.ByAgent) != 2 || sum.ByAgent[0].AgentName != "coder" || sum.ByAgent[1].AgentName != "pm" {
+		t.Fatalf("unexpected per-agent ordering: %#v", sum.ByAgent)
+	}
+
+	// Danger when actual spend >= limit.
+	dangerSum, err := st.monthlyUsageSummaryAt(ctx, "2026-11", 4.0, 80.0, nov10)
+	if err != nil || dangerSum.RiskLevel != BudgetRiskDanger {
+		t.Fatalf("expected danger when spend >= limit, got %#v err=%v", dangerSum, err)
+	}
+
+	// Invalid month format rejected.
+	if _, err := st.MonthlyUsageSummary(ctx, "not-a-month", 10.0, 80.0); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for invalid month, got %v", err)
+	}
+}
+
+func mustParseTime(t *testing.T, raw string) (parsed time.Time) {
+	t.Helper()
+	var err error
+	parsed, err = time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
 }

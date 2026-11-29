@@ -99,9 +99,11 @@ var (
 
 // 2xxx: Auth, policy hook & approval gate errors.
 var (
-	ErrUnauthorized = &ErrCode{Code: 2001, Category: "unauthorized", Msg: "operator is not in allowed owner_ids", ExitCode: 1}
-	ErrGateBlocked  = &ErrCode{Code: 2002, Category: "gate_blocked", Msg: "execution blocked by approval gate or pause switch", ActionHint: "inspect gate status via 'xtwin gate status' or approve manually", ExitCode: 1}
-	ErrHookDenied   = &ErrCode{Code: 2003, Category: "hook_denied", Msg: "request blocked by governance hook plugin", ExitCode: 1}
+	ErrUnauthorized     = &ErrCode{Code: 2001, Category: "unauthorized", Msg: "operator is not in allowed owner_ids", ExitCode: 1}
+	ErrGateBlocked      = &ErrCode{Code: 2002, Category: "gate_blocked", Msg: "execution blocked by approval gate or pause switch", ActionHint: "inspect gate status via 'xtwin gate status' or approve manually", ExitCode: 1}
+	ErrHookDenied       = &ErrCode{Code: 2003, Category: "hook_denied", Msg: "request blocked by governance hook plugin", ExitCode: 1}
+	ErrBudgetExceeded   = &ErrCode{Code: 2004, Category: "budget_exceeded", Msg: "monthly token budget limit exceeded", ActionHint: "inspect spend via 'xtwin usage summary' or adjust budget.monthly_limit_usd in config.yaml", ExitCode: 1}
+	ErrSecurityHighRisk = &ErrCode{Code: 2005, Category: "security_high_risk", Msg: "security scan reported high-risk findings", ActionHint: "review findings in the scan report and remediate redline risks before installing", ExitCode: 2}
 )
 
 // 3xxx: Internal, executor & plugin runtime errors.

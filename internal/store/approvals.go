@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS alert_cooldowns (
 			return err
 		}
 	}
-	return nil
+	return s.migrateUsage(ctx)
 }
 
 func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
