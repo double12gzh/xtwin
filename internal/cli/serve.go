@@ -161,7 +161,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		progressCh sdk.ProgressChannel
 		cardRef    string
 	)
-	if !eng.HasSeenEventFor(hCtx, chName, ev.ID) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
+	if !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgress(ev) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
 		if pc, ok := channel.(sdk.ProgressChannel); ok {
 			progressCh = pc
 			if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {

@@ -1,0 +1,532 @@
+package kernel
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+const (
+	defaultAdmissionMaxInlineChars = 16384
+
+	// AdmissionDecisionAllow indicates an event passed Stage-1 admission (or offline preview admitted it).
+	AdmissionDecisionAllow = "allow"
+	// AdmissionDecisionIgnore indicates Stage-1 AdmissionFilter dropped an inbound event.
+	AdmissionDecisionIgnore = "ignore"
+	// AdmissionDecisionIgnored is the offline preview decision label for dropped/empty messages.
+	AdmissionDecisionIgnored = "ignored"
+	// AdmissionDecisionControl is the offline preview decision label for deterministic control commands.
+	AdmissionDecisionControl = "control"
+	// AdmissionDecisionObserveShadow is the offline preview decision label for observe shadow mode.
+	AdmissionDecisionObserveShadow = "observe_shadow"
+
+	auditActionAdmissionIgnored = "event.admission_ignored"
+	auditActionObserveShadow    = "event.observe_shadow"
+	metaFlagTrue                = "true"
+)
+
+var (
+	reExplicitMention = regexp.MustCompile(`(?m)(?:^|\s)@([a-zA-Z0-9_-]+)`)
+
+	pureAckSet = map[string]struct{}{
+		// English
+		"ok":          {},
+		"okay":        {},
+		"k":           {},
+		"kk":          {},
+		"roger":       {},
+		"ack":         {},
+		"noted":       {},
+		"got it":      {},
+		"gotcha":      {},
+		"copy":        {},
+		"copy that":   {},
+		"thanks":      {},
+		"thank you":   {},
+		"thx":         {},
+		"ty":          {},
+		"tks":         {},
+		"np":          {},
+		"no problem":  {},
+		"sure":        {},
+		"yes":         {},
+		"yep":         {},
+		"yup":         {},
+		"alright":     {},
+		"sounds good": {},
+		"sgtm":        {},
+		"lgtm":        {},
+		"+1":          {},
+		"ok thanks":   {},
+		"ok thx":      {},
+		// Chinese
+		"收到":   {},
+		"好的":   {},
+		"好":    {},
+		"好哒":   {},
+		"好嘞":   {},
+		"明白":   {},
+		"知道了":  {},
+		"了解":   {},
+		"清楚":   {},
+		"收到谢谢": {},
+		"好的谢谢": {},
+		"谢谢":   {},
+		"感谢":   {},
+		"多谢":   {},
+		"辛苦了":  {},
+		"辛苦":   {},
+		"赞":    {},
+		"可以":   {},
+		"行":    {},
+		"嗯":    {},
+		"嗯嗯":   {},
+		"哦":    {},
+		"哦哦":   {},
+		"ok了":  {},
+		"收到啦":  {},
+		// Emoji
+		"👍":  {},
+		"👍🏻": {},
+		"👍🏼": {},
+		"👍🏽": {},
+		"👍🏾": {},
+		"👍🏿": {},
+		"👌":  {},
+		"✅":  {},
+		"🙏":  {},
+		"👏":  {},
+		"🎉":  {},
+	}
+)
+
+// AdmissionResult holds the pure, zero-side-effect Stage-1 AdmissionFilter verdict.
+type AdmissionResult struct {
+	Decision          string      `json:"decision"`
+	Reason            string      `json:"reason,omitempty"`
+	MatchedRule       string      `json:"matched_rule,omitempty"`
+	Text              string      `json:"text"`
+	Truncated         bool        `json:"truncated"`
+	OriginalChars     int         `json:"original_chars"`
+	InlineChars       int         `json:"inline_chars"`
+	ExplicitAddressed bool        `json:"explicit_addressed"`
+	Route             RouteResult `json:"route"`
+}
+
+// AdmissionPreview combines Stage-1 admission, deterministic routing, and agent admission_mode
+// without executing any DB writes, disk archives, channel calls, or LLM requests.
+type AdmissionPreview struct {
+	Decision          string      `json:"decision"`
+	MatchedRule       string      `json:"matched_rule"`
+	Reason            string      `json:"reason"`
+	TargetAgent       string      `json:"target_agent"`
+	AdmissionEnabled  bool        `json:"admission_enabled"`
+	AdmissionMode     string      `json:"admission_mode"`
+	ObserveShadow     bool        `json:"observe_shadow"`
+	Truncated         bool        `json:"truncated"`
+	OriginalChars     int         `json:"original_chars"`
+	InlineChars       int         `json:"inline_chars"`
+	ExplicitAddressed bool        `json:"explicit_addressed"`
+	Channel           string      `json:"channel"`
+	Actor             string      `json:"actor"`
+	OwnerAllowed      bool        `json:"owner_allowed"`
+	Route             RouteResult `json:"route"`
+}
+
+// AdmissionFilter evaluates inbound event text using pure-Go RE2 rules before routing or LLM execution.
+type AdmissionFilter struct {
+	enabled        bool
+	filterPureAck  bool
+	minLength      int
+	maxInlineChars int
+	ignorePatterns []*regexp.Regexp
+	router         *Router
+}
+
+// NewAdmissionFilter compiles AdmissionConfig patterns using Go's RE2 engine.
+func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionFilter, error) {
+	minLen := cfg.MinLengthValue()
+	if minLen < 0 {
+		return nil, errcode.ErrConfigInvalid.WithMsg("admission.min_length must be >= 0")
+	}
+	if cfg.MaxInlineChars < 0 {
+		return nil, errcode.ErrConfigInvalid.WithMsg("admission.max_inline_chars must be >= 0")
+	}
+	maxInline := cfg.MaxInlineChars
+	if maxInline <= 0 {
+		maxInline = defaultAdmissionMaxInlineChars
+	}
+
+	compiled := make([]*regexp.Regexp, 0, len(cfg.IgnorePatterns))
+	for i, pat := range cfg.IgnorePatterns {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)
+		}
+		compiled = append(compiled, re)
+	}
+
+	return &AdmissionFilter{
+		enabled:        cfg.Enabled,
+		filterPureAck:  cfg.PureAckEnabled(),
+		minLength:      minLen,
+		maxInlineChars: maxInline,
+		ignorePatterns: compiled,
+		router:         router,
+	}, nil
+}
+
+// Evaluate applies Stage-1 deterministic filtering purely in-memory with zero side effects.
+func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
+	var route RouteResult
+	if f != nil && f.router != nil {
+		route = f.router.Parse(rawText)
+	} else {
+		route = (&Router{}).Parse(rawText)
+	}
+
+	origRunes := utf8.RuneCountInString(rawText)
+	if f == nil || !f.enabled {
+		return AdmissionResult{
+			Decision:      AdmissionDecisionAllow,
+			Text:          rawText,
+			OriginalChars: origRunes,
+			InlineChars:   origRunes,
+			Route:         route,
+		}
+	}
+
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return AdmissionResult{
+			Decision:      AdmissionDecisionIgnore,
+			Reason:        "empty_message",
+			MatchedRule:   "empty_message",
+			Text:          rawText,
+			OriginalChars: origRunes,
+			InlineChars:   origRunes,
+			Route:         route,
+		}
+	}
+
+	// Control commands (/status, /help, /gate, /pm status, etc.) always bypass Stage-1 filtering.
+	if route.Mode == RouteModeControl {
+		return AdmissionResult{
+			Decision:      AdmissionDecisionAllow,
+			Text:          rawText,
+			OriginalChars: origRunes,
+			InlineChars:   origRunes,
+			Route:         route,
+		}
+	}
+
+	explicitAddressed := route.Mode == RouteModeDirect || f.hasExplicitAgentMention(rawText)
+
+	if f.filterPureAck && route.Mode != RouteModeDirect {
+		if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {
+			return AdmissionResult{
+				Decision:          AdmissionDecisionIgnore,
+				Reason:            "pure_ack",
+				MatchedRule:       "pure_ack",
+				Text:              rawText,
+				OriginalChars:     origRunes,
+				InlineChars:       origRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+	}
+
+	if f.minLength > 0 && !explicitAddressed {
+		if utf8.RuneCountInString(trimmed) < f.minLength {
+			return AdmissionResult{
+				Decision:          AdmissionDecisionIgnore,
+				Reason:            "min_length",
+				MatchedRule:       "min_length",
+				Text:              rawText,
+				OriginalChars:     origRunes,
+				InlineChars:       origRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+	}
+
+	if !explicitAddressed {
+		for i, re := range f.ignorePatterns {
+			if re.MatchString(trimmed) {
+				return AdmissionResult{
+					Decision:          AdmissionDecisionIgnore,
+					Reason:            "ignore_pattern",
+					MatchedRule:       fmt.Sprintf("ignore_patterns[%d]", i),
+					Text:              rawText,
+					OriginalChars:     origRunes,
+					InlineChars:       origRunes,
+					ExplicitAddressed: explicitAddressed,
+					Route:             route,
+				}
+			}
+		}
+	}
+
+	if origRunes > f.maxInlineChars {
+		outText := rawText
+		inlineRunes := origRunes
+		truncated := false
+
+		if route.Mode == RouteModeDirect && route.Prefix != "" {
+			prefix := route.Prefix + " "
+			prefixRunes := utf8.RuneCountInString(prefix)
+			if f.maxInlineChars > prefixRunes {
+				bodyTruncated, didTrunc, _, _ := TruncateInlineText(route.Body, f.maxInlineChars-prefixRunes)
+				if didTrunc {
+					outText = prefix + bodyTruncated
+					inlineRunes = utf8.RuneCountInString(outText)
+					truncated = true
+				}
+			}
+		}
+		if !truncated {
+			outText, truncated, _, inlineRunes = TruncateInlineText(rawText, f.maxInlineChars)
+		}
+		if truncated {
+			if f.router != nil {
+				route = f.router.Parse(outText)
+			} else {
+				route = (&Router{}).Parse(outText)
+			}
+			return AdmissionResult{
+				Decision:          AdmissionDecisionAllow,
+				MatchedRule:       "max_inline_chars",
+				Text:              outText,
+				Truncated:         true,
+				OriginalChars:     origRunes,
+				InlineChars:       inlineRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+	}
+
+	return AdmissionResult{
+		Decision:          AdmissionDecisionAllow,
+		Text:              rawText,
+		OriginalChars:     origRunes,
+		InlineChars:       origRunes,
+		ExplicitAddressed: explicitAddressed,
+		Route:             route,
+	}
+}
+
+func (f *AdmissionFilter) hasExplicitAgentMention(text string) bool {
+	if f == nil || f.router == nil {
+		return false
+	}
+	matches := reExplicitMention.FindAllStringSubmatch(text, -1)
+	for _, m := range matches {
+		if len(m) > 1 && f.router.HasAgent(m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// TruncateInlineText performs UTF-8 rune-safe truncation and appends a concise summary suffix.
+// When raw exceeds maxInline runes, the returned string is guaranteed valid UTF-8 and strictly
+// shorter in rune count than raw (and <= maxInline whenever maxInline >= 1).
+func TruncateInlineText(raw string, maxInline int) (truncatedText string, truncated bool, origRunes int, inlineRunes int) {
+	if maxInline <= 0 {
+		maxInline = defaultAdmissionMaxInlineChars
+	}
+	runes := []rune(raw)
+	origRunes = len(runes)
+	if origRunes <= maxInline {
+		return raw, false, origRunes, origRunes
+	}
+
+	suffix := fmt.Sprintf("\n\n[truncated: kept %d/%d chars]", maxInline, origRunes)
+	suffixRunes := utf8.RuneCountInString(suffix)
+	if maxInline > suffixRunes {
+		keep := maxInline - suffixRunes
+		suffix = fmt.Sprintf("\n\n[truncated: kept %d/%d chars]", keep, origRunes)
+		actualSuffixRunes := utf8.RuneCountInString(suffix)
+		if keep+actualSuffixRunes > maxInline && keep > (keep+actualSuffixRunes-maxInline) {
+			keep -= keep + actualSuffixRunes - maxInline
+			suffix = fmt.Sprintf("\n\n[truncated: kept %d/%d chars]", keep, origRunes)
+		}
+		out := string(runes[:keep]) + suffix
+		return out, true, origRunes, utf8.RuneCountInString(out)
+	}
+
+	if maxInline > 3 {
+		out := string(runes[:maxInline-3]) + "..."
+		return out, true, origRunes, utf8.RuneCountInString(out)
+	}
+	out := string(runes[:maxInline])
+	return out, true, origRunes, utf8.RuneCountInString(out)
+}
+
+// EvaluateAdmissionPreview evaluates Stage-1 AdmissionFilter, Router.Parse, and agent admission_mode
+// purely in-memory with zero DB writes, zero disk archives, zero channel calls, and zero LLM requests.
+func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins DeclarativeProvider, ev sdk.Event) (AdmissionPreview, error) {
+	if router == nil {
+		router = NewRouter(&cfg)
+		if plugins != nil {
+			router.RegisterAgents(plugins.DeclarativeAgents())
+		}
+	}
+	filter, err := NewAdmissionFilter(cfg.Admission, router)
+	if err != nil {
+		return AdmissionPreview{}, err
+	}
+
+	adm := filter.Evaluate(ev.Text)
+	route := adm.Route
+	channel := nonEmpty(strings.TrimSpace(ev.Channel), "cli")
+	actor := strings.TrimSpace(ev.ActorID)
+	ownerAllowed := router.IsOwnerAllowed(actor)
+
+	truncated := adm.Truncated
+	matchedRule := adm.MatchedRule
+	if !truncated && cfg.Admission.Enabled && ev.UntrustedPayload != "" {
+		if _, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, filter.maxInlineChars); payloadTrunc {
+			truncated = true
+			if matchedRule == "" {
+				matchedRule = "max_inline_chars"
+			}
+		}
+	}
+
+	preview := AdmissionPreview{
+		MatchedRule:       matchedRule,
+		AdmissionEnabled:  cfg.Admission.Enabled,
+		Truncated:         truncated,
+		OriginalChars:     adm.OriginalChars,
+		InlineChars:       adm.InlineChars,
+		ExplicitAddressed: adm.ExplicitAddressed,
+		Channel:           channel,
+		Actor:             actor,
+		OwnerAllowed:      ownerAllowed,
+		Route:             route,
+	}
+
+	if adm.Decision == AdmissionDecisionIgnore || route.Mode == RouteModeIgnore {
+		preview.Decision = AdmissionDecisionIgnored
+		preview.MatchedRule = nonEmpty(matchedRule, nonEmpty(route.Action, "empty_message"))
+		preview.Reason = nonEmpty(adm.Reason, nonEmpty(route.Action, "empty_message"))
+		return preview, nil
+	}
+
+	if route.Mode == RouteModeControl {
+		preview.Decision = AdmissionDecisionControl
+		preview.Reason = "deterministic control command: " + route.Action
+		return preview, nil
+	}
+
+	targetAgent := route.AgentName
+	admMode := resolveAgentAdmissionMode(&cfg, plugins, targetAgent)
+	observeShadow := admMode == config.AdmissionModeObserve
+
+	preview.TargetAgent = targetAgent
+	preview.AdmissionMode = admMode
+	preview.ObserveShadow = observeShadow
+	if observeShadow {
+		preview.Decision = AdmissionDecisionObserveShadow
+		preview.Reason = fmt.Sprintf("agent %q is configured with admission_mode=observe", targetAgent)
+	} else {
+		preview.Decision = AdmissionDecisionAllow
+		if truncated {
+			preview.Reason = fmt.Sprintf("admitted for agent %q (inline text truncated from %d to %d chars)", targetAgent, adm.OriginalChars, adm.InlineChars)
+		} else {
+			preview.Reason = fmt.Sprintf("admitted for agent %q", targetAgent)
+		}
+	}
+	return preview, nil
+}
+
+func resolveAgentAdmissionMode(cfg *config.Config, plugins DeclarativeProvider, agentName string) string {
+	trimmed := strings.TrimSpace(agentName)
+	if trimmed == "" {
+		return config.AdmissionModeAuto
+	}
+	if cfg != nil {
+		if mode := lookupAgentAdmissionMode(cfg.Agents, trimmed); mode != "" {
+			return mode
+		}
+	}
+	if plugins != nil {
+		if mode := lookupAgentAdmissionMode(plugins.DeclarativeAgents(), trimmed); mode != "" {
+			return mode
+		}
+	}
+	return config.AdmissionModeAuto
+}
+
+func lookupAgentAdmissionMode(agents map[string]config.AgentConfig, agentName string) string {
+	if len(agents) == 0 {
+		return ""
+	}
+	if ag, ok := agents[agentName]; ok {
+		if mode := strings.ToLower(strings.TrimSpace(ag.AdmissionMode)); mode != "" {
+			return mode
+		}
+		return ""
+	}
+	keys := make([]string, 0, len(agents))
+	for k := range agents {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.EqualFold(k, agentName) {
+			if mode := strings.ToLower(strings.TrimSpace(agents[k].AdmissionMode)); mode != "" {
+				return mode
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func normalizeAckText(trimmed string) string {
+	fields := strings.Fields(strings.ToLower(trimmed))
+	if len(fields) == 0 {
+		return ""
+	}
+	joined := strings.Join(fields, " ")
+	for {
+		next := strings.TrimRight(joined, ".。!！~～ ")
+		if next == joined {
+			return next
+		}
+		joined = next
+	}
+}
+
+func sanitizeRequestID(reqID string) string {
+	trimmed := strings.TrimSpace(reqID)
+	if trimmed == "" {
+		return "event"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "event"
+	}
+	return out
+}
