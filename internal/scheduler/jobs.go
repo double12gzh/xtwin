@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/doctor"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -255,4 +257,234 @@ func (j *HealthWatchdogJob) Run(ctx context.Context, _ bool) (sdk.JobResult, err
 	}
 	res.Summary = fmt.Sprintf("checked %d component(s), %d alert(s) (overall=%s)", res.Checked, len(res.Alerts), sum.OverallState)
 	return res, nil
+}
+
+const (
+	// JobDeferredReplayer is the registered name of the deferred event replay job.
+	JobDeferredReplayer = "deferred_replayer"
+	// JobDataRetentionPruner is the registered name of the reliability data retention pruner job.
+	JobDataRetentionPruner = "data_retention_pruner"
+
+	defaultRetentionDays       = 30
+	defaultDeferredBatchLimit  = 200
+	defaultDeferredReplayEvery = 2 * time.Minute
+	// Keep <= 60m so sync_cursors["job:data_retention_pruner"] does not trip doctor's >60m freshness check.
+	defaultRetentionPruneEvery = 30 * time.Minute
+)
+
+// SourceHealthFunc overrides dependency health probing for a deferred event source in tests.
+type SourceHealthFunc func(ctx context.Context, source string) (healthy bool, detail string)
+
+// DeferredReplayerJob replays queued deferred inbound events in FIFO order once dependencies recover.
+type DeferredReplayerJob struct {
+	cfg         *config.Config
+	store       *store.Store
+	host        *pluginhost.Host
+	sink        TrackerEventSink
+	interval    time.Duration
+	healthCheck SourceHealthFunc
+}
+
+// NewDeferredReplayerJob builds the 0-Token deferred event replay job.
+func NewDeferredReplayerJob(cfg *config.Config, st *store.Store, host *pluginhost.Host, sink TrackerEventSink) *DeferredReplayerJob {
+	return &DeferredReplayerJob{
+		cfg:      cfg,
+		store:    st,
+		host:     host,
+		sink:     sink,
+		interval: defaultDeferredReplayEvery,
+	}
+}
+
+// Name returns "deferred_replayer".
+func (j *DeferredReplayerJob) Name() string { return JobDeferredReplayer }
+
+// Interval returns the polling period.
+func (j *DeferredReplayerJob) Interval() time.Duration { return j.interval }
+
+// Run checks pending deferred events in FIFO order and replays them when their source dependency is healthy.
+func (j *DeferredReplayerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if j.store == nil {
+		return sdk.JobResult{Summary: "store not configured"}, nil
+	}
+	limit := defaultDeferredBatchLimit
+	if j.cfg != nil && j.cfg.Outbox.DeferredMaxItems > 0 && j.cfg.Outbox.DeferredMaxItems < limit {
+		limit = j.cfg.Outbox.DeferredMaxItems
+	}
+
+	pending, err := j.store.ListPendingDeferredEvents(ctx, limit)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+
+	res := sdk.JobResult{}
+	healthCache := make(map[string]sourceHealthResult)
+
+	for _, def := range pending {
+		res.Checked++
+		srcKey := strings.ToLower(strings.TrimSpace(def.Source))
+		hc, cached := healthCache[srcKey]
+		if !cached {
+			healthy, reason := j.probeSourceHealth(ctx, def.Source)
+			hc = sourceHealthResult{healthy: healthy, reason: reason}
+			healthCache[srcKey] = hc
+		}
+		if !hc.healthy {
+			if !dryRun {
+				reason := hc.reason
+				if strings.TrimSpace(reason) == "" {
+					reason = "dependency unhealthy"
+				}
+				_ = j.store.IncrementDeferredAttempt(ctx, def.ID, reason)
+			}
+			continue
+		}
+
+		var ev sdk.Event
+		if unmarshalErr := json.Unmarshal([]byte(def.EventJSON), &ev); unmarshalErr != nil {
+			if !dryRun {
+				_ = j.store.IncrementDeferredAttempt(ctx, def.ID, fmt.Sprintf("invalid event_json: %v", unmarshalErr))
+			}
+			continue
+		}
+		if strings.TrimSpace(ev.ID) == "" {
+			ev.ID = def.ExternalEventID
+		}
+		if strings.TrimSpace(ev.Channel) == "" {
+			ev.Channel = def.Source
+		}
+
+		if dryRun {
+			res.Changed++
+			continue
+		}
+		if j.sink == nil {
+			_ = j.store.IncrementDeferredAttempt(ctx, def.ID, "deferred replay sink not configured")
+			return res, errcode.ErrInternal.WithMsg("deferred replay sink not configured")
+		}
+		if sinkErr := j.sink(ctx, ev); sinkErr != nil {
+			_ = j.store.IncrementDeferredAttempt(ctx, def.ID, sinkErr.Error())
+			continue
+		}
+		if markErr := j.store.MarkDeferredReplayed(ctx, def.ID); markErr != nil {
+			_ = j.store.IncrementDeferredAttempt(ctx, def.ID, markErr.Error())
+			continue
+		}
+		res.Changed++
+	}
+
+	if dryRun {
+		res.Summary = fmt.Sprintf("dry-run: checked %d pending deferred event(s), would replay %d", res.Checked, res.Changed)
+	} else {
+		res.Summary = fmt.Sprintf("checked %d pending deferred event(s), replayed %d", res.Checked, res.Changed)
+	}
+	return res, nil
+}
+
+type sourceHealthResult struct {
+	healthy bool
+	reason  string
+}
+
+func (j *DeferredReplayerJob) probeSourceHealth(ctx context.Context, source string) (bool, string) {
+	if j.healthCheck != nil {
+		return j.healthCheck(ctx, source)
+	}
+	if j.host == nil {
+		return true, ""
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		return true, ""
+	}
+	for _, ch := range j.host.Channels() {
+		if strings.EqualFold(strings.TrimSpace(ch.Name()), src) {
+			rep := ch.Health(ctx)
+			if rep.State == sdk.HealthDanger {
+				return false, rep.Detail
+			}
+			return true, ""
+		}
+	}
+	for _, tr := range j.host.Trackers() {
+		if strings.EqualFold(strings.TrimSpace(tr.Name()), src) {
+			rep := tr.Health(ctx)
+			if rep.State == sdk.HealthDanger {
+				return false, rep.Detail
+			}
+			return true, ""
+		}
+	}
+	if fg, ok := j.host.ResolveForge(src); ok {
+		rep := fg.Health(ctx)
+		if rep.State == sdk.HealthDanger {
+			return false, rep.Detail
+		}
+	}
+	return true, ""
+}
+
+// DataRetentionPrunerJob prunes expired inbound_dedup, expired deferred_events, and old terminal effects.
+// It permanently excludes active/uncertain ('running', 'unknown') effects.
+type DataRetentionPrunerJob struct {
+	cfg      *config.Config
+	store    *store.Store
+	interval time.Duration
+}
+
+// NewDataRetentionPrunerJob builds the 0-Token data retention pruning job.
+func NewDataRetentionPrunerJob(cfg *config.Config, st *store.Store) *DataRetentionPrunerJob {
+	return &DataRetentionPrunerJob{
+		cfg:      cfg,
+		store:    st,
+		interval: defaultRetentionPruneEvery,
+	}
+}
+
+// Name returns "data_retention_pruner".
+func (j *DataRetentionPrunerJob) Name() string { return JobDataRetentionPruner }
+
+// Interval returns the polling period (<= 60m to preserve sync_freshness).
+func (j *DataRetentionPrunerJob) Interval() time.Duration { return j.interval }
+
+// Run prunes expired dedup keys, expired deferred events, and aged terminal effects.
+func (j *DataRetentionPrunerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	retentionDays := defaultRetentionDays
+	if j.cfg != nil && j.cfg.Outbox.RetentionDays > 0 {
+		retentionDays = j.cfg.Outbox.RetentionDays
+	}
+	if dryRun {
+		return sdk.JobResult{
+			Checked: 3,
+			Changed: 0,
+			Summary: fmt.Sprintf("dry-run: would prune expired inbound_dedup, expired deferred_events, and terminal effects older than %dd", retentionDays),
+		}, nil
+	}
+	if j.store == nil {
+		return sdk.JobResult{Summary: "store not configured"}, nil
+	}
+
+	olderThan := time.Duration(retentionDays) * 24 * time.Hour
+	dedupDeleted, err := j.store.PruneExpiredDedup(ctx)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	deferredDeleted, err := j.store.PruneExpiredDeferredEvents(ctx)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	effectsDeleted, err := j.store.PruneTerminalEffects(ctx, olderThan)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+
+	totalDeleted := int(dedupDeleted + deferredDeleted + effectsDeleted)
+	return sdk.JobResult{
+		Checked: 3,
+		Changed: totalDeleted,
+		Summary: fmt.Sprintf(
+			"pruned %d record(s) (dedup=%d, deferred=%d, terminal_effects=%d, retention_days=%d)",
+			totalDeleted, dedupDeleted, deferredDeleted, effectsDeleted, retentionDays,
+		),
+	}, nil
 }
