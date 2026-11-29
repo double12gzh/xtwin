@@ -47,7 +47,10 @@ const (
 	gitForgeStateOpen      = "open"
 	gitForgeKindGitLab     = "gitlab"
 	gitRemoteOriginRefsFmt = "origin/%s"
+	gitForceFlag           = "--force"
 )
+
+var errGitOverwriteConflict = errors.New("concurrent overwrite conflict in worktree")
 
 // EffectExecutor decouples Outbox-protected side-effect execution in internal/knowledge from internal/kernel.
 type EffectExecutor interface {
@@ -354,13 +357,14 @@ func (v *GitVault) CommitInboundSync(ctx context.Context, state InboundSyncState
 }
 
 type validatedGitMutation struct {
-	kind       string
-	cleanRel   string
-	cleanNew   string
-	content    []byte
-	hasContent bool
-	reason     string
-	author     string
+	kind        string
+	cleanRel    string
+	cleanNew    string
+	content     []byte
+	hasContent  bool
+	noOverwrite bool
+	reason      string
+	author      string
 }
 
 // ApplyMutations validates muts, rejects readonly vaults, and executes writeback through Outbox EffectExecutor
@@ -382,6 +386,11 @@ func (v *GitVault) ApplyMutations(ctx context.Context, muts []VaultMutation) (Wr
 	}
 	if v.outbox == nil {
 		return WritebackResult{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("git vault %q requires an EffectExecutor outbox for mutations", v.id))
+	}
+	if hasNoOverwriteMutation(validated) {
+		if preErr := v.preflightNoOverwrite(ctx, validated); preErr != nil {
+			return WritebackResult{}, preErr
+		}
 	}
 
 	idemKey := computeGitMutationIdempotencyKey(v.id, v.defaultBranch, v.writeStrategy, validated)
@@ -590,6 +599,72 @@ func (v *GitVault) syncWorkingTreeLocked(ctx context.Context, remoteRef string) 
 	return nil
 }
 
+func (v *GitVault) preflightNoOverwrite(ctx context.Context, muts []validatedGitMutation) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if err := v.ensureClonedLocked(ctx); err != nil {
+		return err
+	}
+	if _, err := v.runGit(ctx, v.absRoot, gitSubcmdFetch, gitRemoteOrigin, v.defaultBranch); err != nil {
+		return err
+	}
+	remoteRef := fmt.Sprintf(gitRemoteOriginRefsFmt, v.defaultBranch)
+	return v.checkNoOverwriteAgainstRefLocked(ctx, remoteRef, muts)
+}
+
+func hasNoOverwriteMutation(muts []validatedGitMutation) bool {
+	for _, m := range muts {
+		if m.noOverwrite {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *GitVault) checkNoOverwriteAgainstRefLocked(ctx context.Context, remoteRef string, muts []validatedGitMutation) error {
+	seen := make(map[string]struct{}, len(muts))
+	paths := make([]string, 0, len(muts))
+	for _, m := range muts {
+		if !m.noOverwrite {
+			continue
+		}
+		var target string
+		switch m.kind {
+		case MutationWrite:
+			target = m.cleanRel
+		case MutationRename:
+			if m.cleanRel != m.cleanNew {
+				target = m.cleanNew
+			}
+		}
+		if target == "" {
+			continue
+		}
+		if _, ok := seen[target]; !ok {
+			seen[target] = struct{}{}
+			paths = append(paths, target)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	args := make([]string, 0, 5+len(paths))
+	args = append(args, "ls-tree", "-z", "--name-only", remoteRef, "--")
+	args = append(args, paths...)
+	out, err := v.runGit(ctx, v.absRoot, args...)
+	if err != nil {
+		return err
+	}
+	for _, entry := range strings.Split(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target note %q already exists on %s", entry, remoteRef))
+	}
+	return nil
+}
+
 func (v *GitVault) executeWritebackLocked(ctx context.Context, idemKey string, muts []validatedGitMutation) (WritebackResult, error) {
 	if err := ctx.Err(); err != nil {
 		return WritebackResult{}, err
@@ -597,27 +672,40 @@ func (v *GitVault) executeWritebackLocked(ctx context.Context, idemKey string, m
 	if _, err := v.runGit(ctx, v.absRoot, gitSubcmdFetch, gitRemoteOrigin, v.defaultBranch); err != nil {
 		return WritebackResult{}, err
 	}
+	remoteRef := fmt.Sprintf(gitRemoteOriginRefsFmt, v.defaultBranch)
+	if hasNoOverwriteMutation(muts) {
+		if err := v.checkNoOverwriteAgainstRefLocked(ctx, remoteRef, muts); err != nil {
+			return WritebackResult{}, err
+		}
+	}
 
 	if v.writeStrategy == config.GitWriteDirectPush {
+		midFlightOverwrite := false
 		for attempt := 0; attempt < gitDirectPushAttempts; attempt++ {
 			if attempt > 0 {
 				if _, err := v.runGit(ctx, v.absRoot, gitSubcmdFetch, gitRemoteOrigin, v.defaultBranch); err != nil {
 					return WritebackResult{}, err
 				}
 			}
-			res, pushed, err := v.tryDirectPushAttemptLocked(ctx, muts)
+			res, pushed, fallbackToPR, err := v.tryDirectPushAttemptLocked(ctx, muts, attempt)
 			if err != nil {
 				return WritebackResult{}, err
 			}
 			if pushed {
 				return res, nil
 			}
+			if fallbackToPR {
+				midFlightOverwrite = true
+				break
+			}
 		}
-		logger.Warn(ctx, "git vault direct_push conflicted after max retries; falling back to pr_branch",
-			zap.String("vault_id", v.id),
-			zap.String("branch", v.defaultBranch),
-			zap.Int("attempts", gitDirectPushAttempts),
-		)
+		if !midFlightOverwrite {
+			logger.Warn(ctx, "git vault direct_push conflicted after max retries; falling back to pr_branch",
+				zap.String("vault_id", v.id),
+				zap.String("branch", v.defaultBranch),
+				zap.Int("attempts", gitDirectPushAttempts),
+			)
+		}
 		if _, err := v.runGit(ctx, v.absRoot, gitSubcmdFetch, gitRemoteOrigin, v.defaultBranch); err != nil {
 			return WritebackResult{}, err
 		}
@@ -626,14 +714,14 @@ func (v *GitVault) executeWritebackLocked(ctx context.Context, idemKey string, m
 	return v.executePRBranchLocked(ctx, idemKey, muts)
 }
 
-func (v *GitVault) tryDirectPushAttemptLocked(ctx context.Context, muts []validatedGitMutation) (WritebackResult, bool, error) {
+func (v *GitVault) tryDirectPushAttemptLocked(ctx context.Context, muts []validatedGitMutation, attempt int) (WritebackResult, bool, bool, error) {
 	var (
 		commitSHA string
 		pushed    bool
 	)
 	remoteRef := fmt.Sprintf(gitRemoteOriginRefsFmt, v.defaultBranch)
 	err := v.withTempWorktreeLocked(ctx, remoteRef, func(wtDir string) error {
-		sha, hasChanges, err := v.applyAndCommitInWorktreeLocked(ctx, wtDir, muts)
+		sha, hasChanges, err := v.applyAndCommitInWorktreeLocked(ctx, wtDir, muts, true)
 		if err != nil {
 			return err
 		}
@@ -662,10 +750,21 @@ func (v *GitVault) tryDirectPushAttemptLocked(ctx context.Context, muts []valida
 		return nil
 	})
 	if err != nil {
-		return WritebackResult{}, false, err
+		if errors.Is(err, errGitOverwriteConflict) {
+			if attempt == 0 {
+				return WritebackResult{}, false, false, errcode.ErrEffectRejected.WithMsg("target note already exists on remote default branch")
+			}
+			logger.Warn(ctx, "git vault direct_push detected mid-flight overwrite conflict; falling back to pr_branch",
+				zap.String("vault_id", v.id),
+				zap.String("branch", v.defaultBranch),
+				zap.Int("attempt", attempt+1),
+			)
+			return WritebackResult{}, false, true, nil
+		}
+		return WritebackResult{}, false, false, err
 	}
 	if !pushed {
-		return WritebackResult{}, false, nil
+		return WritebackResult{}, false, false, nil
 	}
 
 	if _, fetchErr := v.runGit(ctx, v.absRoot, gitSubcmdFetch, gitRemoteOrigin, v.defaultBranch); fetchErr == nil {
@@ -677,7 +776,7 @@ func (v *GitVault) tryDirectPushAttemptLocked(ctx context.Context, muts []valida
 		Ref:    commitSHA,
 		Mode:   config.GitWriteDirectPush,
 		Branch: v.defaultBranch,
-	}, true, nil
+	}, true, false, nil
 }
 
 func (v *GitVault) executePRBranchLocked(ctx context.Context, idemKey string, muts []validatedGitMutation) (WritebackResult, error) {
@@ -689,7 +788,7 @@ func (v *GitVault) executePRBranchLocked(ctx context.Context, idemKey string, mu
 	)
 
 	err := v.withTempWorktreeLocked(ctx, remoteRef, func(wtDir string) error {
-		sha, changed, err := v.applyAndCommitInWorktreeLocked(ctx, wtDir, muts)
+		sha, changed, err := v.applyAndCommitInWorktreeLocked(ctx, wtDir, muts, false)
 		if err != nil {
 			return err
 		}
@@ -747,7 +846,7 @@ func (v *GitVault) withTempWorktreeLocked(ctx context.Context, baseRef string, f
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		_, _ = v.runGit(cleanCtx, v.absRoot, gitSubcmdWorktree, "remove", "--force", wtDir)
+		_, _ = v.runGit(cleanCtx, v.absRoot, gitSubcmdWorktree, "remove", gitForceFlag, wtDir)
 		_ = os.RemoveAll(wtParent)
 		_, _ = v.runGit(cleanCtx, v.absRoot, gitSubcmdWorktree, "prune")
 	}()
@@ -758,7 +857,7 @@ func (v *GitVault) withTempWorktreeLocked(ctx context.Context, baseRef string, f
 	return fn(wtDir)
 }
 
-func (v *GitVault) applyAndCommitInWorktreeLocked(ctx context.Context, wtDir string, muts []validatedGitMutation) (string, bool, error) {
+func (v *GitVault) applyAndCommitInWorktreeLocked(ctx context.Context, wtDir string, muts []validatedGitMutation, checkNoOverwrite bool) (string, bool, error) {
 	wtLocal, err := NewLocalVault(config.VaultConfig{
 		ID:       v.id,
 		Mode:     config.VaultModeLocal,
@@ -779,6 +878,13 @@ func (v *GitVault) applyAndCommitInWorktreeLocked(ctx context.Context, wtDir str
 			if err != nil {
 				return "", false, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 			}
+			if checkNoOverwrite && m.noOverwrite {
+				if _, statErr := os.Lstat(dstAbs); statErr == nil {
+					return "", false, errGitOverwriteConflict
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return "", false, errcode.ErrInternal.Wrap(statErr)
+				}
+			}
 			if err := atomicWriteFile(dstAbs, m.content); err != nil {
 				return "", false, err
 			}
@@ -786,6 +892,13 @@ func (v *GitVault) applyAndCommitInWorktreeLocked(ctx context.Context, wtDir str
 			_, dstAbs, err := wtLocal.resolveTargetForWrite(m.cleanNew)
 			if err != nil {
 				return "", false, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+			}
+			if checkNoOverwrite && m.noOverwrite && m.cleanRel != m.cleanNew {
+				if _, statErr := os.Lstat(dstAbs); statErr == nil {
+					return "", false, errGitOverwriteConflict
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return "", false, errcode.ErrInternal.Wrap(statErr)
+				}
 			}
 			srcCandidate := filepath.Join(wtRootReal, filepath.FromSlash(m.cleanRel))
 			if m.hasContent {
@@ -1038,7 +1151,7 @@ func guardGitPushArgs(args []string) error {
 		if trimmed == "" {
 			continue
 		}
-		if trimmed == "--force" || trimmed == "-f" || trimmed == "--force-with-lease" || strings.HasPrefix(trimmed, "--force-with-lease=") || strings.HasPrefix(trimmed, "--force-if-includes") {
+		if trimmed == gitForceFlag || trimmed == "-f" || trimmed == "--force-with-lease" || strings.HasPrefix(trimmed, "--force-with-lease=") || strings.HasPrefix(trimmed, "--force-if-includes") {
 			return errcode.ErrEffectRejected.WithMsg("force git push flags (--force/-f) are forbidden")
 		}
 		if strings.HasPrefix(trimmed, "+") {
@@ -1092,12 +1205,13 @@ func validateGitMutations(muts []VaultMutation) ([]validatedGitMutation, error) 
 				return nil, errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 			}
 			out = append(out, validatedGitMutation{
-				kind:       MutationWrite,
-				cleanRel:   cleanRel,
-				content:    append([]byte(nil), m.Content...),
-				hasContent: true,
-				reason:     strings.TrimSpace(m.Reason),
-				author:     strings.TrimSpace(m.Author),
+				kind:        MutationWrite,
+				cleanRel:    cleanRel,
+				content:     append([]byte(nil), m.Content...),
+				hasContent:  true,
+				noOverwrite: m.NoOverwrite,
+				reason:      strings.TrimSpace(m.Reason),
+				author:      strings.TrimSpace(m.Author),
 			})
 		case MutationRename:
 			cleanSrc, err := NormalizeRelPath(m.RelPath)
@@ -1115,13 +1229,14 @@ func validateGitMutations(muts []VaultMutation) ([]validatedGitMutation, error) 
 				return nil, errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 			}
 			out = append(out, validatedGitMutation{
-				kind:       MutationRename,
-				cleanRel:   cleanSrc,
-				cleanNew:   cleanDst,
-				content:    append([]byte(nil), m.Content...),
-				hasContent: m.Content != nil,
-				reason:     strings.TrimSpace(m.Reason),
-				author:     strings.TrimSpace(m.Author),
+				kind:        MutationRename,
+				cleanRel:    cleanSrc,
+				cleanNew:    cleanDst,
+				content:     append([]byte(nil), m.Content...),
+				hasContent:  m.Content != nil,
+				noOverwrite: m.NoOverwrite,
+				reason:      strings.TrimSpace(m.Reason),
+				author:      strings.TrimSpace(m.Author),
 			})
 		case MutationDelete:
 			cleanRel, err := NormalizeRelPath(m.RelPath)
@@ -1147,12 +1262,13 @@ func validateGitMutations(muts []VaultMutation) ([]validatedGitMutation, error) 
 
 func computeGitMutationIdempotencyKey(vaultID, defaultBranch, strategy string, muts []validatedGitMutation) string {
 	type mutDigest struct {
-		Kind   string `json:"kind"`
-		Rel    string `json:"rel"`
-		NewRel string `json:"new_rel,omitempty"`
-		SHA    string `json:"sha,omitempty"`
-		Reason string `json:"reason,omitempty"`
-		Author string `json:"author,omitempty"`
+		Kind        string `json:"kind"`
+		Rel         string `json:"rel"`
+		NewRel      string `json:"new_rel,omitempty"`
+		SHA         string `json:"sha,omitempty"`
+		NoOverwrite bool   `json:"no_overwrite,omitempty"`
+		Reason      string `json:"reason,omitempty"`
+		Author      string `json:"author,omitempty"`
 	}
 	items := make([]mutDigest, 0, len(muts))
 	for _, m := range muts {
@@ -1161,12 +1277,13 @@ func computeGitMutationIdempotencyKey(vaultID, defaultBranch, strategy string, m
 			sha = ComputeSHA256Hex(m.content)
 		}
 		items = append(items, mutDigest{
-			Kind:   m.kind,
-			Rel:    m.cleanRel,
-			NewRel: m.cleanNew,
-			SHA:    sha,
-			Reason: m.reason,
-			Author: m.author,
+			Kind:        m.kind,
+			Rel:         m.cleanRel,
+			NewRel:      m.cleanNew,
+			SHA:         sha,
+			NoOverwrite: m.noOverwrite,
+			Reason:      m.reason,
+			Author:      m.author,
 		})
 	}
 	raw, _ := json.Marshal(struct {
@@ -1195,6 +1312,9 @@ func buildGitPublishPayload(vaultID, sanitizedRemoteURL, defaultBranch, strategy
 		}
 		if m.hasContent {
 			entry["content_sha256"] = ComputeSHA256Hex(m.content)
+		}
+		if m.noOverwrite {
+			entry["no_overwrite"] = true
 		}
 		if m.reason != "" {
 			entry["reason"] = logger.RedactSecrets(m.reason)

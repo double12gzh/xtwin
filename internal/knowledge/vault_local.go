@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -54,6 +55,7 @@ func validateReadableRelPath(cleanRel string, rejectDoubleDotPrefix bool) error 
 
 // LocalVault implements Mode A sandboxed local directory / Obsidian Vault access.
 type LocalVault struct {
+	mu                sync.Mutex
 	id                string
 	absRoot           string
 	obsidianVaultName string
@@ -285,6 +287,9 @@ func (v *LocalVault) ApplyMutations(ctx context.Context, muts []VaultMutation) (
 		return WritebackResult{Mode: config.VaultModeLocal}, nil
 	}
 
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
 	prepared := make([]preparedMutation, 0, len(muts))
 	for _, m := range muts {
 		switch m.Kind {
@@ -292,6 +297,13 @@ func (v *LocalVault) ApplyMutations(ctx context.Context, muts []VaultMutation) (
 			cleanRel, dstAbs, err := v.resolveTargetForWrite(m.RelPath)
 			if err != nil {
 				return WritebackResult{}, err
+			}
+			if m.NoOverwrite {
+				if _, statErr := os.Lstat(dstAbs); statErr == nil {
+					return WritebackResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target note %q already exists", cleanRel))
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return WritebackResult{}, errcode.ErrInternal.Wrap(statErr)
+				}
 			}
 			prepared = append(prepared, preparedMutation{
 				kind:       MutationWrite,
@@ -322,6 +334,13 @@ func (v *LocalVault) ApplyMutations(ctx context.Context, muts []VaultMutation) (
 			cleanDst, dstAbs, err := v.resolveTargetForWrite(m.NewRelPath)
 			if err != nil {
 				return WritebackResult{}, err
+			}
+			if m.NoOverwrite && cleanSrc != cleanDst {
+				if _, statErr := os.Lstat(dstAbs); statErr == nil {
+					return WritebackResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target note %q already exists", cleanDst))
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return WritebackResult{}, errcode.ErrInternal.Wrap(statErr)
+				}
 			}
 			prepared = append(prepared, preparedMutation{
 				kind:       MutationRename,

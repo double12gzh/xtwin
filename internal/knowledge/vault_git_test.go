@@ -733,3 +733,371 @@ func TestGitVault_ReadonlySandboxForceGuardDeepLinkAndGovernFlow(t *testing.T) {
 		t.Fatalf("expected promoted note on remote PR branch %s, got:\n%s", prom.Writeback.Branch, promotedOnBranch)
 	}
 }
+
+func TestGitVault_NoOverwriteRejectsPreExistingRemoteTarget(t *testing.T) {
+	ctx := context.Background()
+
+	for _, strategy := range []string{config.GitWriteDirectPush, config.GitWritePRBranch} {
+		t.Run(strategy, func(t *testing.T) {
+			bareDir, seedDir, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+				"01-Notes/seed.md": "# Seed\nInitial\n",
+			})
+
+			ws := t.TempDir()
+			st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			outbox := &testStoreEffectExecutor{st: st}
+			fg := &mockGitForge{kind: "gitlab"}
+
+			gv, err := NewGitVault(
+				config.VaultConfig{
+					ID:               "vault-" + strategy,
+					Mode:             config.VaultModeGit,
+					RootPath:         filepath.Join(ws, "vault-git"),
+					GitRemoteURL:     "file://" + bareDir,
+					GitDefaultBranch: "main",
+					GitWriteStrategy: strategy,
+				},
+				WithGitStore(st),
+				WithGitEffectExecutor(outbox),
+				WithGitForge(fg, "acme", "kb"),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Initial sync creates a local clone that does NOT contain target.md yet.
+			syncer := NewSyncer(st)
+			if _, err := syncer.SyncVault(ctx, gv, false); err != nil {
+				t.Fatalf("SyncVault failed: %v", err)
+			}
+
+			// Collaborator pushes target.md to origin/main while local clone remains stale.
+			pushUpstreamCommit(t, seedDir, map[string]string{
+				"01-Notes/target.md": "UPSTREAM_COLLABORATOR\n",
+			}, "collaborator adds target")
+
+			// NoOverwrite=true must reject with ErrEffectRejected before burning Outbox or creating PR branches.
+			prevCalls := outbox.calls
+			if _, err := gv.ApplyMutations(ctx, []VaultMutation{{
+				Kind:        MutationWrite,
+				RelPath:     "01-Notes/target.md",
+				Content:     []byte("SILENT_OVERWRITE_ATTEMPT\n"),
+				Reason:      "kb.promote",
+				NoOverwrite: true,
+			}}); !errors.Is(err, errcode.ErrEffectRejected) {
+				t.Fatalf("[%s] expected ErrEffectRejected on pre-existing remote target, got %v", strategy, err)
+			}
+			if outbox.calls != prevCalls {
+				t.Fatalf("[%s] expected pre-Outbox guard to avoid burning kb.git_publish (calls %d -> %d)", strategy, prevCalls, outbox.calls)
+			}
+			if fg.createCalls != 0 {
+				t.Fatalf("[%s] expected 0 PRs created on rejection, got %d", strategy, fg.createCalls)
+			}
+			if branches := strings.TrimSpace(runTestGit(t, bareDir, "branch", "--list", "xtwin/kb-*")); branches != "" {
+				t.Fatalf("[%s] expected no xtwin/kb-* branches created, got %q", strategy, branches)
+			}
+			if got := runTestGit(t, bareDir, "show", "main:01-Notes/target.md"); got != "UPSTREAM_COLLABORATOR" {
+				t.Fatalf("[%s] expected main:01-Notes/target.md preserved, got %q", strategy, got)
+			}
+
+			// Follow-up explicit overwrite (NoOverwrite=false) must succeed.
+			res, err := gv.ApplyMutations(ctx, []VaultMutation{{
+				Kind:        MutationWrite,
+				RelPath:     "01-Notes/target.md",
+				Content:     []byte("EXPLICIT_OVERWRITE\n"),
+				Reason:      "kb.promote",
+				NoOverwrite: false,
+			}})
+			if err != nil {
+				t.Fatalf("[%s] follow-up NoOverwrite=false ApplyMutations failed: %v", strategy, err)
+			}
+			if res.Mode != strategy {
+				t.Fatalf("[%s] expected mode %q, got %+v", strategy, strategy, res)
+			}
+			if strategy == config.GitWriteDirectPush {
+				if got := runTestGit(t, bareDir, "show", "main:01-Notes/target.md"); got != "EXPLICIT_OVERWRITE" {
+					t.Fatalf("expected main:01-Notes/target.md overwritten when NoOverwrite=false, got %q", got)
+				}
+			} else {
+				if got := runTestGit(t, bareDir, "show", res.Branch+":01-Notes/target.md"); got != "EXPLICIT_OVERWRITE" {
+					t.Fatalf("expected %s:01-Notes/target.md overwritten when NoOverwrite=false, got %q", res.Branch, got)
+				}
+				if got := runTestGit(t, bareDir, "show", "main:01-Notes/target.md"); got != "UPSTREAM_COLLABORATOR" {
+					t.Fatalf("expected main:01-Notes/target.md untouched in pr_branch mode, got %q", got)
+				}
+			}
+		})
+	}
+}
+
+func TestGitVault_DirectPushTransientConflictSucceedsOnRetryWithoutForce(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/base.md": "# Base\nInitial\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	outbox := &testStoreEffectExecutor{st: st}
+	fg := &mockGitForge{kind: "github"}
+
+	gv, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "direct-transient",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-direct"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWriteDirectPush,
+		},
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+		WithGitForge(fg, "acme", "kb"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := gv.ListFiles(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(ws, "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pushLog := filepath.Join(ws, "push.log")
+	counterFile := filepath.Join(ws, "conflict-counter.txt")
+	wrapperScript := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+REAL_GIT=%q
+SEED_DIR=%q
+PUSH_LOG=%q
+COUNTER_FILE=%q
+
+is_push=0
+is_pr_branch=0
+for arg in "$@"; do
+  if [[ "$arg" == "push" ]]; then
+    is_push=1
+  fi
+  if [[ "$arg" == *"xtwin/kb-"* ]]; then
+    is_pr_branch=1
+  fi
+done
+
+if [[ "$is_push" == "1" ]]; then
+  echo "$*" >> "$PUSH_LOG"
+  if [[ "$is_pr_branch" == "0" ]]; then
+    n=0
+    if [[ -f "$COUNTER_FILE" ]]; then
+      n=$(cat "$COUNTER_FILE")
+    fi
+    n=$((n + 1))
+    echo "$n" > "$COUNTER_FILE"
+    if [[ "$n" -le 2 ]]; then
+      (
+        cd "$SEED_DIR"
+        "$REAL_GIT" -c core.hooksPath=/dev/null fetch origin main >/dev/null 2>&1
+        "$REAL_GIT" -c core.hooksPath=/dev/null reset --hard origin/main >/dev/null 2>&1
+        echo "concurrent-$n" > "01-Notes/concurrent-$n.md"
+        "$REAL_GIT" -c core.hooksPath=/dev/null add -A
+        "$REAL_GIT" -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=Racer -c user.email=racer@example.com commit -m "concurrent-$n" >/dev/null 2>&1
+        "$REAL_GIT" -c core.hooksPath=/dev/null push origin HEAD:refs/heads/main >/dev/null 2>&1
+      )
+    fi
+  fi
+fi
+
+exec "$REAL_GIT" "$@"
+`, realGit, seedDir, pushLog, counterFile)
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapperScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res, err := gv.ApplyMutations(ctx, []VaultMutation{{
+		Kind:        MutationWrite,
+		RelPath:     "01-Notes/transient-ok.md",
+		Content:     []byte("# Transient OK\nRecovered on attempt 3.\n"),
+		Reason:      "kb.transient_test",
+		NoOverwrite: true,
+	}})
+	if err != nil {
+		t.Fatalf("expected transient conflict to recover on retry, got %v", err)
+	}
+	if res.Mode != config.GitWriteDirectPush || res.Branch != "main" {
+		t.Fatalf("expected Mode=direct_push on main, got %+v", res)
+	}
+	if fg.createCalls != 0 {
+		t.Fatalf("expected 0 PRs created on transient recovery, got %d", fg.createCalls)
+	}
+	if branches := strings.TrimSpace(runTestGit(t, bareDir, "branch", "--list", "xtwin/kb-*")); branches != "" {
+		t.Fatalf("expected no xtwin/kb-* branches on transient recovery, got %q", branches)
+	}
+	for _, wantFile := range []struct {
+		rel  string
+		want string
+	}{
+		{"01-Notes/concurrent-1.md", "concurrent-1"},
+		{"01-Notes/concurrent-2.md", "concurrent-2"},
+		{"01-Notes/transient-ok.md", "Recovered on attempt 3."},
+	} {
+		got := runTestGit(t, bareDir, "show", "main:"+wantFile.rel)
+		if !strings.Contains(got, wantFile.want) {
+			t.Fatalf("expected %s on main to contain %q, got %q", wantFile.rel, wantFile.want, got)
+		}
+	}
+
+	logBytes, err := os.ReadFile(pushLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 main push attempts (2 conflicted + 1 succeeded), got %d:\n%s", len(lines), string(logBytes))
+	}
+	for _, line := range lines {
+		for _, tok := range strings.Fields(line) {
+			if tok == "--force" || tok == "-f" || strings.HasPrefix(tok, "+") {
+				t.Fatalf("FORBIDDEN force push flag/refspec detected in %q", line)
+			}
+		}
+	}
+}
+
+func TestGitVault_DirectPushMidFlightSameFileRaceFallsBackToPRBranchWithoutOverwritingMain(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/base.md":        "# Base\nInitial\n",
+		"00-Drafts/race-draft.md": "---\ntitle: Race Draft\nstatus: draft\n---\nDraft body\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	outbox := &testStoreEffectExecutor{st: st}
+	fg := &mockGitForge{kind: "gitlab"}
+
+	gv, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "direct-same-file-race",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-direct"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWriteDirectPush,
+		},
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+		WithGitForge(fg, "acme", "kb"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := gv.ListFiles(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(ws, "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pushLog := filepath.Join(ws, "push.log")
+	wrapperScript := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+REAL_GIT=%q
+SEED_DIR=%q
+PUSH_LOG=%q
+
+is_push=0
+is_pr_branch=0
+for arg in "$@"; do
+  if [[ "$arg" == "push" ]]; then
+    is_push=1
+  fi
+  if [[ "$arg" == *"xtwin/kb-"* ]]; then
+    is_pr_branch=1
+  fi
+done
+
+if [[ "$is_push" == "1" ]]; then
+  echo "$*" >> "$PUSH_LOG"
+  if [[ "$is_pr_branch" == "0" ]]; then
+    (
+      cd "$SEED_DIR"
+      "$REAL_GIT" -c core.hooksPath=/dev/null fetch origin main >/dev/null 2>&1
+      "$REAL_GIT" -c core.hooksPath=/dev/null reset --hard origin/main >/dev/null 2>&1
+      echo "UPSTREAM_RACE_CONTENT" > "01-Notes/race-target.md"
+      "$REAL_GIT" -c core.hooksPath=/dev/null add -A
+      "$REAL_GIT" -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=Racer -c user.email=racer@example.com commit -m "same-file mid-flight race" >/dev/null 2>&1
+      "$REAL_GIT" -c core.hooksPath=/dev/null push origin HEAD:refs/heads/main >/dev/null 2>&1
+    )
+  fi
+fi
+
+exec "$REAL_GIT" "$@"
+`, realGit, seedDir, pushLog)
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapperScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	res, err := gv.ApplyMutations(ctx, []VaultMutation{{
+		Kind:        MutationRename,
+		RelPath:     "00-Drafts/race-draft.md",
+		NewRelPath:  "01-Notes/race-target.md",
+		Content:     []byte("DRAFT_PROMOTE_CONTENT\n"),
+		Reason:      "kb.promote",
+		NoOverwrite: true,
+	}})
+	if err != nil {
+		t.Fatalf("expected mid-flight same-file race to fall back to pr_branch, got %v", err)
+	}
+	if res.Mode != config.GitWritePRBranch || !strings.HasPrefix(res.Branch, "xtwin/kb-") || fg.createCalls != 1 {
+		t.Fatalf("expected fallback to pr_branch with 1 PR created, got res=%+v createCalls=%d", res, fg.createCalls)
+	}
+
+	if mainContent := runTestGit(t, bareDir, "show", "main:01-Notes/race-target.md"); mainContent != "UPSTREAM_RACE_CONTENT" {
+		t.Fatalf("expected main:01-Notes/race-target.md preserved as UPSTREAM_RACE_CONTENT, got %q", mainContent)
+	}
+	if prContent := runTestGit(t, bareDir, "show", res.Branch+":01-Notes/race-target.md"); prContent != "DRAFT_PROMOTE_CONTENT" {
+		t.Fatalf("expected %s:01-Notes/race-target.md to contain draft content, got %q", res.Branch, prContent)
+	}
+
+	logBytes, err := os.ReadFile(pushLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly 2 push invocations (1 conflicted main + 1 pr_branch, no further main pushes after overwrite detection), got %d:\n%s", len(lines), string(logBytes))
+	}
+	for _, line := range lines {
+		for _, tok := range strings.Fields(line) {
+			if tok == "--force" || tok == "-f" || strings.HasPrefix(tok, "+") {
+				t.Fatalf("FORBIDDEN force push flag/refspec detected in %q", line)
+			}
+		}
+	}
+}

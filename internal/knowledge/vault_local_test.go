@@ -319,3 +319,63 @@ func TestLocalVaultRenameAndDeleteSafety(t *testing.T) {
 		t.Fatalf("expected real.md preserved after rejected symlink delete, statErr=%v", statErr)
 	}
 }
+
+func TestLocalVaultApplyMutationsNoOverwrite(t *testing.T) {
+	ctx := context.Background()
+	vaultRoot := filepath.Join(t.TempDir(), "vault")
+
+	v, err := NewLocalVault(config.VaultConfig{
+		ID:       "default",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := v.ApplyMutations(ctx, []VaultMutation{
+		{Kind: MutationWrite, RelPath: "01-Notes/existing.md", Content: []byte("ORIGINAL")},
+		{Kind: MutationWrite, RelPath: "00-Drafts/draft.md", Content: []byte("DRAFT")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// MutationWrite with NoOverwrite=true rejects existing target.
+	if _, err := v.ApplyMutations(ctx, []VaultMutation{
+		{Kind: MutationWrite, RelPath: "01-Notes/existing.md", Content: []byte("OVERWRITE"), NoOverwrite: true},
+	}); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected ErrEffectRejected on write with NoOverwrite=true, got %v", err)
+	}
+
+	// MutationRename with NoOverwrite=true rejects existing target and preserves draft & target.
+	if _, err := v.ApplyMutations(ctx, []VaultMutation{
+		{Kind: MutationRename, RelPath: "00-Drafts/draft.md", NewRelPath: "01-Notes/existing.md", Content: []byte("PROMOTED"), NoOverwrite: true},
+	}); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected ErrEffectRejected on rename with NoOverwrite=true, got %v", err)
+	}
+	gotTarget, err := v.ReadFile(ctx, "01-Notes/existing.md")
+	if err != nil || string(gotTarget.Content) != "ORIGINAL" {
+		t.Fatalf("expected existing target preserved, got %+v err=%v", gotTarget, err)
+	}
+	if _, err := v.ReadFile(ctx, "00-Drafts/draft.md"); err != nil {
+		t.Fatalf("expected draft preserved after rejected rename, err=%v", err)
+	}
+
+	// In-place rename (cleanSrc == cleanDst) with NoOverwrite=true is allowed.
+	if _, err := v.ApplyMutations(ctx, []VaultMutation{
+		{Kind: MutationRename, RelPath: "00-Drafts/draft.md", NewRelPath: "00-Drafts/draft.md", Content: []byte("DRAFT_UPDATED"), NoOverwrite: true},
+	}); err != nil {
+		t.Fatalf("expected in-place rename allowed, got %v", err)
+	}
+
+	// Explicit overwrite (NoOverwrite=false) succeeds.
+	if _, err := v.ApplyMutations(ctx, []VaultMutation{
+		{Kind: MutationRename, RelPath: "00-Drafts/draft.md", NewRelPath: "01-Notes/existing.md", Content: []byte("PROMOTED"), NoOverwrite: false},
+	}); err != nil {
+		t.Fatalf("expected rename with NoOverwrite=false to succeed, got %v", err)
+	}
+	gotAfter, err := v.ReadFile(ctx, "01-Notes/existing.md")
+	if err != nil || string(gotAfter.Content) != "PROMOTED" {
+		t.Fatalf("expected target overwritten when NoOverwrite=false, got %+v err=%v", gotAfter, err)
+	}
+}
