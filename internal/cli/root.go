@@ -140,6 +140,7 @@ func NewRootCmd() *cobra.Command {
 		a.newDoctorCmd(),
 		a.newChatCmd(),
 		a.newServeCmd(),
+		a.newAdmissionCmd(),
 		a.newChannelCmd(),
 		a.newPluginCmd(),
 		a.newMCPCmd(),
