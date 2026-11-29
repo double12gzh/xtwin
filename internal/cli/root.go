@@ -210,7 +210,12 @@ func mountConfiguredAdapters(cfg *config.Config, st *store.Store, host *pluginho
 		host.MountChannel(telegram.NewChannel(*cfg.Channels.Telegram), "adapter")
 	}
 	if cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled {
-		host.MountChannel(dingtalk.NewChannel(*cfg.Channels.DingTalk), "adapter")
+		dc := dingtalk.NewChannel(*cfg.Channels.DingTalk)
+		dc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+		if st != nil {
+			dc.SetAuditStore(st)
+		}
+		host.MountChannel(dc, "adapter")
 	}
 	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
 		host.MountTracker(feishu.NewBaseTracker(*cfg.Trackers.FeishuBase), "adapter")
