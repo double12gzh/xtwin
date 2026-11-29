@@ -182,3 +182,271 @@ func TestOpenAIExecutorMultiTurnToolCalling(t *testing.T) {
 		t.Fatalf("expected aggregated usage 155 & tool_calls_count=1, got usage=%#v meta=%#v", res.Usage, res.Metadata)
 	}
 }
+
+func TestStripThinkBlocks(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "empty string",
+			raw:  "",
+			want: "",
+		},
+		{
+			name: "whitespace only",
+			raw:  "  \n\t  ",
+			want: "",
+		},
+		{
+			name: "plain text without tags",
+			raw:  "  Plain answer with spaces. \n",
+			want: "Plain answer with spaces.",
+		},
+		{
+			name: "non-think tags preserved",
+			raw:  "<thinking>keep reasoning</thinking> and <angle>tag</angle> and <thinker>ok</thinker>",
+			want: "<thinking>keep reasoning</thinking> and <angle>tag</angle> and <thinker>ok</thinker>",
+		},
+		{
+			name: "single paired think block",
+			raw:  "<think>internal step</think>Final answer",
+			want: "Final answer",
+		},
+		{
+			name: "multiple paired think blocks",
+			raw:  "<think>first</think>Hello <think>second</think>world",
+			want: "Hello world",
+		},
+		{
+			name: "multiline case-insensitive think block",
+			raw:  "  \n<THINK>\nline 1\nline 2\n</Think>\n\nFinal reply\n  ",
+			want: "Final reply",
+		},
+		{
+			name: "tag with trailing whitespace before bracket",
+			raw:  "<think\t >secret</THINK >Visible",
+			want: "Visible",
+		},
+		{
+			name: "nested think blocks",
+			raw:  "<think>outer <think>inner</think> outer</think>\nFinal",
+			want: "Final",
+		},
+		{
+			name: "unclosed trailing think block",
+			raw:  "Partial answer\n<think>incomplete reasoning tail",
+			want: "Partial answer",
+		},
+		{
+			name: "unclosed think tag at eof without closing angle",
+			raw:  "Answer ready<think",
+			want: "Answer ready",
+		},
+		{
+			name: "think-only content returns empty string",
+			raw:  "  <think>\nonly internal thoughts\n</think>  \n",
+			want: "",
+		},
+		{
+			name: "unclosed think-only content returns empty string",
+			raw:  "  <think>no end ever",
+			want: "",
+		},
+		{
+			name: "orphan closing tag preserved safely",
+			raw:  "Before </think> After",
+			want: "Before </think> After",
+		},
+		{
+			name: "orphan closing tag followed by real think block",
+			raw:  "Keep </think> and <think>hide</think>keep",
+			want: "Keep </think> and keep",
+		},
+		{
+			name: "cjk and utf8 content around think blocks",
+			raw:  "<think>分析问题中…</think>\n结论：已完成。",
+			want: "结论：已完成。",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StripThinkBlocks(tc.raw)
+			if got != tc.want {
+				t.Fatalf("StripThinkBlocks(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenAIExecutorThinkTagsSingleTurn(t *testing.T) {
+	const rawReply = "<think>\nreasoning step 1\n</think>\n\nClean answer"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chatcmpl-think-1",
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": rawReply}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	boolPtr := func(v bool) *bool { return &v }
+	tests := []struct {
+		name           string
+		stripThinkTags *bool
+		want           string
+	}{
+		{
+			name:           "nil defaults to stripping think tags",
+			stripThinkTags: nil,
+			want:           "Clean answer",
+		},
+		{
+			name:           "explicit true strips think tags",
+			stripThinkTags: boolPtr(true),
+			want:           "Clean answer",
+		},
+		{
+			name:           "explicit false preserves think tags verbatim",
+			stripThinkTags: boolPtr(false),
+			want:           rawReply,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Executor: config.ExecutorConfig{
+					Type:           "openai",
+					Model:          "deepseek-r1",
+					BaseURL:        srv.URL,
+					Timeout:        "5s",
+					StripThinkTags: tc.stripThinkTags,
+				},
+			}
+			ex := NewOpenAIExecutor(cfg)
+			res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+				RequestID:      "req-think",
+				AgentName:      "assistant",
+				RenderedPrompt: "Explain",
+			})
+			if err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if res.Output != tc.want {
+				t.Fatalf("Output = %q, want %q", res.Output, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenAIExecutorThinkTagsMultiTurnToolCalling(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	tests := []struct {
+		name               string
+		stripThinkTags     *bool
+		wantRound2Contains string
+		wantRound2Omits    string
+		wantFinalOutput    string
+	}{
+		{
+			name:               "default strips think tags across tool rounds and final output",
+			stripThinkTags:     nil,
+			wantRound2Contains: "Checking weather",
+			wantRound2Omits:    "<think>",
+			wantFinalOutput:    "Sunny in Hangzhou",
+		},
+		{
+			name:               "explicit false preserves think tags across tool rounds and final output",
+			stripThinkTags:     boolPtr(false),
+			wantRound2Contains: "<think>need weather</think>\nChecking weather",
+			wantFinalOutput:    "<think>final thought</think>\nSunny in Hangzhou",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			round := 0
+			var seenRound1Assistant string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				round++
+				var req chatCompletionReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				if round == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "call-think-1",
+						"choices": []map[string]any{
+							{
+								"message": map[string]any{
+									"role":    "assistant",
+									"content": "<think>need weather</think>\nChecking weather",
+									"tool_calls": []map[string]any{
+										{
+											"id":   "tc-1",
+											"type": "function",
+											"function": map[string]any{
+												"name":      "notes__get_weather",
+												"arguments": `{"city":"Hangzhou"}`,
+											},
+										},
+									},
+								},
+							},
+						},
+					})
+					return
+				}
+				for _, m := range req.Messages {
+					if m.Role == "assistant" {
+						seenRound1Assistant = m.Content
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "call-think-2",
+					"choices": []map[string]any{
+						{
+							"message": map[string]any{
+								"role":    "assistant",
+								"content": "<think>final thought</think>\nSunny in Hangzhou",
+							},
+						},
+					},
+				})
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				Executor: config.ExecutorConfig{
+					Type:           "openai",
+					Model:          "deepseek-r1",
+					BaseURL:        srv.URL,
+					Timeout:        "5s",
+					StripThinkTags: tc.stripThinkTags,
+				},
+			}
+			ex := NewOpenAIExecutorWithTools(cfg, mockToolProvider{})
+			res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+				RequestID:      "req-think-tools",
+				AgentName:      "assistant",
+				RenderedPrompt: "Weather?",
+			})
+			if err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if !strings.Contains(seenRound1Assistant, tc.wantRound2Contains) {
+				t.Fatalf("round 2 assistant message = %q, expected to contain %q", seenRound1Assistant, tc.wantRound2Contains)
+			}
+			if tc.wantRound2Omits != "" && strings.Contains(seenRound1Assistant, tc.wantRound2Omits) {
+				t.Fatalf("round 2 assistant message = %q, expected NOT to contain %q", seenRound1Assistant, tc.wantRound2Omits)
+			}
+			if res.Output != tc.wantFinalOutput {
+				t.Fatalf("final Output = %q, want %q", res.Output, tc.wantFinalOutput)
+			}
+		})
+	}
+}

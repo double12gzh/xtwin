@@ -222,6 +222,9 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg("upstream returned zero completion choices")
 		}
 		assistantMsg := parsed.Choices[0].Message
+		if o.cfg.ShouldStripThinkTags() {
+			assistantMsg.Content = StripThinkBlocks(assistantMsg.Content)
+		}
 		if len(assistantMsg.ToolCalls) == 0 || o.tools == nil {
 			meta := map[string]string{"model": model}
 			if toolCount > 0 {
@@ -418,6 +421,99 @@ func mapUpstreamHTTPError(status int, baseURL, rawBody string) error {
 			WithMsg(fmt.Sprintf("upstream HTTP %d: %s", status, snippet)).
 			WithHint("check provider status and run 'xtwin doctor'")
 	}
+}
+
+// StripThinkBlocks removes reasoning <think>...</think> blocks (including
+// multiline, nested, case-insensitive tags, and unclosed trailing <think>
+// tails) while preserving non-think tags such as <thinking> and orphan </think>
+// closers, and trims surrounding whitespace.
+func StripThinkBlocks(raw string) string {
+	if strings.IndexByte(raw, '<') < 0 {
+		return strings.TrimSpace(raw)
+	}
+
+	var out strings.Builder
+	out.Grow(len(raw))
+	depth := 0
+	i := 0
+	for i < len(raw) {
+		rel := strings.IndexByte(raw[i:], '<')
+		if rel < 0 {
+			if depth == 0 {
+				out.WriteString(raw[i:])
+			}
+			break
+		}
+		if rel > 0 {
+			if depth == 0 {
+				out.WriteString(raw[i : i+rel])
+			}
+			i += rel
+		}
+
+		if end, ok := matchThinkTag(raw, i, "<think", true); ok {
+			depth++
+			i = end
+			continue
+		}
+		if depth > 0 {
+			if end, ok := matchThinkTag(raw, i, "</think", false); ok {
+				depth--
+				i = end
+				continue
+			}
+		}
+
+		if depth == 0 {
+			out.WriteByte('<')
+		}
+		i++
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func matchThinkTag(raw string, start int, lowerPrefix string, allowUnclosed bool) (int, bool) {
+	if !hasASCIIPrefixFold(raw[start:], lowerPrefix) {
+		return 0, false
+	}
+	j := start + len(lowerPrefix)
+	if j == len(raw) {
+		if allowUnclosed {
+			return len(raw), true
+		}
+		return 0, false
+	}
+	if raw[j] != '>' && !isASCIIWhitespace(raw[j]) {
+		return 0, false
+	}
+	closeRel := strings.IndexByte(raw[j:], '>')
+	if closeRel < 0 {
+		if allowUnclosed {
+			return len(raw), true
+		}
+		return 0, false
+	}
+	return j + closeRel + 1, true
+}
+
+func hasASCIIPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 // CLIExecutor wraps any local CLI agent (e.g. claude, codex, gemini, or a custom shell script)
