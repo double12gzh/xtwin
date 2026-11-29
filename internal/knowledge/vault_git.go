@@ -52,6 +52,33 @@ const (
 
 var errGitOverwriteConflict = errors.New("concurrent overwrite conflict in worktree")
 
+var gitVaultMuRegistry = struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}{
+	locks: make(map[string]*sync.Mutex),
+}
+
+func canonicalGitLockKey(absRoot string) string {
+	cleaned := filepath.Clean(absRoot)
+	if resolved, err := evalDeepestAncestor(cleaned); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func sharedGitVaultMutex(absRoot string) *sync.Mutex {
+	key := canonicalGitLockKey(absRoot)
+	gitVaultMuRegistry.mu.Lock()
+	defer gitVaultMuRegistry.mu.Unlock()
+	if m, ok := gitVaultMuRegistry.locks[key]; ok {
+		return m
+	}
+	m := &sync.Mutex{}
+	gitVaultMuRegistry.locks[key] = m
+	return m
+}
+
 // EffectExecutor decouples Outbox-protected side-effect execution in internal/knowledge from internal/kernel.
 type EffectExecutor interface {
 	RunEffect(ctx context.Context, kind, idempotencyKey string, payload any, fn func(context.Context) (string, error)) (resultJSON string, cached bool, err error)
@@ -135,7 +162,7 @@ func WithGitDataDir(dataDir string) GitVaultOption {
 // GitVault implements Mode B Git-backed VaultProvider and InboundSyncer with headless Git safety,
 // isolated git worktree mutations, Outbox writebacks, and automatic direct_push conflict fallback.
 type GitVault struct {
-	mu                 sync.Mutex
+	mu                 *sync.Mutex
 	id                 string
 	absRoot            string
 	remoteURL          string
@@ -236,6 +263,7 @@ func NewGitVault(cfg config.VaultConfig, opts ...GitVaultOption) (*GitVault, err
 	}
 
 	return &GitVault{
+		mu:                 sharedGitVaultMutex(absRoot),
 		id:                 id,
 		absRoot:            absRoot,
 		remoteURL:          remoteURL,
@@ -252,6 +280,43 @@ func NewGitVault(cfg config.VaultConfig, opts ...GitVaultOption) (*GitVault, err
 	}, nil
 }
 
+func (v *GitVault) mutex() *sync.Mutex {
+	if v.mu != nil {
+		return v.mu
+	}
+	return sharedGitVaultMutex(v.absRoot)
+}
+
+func (v *GitVault) lockRoot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m := v.mutex()
+	for !m.TryLock() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		timer := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	unlockProc, err := acquireGitVaultProcessLock(ctx, canonicalGitLockKey(v.absRoot))
+	if err != nil {
+		m.Unlock()
+		return nil, err
+	}
+	return func() {
+		if unlockProc != nil {
+			unlockProc()
+		}
+		m.Unlock()
+	}, nil
+}
+
 // ID returns the configured vault identifier.
 func (v *GitVault) ID() string {
 	return v.id
@@ -264,13 +329,13 @@ func (v *GitVault) Mode() string {
 
 // ListFiles ensures the local Git working clone is initialized and lists Markdown files via LocalVault's sandbox.
 func (v *GitVault) ListFiles(ctx context.Context) ([]VaultFile, error) {
-	if err := ctx.Err(); err != nil {
+	unlock, err := v.lockRoot(ctx)
+	if err != nil {
 		return nil, err
 	}
-	v.mu.Lock()
-	err := v.ensureClonedLocked(ctx)
-	v.mu.Unlock()
-	if err != nil {
+	defer unlock()
+
+	if err := v.ensureClonedLocked(ctx); err != nil {
 		return nil, err
 	}
 	return v.local.ListFiles(ctx)
@@ -278,13 +343,13 @@ func (v *GitVault) ListFiles(ctx context.Context) ([]VaultFile, error) {
 
 // ReadFile ensures the local Git working clone is initialized and reads relPath via LocalVault's sandbox.
 func (v *GitVault) ReadFile(ctx context.Context, relPath string) (VaultFile, error) {
-	if err := ctx.Err(); err != nil {
+	unlock, err := v.lockRoot(ctx)
+	if err != nil {
 		return VaultFile{}, err
 	}
-	v.mu.Lock()
-	err := v.ensureClonedLocked(ctx)
-	v.mu.Unlock()
-	if err != nil {
+	defer unlock()
+
+	if err := v.ensureClonedLocked(ctx); err != nil {
 		return VaultFile{}, err
 	}
 	return v.local.ReadFile(ctx, relPath)
@@ -293,11 +358,11 @@ func (v *GitVault) ReadFile(ctx context.Context, relPath string) (VaultFile, err
 // PrepareInboundSync fetches origin/<defaultBranch>, inspects git diff since the last sync cursor,
 // and updates the local working tree while preserving untracked local drafts.
 func (v *GitVault) PrepareInboundSync(ctx context.Context, _ bool) (InboundSyncState, error) {
-	if err := ctx.Err(); err != nil {
+	unlock, err := v.lockRoot(ctx)
+	if err != nil {
 		return InboundSyncState{}, err
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	defer unlock()
 
 	if err := v.ensureClonedLocked(ctx); err != nil {
 		return InboundSyncState{}, err
@@ -397,8 +462,11 @@ func (v *GitVault) ApplyMutations(ctx context.Context, muts []VaultMutation) (Wr
 	payload := buildGitPublishPayload(v.id, v.sanitizedRemoteURL, v.defaultBranch, v.writeStrategy, validated)
 
 	resJSON, cached, err := v.outbox.RunEffect(ctx, gitPublishEffectKind, idemKey, payload, func(runCtx context.Context) (string, error) {
-		v.mu.Lock()
-		defer v.mu.Unlock()
+		unlock, lockErr := v.lockRoot(runCtx)
+		if lockErr != nil {
+			return "", lockErr
+		}
+		defer unlock()
 
 		if err := v.ensureClonedLocked(runCtx); err != nil {
 			return "", err
@@ -425,9 +493,10 @@ func (v *GitVault) ApplyMutations(ctx context.Context, muts []VaultMutation) (Wr
 		}
 	}
 	if cached && wb.Mode == config.GitWritePRBranch {
-		v.mu.Lock()
-		_ = v.mirrorLocalPRBranchStateLocked(ctx, validated)
-		v.mu.Unlock()
+		if unlock, lockErr := v.lockRoot(ctx); lockErr == nil {
+			_ = v.mirrorLocalPRBranchStateLocked(ctx, validated)
+			unlock()
+		}
 	}
 	return wb, nil
 }
@@ -505,6 +574,17 @@ func (v *GitVault) Health(ctx context.Context) sdk.HealthReport {
 		}
 	}
 
+	unlock, lockErr := v.lockRoot(ctx)
+	if lockErr != nil {
+		return sdk.HealthReport{
+			Name:   reportName,
+			Kind:   "knowledge",
+			State:  sdk.HealthUnknown,
+			Detail: v.redactText(lockErr.Error()),
+		}
+	}
+	defer unlock()
+
 	gitMeta := filepath.Join(v.absRoot, ".git")
 	if _, err := os.Stat(gitMeta); errors.Is(err, os.ErrNotExist) {
 		return sdk.HealthReport{
@@ -516,9 +596,7 @@ func (v *GitVault) Health(ctx context.Context) sdk.HealthReport {
 		}
 	}
 
-	v.mu.Lock()
 	_, revErr := v.runGit(ctx, v.absRoot, gitSubcmdRevParse, "--is-inside-work-tree")
-	v.mu.Unlock()
 	if revErr != nil {
 		return sdk.HealthReport{
 			Name:       reportName,
@@ -600,8 +678,11 @@ func (v *GitVault) syncWorkingTreeLocked(ctx context.Context, remoteRef string) 
 }
 
 func (v *GitVault) preflightNoOverwrite(ctx context.Context, muts []validatedGitMutation) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	unlock, err := v.lockRoot(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if err := v.ensureClonedLocked(ctx); err != nil {
 		return err
