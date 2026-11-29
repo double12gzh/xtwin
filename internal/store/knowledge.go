@@ -83,6 +83,22 @@ type KBNoteFTSTokens struct {
 	BodyTok    string `json:"body_tok"`
 }
 
+// KBNoteFTSMatch pairs a hard-filtered knowledge note with its positive FTS5 BM25 score.
+type KBNoteFTSMatch struct {
+	Note      KBNote  `json:"note"`
+	BM25Score float64 `json:"bm25_score"`
+}
+
+// KBSearchFilter defines deterministic hard filters shared across FTS5 and candidate-note queries.
+type KBSearchFilter struct {
+	VaultID              string
+	Tags                 []string
+	IncludeDrafts        bool
+	ExcludeCuratedDrafts bool
+	Today                string // YYYY-MM-DD UTC; defaults to time.Now().UTC().Format("2006-01-02")
+	Limit                int
+}
+
 // KBEmbedding stores a cached dense embedding vector (little-endian float32) for a knowledge note.
 type KBEmbedding struct {
 	NoteID        string `json:"note_id"`
@@ -409,6 +425,177 @@ func (s *Store) ListKBNotes(ctx context.Context, vaultID string) ([]KBNote, erro
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
 	return out, nil
+}
+
+// SearchKBNotesFTS executes a weighted FTS5 BM25 query (title=8, tags=5, summary=4, body=1)
+// with SQL-level hard filters applied prior to LIMIT.
+func (s *Store) SearchKBNotesFTS(ctx context.Context, ftsQuery string, filter KBSearchFilter) ([]KBNoteFTSMatch, error) {
+	q := strings.TrimSpace(ftsQuery)
+	if q == "" {
+		return nil, nil
+	}
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+
+	clauses, filterArgs := buildKBSearchFilterClauses("n", filter)
+	where := make([]string, 0, 1+len(clauses))
+	where = append(where, `kb_notes_fts MATCH ?`)
+	where = append(where, clauses...)
+
+	args := make([]any, 0, 1+len(filterArgs)+1)
+	args = append(args, q)
+	args = append(args, filterArgs...)
+	args = append(args, limit)
+
+	// #nosec G202 -- static column list and static WHERE predicates; all runtime values use ? bindings
+	sqlQuery := `SELECT ` + qualifiedKBNoteColumns("n") + `,
+		-bm25(kb_notes_fts, 0.0, 0.0, 8.0, 5.0, 4.0, 1.0) AS bm25_score
+	FROM kb_notes_fts
+	JOIN kb_notes n ON n.id = kb_notes_fts.note_id
+	WHERE ` + strings.Join(where, ` AND `) + `
+	ORDER BY bm25_score DESC, n.rel_path ASC
+	LIMIT ?`
+
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]KBNoteFTSMatch, 0, min(limit, 32))
+	for rows.Next() {
+		var m KBNoteFTSMatch
+		if scanErr := rows.Scan(
+			&m.Note.ID,
+			&m.Note.VaultID,
+			&m.Note.RelPath,
+			&m.Note.ContentSHA256,
+			&m.Note.FileModTimeNS,
+			&m.Note.Title,
+			&m.Note.Folder,
+			&m.Note.Status,
+			&m.Note.CurationTier,
+			&m.Note.TagsJSON,
+			&m.Note.Summary,
+			&m.Note.ValidUntil,
+			&m.Note.SupersededBy,
+			&m.Note.WikiLinksJSON,
+			&m.Note.BodyPreview,
+			&m.Note.UpdatedAt,
+			&m.BM25Score,
+		); scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return out, nil
+}
+
+// ListEligibleKBNotes returns all notes passing hard filters for exact-identifier and vector scoring.
+func (s *Store) ListEligibleKBNotes(ctx context.Context, filter KBSearchFilter) ([]KBNote, error) {
+	clauses, args := buildKBSearchFilterClauses("n", filter)
+	// #nosec G202 -- static column list and static WHERE predicates; all runtime values use ? bindings
+	sqlQuery := `SELECT ` + qualifiedKBNoteColumns("n") + `
+	FROM kb_notes n
+	WHERE ` + strings.Join(clauses, ` AND `) + `
+	ORDER BY n.vault_id ASC, n.rel_path ASC`
+
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []KBNote
+	for rows.Next() {
+		note, scanErr := scanKBNote(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, note)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return out, nil
+}
+
+func buildKBSearchFilterClauses(alias string, f KBSearchFilter) ([]string, []any) {
+	today := strings.TrimSpace(f.Today)
+	if today == "" {
+		today = time.Now().UTC().Format("2006-01-02")
+	}
+	clauses := []string{
+		alias + `.status NOT IN ('archived', 'superseded')`,
+		alias + `.curation_tier != 'superseded'`,
+		`(` + alias + `.valid_until = '' OR ` + alias + `.valid_until >= ?)`,
+	}
+	args := []any{today}
+
+	if v := strings.TrimSpace(f.VaultID); v != "" {
+		clauses = append(clauses, alias+`.vault_id = ?`)
+		args = append(args, v)
+	}
+	if !f.IncludeDrafts {
+		clauses = append(clauses, alias+`.curation_tier != 'raw_candidate'`)
+		if f.ExcludeCuratedDrafts {
+			clauses = append(clauses, alias+`.status != 'draft'`, alias+`.curation_tier != 'curated'`)
+		}
+	}
+	if normTags := normalizeKBFilterTags(f.Tags); len(normTags) > 0 {
+		placeholders := make([]string, len(normTags))
+		for i, tag := range normTags {
+			placeholders[i] = "?"
+			args = append(args, tag)
+		}
+		clauses = append(
+			clauses,
+			`CASE WHEN json_valid(`+alias+`.tags_json) THEN CASE WHEN json_type(`+alias+`.tags_json) = 'array' THEN EXISTS (`+
+				`SELECT 1 FROM json_each(`+alias+`.tags_json) AS jt `+
+				`WHERE jt.type = 'text' AND replace(lower(trim(replace(replace(replace(jt.value, char(9), ' '), char(10), ' '), char(13), ' '))), '_', '-') IN (`+strings.Join(placeholders, `, `)+`)`+
+				`) ELSE 0 END ELSE 0 END`,
+		)
+	}
+	return clauses, args
+}
+
+func normalizeKBFilterTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		norm := strings.ReplaceAll(strings.TrimSpace(strings.ToLower(raw)), "_", "-")
+		if norm == "" {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func qualifiedKBNoteColumns(alias string) string {
+	cols := []string{
+		"id", "vault_id", "rel_path", "content_sha256", "file_mtime_ns",
+		"title", "folder", "status", "curation_tier", "tags_json",
+		"summary", "valid_until", "superseded_by", "wikilinks_json",
+		"body_preview", "updated_at",
+	}
+	qualified := make([]string, len(cols))
+	for i, c := range cols {
+		qualified[i] = alias + "." + c
+	}
+	return strings.Join(qualified, ", ")
 }
 
 // DeleteMissingKBNotes removes notes for vaultID whose rel_path is not in activeRelPaths,
