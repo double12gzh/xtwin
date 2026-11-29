@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -54,6 +55,7 @@ type Engine struct {
 	router  *Router
 	plugins PluginResolver
 	dedup   *IdempotencyCache
+	outbox  *EffectRunner
 }
 
 // NewEngine creates an Engine wired with workspace config, local store, and plugin host.
@@ -62,13 +64,28 @@ func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Eng
 	if dp, ok := plugins.(DeclarativeProvider); ok && dp != nil {
 		r.RegisterAgents(dp.DeclarativeAgents())
 	}
+	var outbox *EffectRunner
+	if st != nil {
+		outbox = NewEffectRunner(st)
+	}
 	return &Engine{
 		cfg:     cfg,
 		store:   st,
 		router:  r,
 		plugins: plugins,
 		dedup:   NewIdempotencyCache(2000),
+		outbox:  outbox,
 	}
+}
+
+// Outbox returns the Engine's 3-phase EffectRunner (may be nil if constructed without a store).
+func (e *Engine) Outbox() *EffectRunner {
+	return e.outbox
+}
+
+// EffectRunner returns the Engine's 3-phase EffectRunner (alias for Outbox).
+func (e *Engine) EffectRunner() *EffectRunner {
+	return e.outbox
 }
 
 // ParseRoute exposes deterministic zero-token routing preview for channel progress hooks.
@@ -76,9 +93,66 @@ func (e *Engine) ParseRoute(text string) RouteResult {
 	return e.router.Parse(text)
 }
 
-// HasSeenEvent returns true if an event ID has already been processed by the idempotency cache.
+// HasSeenEvent returns true if an event ID has already been recorded in persistent inbound_dedup (or fallback cache).
 func (e *Engine) HasSeenEvent(id string) bool {
-	return e.dedup.Has(id)
+	return e.HasSeenEventFor(context.Background(), "", id)
+}
+
+// HasSeenEventFor returns true if (channel, id) has already been recorded in persistent inbound_dedup (or fallback cache).
+func (e *Engine) HasSeenEventFor(ctx context.Context, channel, id string) bool {
+	evID := strings.TrimSpace(id)
+	if evID == "" {
+		return false
+	}
+	if e.store != nil {
+		chkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		seen, err := e.store.HasInboundDedup(chkCtx, channel, evID)
+		if err == nil {
+			return seen
+		}
+		logger.Warn(ctx, "persistent inbound dedup lookup failed; falling back to memory cache", zap.Error(err))
+	}
+	if strings.TrimSpace(channel) != "" {
+		return e.dedup.Has(dedupFallbackKey(channel, evID))
+	}
+	return e.dedup.Has(evID) || e.dedup.Has(dedupFallbackKey("", evID))
+}
+
+func dedupFallbackKey(channel, id string) string {
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = "default"
+	}
+	return ch + ":" + strings.TrimSpace(id)
+}
+
+// SendChannelReply delivers an outbound channel message protected by the Outbox EffectRunner.
+func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Event, text string, meta map[string]string) error {
+	if ch == nil {
+		return errcode.ErrParamMissing.WithMsg("channel is required")
+	}
+	if e.outbox == nil {
+		return ch.Send(ctx, ev.ThreadID, text, meta)
+	}
+	chName := nonEmpty(strings.TrimSpace(ev.Channel), ch.Name())
+	msgID := nonEmpty(strings.TrimSpace(ev.ID), nonEmpty(strings.TrimSpace(ev.RequestID), logger.RequestIDFromContext(ctx)))
+	if msgID == "" {
+		return ch.Send(ctx, ev.ThreadID, text, meta)
+	}
+	idemKey := "reply:" + chName + ":" + msgID
+	payload := map[string]string{
+		"channel":   chName,
+		"thread_id": ev.ThreadID,
+		"event_id":  ev.ID,
+	}
+	_, err := e.outbox.Run(ctx, "channel.send", idemKey, payload, func(runCtx context.Context) (string, error) {
+		if sendErr := ch.Send(runCtx, ev.ThreadID, text, meta); sendErr != nil {
+			return "", sendErr
+		}
+		return `{"sent":true}`, nil
+	})
+	return err
 }
 
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
@@ -93,12 +167,30 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		ev.Timestamp = time.Now().UTC()
 	}
 
-	if ev.ID != "" && e.dedup.HasOrAdd(ev.ID) {
-		return HandleResult{
-			RequestID:  ev.RequestID,
-			Status:     "duplicate",
-			DurationMS: time.Since(start).Milliseconds(),
-		}, nil
+	if evID := strings.TrimSpace(ev.ID); evID != "" {
+		isDup := false
+		if e.store != nil {
+			var ttl time.Duration
+			if e.cfg != nil {
+				ttl = e.cfg.Outbox.DedupTTLDuration()
+			}
+			dup, dupErr := e.store.RecordInboundDedup(ctx, ev.Channel, evID, "accepted", ttl)
+			if dupErr != nil {
+				logger.Warn(ctx, "persistent inbound dedup failed; falling back to memory cache", zap.Error(dupErr))
+				isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
+			} else {
+				isDup = dup
+			}
+		} else {
+			isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
+		}
+		if isDup {
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     "duplicate",
+				DurationMS: time.Since(start).Milliseconds(),
+			}, nil
+		}
 	}
 
 	text := ev.Text
@@ -581,7 +673,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
 		}
 	}
-	ref, err := targetCh.SendApprovalCard(ctx, targetThread, sdk.ApprovalCard{
+	ref, err := e.sendApprovalCardWithOutbox(ctx, targetCh, targetThread, sdk.ApprovalCard{
 		ApprovalID: apr.ID,
 		Kind:       apr.Kind,
 		Subject:    apr.Subject,
@@ -595,6 +687,40 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	if ref != "" {
 		_ = e.store.SetApprovalExternalRef(ctx, apr.ID, ref)
 	}
+}
+
+func (e *Engine) sendApprovalCardWithOutbox(ctx context.Context, targetCh sdk.InteractiveChannel, threadID string, card sdk.ApprovalCard) (string, error) {
+	if e.outbox == nil {
+		return targetCh.SendApprovalCard(ctx, threadID, card)
+	}
+	var externalRef string
+	payload := map[string]string{
+		"approval_id": card.ApprovalID,
+		"kind":        card.Kind,
+		"channel":     targetCh.Name(),
+		"thread_id":   threadID,
+	}
+	out, err := e.outbox.Run(ctx, "channel.send_card", "approval_card:"+card.ApprovalID, payload, func(runCtx context.Context) (string, error) {
+		ref, sendErr := targetCh.SendApprovalCard(runCtx, threadID, card)
+		if sendErr != nil {
+			return "", sendErr
+		}
+		externalRef = ref
+		raw, _ := json.Marshal(map[string]string{"external_ref": ref})
+		return string(raw), nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if out.Cached && externalRef == "" && out.ResultJSON != "" {
+		var parsed struct {
+			ExternalRef string `json:"external_ref"`
+		}
+		if json.Unmarshal([]byte(out.ResultJSON), &parsed) == nil {
+			externalRef = parsed.ExternalRef
+		}
+	}
+	return externalRef, nil
 }
 
 func truncateRunes(s string, maxLen int) string {

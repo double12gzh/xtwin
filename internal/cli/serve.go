@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -103,76 +104,7 @@ func (a *app) newServeCmd() *cobra.Command {
 					defer wg.Done()
 					logger.Info(ctx, "channel listener starting", zap.String("channel", channel.Name()))
 					listenErr := channel.Listen(ctx, func(evCtx context.Context, ev sdk.Event) {
-						go func() {
-							defer func() {
-								if r := recover(); r != nil {
-									logger.Error(evCtx, "panic recovered in channel event handler",
-										zap.String("channel", channel.Name()),
-										zap.Any("panic", r),
-									)
-								}
-							}()
-							hCtx, cancel := context.WithTimeout(evCtx, deps.cfg.EventTimeoutDuration())
-							defer cancel()
-							if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
-								handleInboundAction(hCtx, eng, channel, ev)
-								return
-							}
-							if enricher, ok := channel.(sdk.EventEnricher); ok {
-								enriched, keep := enricher.EnrichEvent(hCtx, ev)
-								if !keep {
-									return
-								}
-								ev = enriched
-							}
-							route := eng.ParseRoute(ev.Text)
-							var (
-								progressCh sdk.ProgressChannel
-								cardRef    string
-							)
-							if !eng.HasSeenEvent(ev.ID) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
-								if pc, ok := channel.(sdk.ProgressChannel); ok {
-									progressCh = pc
-									if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {
-										cardRef = ref
-										if ev.Metadata == nil {
-											ev.Metadata = make(map[string]string, 2)
-										}
-										ev.Metadata["progress_card_message_id"] = cardRef
-									}
-								}
-							}
-							res, handleErr := eng.HandleEvent(hCtx, ev)
-							if cardRef != "" && progressCh != nil {
-								var disp sdk.DispatchResult
-								if res.Dispatch != nil {
-									disp = *res.Dispatch
-								} else {
-									disp.Output = res.Reply
-								}
-								if finishErr := progressCh.FinishProgress(hCtx, ev, cardRef, route.AgentName, disp, handleErr); finishErr == nil {
-									return
-								}
-							}
-							if handleErr != nil {
-								logger.Warn(hCtx, "event handling failed",
-									zap.String("channel", channel.Name()),
-									zap.Error(handleErr),
-								)
-								if res.Reply != "" {
-									_ = channel.Send(hCtx, ev.ThreadID, res.Reply, replyMeta(ev))
-								}
-								return
-							}
-							if res.Reply != "" {
-								if sendErr := channel.Send(hCtx, ev.ThreadID, res.Reply, replyMeta(ev)); sendErr != nil {
-									logger.Warn(hCtx, "failed sending channel reply",
-										zap.String("channel", channel.Name()),
-										zap.Error(sendErr),
-									)
-								}
-							}
-						}()
+						go handleServeChannelEvent(evCtx, deps.cfg.EventTimeoutDuration(), eng, channel, ev)
 					})
 					if listenErr != nil && ctx.Err() == nil {
 						logger.Error(ctx, "channel listener exited with error",
@@ -191,6 +123,89 @@ func (a *app) newServeCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&webFlag, "web", false, "Enable the embedded single-binary Web Console (default 127.0.0.1:8080)")
 	cmd.Flags().StringVar(&webAddr, "web-addr", "", "Listen address for the embedded Web Console (implies --web, e.g. 127.0.0.1:8080)")
 	return cmd
+}
+
+func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, eng *kernel.Engine, channel sdk.ServeableChannel, ev sdk.Event) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(evCtx, "panic recovered in channel event handler",
+				zap.String("channel", channel.Name()),
+				zap.Any("panic", r),
+			)
+		}
+	}()
+	hCtx, cancel := context.WithTimeout(evCtx, eventTimeout)
+	defer cancel()
+	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
+		handleInboundAction(hCtx, eng, channel, ev)
+		return
+	}
+	if enricher, ok := channel.(sdk.EventEnricher); ok {
+		enriched, keep := enricher.EnrichEvent(hCtx, ev)
+		if !keep {
+			return
+		}
+		ev = enriched
+	}
+	chName := strings.TrimSpace(ev.Channel)
+	if chName == "" {
+		chName = strings.TrimSpace(channel.Name())
+	}
+	if chName == "" {
+		chName = "default"
+	}
+	ev.Channel = chName
+
+	route := eng.ParseRoute(ev.Text)
+	var (
+		progressCh sdk.ProgressChannel
+		cardRef    string
+	)
+	if !eng.HasSeenEventFor(hCtx, chName, ev.ID) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
+		if pc, ok := channel.(sdk.ProgressChannel); ok {
+			progressCh = pc
+			if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {
+				cardRef = ref
+				if ev.Metadata == nil {
+					ev.Metadata = make(map[string]string, 2)
+				}
+				ev.Metadata["progress_card_message_id"] = cardRef
+			}
+		}
+	}
+	res, handleErr := eng.HandleEvent(hCtx, ev)
+	if ev.RequestID == "" && res.RequestID != "" {
+		ev.RequestID = res.RequestID
+	}
+	if cardRef != "" && progressCh != nil {
+		var disp sdk.DispatchResult
+		if res.Dispatch != nil {
+			disp = *res.Dispatch
+		} else {
+			disp.Output = res.Reply
+		}
+		if finishErr := progressCh.FinishProgress(hCtx, ev, cardRef, route.AgentName, disp, handleErr); finishErr == nil {
+			return
+		}
+	}
+	if handleErr != nil {
+		logger.Warn(hCtx, "event handling failed",
+			zap.String("channel", chName),
+			zap.Error(handleErr),
+		)
+		if res.Reply != "" {
+			_ = eng.SendChannelReply(hCtx, channel, ev, res.Reply, replyMeta(ev))
+		}
+		return
+	}
+	if res.Reply != "" {
+		if sendErr := eng.SendChannelReply(hCtx, channel, ev, res.Reply, replyMeta(ev)); sendErr != nil {
+			logger.Warn(hCtx, "failed sending channel reply",
+				zap.String("channel", chName),
+				zap.Error(sendErr),
+			)
+		}
+	}
 }
 
 func replyMeta(ev sdk.Event) map[string]string {

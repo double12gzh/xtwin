@@ -1,0 +1,227 @@
+{
+  "version": "1",
+  "suite": "outbox_lifecycle",
+  "cases": [
+    {
+      "name": "reserve_and_succeed_then_cached_replay",
+      "effect_kind": "channel.send",
+      "idempotency_key": "msg-001",
+      "payload": {
+        "thread_id": "oc_1",
+        "text": "hello"
+      },
+      "max_attempts": 1,
+      "allow_retry_dropped": false,
+      "steps": [
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "fn_result_json": "{\"message_id\":\"om_123\"}",
+          "expect_error_code": 0,
+          "expect_cached": false,
+          "expect_fn_calls": 1,
+          "expect_status": "succeeded",
+          "expect_attempt_count": 1,
+          "expect_result_json": "{\"message_id\":\"om_123\"}"
+        },
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "fn_result_json": "{\"message_id\":\"om_999\"}",
+          "expect_error_code": 0,
+          "expect_cached": true,
+          "expect_fn_calls": 0,
+          "expect_status": "succeeded",
+          "expect_result_json": "{\"message_id\":\"om_123\"}"
+        }
+      ]
+    },
+    {
+      "name": "rejected_transitions_to_dropped_and_respects_retry_policy_and_exhaustion",
+      "effect_kind": "forge.create_pr",
+      "idempotency_key": "pr-exhaust-001",
+      "payload": {
+        "repo": "api"
+      },
+      "max_attempts": 2,
+      "allow_retry_dropped": true,
+      "steps": [
+        {
+          "op": "run",
+          "fn_outcome": "reject",
+          "fn_error": "http 422 validation failed",
+          "expect_error_code": 4004,
+          "expect_fn_calls": 1,
+          "expect_status": "dropped",
+          "expect_attempt_count": 1
+        },
+        {
+          "op": "run",
+          "allow_retry_dropped_override": false,
+          "fn_outcome": "succeed",
+          "expect_error_code": 4004,
+          "expect_fn_calls": 0,
+          "expect_status": "dropped",
+          "expect_attempt_count": 1
+        },
+        {
+          "op": "run",
+          "fn_outcome": "reject",
+          "fn_error": "http 422 validation failed again",
+          "expect_error_code": 4004,
+          "expect_fn_calls": 1,
+          "expect_status": "dropped",
+          "expect_attempt_count": 2,
+          "expect_prior_dropped_count": 1
+        },
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "expect_error_code": 4004,
+          "expect_fn_calls": 0,
+          "expect_status": "dropped",
+          "expect_attempt_count": 2,
+          "expect_prior_dropped_count": 1
+        }
+      ]
+    },
+    {
+      "name": "rejected_retry_succeeds_with_redacted_prior_dropped_audit",
+      "effect_kind": "forge.create_pr",
+      "idempotency_key": "pr-retry-002",
+      "payload": {
+        "repo": "web"
+      },
+      "max_attempts": 2,
+      "allow_retry_dropped": true,
+      "steps": [
+        {
+          "op": "run",
+          "fn_outcome": "reject",
+          "fn_error": "Bearer super_secret_token_xyz rejected",
+          "expect_error_code": 4004,
+          "expect_fn_calls": 1,
+          "expect_status": "dropped",
+          "expect_attempt_count": 1,
+          "expect_not_contains": "super_secret_token_xyz"
+        },
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "fn_result_json": "{\"pr\":42}",
+          "expect_error_code": 0,
+          "expect_cached": false,
+          "expect_fn_calls": 1,
+          "expect_status": "succeeded",
+          "expect_attempt_count": 2,
+          "expect_prior_dropped_count": 1,
+          "expect_result_json": "{\"pr\":42}"
+        }
+      ]
+    },
+    {
+      "name": "unknown_error_blocks_auto_retry_until_reconciled",
+      "effect_kind": "channel.send",
+      "idempotency_key": "msg-timeout-001",
+      "payload": {
+        "thread_id": "oc_2"
+      },
+      "max_attempts": 3,
+      "allow_retry_dropped": true,
+      "steps": [
+        {
+          "op": "run",
+          "fn_outcome": "error",
+          "fn_error": "dial tcp timeout",
+          "expect_error_code": 4005,
+          "expect_fn_calls": 1,
+          "expect_status": "unknown",
+          "expect_attempt_count": 1
+        },
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "expect_error_code": 4005,
+          "expect_fn_calls": 0,
+          "expect_status": "unknown",
+          "expect_attempt_count": 1
+        },
+        {
+          "op": "reconcile",
+          "to_status": "dropped",
+          "evidence": "",
+          "reconciled_by": "ou_admin_1",
+          "expect_error_code": 1001
+        },
+        {
+          "op": "reconcile",
+          "to_status": "dropped",
+          "evidence": "verified message was not delivered to channel",
+          "reconciled_by": "ou_admin_1",
+          "expect_error_code": 0,
+          "expect_status": "dropped"
+        },
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "fn_result_json": "plain text ok",
+          "expect_error_code": 0,
+          "expect_fn_calls": 1,
+          "expect_status": "succeeded",
+          "expect_attempt_count": 2,
+          "expect_prior_dropped_count": 1,
+          "expect_result_json": "{\"raw\":\"plain text ok\"}"
+        }
+      ]
+    },
+    {
+      "name": "panic_recovery_marks_unknown_and_allows_reconcile_succeeded",
+      "effect_kind": "kb.git_publish",
+      "idempotency_key": "kb-panic-001",
+      "payload": {},
+      "max_attempts": 2,
+      "allow_retry_dropped": true,
+      "steps": [
+        {
+          "op": "run",
+          "fn_outcome": "panic",
+          "fn_error": "nil pointer dereference",
+          "expect_error_code": 4005,
+          "expect_fn_calls": 1,
+          "expect_status": "unknown"
+        },
+        {
+          "op": "run",
+          "fn_outcome": "succeed",
+          "expect_error_code": 4005,
+          "expect_fn_calls": 0,
+          "expect_status": "unknown"
+        },
+        {
+          "op": "reconcile",
+          "to_status": "succeeded",
+          "evidence": "verified git commit pushed before panic",
+          "reconciled_by": "ou_admin_1",
+          "expect_error_code": 0,
+          "expect_status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "prune_terminal_effects_never_deletes_running_or_unknown",
+      "op": "prune_check",
+      "older_than_hours": 24,
+      "seed_age_hours": 72,
+      "seed_statuses": [
+        "succeeded",
+        "dropped",
+        "running",
+        "unknown"
+      ],
+      "expect_surviving_statuses": [
+        "running",
+        "unknown"
+      ]
+    }
+  ]
+}
