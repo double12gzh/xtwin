@@ -457,12 +457,13 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 	actor := nonEmptyStr(req.ActorID, defaultActorOperator)
 	muts := []VaultMutation{
 		{
-			Kind:       MutationRename,
-			RelPath:    draftRelPath,
-			NewRelPath: targetRelPath,
-			Content:    updatedDraftBytes,
-			Reason:     "kb.promote",
-			Author:     actor,
+			Kind:        MutationRename,
+			RelPath:     draftRelPath,
+			NewRelPath:  targetRelPath,
+			Content:     updatedDraftBytes,
+			Reason:      "kb.promote",
+			Author:      actor,
+			NoOverwrite: !req.AllowOverwrite,
 		},
 	}
 

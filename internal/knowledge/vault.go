@@ -29,12 +29,13 @@ type VaultFile struct {
 
 // VaultMutation describes an atomic write, rename, or delete operation against a VaultProvider.
 type VaultMutation struct {
-	Kind       string `json:"kind"`
-	RelPath    string `json:"rel_path"`
-	NewRelPath string `json:"new_rel_path,omitempty"`
-	Content    []byte `json:"content,omitempty"`
-	Reason     string `json:"reason,omitempty"`
-	Author     string `json:"author,omitempty"`
+	Kind        string `json:"kind"`
+	RelPath     string `json:"rel_path"`
+	NewRelPath  string `json:"new_rel_path,omitempty"`
+	Content     []byte `json:"content,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Author      string `json:"author,omitempty"`
+	NoOverwrite bool   `json:"no_overwrite,omitempty"`
 }
 
 // WritebackResult records the outcome of applying mutations to a VaultProvider.

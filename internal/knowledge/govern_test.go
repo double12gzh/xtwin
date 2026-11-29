@@ -545,3 +545,149 @@ func TestGovernor_VerifyAndPromote_EnforcesPromptAndDraftSHA256Integrity(t *test
 		t.Fatalf("expected ErrFingerprintMismatch in PromoteDraft when approval-backed request lacks DraftSHA256 and Prompt, got %v", err)
 	}
 }
+
+func TestGovernor_ModeBGit_PromoteOverwriteGuardAgainstStaleLocalClone(t *testing.T) {
+	ctx := context.Background()
+
+	for _, strategy := range []string{config.GitWriteDirectPush, config.GitWritePRBranch} {
+		t.Run(strategy, func(t *testing.T) {
+			bareDir, seedDir, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+				"01-Notes/seed.md": "---\ntitle: Seed\nstatus: published\n---\nSeed\n",
+			})
+
+			ws := t.TempDir()
+			st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			outbox := &testStoreEffectExecutor{st: st}
+			fg := &mockGitForge{kind: "gitlab"}
+
+			kbCfg := config.KnowledgeConfig{
+				Enabled: true,
+				Vaults: []config.VaultConfig{{
+					ID:               "default",
+					Mode:             config.VaultModeGit,
+					RootPath:         filepath.Join(ws, "vault-git"),
+					GitRemoteURL:     "file://" + bareDir,
+					GitDefaultBranch: "main",
+					GitWriteStrategy: strategy,
+					DraftsDir:        "00-Drafts",
+					PublishedDir:     "01-Notes",
+				}},
+			}
+			vaults, _, err := BuildVaults(
+				kbCfg,
+				WithGitStore(st),
+				WithGitEffectExecutor(outbox),
+				WithGitForge(fg, "acme", "kb"),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncer := NewConfiguredSyncer(st, kbCfg)
+			if _, err := syncer.SyncVault(ctx, vaults[0], false); err != nil {
+				t.Fatal(err)
+			}
+			searcher := NewConfiguredSearcher(st, kbCfg, vaults...)
+			gov := NewGovernor(kbCfg, st, searcher, syncer, vaults...)
+
+			prop, err := gov.ProposeDraft(ctx, DraftProposeRequest{
+				Title:         "Stale Clone Collision",
+				Tags:          []string{"git"},
+				Summary:       "Mode B promote overwrite guard test",
+				MarkdownBody:  "DRAFT_BODY_FROM_PROPOSE",
+				TargetRelPath: "01-Notes/stale-target.md",
+			})
+			if err != nil {
+				t.Fatalf("[%s] ProposeDraft failed: %v", strategy, err)
+			}
+
+			apr, err := st.GetApproval(ctx, prop.ApprovalID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var aprPayload store.ApprovalPayload
+			if err := json.Unmarshal([]byte(apr.PayloadJSON), &aprPayload); err != nil {
+				t.Fatal(err)
+			}
+
+			// External collaborator pushes target_rel_path to origin/main while local clone is stale.
+			pushUpstreamCommit(t, seedDir, map[string]string{
+				"01-Notes/stale-target.md": "COLLABORATOR_UPSTREAM_NOTE\n",
+			}, "collaborator creates stale-target.md")
+
+			branchesBeforePromote := strings.TrimSpace(runTestGit(t, bareDir, "branch", "--list", "xtwin/kb-*"))
+			outboxCallsBeforePromote := outbox.calls
+			prsBeforePromote := fg.createCalls
+
+			// 1. PromoteDraft with AllowOverwrite=false MUST reject with ErrEffectRejected (4004).
+			_, err = gov.PromoteDraft(ctx, PromoteRequest{
+				DraftID:        prop.DraftID,
+				ApprovalID:     prop.ApprovalID,
+				DraftSHA256:    aprPayload.Metadata["draft_sha256"],
+				Prompt:         aprPayload.Prompt,
+				ActorID:        "owner-1",
+				AllowOverwrite: false,
+			})
+			if !errors.Is(err, errcode.ErrEffectRejected) {
+				t.Fatalf("[%s] expected ErrEffectRejected when AllowOverwrite=false on stale clone, got %v", strategy, err)
+			}
+
+			// Draft, approval, main branch, outbox, and PR branches remain untouched.
+			draftAfterReject, err := st.GetKBDraft(ctx, prop.DraftID)
+			if err != nil || draftAfterReject.Status != store.KBDraftStatusPendingReview {
+				t.Fatalf("[%s] expected kb_drafts.status=pending_review, got %+v err=%v", strategy, draftAfterReject, err)
+			}
+			aprAfterReject, err := st.GetApproval(ctx, prop.ApprovalID)
+			if err != nil || aprAfterReject.Status != store.ApprovalPending {
+				t.Fatalf("[%s] expected approvals.status=pending, got %+v err=%v", strategy, aprAfterReject, err)
+			}
+			if got := runTestGit(t, bareDir, "show", "main:01-Notes/stale-target.md"); got != "COLLABORATOR_UPSTREAM_NOTE" {
+				t.Fatalf("[%s] expected main:01-Notes/stale-target.md untouched, got %q", strategy, got)
+			}
+			if branchesAfterReject := strings.TrimSpace(runTestGit(t, bareDir, "branch", "--list", "xtwin/kb-*")); branchesAfterReject != branchesBeforePromote {
+				t.Fatalf("[%s] expected no new xtwin/kb-* branches after rejection (before=%q after=%q)", strategy, branchesBeforePromote, branchesAfterReject)
+			}
+			if outbox.calls != outboxCallsBeforePromote {
+				t.Fatalf("[%s] expected pre-Outbox guard not to burn kb.git_publish (before=%d after=%d)", strategy, outboxCallsBeforePromote, outbox.calls)
+			}
+			if fg.createCalls != prsBeforePromote {
+				t.Fatalf("[%s] expected no new PRs after rejection (before=%d after=%d)", strategy, prsBeforePromote, fg.createCalls)
+			}
+
+			// 2. Follow-up PromoteDraft with AllowOverwrite=true MUST succeed (no Outbox poisoning).
+			prom, err := gov.PromoteDraft(ctx, PromoteRequest{
+				DraftID:        prop.DraftID,
+				ApprovalID:     prop.ApprovalID,
+				DraftSHA256:    aprPayload.Metadata["draft_sha256"],
+				Prompt:         aprPayload.Prompt,
+				ActorID:        "owner-1",
+				AllowOverwrite: true,
+			})
+			if err != nil {
+				t.Fatalf("[%s] expected AllowOverwrite=true PromoteDraft to succeed, got %v", strategy, err)
+			}
+			if prom.Status != store.KBDraftStatusPromoted || prom.Mode != strategy {
+				t.Fatalf("[%s] unexpected PromoteResult: %+v", strategy, prom)
+			}
+			draftAfterOK, err := st.GetKBDraft(ctx, prop.DraftID)
+			if err != nil || draftAfterOK.Status != store.KBDraftStatusPromoted {
+				t.Fatalf("[%s] expected kb_drafts.status=promoted, got %+v err=%v", strategy, draftAfterOK, err)
+			}
+			if strategy == config.GitWriteDirectPush {
+				if got := runTestGit(t, bareDir, "show", "main:01-Notes/stale-target.md"); !strings.Contains(got, "DRAFT_BODY_FROM_PROPOSE") {
+					t.Fatalf("expected main:01-Notes/stale-target.md updated on AllowOverwrite=true, got %q", got)
+				}
+			} else {
+				if got := runTestGit(t, bareDir, "show", prom.Writeback.Branch+":01-Notes/stale-target.md"); !strings.Contains(got, "DRAFT_BODY_FROM_PROPOSE") {
+					t.Fatalf("expected %s:01-Notes/stale-target.md updated on AllowOverwrite=true, got %q", prom.Writeback.Branch, got)
+				}
+				if got := runTestGit(t, bareDir, "show", "main:01-Notes/stale-target.md"); got != "COLLABORATOR_UPSTREAM_NOTE" {
+					t.Fatalf("expected main untouched in pr_branch mode, got %q", got)
+				}
+			}
+		})
+	}
+}
