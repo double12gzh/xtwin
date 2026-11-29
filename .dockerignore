@@ -1,0 +1,12 @@
+.git
+.github
+bin/
+dist/
+*.log
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+.DS_Store
+coverage.out

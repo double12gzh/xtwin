@@ -1,0 +1,81 @@
+version: 2
+
+project_name: xtwin
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: xtwin
+    main: ./cmd/xtwin
+    binary: xtwin
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/double12gzh/xtwin/pkg/version.Version={{ .Version }}
+      - -X github.com/double12gzh/xtwin/pkg/version.GitTag={{ .Tag }}
+      - -X github.com/double12gzh/xtwin/pkg/version.GitCommit={{ .ShortCommit }}
+      - -X github.com/double12gzh/xtwin/pkg/version.BuildTime={{ .Date }}
+      - -X github.com/double12gzh/xtwin/pkg/version.BuildUser=goreleaser
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - README.zh-CN.md
+
+checksum:
+  name_template: "checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Bug Fixes
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Refactoring & Improvements
+      regexp: '^.*?refactor(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: Other Changes
+      order: 999
+
+release:
+  draft: false
+  prerelease: auto
+  name_template: "XTwin {{ .Tag }}"

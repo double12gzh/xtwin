@@ -1,0 +1,148 @@
+# XTwin (`xtwin`)
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+> **轻量级、纯 Go、可插拔的 AI 数字分身与 AI 员工中枢。**
+> 一套微内核同时支撑个人 5 分钟开箱即用的 AI 分身（`solo`）与企业级可治理 AI 员工团队（`team` / `rd-team`）。
+
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
+[![Pure Go](https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg)](Makefile)
+
+---
+
+## 为什么选择 XTwin？
+
+- **一套微内核，两类场景零负担**：
+  - **个人浅度用户（`solo` 预设）**：一份 `config.yaml` + `.env`，5 分钟启动 24/7 个人 AI 分身；单文件纯 Go 二进制（`CGO_ENABLED=0`），内置 SQLite，无需部署 Postgres/Redis/消息队列。
+  - **企业 AI 员工团队（`team` / `rd-team` 预设）**：开箱启用多角色路由、确定性人工审批闸门（`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`）、原子幂等审批流、仓库并发槽位锁、0-Token 后台巡检器与跨平台系统守护进程（`launchd` / `systemd`）。
+- **内建安全、成本与治理护栏**：
+  - **防 Prompt 注入隔离**：所有外部不可信文本均经由 `PromptPayload` 动态反引号 / 紧凑围栏隔离。
+  - **三阶段插件/Skill 安全审计（`xtwin security scan`）**：受限路径静态规则扫描（`SC01`/`PE01`/`EX01`/`PI01`/`CM01`）+ 按文件角色上下文降噪（红线永不降级）+ 可选限额 LLM 意图一致性复核（`--with-llm`）。
+  - **Token 成本账本与预算硬熔断（`xtwin usage summary`）**：支持缓存命中折算计费（`cache_read_per_1m` / `cache_write_per_1m`）、按月进度线性预测月底账单、`doctor` 预算健康卡片以及超额硬熔断（`ErrBudgetExceeded`）。
+- **三层非侵入式插件体系（深度用户零侵入扩展）**：
+  - **L1 · 声明式技能包**：向 `plugins/` 目录放入 `plugin.yaml`、`SOUL.md`、`SKILL.md` 即可热注入路由与指令，零代码。
+  - **L2 · 跨语言协议插件与原生 MCP**：使用任意语言通过 HTTP Webhook 或 `stdio` JSON-RPC 2.0 编写 Hook/Executor/Channel/Tracker，并原生接入社区 **MCP** Server（`stdio` 与 Streamable HTTP/SSE）进行多轮 Tool Calling。
+  - **L3 · Go SDK 编译期组合（`xcaddy` 模式）**：通过 `pkg/sdk` 注册表与 `pkg/app.Run()` 编译企业专属单二进制发行版，完全不改动 XTwin 上游源码。
+
+## 系统架构
+
+```mermaid
+flowchart TD
+    subgraph Presets["浅度用户：预设 + 配置开箱即用"]
+        P1["solo：个人 AI 分身"]
+        P2["team / rd-team：企业 AI 员工"]
+        P1 ~~~ P2
+    end
+
+    subgraph Kernel["XTwin 微内核 (纯 Go, CGO_ENABLED=0)"]
+        K1["统一事件信封 + 去重 + RequestID"]
+        K2["动态路由 + 白名单 + 原子审批闸门"]
+        K3["预算硬熔断 + PromptPayload 安全围栏"]
+        K4["SQLite 状态库 + 0-Token 调度巡检"]
+        K1 --> K2 --> K3 --> K4
+    end
+
+    subgraph Guard["安全审计与观测诊断"]
+        S1["三阶段 Skill/插件 安全扫描管线"]
+        S2["Token 成本账本 + Doctor 体检探针"]
+        S1 ~~~ S2
+    end
+
+    subgraph Plugins["深度用户：三层非侵入式扩展点"]
+        E1["L1：声明式 SOUL/SKILL 技能包"]
+        E2["L2：原生 MCP + Webhook + stdio RPC"]
+        E3["L3：Go pkg/sdk + pkg/app.Run()"]
+        E1 ~~~ E2 ~~~ E3
+    end
+
+    Presets --> Kernel --> Guard --> Plugins
+```
+
+## 5 分钟快速上手
+
+### 1. 构建单二进制（或使用 Docker）
+
+```bash
+make build
+```
+
+也可直接构建多阶段精简容器镜像：
+
+```bash
+docker build -t xtwin:local .
+docker run --rm xtwin:local version
+```
+
+### 2. 初始化工作区
+
+按需选择 `solo`（个人分身）、`team`（通用多角色团队）或 `rd-team`（研发团队，含 Forge/飞书/后台调度模板）：
+
+```bash
+./bin/xtwin init --preset solo --dir ./my-twin
+```
+
+### 3. 运行可行动健康体检
+
+```bash
+./bin/xtwin doctor --workspace ./my-twin
+```
+
+### 4. 对话测试、安全扫描与成本查看
+
+```bash
+# 全链路冒烟测试（Event -> Hooks -> Router -> Gate -> Executor -> Audit）
+./bin/xtwin chat --workspace ./my-twin "帮我总结今天最重要的 3 件事"
+
+# 安装第三方 Skill / 插件前先执行三阶段安全审计
+./bin/xtwin security scan ./examples/plugins/daily-brief-pack
+
+# 查看当月 Token 消耗、缓存节省、各 Agent 成本分布与月底线性预测
+./bin/xtwin usage summary --workspace ./my-twin
+
+# 启动统一常驻进程（交互通道 + 0-Token 定时巡检）
+./bin/xtwin serve --workspace ./my-twin
+```
+
+接入真实大模型（OpenAI、DeepSeek、Ollama、vLLM、LiteLLM 或任意 OpenAI 兼容网关）时，只需在 `my-twin/config.yaml` 中将 `executor.type` 改为 `openai`，配置 `model` 与 `base_url`，并在 `my-twin/.env` 中填入对应 API Key。
+
+更多配置（预算硬熔断、飞书/GitHub/GitCode 接入与 `launchd`/`systemd` 守护服务安装）请阅读 [docs/QUICKSTART.md](docs/QUICKSTART.md)。
+
+## 常用 CLI 命令一览
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `xtwin init` | 按 `solo` / `team` / `rd-team` 预设生成工作区（`config.yaml`、`.env.example`、`SOUL.md`） |
+| `xtwin doctor` | 聚合诊断配置、SQLite、月度预算、执行器、插件、MCP 实时探活与同步新鲜度 |
+| `xtwin chat` | 通过微内核全链路执行一次对话并输出结构化 JSON |
+| `xtwin serve` | 启动统一守护进程（飞书等交互式 IM 通道 + 0-Token 后台任务） |
+| `xtwin approval` | 发起、查询、批准、延后或拒绝人工审批记录 |
+| `xtwin job` | 列出、演练（`--dry-run`）或执行 0-Token 后台巡检任务 |
+| `xtwin service` | 生成、安装、启停或查看系统级守护进程（`launchd` / `systemd`：`io.xtwin.<workspace>`） |
+| `xtwin security scan` | 对插件、技能包或代码目录执行三阶段安全审计（支持 `--with-llm` 复核） |
+| `xtwin usage summary` | 查询月度 Token 用量、缓存折算费用、按 Agent 归因与月底账单预测 |
+| `xtwin plugin` / `xtwin mcp` | 查看已加载的 L1/L2/L3 插件，或列出/调用 MCP Server 工具 |
+| `xtwin gate` / `xtwin audit` | 切换审批模式、一键暂停/恢复工作区并检索审计日志 |
+| `xtwin task` / `xtwin forge` | 管理本地任务/并发槽位以及 GitHub / GitCode Pull Request |
+
+## 非侵入式插件示例
+
+- **L1 · 声明式技能包**：[`examples/plugins/daily-brief-pack/`](examples/plugins/daily-brief-pack/) —— 零代码热注入 `/brief` 路由与 `SOUL.md`/`SKILL.md`。
+- **L2 · 原生 MCP 工具服务**：[`examples/plugins/mcp-notes-server/`](examples/plugins/mcp-notes-server/) —— 本地 MCP 服务直连 `openai` 多轮 Tool Calling。
+- **L2 · HTTP Webhook 治理钩子**：[`examples/plugins/webhook-guard/`](examples/plugins/webhook-guard/) —— 零依赖 Python 插件，在 `before_dispatch` 阶段拦截高危指令。
+- **L3 · Go SDK 定制发行版**：[`examples/plugins/sdk-custom-build/`](examples/plugins/sdk-custom-build/) —— 独立可编译 Go 模块，通过 `pkg/app.Run()` 零侵入集成自有插件。
+
+完整插件开发指南请参阅 [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE.md)。
+
+## 相关文档
+
+- [快速入门指南（QUICKSTART）](docs/QUICKSTART.md)
+- [非侵入式插件开发指南（L1 / L2 / L3）](docs/PLUGIN_GUIDE.md)
+- [RFC-001：微内核与三层非侵入式插件架构](docs/architecture/RFC-001-microkernel-and-plugins.md)
+- [RFC-002：运行时控制闭环、渠道无关审批与 OS 守护](docs/architecture/RFC-002-runtime-control-loop.md)
+- [贡献指南（CONTRIBUTING）](CONTRIBUTING.md)
+- [AGENTS.md](AGENTS.md)
+
+## 开源协议
+
+基于 [Apache License 2.0](LICENSE) 开源。
