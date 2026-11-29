@@ -119,6 +119,23 @@ func TestInboundDedupAndExpiry(t *testing.T) {
 	if ok, err := st.HasInboundDedup(ctx, "telegram", "evt-2"); err != nil || ok {
 		t.Fatalf("expected evt-2 removed after DeleteInboundDedup, got %v err=%v", ok, err)
 	}
+
+	// ClaimInboundDedup distinguishes in_flight vs accepted and PromoteInboundDedup transitions cleanly.
+	dupClaim, prevDec, err := st.ClaimInboundDedup(ctx, "cli", "evt-claim-1", InboundDedupInFlight, time.Hour)
+	if err != nil || dupClaim || prevDec != "" {
+		t.Fatalf("expected fresh in_flight claim, got dup=%v prevDec=%q err=%v", dupClaim, prevDec, err)
+	}
+	dupCollision, prevDec2, err := st.ClaimInboundDedup(ctx, "cli", "evt-claim-1", InboundDedupInFlight, time.Hour)
+	if err != nil || !dupCollision || prevDec2 != InboundDedupInFlight {
+		t.Fatalf("expected in_flight collision, got dup=%v prevDec=%q err=%v", dupCollision, prevDec2, err)
+	}
+	if err := st.PromoteInboundDedup(ctx, "cli", "evt-claim-1", InboundDedupAccepted, 2*time.Hour); err != nil {
+		t.Fatalf("PromoteInboundDedup failed: %v", err)
+	}
+	dupAccepted, prevDec3, err := st.ClaimInboundDedup(ctx, "cli", "evt-claim-1", InboundDedupInFlight, time.Hour)
+	if err != nil || !dupAccepted || prevDec3 != InboundDedupAccepted {
+		t.Fatalf("expected accepted collision after promote, got dup=%v prevDec=%q err=%v", dupAccepted, prevDec3, err)
+	}
 }
 
 func TestOutboxReserveFinalizeRetryAndConcurrent(t *testing.T) {
