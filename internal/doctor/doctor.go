@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
@@ -166,6 +167,10 @@ func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport
 			ActionHint: "inspect SQLite sync_cursors table",
 		}
 	}
+	return evaluateCursorFreshness(cursors, time.Now().UTC())
+}
+
+func evaluateCursorFreshness(cursors []store.SyncCursor, now time.Time) sdk.HealthReport {
 	if len(cursors) == 0 {
 		return sdk.HealthReport{
 			Name:   "sync_freshness",
@@ -174,13 +179,26 @@ func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport
 			Detail: "no background sync watchers active yet",
 		}
 	}
-	now := time.Now().UTC()
+	checked := 0
 	stale := 0
 	for _, c := range cursors {
+		// One-shot row deduplication markers only advance when row content changes; skip from heartbeat staleness checks.
+		if strings.HasPrefix(c.Key, "tracker_row:") {
+			continue
+		}
+		checked++
 		if ts, parseErr := time.Parse(time.RFC3339, c.UpdatedAt); parseErr == nil {
 			if now.Sub(ts) > 60*time.Minute {
 				stale++
 			}
+		}
+	}
+	if checked == 0 {
+		return sdk.HealthReport{
+			Name:   "sync_freshness",
+			Kind:   "sync",
+			State:  sdk.HealthHealthy,
+			Detail: "no periodic sync heartbeat cursors recorded yet",
 		}
 	}
 	if stale > 0 {
@@ -188,7 +206,7 @@ func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport
 			Name:       "sync_freshness",
 			Kind:       "sync",
 			State:      sdk.HealthWarning,
-			Detail:     fmt.Sprintf("%d/%d sync cursor(s) have not updated in >60m", stale, len(cursors)),
+			Detail:     fmt.Sprintf("%d/%d sync cursor(s) have not updated in >60m", stale, checked),
 			ActionHint: "check background daemon and external connector logs",
 		}
 	}
@@ -196,7 +214,7 @@ func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport
 		Name:   "sync_freshness",
 		Kind:   "sync",
 		State:  sdk.HealthHealthy,
-		Detail: fmt.Sprintf("all %d sync cursor(s) fresh (<60m)", len(cursors)),
+		Detail: fmt.Sprintf("all %d sync cursor(s) fresh (<60m)", checked),
 	}
 }
 
