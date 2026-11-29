@@ -55,14 +55,14 @@ Follow `<type>(<scope>): <subject>` with a **single** module scope (no omitted s
 
 - Allowed types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI updates)
 - Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
-- Rules: concise Chinese `subject`, no trailing period, <= 50 characters; prefer single-line commits and add a body only for complex context or breaking changes.
+- Rules: concise imperative **English** `subject`, no trailing period, <= 72 characters; prefer single-line commits and add a body only for complex context or breaking changes.
 
 Examples:
 
-- `feat(security): 新增三阶段插件与技能安全审计管线`
-- `fix(feishu): 修复扁平事件解析与群聊未提及误触发问题`
-- `docs(readme): 补充预算护栏与多通道配置示例`
-- `chore(ci): 修复 Go 1.26 下 golangci-lint 构建问题`
+- `feat(security): add 3-stage plugin and skill security audit pipeline`
+- `fix(feishu): handle flat lark-cli events and guard against bot loops`
+- `docs(readme): add budget guardrail and multi-channel setup examples`
+- `chore(ci): build golangci-lint with Go 1.26 and add GHCR workflow`
 
 ## Reporting Security Issues
 
