@@ -401,7 +401,24 @@ func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Ev
 // before_dispatch hooks -> fenced prompt -> executor -> after_result hooks -> audit log -> on_audit hooks.
 func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResult, retErr error) {
 	start := time.Now()
+	var (
+		claimedDedupID    string
+		claimedStoreDedup bool
+		claimedMemDedup   bool
+	)
 	defer func() {
+		if retErr != nil && res.Approval == nil && claimedDedupID != "" {
+			if claimedStoreDedup && e.store != nil {
+				delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+				if delErr := e.store.DeleteInboundDedup(delCtx, ev.Channel, claimedDedupID); delErr != nil {
+					logger.Warn(ctx, "failed releasing inbound dedup claim after error", zap.Error(delErr))
+				}
+				cancel()
+			}
+			if claimedMemDedup && e.dedup != nil {
+				e.dedup.Delete(dedupFallbackKey(ev.Channel, claimedDedupID))
+			}
+		}
 		status := res.Status
 		if status == "" {
 			if retErr != nil {
@@ -435,11 +452,23 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			if dupErr != nil {
 				logger.Warn(ctx, "persistent inbound dedup failed; falling back to memory cache", zap.Error(dupErr))
 				isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
+				if !isDup {
+					claimedDedupID = evID
+					claimedMemDedup = true
+				}
 			} else {
 				isDup = dup
+				if !isDup {
+					claimedDedupID = evID
+					claimedStoreDedup = true
+				}
 			}
 		} else {
 			isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
+			if !isDup {
+				claimedDedupID = evID
+				claimedMemDedup = true
+			}
 		}
 		if isDup {
 			return HandleResult{

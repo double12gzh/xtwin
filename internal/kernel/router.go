@@ -395,3 +395,22 @@ func (c *IdempotencyCache) HasOrAdd(key string) bool {
 	}
 	return false
 }
+
+// Delete removes key from the cache if present.
+func (c *IdempotencyCache) Delete(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.seen[key]; !ok {
+		return
+	}
+	delete(c.seen, key)
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			break
+		}
+	}
+}

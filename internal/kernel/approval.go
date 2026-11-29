@@ -394,11 +394,8 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 }
 
 func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
-	if payload.TaskID != "" {
-		_ = e.store.UpdateTaskStatus(ctx, payload.TaskID, store.TaskStatusInProgress, "", 0, "", "")
-	}
-
 	if err := e.checkBudget(ctx, act.ActorID, apr.TargetAgent, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, err
 	}
 
@@ -409,6 +406,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	execName := e.resolveExecutorName(apr.TargetAgent, gateExec)
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("executor %q is not registered", execName))
 	}
@@ -436,10 +434,12 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			Metadata:  meta,
 		})
 		if err != nil {
+			_ = e.store.ReopenApproval(ctx, apr.ID)
 			return sdk.ActionOutcome{}, err
 		}
 		if !dec.Allow {
 			reason := nonEmpty(dec.DenyReason, "blocked by hook after approval")
+			_ = e.store.ReopenApproval(ctx, apr.ID)
 			e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, "denied", reason, time.Since(start).Milliseconds())
 			return sdk.ActionOutcome{}, errcode.ErrHookDenied.WithMsg(reason)
 		}
@@ -447,6 +447,10 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			untrusted = dec.MutatedText
 		}
 		mergeMap(meta, dec.ExtraMeta)
+	}
+
+	if payload.TaskID != "" {
+		_ = e.store.UpdateTaskStatus(ctx, payload.TaskID, store.TaskStatusInProgress, "", 0, "", "")
 	}
 
 	instruction := fmt.Sprintf("Approved by operator %q (%s). Execute assigned work for agent %q following SOUL.md boundaries.", act.ActorID, apr.ID, apr.TargetAgent)
