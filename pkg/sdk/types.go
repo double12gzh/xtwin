@@ -114,8 +114,44 @@ const (
 	PluginKindExecutor PluginKind = "executor"
 	PluginKindChannel  PluginKind = "channel"
 	PluginKindTracker  PluginKind = "tracker"
+	PluginKindForge    PluginKind = "forge"
 	PluginKindPack     PluginKind = "pack" // L1 declarative persona / skill pack
 )
+
+// PRSummary is the normalized Pull Request / Merge Request view returned by any Forge adapter.
+type PRSummary struct {
+	Forge     string `json:"forge"`
+	Owner     string `json:"owner"`
+	Repo      string `json:"repo"`
+	Number    int    `json:"number"`
+	Title     string `json:"title"`
+	State     string `json:"state"`
+	Merged    bool   `json:"merged"`
+	MergedAt  string `json:"merged_at,omitempty"`
+	Head      string `json:"head,omitempty"`
+	Base      string `json:"base,omitempty"`
+	HTMLURL   string `json:"html_url"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// CreatePRRequest specifies parameters for opening a Pull Request on a Forge.
+type CreatePRRequest struct {
+	Owner string `json:"owner"`
+	Repo  string `json:"repo"`
+	Head  string `json:"head"`
+	Base  string `json:"base"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	Draft bool   `json:"draft,omitempty"`
+}
+
+// PRComment represents a review or discussion comment on a Pull Request.
+type PRComment struct {
+	ID        string `json:"id"`
+	Author    string `json:"author"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
 
 // PluginTransport specifies how XTwin communicates with an external plugin.
 type PluginTransport string

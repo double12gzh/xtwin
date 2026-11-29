@@ -17,8 +17,9 @@
 - `internal/pluginhost/` — L1 declarative manifest discovery, L2 `stdio` JSON-RPC / HTTP Webhook / MCP host, L3 `pkg/sdk` bridge
 - `internal/doctor/` — Actionable health & freshness diagnostics with secret redaction
 - `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai`, `cli`)
-- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `plugin`, `gate`, `audit`, `version`)
-- `presets/` — Out-of-the-box workspace templates (`solo`, `team`)
+- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu`, `multica`, `orca`, `forge` for GitHub & GitCode)
+- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `plugin`, `gate`, `audit`, `task`, `forge`, `version`)
+- `presets/` — Out-of-the-box workspace templates (`solo`, `team`, `rd-team`)
 - `examples/plugins/` — Non-invasive plugin examples (HTTP Webhook Hook + Go SDK custom build)
 
 ## Common Commands

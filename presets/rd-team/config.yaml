@@ -1,0 +1,82 @@
+# XTwin R&D Team Preset — Generic Multi-Repo AI Engineering Workforce
+version: "1"
+preset: team
+
+workspace:
+  name: rd-team
+  task_id_prefix: RD
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+
+identity:
+  display_name: RD-XTwin
+  reply_prefix: "[RD-XTwin]"
+
+gate:
+  mode: ALL_MANUAL
+  paused: false
+  owner_ids: []
+
+roles:
+  default: triage
+  coordinator: pm
+
+agents:
+  triage:
+    description: Front-desk requirement intake and read-only diagnostics router.
+    soul_file: ./agents/triage/SOUL.md
+    route_prefix: /triage
+    route_label: Triage
+  pm:
+    description: Multi-repo task coordinator and concurrency slot manager.
+    route_prefix: /pm
+    route_label: Coordinator
+  backend-dev:
+    description: Backend service specialist working in isolated git worktrees.
+    route_prefix: /api
+    route_label: Backend Q&A
+  qa:
+    description: Independent verification and Pull Request release engineer.
+    route_prefix: /qa
+    route_label: QA Verification
+
+executor:
+  type: echo # Switch to multica | orca | openai | cli
+  render_mode: markdown
+
+executors:
+  multica:
+    enabled: false
+    cli_bin: multica
+    workspace_slug: your-org
+  orca:
+    enabled: false
+    cli_bin: orca
+    sender: xtwin
+
+channels:
+  feishu:
+    enabled: false
+    events:
+      - im.message.receive_v1
+      - card.action.trigger
+
+trackers:
+  feishu_base:
+    enabled: false
+
+repos:
+  backend-service:
+    short: api
+    forge: github # github | gitcode
+    owner: your-org
+    repo: backend-service
+    token_env: GITHUB_TOKEN
+    default_branch: main
+    dev_agent: backend-dev
+    branch_prefix: agent
+    issue_prefix: RD
+    stack: Go + PostgreSQL
+    verify_commands:
+      - go test -race ./...

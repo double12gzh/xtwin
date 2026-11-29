@@ -30,6 +30,9 @@ type PluginInfo struct {
 type Host struct {
 	executors map[string]sdk.Executor
 	hooks     []sdk.Hook
+	channels  map[string]sdk.Channel
+	trackers  map[string]sdk.Tracker
+	forges    map[string]sdk.Forge
 	infos     []PluginInfo
 }
 
@@ -37,36 +40,20 @@ type Host struct {
 func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Host, error) {
 	h := &Host{
 		executors: make(map[string]sdk.Executor),
+		channels:  make(map[string]sdk.Channel),
+		trackers:  make(map[string]sdk.Tracker),
+		forges:    make(map[string]sdk.Forge),
 	}
 
 	// 1. Register built-in zero-dependency executors.
 	for _, ex := range builtins {
-		if ex == nil {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(ex.Name()))
-		h.executors[key] = ex
-		h.infos = append(h.infos, PluginInfo{
-			Name:      key,
-			Version:   "builtin",
-			Kind:      sdk.PluginKindExecutor,
-			Transport: sdk.TransportBuiltin,
-			Source:    "builtin",
-		})
+		h.MountExecutor(ex, "builtin")
 	}
 
 	// 2. Merge L3 compile-time Go SDK registry plugins.
 	if reg != nil {
 		for _, ex := range reg.Executors() {
-			key := strings.ToLower(strings.TrimSpace(ex.Name()))
-			h.executors[key] = ex
-			h.infos = append(h.infos, PluginInfo{
-				Name:      key,
-				Version:   "sdk",
-				Kind:      sdk.PluginKindExecutor,
-				Transport: sdk.TransportBuiltin,
-				Source:    "pkg/sdk",
-			})
+			h.MountExecutor(ex, "pkg/sdk")
 		}
 		for _, hk := range reg.Hooks() {
 			h.hooks = append(h.hooks, hk)
@@ -78,6 +65,15 @@ func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Hos
 				Source:    "pkg/sdk",
 				Hooks:     hk.Stages(),
 			})
+		}
+		for _, ch := range reg.Channels() {
+			h.MountChannel(ch, "pkg/sdk")
+		}
+		for _, tr := range reg.Trackers() {
+			h.MountTracker(tr, "pkg/sdk")
+		}
+		for _, fg := range reg.Forges() {
+			h.MountForge(fg, "pkg/sdk")
 		}
 	}
 
@@ -212,10 +208,116 @@ func (h *Host) mountManifest(m sdk.PluginManifest) error {
 	}
 }
 
+// MountExecutor registers an Executor implementation on h.
+func (h *Host) MountExecutor(ex sdk.Executor, source string) {
+	if ex == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(ex.Name()))
+	if key == "" {
+		return
+	}
+	h.executors[key] = ex
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindExecutor,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// MountChannel registers a Channel implementation on h.
+func (h *Host) MountChannel(ch sdk.Channel, source string) {
+	if ch == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(ch.Name()))
+	if key == "" {
+		return
+	}
+	h.channels[key] = ch
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindChannel,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// MountTracker registers a Tracker implementation on h.
+func (h *Host) MountTracker(tr sdk.Tracker, source string) {
+	if tr == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(tr.Name()))
+	if key == "" {
+		return
+	}
+	h.trackers[key] = tr
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindTracker,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// MountForge registers a Forge implementation on h.
+func (h *Host) MountForge(fg sdk.Forge, source string) {
+	if fg == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(fg.Name()))
+	if key == "" {
+		return
+	}
+	h.forges[key] = fg
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindForge,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+func (h *Host) upsertInfo(info PluginInfo) {
+	for i := range h.infos {
+		if h.infos[i].Kind == info.Kind && h.infos[i].Name == info.Name {
+			h.infos[i] = info
+			return
+		}
+	}
+	h.infos = append(h.infos, info)
+}
+
+// Channels returns all mounted Channels sorted by name.
+func (h *Host) Channels() []sdk.Channel {
+	names := make([]string, 0, len(h.channels))
+	for name := range h.channels {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]sdk.Channel, 0, len(names))
+	for _, name := range names {
+		out = append(out, h.channels[name])
+	}
+	return out
+}
+
 // ResolveExecutor finds an Executor across built-ins, L2 protocol plugins, and L3 SDK plugins.
 func (h *Host) ResolveExecutor(name string) (sdk.Executor, bool) {
 	ex, ok := h.executors[strings.ToLower(strings.TrimSpace(name))]
 	return ex, ok
+}
+
+// ResolveForge finds a Forge implementation by name.
+func (h *Host) ResolveForge(name string) (sdk.Forge, bool) {
+	fg, ok := h.forges[strings.ToLower(strings.TrimSpace(name))]
+	return fg, ok
 }
 
 // EvaluateHooks executes all registered hooks subscribed to stage in deterministic order.
@@ -252,21 +354,46 @@ func (h *Host) EvaluateHooks(ctx context.Context, stage sdk.HookStage, payload s
 func (h *Host) List() []PluginInfo {
 	out := make([]PluginInfo, len(h.infos))
 	copy(out, h.infos)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out
 }
 
-// HealthReports probes health for all mounted external hooks and active executors.
+// HealthReports probes health for all mounted hooks, channels, trackers, forges, and executors.
 func (h *Host) HealthReports(ctx context.Context) []sdk.HealthReport {
-	reports := make([]sdk.HealthReport, 0, len(h.hooks)+len(h.executors))
+	reports := make([]sdk.HealthReport, 0, len(h.hooks)+len(h.channels)+len(h.trackers)+len(h.forges)+len(h.executors))
 	for _, hk := range h.hooks {
 		reports = append(reports, hk.Health(ctx))
 	}
-	names := make([]string, 0, len(h.executors))
-	for name := range h.executors {
-		names = append(names, name)
+	for _, ch := range h.Channels() {
+		reports = append(reports, ch.Health(ctx))
 	}
-	sort.Strings(names)
-	for _, name := range names {
+	trNames := make([]string, 0, len(h.trackers))
+	for name := range h.trackers {
+		trNames = append(trNames, name)
+	}
+	sort.Strings(trNames)
+	for _, name := range trNames {
+		reports = append(reports, h.trackers[name].Health(ctx))
+	}
+	fgNames := make([]string, 0, len(h.forges))
+	for name := range h.forges {
+		fgNames = append(fgNames, name)
+	}
+	sort.Strings(fgNames)
+	for _, name := range fgNames {
+		reports = append(reports, h.forges[name].Health(ctx))
+	}
+	exNames := make([]string, 0, len(h.executors))
+	for name := range h.executors {
+		exNames = append(exNames, name)
+	}
+	sort.Strings(exNames)
+	for _, name := range exNames {
 		reports = append(reports, h.executors[name].Health(ctx))
 	}
 	return reports

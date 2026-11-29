@@ -109,9 +109,9 @@ See [`examples/plugins/sdk-custom-build/`](examples/plugins/sdk-custom-build/) t
 
 ## Roadmap
 
-- **v0.1 (Current)**: Pure-Go microkernel, `pkg/sdk`, dynamic config-driven router, `PromptPayload` security fencing, SQLite store (`tasks`, `slots`, `gate`, `audit_logs`, `sync_cursors`), L1/L2/L3 plugin host, built-in `echo`/`openai`/`cli` executors, `init` / `doctor` / `chat` / `plugin` / `gate` / `audit` CLI.
-- **v0.2**: Built-in Feishu (`lark-cli`) & Local Web Channels, Multica / Orca Executor adapters, Tracker adapters, MCP client bridge.
-- **v0.3**: Telegram / Slack / DingTalk Channels, GitHub / GitLab / GitCode Forge plugins, Homebrew & Docker official releases.
+- **v0.1**: Pure-Go microkernel, `pkg/sdk`, dynamic config-driven router, `PromptPayload` security fencing, SQLite store (`tasks`, `slots`, `gate`, `audit_logs`, `sync_cursors`), L1/L2/L3 plugin host, built-in `echo`/`openai`/`cli` executors, `init` / `doctor` / `chat` / `plugin` / `gate` / `audit` CLI.
+- **v0.2 (Current)**: Built-in zero-hardcoding `pkg/sdk` adapters for **Feishu** (`lark-cli` native Go Sidecar + Card 2.0 + Base Tracker), **Multica**, **Orca**, and **Forge** (**GitHub** + **GitCode** PR & branch convention checks), plus `xtwin serve` daemon, `xtwin forge`, `xtwin task`, and generic `presets/rd-team`.
+- **v0.3**: Telegram / Slack / DingTalk Channels, Linear / Notion Trackers, MCP client runtime bridge, Homebrew & Docker official releases.
 
 ## Documentation
 

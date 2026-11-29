@@ -24,9 +24,25 @@ type Channel interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// ServeableChannel is an optional extension of Channel for real-time inbound event listeners.
+type ServeableChannel interface {
+	Channel
+	Listen(ctx context.Context, onEvent func(context.Context, Event)) error
+}
+
 // Tracker synchronizes XTwin tasks with an external ledger (Feishu Base, Linear, Jira, Notion).
 type Tracker interface {
 	Name() string
 	SyncTask(ctx context.Context, taskID, status string, fields map[string]any) error
+	Health(ctx context.Context) HealthReport
+}
+
+// Forge abstracts Git hosting platforms (GitHub, GitCode, GitLab, Gitee) for PR lifecycle operations.
+type Forge interface {
+	Name() string
+	ListPRs(ctx context.Context, owner, repo, state string, limit int) ([]PRSummary, error)
+	GetPR(ctx context.Context, owner, repo string, number int) (PRSummary, error)
+	CreatePR(ctx context.Context, req CreatePRRequest) (PRSummary, error)
+	ListComments(ctx context.Context, owner, repo string, number int) ([]PRComment, error)
 	Health(ctx context.Context) HealthReport
 }

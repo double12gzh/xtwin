@@ -1,0 +1,35 @@
+package orca
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+func TestOrcaExecutor(t *testing.T) {
+	var captured []string
+	ex := New(config.OrcaExecutorConfig{CLIBin: "orca", Sender: "xtwin-test"})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		captured = args
+		return `{"ok":true}`, "", nil
+	}
+
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		RequestID:      "req-orca-1",
+		AgentName:      "worker",
+		RenderedPrompt: "compact prompt body",
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if res.Executor != "orca" || res.Output != `{"ok":true}` {
+		t.Fatalf("unexpected orca result: %#v", res)
+	}
+	joined := strings.Join(captured, " ")
+	if !strings.Contains(joined, "--to bot:worker") || !strings.Contains(joined, "--from xtwin-test") {
+		t.Fatalf("unexpected orca args: %s", joined)
+	}
+}
