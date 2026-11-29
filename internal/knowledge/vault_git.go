@@ -613,6 +613,22 @@ func (v *GitVault) preflightNoOverwrite(ctx context.Context, muts []validatedGit
 	return v.checkNoOverwriteAgainstRefLocked(ctx, remoteRef, muts)
 }
 
+// CheckTargetAvailable verifies that relPath does not already exist on origin/<defaultBranch>.
+func (v *GitVault) CheckTargetAvailable(ctx context.Context, relPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	normRel, err := NormalizeRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	return v.preflightNoOverwrite(ctx, []validatedGitMutation{{
+		kind:        MutationWrite,
+		cleanRel:    normRel,
+		noOverwrite: true,
+	}})
+}
+
 func hasNoOverwriteMutation(muts []validatedGitMutation) bool {
 	for _, m := range muts {
 		if m.noOverwrite {
