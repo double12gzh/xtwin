@@ -1,5 +1,5 @@
-// Package forge implements pluggable sdk.Forge adapters for GitHub and GitCode
-// plus configurable branch/PR naming convention validators.
+// Package forge implements pluggable sdk.Forge adapters for GitHub, GitCode, and GitLab
+// plus configurable branch/PR naming convention validators and quick-action sanitization.
 package forge
 
 import (
@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -27,19 +29,35 @@ const (
 	KindGitHub = "github"
 	// KindGitCode identifies the GitCode REST API v5 adapter.
 	KindGitCode = "gitcode"
+	// KindGitLab identifies the GitLab REST API v4 adapter.
+	KindGitLab = "gitlab"
 
 	defaultGitHubTokenEnv  = "GITHUB_TOKEN"  //nolint:gosec // G101: env var name, not a secret value
 	defaultGitCodeTokenEnv = "GITCODE_TOKEN" //nolint:gosec // G101: env var name, not a secret value
+	defaultGitLabTokenEnv  = "GITLAB_TOKEN"  //nolint:gosec // G101: env var name, not a secret value
+
+	defaultGitLabAPIBase = "https://gitlab.com/api/v4"
+	defaultGitLabWebBase = "https://gitlab.com"
+	gitLabMRSegment      = "merge_requests"
+
+	stateOpen    = "open"
+	stateOpened  = "opened"
+	stateMerged  = "merged"
+	redactedMask = "***"
 )
 
-// Client is a pooled REST client implementing sdk.Forge for both GitHub and GitCode.
+//nolint:gosec // G101: regex pattern for secret redaction, not a hardcoded credential
+var forgeSecretPattern = regexp.MustCompile(`(?:glpat-[A-Za-z0-9_-]+|gh[po]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)`)
+
+// Client is a pooled REST client implementing sdk.Forge for GitHub, GitCode, and GitLab.
 type Client struct {
-	kind       string
-	apiBase    string
-	webBase    string
-	tokenEnv   string
-	token      string
-	httpClient *http.Client
+	kind              string
+	apiBase           string
+	webBase           string
+	tokenEnv          string
+	token             string
+	blockQuickActions bool
+	httpClient        *http.Client
 }
 
 // NewGitHub creates a pooled GitHub REST API v3 sdk.Forge client.
@@ -64,6 +82,22 @@ func NewGitCode(token, tokenEnv, apiBase string) *Client {
 	return newClient(KindGitCode, apiBase, "https://gitcode.com", tokenEnv, token)
 }
 
+// NewGitLab creates a pooled GitLab REST API v4 sdk.Forge client.
+func NewGitLab(token, tokenEnv, apiBase string) *Client {
+	trimmedBase := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if trimmedBase == "" {
+		trimmedBase = defaultGitLabAPIBase
+	}
+	webBase := strings.TrimSuffix(trimmedBase, "/api/v4")
+	if webBase == "" {
+		webBase = defaultGitLabWebBase
+	}
+	if strings.TrimSpace(tokenEnv) == "" {
+		tokenEnv = defaultGitLabTokenEnv
+	}
+	return newClient(KindGitLab, trimmedBase, webBase, tokenEnv, token)
+}
+
 // ForRepo constructs the matching sdk.Forge adapter from a workspace RepoConfig.
 func ForRepo(repo config.RepoConfig) (sdk.Forge, error) {
 	kind := strings.ToLower(strings.TrimSpace(repo.Forge))
@@ -71,29 +105,38 @@ func ForRepo(repo config.RepoConfig) (sdk.Forge, error) {
 		kind = KindGitHub
 	}
 	tokenEnv := strings.TrimSpace(repo.TokenEnv)
+	var client *Client
 	switch kind {
 	case KindGitHub:
 		if tokenEnv == "" {
 			tokenEnv = defaultGitHubTokenEnv
 		}
-		return NewGitHub(os.Getenv(tokenEnv), tokenEnv, repo.APIBase), nil
+		client = NewGitHub(os.Getenv(tokenEnv), tokenEnv, repo.APIBase)
 	case KindGitCode:
 		if tokenEnv == "" {
 			tokenEnv = defaultGitCodeTokenEnv
 		}
-		return NewGitCode(os.Getenv(tokenEnv), tokenEnv, repo.APIBase), nil
+		client = NewGitCode(os.Getenv(tokenEnv), tokenEnv, repo.APIBase)
+	case KindGitLab:
+		if tokenEnv == "" {
+			tokenEnv = defaultGitLabTokenEnv
+		}
+		client = NewGitLab(os.Getenv(tokenEnv), tokenEnv, repo.APIBase)
 	default:
-		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported forge %q (expected github or gitcode)", kind))
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported forge %q (expected github, gitcode, or gitlab)", kind))
 	}
+	client.SetBlockQuickActions(repo.ShouldBlockQuickActions())
+	return client, nil
 }
 
 func newClient(kind, apiBase, webBase, tokenEnv, token string) *Client {
 	return &Client{
-		kind:     kind,
-		apiBase:  strings.TrimRight(strings.TrimSpace(apiBase), "/"),
-		webBase:  strings.TrimRight(webBase, "/"),
-		tokenEnv: tokenEnv,
-		token:    strings.TrimSpace(token),
+		kind:              kind,
+		apiBase:           strings.TrimRight(strings.TrimSpace(apiBase), "/"),
+		webBase:           strings.TrimRight(webBase, "/"),
+		tokenEnv:          tokenEnv,
+		token:             strings.TrimSpace(token),
+		blockQuickActions: true,
 		httpClient: &http.Client{
 			Timeout: 20 * time.Second,
 			Transport: &http.Transport{
@@ -105,23 +148,45 @@ func newClient(kind, apiBase, webBase, tokenEnv, token string) *Client {
 	}
 }
 
-// Name returns the forge identifier ("github" or "gitcode").
+// SetBlockQuickActions toggles pre-write slash quick-action sanitization on CreatePR.
+func (c *Client) SetBlockQuickActions(block bool) {
+	c.blockQuickActions = block
+}
+
+// Name returns the forge identifier ("github", "gitcode", or "gitlab").
 func (c *Client) Name() string { return c.kind }
 
-// ListPRs lists pull requests for owner/repo filtered by state ("open", "closed", "all").
+// ListPRs lists pull/merge requests for owner/repo filtered by state ("open", "opened", "closed", "merged", "all").
 func (c *Client) ListPRs(ctx context.Context, owner, repo, state string, limit int) ([]sdk.PRSummary, error) {
-	if state == "" {
-		state = "open"
-	}
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls", c.apiBase, owner, repo)
+	var (
+		endpoint string
+		query    map[string]string
+	)
+	if c.kind == KindGitLab {
+		glState := strings.ToLower(strings.TrimSpace(state))
+		if glState == "" || glState == stateOpen {
+			glState = stateOpened
+		}
+		endpoint = c.gitLabProjectURL(owner, repo, gitLabMRSegment)
+		query = map[string]string{
+			"state":    glState,
+			"per_page": strconv.Itoa(limit),
+		}
+	} else {
+		if state == "" {
+			state = stateOpen
+		}
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls", c.apiBase, owner, repo)
+		query = map[string]string{
+			"state":    state,
+			"per_page": strconv.Itoa(limit),
+		}
+	}
 	var rawList []map[string]any
-	err := c.doJSON(ctx, http.MethodGet, endpoint, map[string]string{
-		"state":    state,
-		"per_page": strconv.Itoa(limit),
-	}, nil, &rawList)
+	err := c.doJSON(ctx, http.MethodGet, endpoint, query, nil, &rawList)
 	if err != nil {
 		return nil, err
 	}
@@ -132,9 +197,12 @@ func (c *Client) ListPRs(ctx context.Context, owner, repo, state string, limit i
 	return out, nil
 }
 
-// GetPR fetches a single pull request by number.
+// GetPR fetches a single pull/merge request by number (or GitLab iid).
 func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (sdk.PRSummary, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, owner, repo, number)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(owner, repo, fmt.Sprintf("%s/%d", gitLabMRSegment, number))
+	}
 	var raw map[string]any
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil, &raw); err != nil {
 		return sdk.PRSummary{}, err
@@ -142,15 +210,39 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (sdk
 	return c.normalizePR(raw, owner, repo), nil
 }
 
-// CreatePR opens a new pull request.
+// CreatePR opens a new pull/merge request, sanitizing dangerous slash quick actions when enabled.
 func (c *Client) CreatePR(ctx context.Context, req sdk.CreatePRRequest) (sdk.PRSummary, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls", c.apiBase, req.Owner, req.Repo)
-	payload := map[string]any{
-		"title": req.Title,
-		"head":  req.Head,
-		"base":  req.Base,
-		"body":  req.Body,
-		"draft": req.Draft,
+	body := req.Body
+	if c.blockQuickActions && body != "" {
+		sanitized, blocked := SanitizeForgeMarkdown(body)
+		if len(blocked) > 0 {
+			logger.Warn(ctx, "sanitized quick actions in forge pull request body", zap.Strings("commands", blocked))
+		}
+		body = sanitized
+	}
+
+	var (
+		endpoint string
+		payload  map[string]any
+	)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(req.Owner, req.Repo, gitLabMRSegment)
+		payload = map[string]any{
+			"title":         req.Title,
+			"source_branch": req.Head,
+			"target_branch": req.Base,
+			"description":   body,
+			"draft":         req.Draft || hasDraftPrefix(req.Title),
+		}
+	} else {
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls", c.apiBase, req.Owner, req.Repo)
+		payload = map[string]any{
+			"title": req.Title,
+			"head":  req.Head,
+			"base":  req.Base,
+			"body":  body,
+			"draft": req.Draft,
+		}
 	}
 	var raw map[string]any
 	if err := c.doJSON(ctx, http.MethodPost, endpoint, nil, payload, &raw); err != nil {
@@ -159,11 +251,14 @@ func (c *Client) CreatePR(ctx context.Context, req sdk.CreatePRRequest) (sdk.PRS
 	return c.normalizePR(raw, req.Owner, req.Repo), nil
 }
 
-// ListComments retrieves comments on a pull request.
+// ListComments retrieves comments/notes on a pull/merge request.
 func (c *Client) ListComments(ctx context.Context, owner, repo string, number int) ([]sdk.PRComment, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", c.apiBase, owner, repo, number)
-	if c.kind == KindGitCode {
+	switch c.kind {
+	case KindGitCode:
 		endpoint = fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments", c.apiBase, owner, repo, number)
+	case KindGitLab:
+		endpoint = c.gitLabProjectURL(owner, repo, fmt.Sprintf("%s/%d/notes", gitLabMRSegment, number))
 	}
 	var rawList []map[string]any
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil, &rawList); err != nil {
@@ -173,7 +268,9 @@ func (c *Client) ListComments(ctx context.Context, owner, repo string, number in
 	for _, m := range rawList {
 		author := ""
 		if u, ok := m["user"].(map[string]any); ok {
-			author = firstStr(anyStr(u["login"]), anyStr(u["name"]))
+			author = firstStr(anyStr(u["login"]), anyStr(u["username"]), anyStr(u["name"]))
+		} else if a, ok := m["author"].(map[string]any); ok {
+			author = firstStr(anyStr(a["username"]), anyStr(a["login"]), anyStr(a["name"]))
 		}
 		out = append(out, sdk.PRComment{
 			ID:        anyStr(m["id"]),
@@ -235,7 +332,11 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.kind == KindGitLab {
+		req.Header.Set("PRIVATE-TOKEN", c.token)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	if c.kind == KindGitHub {
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -251,7 +352,7 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return errcode.ErrExecutorFailed.WithMsg(logger.RedactSecrets(err.Error())).Wrap(err)
+		return errcode.ErrExecutorFailed.WithMsg(c.redactErrorText(err.Error())).Wrap(err)
 	}
 	defer resp.Body.Close()
 
@@ -260,7 +361,7 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 		return errcode.ErrExecutorFailed.Wrap(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := logger.RedactSecrets(strings.TrimSpace(string(rawBytes)))
+		snippet := c.redactErrorText(strings.TrimSpace(string(rawBytes)))
 		if len(snippet) > 240 {
 			snippet = snippet[:240] + "..."
 		}
@@ -274,25 +375,76 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 	return json.Unmarshal(rawBytes, out)
 }
 
+func (c *Client) redactErrorText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	out := logger.RedactSecrets(raw)
+	if len(c.token) >= 6 {
+		out = strings.ReplaceAll(out, c.token, redactedMask)
+	}
+	return forgeSecretPattern.ReplaceAllString(out, redactedMask)
+}
+
+func (c *Client) gitLabProjectURL(owner, repo, suffix string) string {
+	proj := url.PathEscape(projectPath(owner, repo))
+	if suffix == "" {
+		return fmt.Sprintf("%s/projects/%s", c.apiBase, proj)
+	}
+	return fmt.Sprintf("%s/projects/%s/%s", c.apiBase, proj, strings.TrimLeft(suffix, "/"))
+}
+
+func projectPath(owner, repo string) string {
+	o := strings.Trim(strings.TrimSpace(owner), "/")
+	r := strings.Trim(strings.TrimSpace(repo), "/")
+	if o == "" {
+		return r
+	}
+	if r == "" {
+		return o
+	}
+	return o + "/" + r
+}
+
+func hasDraftPrefix(title string) bool {
+	lower := strings.ToLower(strings.TrimSpace(title))
+	return strings.HasPrefix(lower, "draft:") || strings.HasPrefix(lower, "wip:")
+}
+
 func (c *Client) normalizePR(raw map[string]any, owner, repo string) sdk.PRSummary {
-	num := anyInt(raw["number"])
+	num := anyInt(raw["iid"])
+	if num == 0 {
+		num = anyInt(raw["number"])
+	}
 	state := strings.ToLower(anyStr(raw["state"]))
 	mergedAt := anyStr(raw["merged_at"])
+	mergeCommitSHA := strings.TrimSpace(anyStr(raw["merge_commit_sha"]))
+	squashCommitSHA := strings.TrimSpace(anyStr(raw["squash_commit_sha"]))
 	merged, _ := raw["merged"].(bool)
-	if !merged && (mergedAt != "" || state == "merged") {
+	if !merged && (mergedAt != "" || state == stateMerged || (state != stateOpened && state != stateOpen && (mergeCommitSHA != "" || squashCommitSHA != ""))) {
 		merged = true
 	}
 	headRef := ""
 	if h, ok := raw["head"].(map[string]any); ok {
 		headRef = anyStr(h["ref"])
 	}
+	if headRef == "" {
+		headRef = anyStr(raw["source_branch"])
+	}
 	baseRef := ""
 	if b, ok := raw["base"].(map[string]any); ok {
 		baseRef = anyStr(b["ref"])
 	}
-	htmlURL := anyStr(raw["html_url"])
+	if baseRef == "" {
+		baseRef = anyStr(raw["target_branch"])
+	}
+	htmlURL := firstStr(anyStr(raw["html_url"]), anyStr(raw["web_url"]))
 	if htmlURL == "" && num > 0 {
-		htmlURL = fmt.Sprintf("%s/%s/%s/pull/%d", c.webBase, owner, repo, num)
+		if c.kind == KindGitLab {
+			htmlURL = fmt.Sprintf("%s/%s/-/merge_requests/%d", c.webBase, projectPath(owner, repo), num)
+		} else {
+			htmlURL = fmt.Sprintf("%s/%s/%s/pull/%d", c.webBase, owner, repo, num)
+		}
 	}
 	return sdk.PRSummary{
 		Forge:     c.kind,

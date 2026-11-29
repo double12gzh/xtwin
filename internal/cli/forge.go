@@ -15,7 +15,7 @@ import (
 func (a *app) newForgeCmd() *cobra.Command {
 	forgeCmd := &cobra.Command{
 		Use:   "forge",
-		Short: "Unified Git Forge CLI across GitHub and GitCode repositories",
+		Short: "Unified Git Forge CLI across GitHub, GitCode, and GitLab repositories",
 	}
 
 	prCmd := &cobra.Command{
