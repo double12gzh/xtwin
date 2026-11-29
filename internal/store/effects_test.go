@@ -1002,13 +1002,28 @@ func TestReadWebMetricsZeroPIIAndOptionalKB(t *testing.T) {
 		t.Fatalf("expected 0 unknown after reconcile, got count=%d age=%v", snapAfter.OutboxUnknownCount, snapAfter.OutboxUnknownOldestAgeSec)
 	}
 
-	// Optional M4 KB tables when present are queried safely.
-	if _, err := st.db.ExecContext(ctx, `
-		CREATE TABLE kb_notes (id TEXT PRIMARY KEY);
-		INSERT INTO kb_notes (id) VALUES ('n1'), ('n2');
-		CREATE TABLE kb_telemetry (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL);
-		INSERT INTO kb_telemetry (request_id) VALUES ('r1'), ('r1'), ('r2');
-	`); err != nil {
+	// Migrated M4 KB tables are queried cleanly via UpsertKBNote / RecordKBTelemetry.
+	if _, err := st.UpsertKBNote(ctx, KBNote{
+		VaultID:       "default",
+		RelPath:       "01-Notes/n1.md",
+		ContentSHA256: "sha1",
+		Title:         "Note 1",
+	}, KBNoteFTSTokens{TitleTok: "note 1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertKBNote(ctx, KBNote{
+		VaultID:       "default",
+		RelPath:       "01-Notes/n2.md",
+		ContentSHA256: "sha2",
+		Title:         "Note 2",
+	}, KBNoteFTSTokens{TitleTok: "note 2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordKBTelemetry(ctx,
+		KBTelemetryEntry{RequestID: "r1", VaultID: "default", RelPath: "01-Notes/n1.md", Score: 0.9, Source: KBTelemetrySourceInject},
+		KBTelemetryEntry{RequestID: "r1", VaultID: "default", RelPath: "01-Notes/n2.md", Score: 0.8, Source: KBTelemetrySourceInject},
+		KBTelemetryEntry{RequestID: "r2", VaultID: "default", RelPath: "01-Notes/n1.md", Score: 0.7, Source: KBTelemetrySourceTool},
+	); err != nil {
 		t.Fatal(err)
 	}
 	snapKB, err := st.readWebMetricsAt(ctx, t0.Add(30*time.Second))
@@ -1017,5 +1032,28 @@ func TestReadWebMetricsZeroPIIAndOptionalKB(t *testing.T) {
 	}
 	if snapKB.KBNotesTotal != 2 || snapKB.KBSearchHitsTotal != 3 || snapKB.KBSearchQueriesTotal != 2 {
 		t.Fatalf("unexpected KB metrics: %+v", snapKB)
+	}
+
+	// Pre-migration fallback: a raw DB without kb_notes/kb_telemetry reports 0 KB metrics without error.
+	rawDBPath := filepath.Join(t.TempDir(), "pre_m4.db")
+	rawDB, err := sql.Open("sqlite", "file:"+rawDBPath+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	rawDB.SetMaxOpenConns(1)
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	rawStore := &Store{db: rawDB}
+	if err := rawStore.migrateReliability(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapPreM4, err := rawStore.readWebMetricsAt(ctx, t0.Add(35*time.Second))
+	if err != nil {
+		t.Fatalf("readWebMetricsAt on pre-M4 DB failed: %v", err)
+	}
+	if snapPreM4.KBNotesTotal != 0 || snapPreM4.KBSearchHitsTotal != 0 || snapPreM4.KBSearchQueriesTotal != 0 {
+		t.Fatalf("expected 0 KB metrics on pre-M4 DB, got %+v", snapPreM4)
 	}
 }
