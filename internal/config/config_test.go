@@ -1,9 +1,13 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
 func TestLoadSoloWorkspaceConfig(t *testing.T) {
@@ -50,6 +54,264 @@ executor:
 	if soul := cfg.ReadAgentSoul("buddy"); soul != "Be helpful." {
 		t.Fatalf("unexpected soul: %q", soul)
 	}
+	if cfg.Admission.Enabled {
+		t.Fatal("expected admission.enabled=false for solo legacy config")
+	}
+	if !cfg.Admission.PureAckEnabled() || cfg.Admission.MinLengthValue() != 2 || cfg.Admission.MaxInlineChars != 16384 {
+		t.Fatalf("unexpected admission defaults: %+v", cfg.Admission)
+	}
+	if cfg.Outbox.DedupTTLDuration() != 24*time.Hour || cfg.Outbox.DeferredTTLDuration() != 24*time.Hour ||
+		cfg.Outbox.DeferredMaxItems != 200 || cfg.Outbox.RetentionDays != 30 {
+		t.Fatalf("unexpected outbox defaults: %+v", cfg.Outbox)
+	}
+	if cfg.Agents["buddy"].AdmissionMode != AdmissionModeAuto {
+		t.Fatalf("expected default admission_mode=auto, got %q", cfg.Agents["buddy"].AdmissionMode)
+	}
+	if !cfg.Executor.ShouldStripThinkTags() {
+		t.Fatal("expected strip_think_tags default to be true")
+	}
+	if cfg.Knowledge.Enabled || cfg.Knowledge.Embedding.Enabled {
+		t.Fatalf("expected knowledge & embedding disabled by default: %+v", cfg.Knowledge)
+	}
+	if !cfg.Knowledge.Inject.IsEnabled() || cfg.Knowledge.Inject.TopK != 3 || cfg.Knowledge.Inject.MaxChars != 2400 {
+		t.Fatalf("unexpected knowledge.inject defaults: %+v", cfg.Knowledge.Inject)
+	}
+}
+
+func TestLoadExplicitFalseAndRFC004Schemas(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    description: Triage
+    admission_mode: observe
+executor:
+  type: openai
+  strip_think_tags: false
+admission:
+  enabled: true
+  filter_pure_ack: false
+  min_length: 4
+  max_inline_chars: 4096
+  ignore_patterns:
+    - "^\\[bot\\]"
+outbox:
+  dedup_ttl: "12h"
+  deferred_ttl: "48h"
+  deferred_max_items: 500
+  retention_days: 14
+repos:
+  gl:
+    forge: gitlab
+    owner: acme
+    block_quick_actions: false
+  gh:
+    forge: github
+    owner: acme
+knowledge:
+  enabled: true
+  vaults:
+    - mode: local
+      root_path: ./my-vault
+      obsidian_vault_name: TeamKB
+    - id: mirror
+      mode: git
+      git_remote_url: https://git.example.com/org/kb.git
+  inject:
+    enabled: false
+    top_k: 5
+    max_chars: 3200
+    include_curated_drafts: true
+  embedding:
+    enabled: true
+    base_url: https://api.openai.com/v1
+    timeout: 8s
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Executor.ShouldStripThinkTags() {
+		t.Fatal("expected explicit strip_think_tags=false to be preserved")
+	}
+	if cfg.Admission.PureAckEnabled() {
+		t.Fatal("expected explicit admission.filter_pure_ack=false to be preserved")
+	}
+	if cfg.Admission.MinLengthValue() != 4 {
+		t.Fatalf("expected explicit admission.min_length=4, got %d", cfg.Admission.MinLengthValue())
+	}
+	if cfg.Agents["triage"].AdmissionMode != AdmissionModeObserve {
+		t.Fatalf("expected admission_mode=observe, got %q", cfg.Agents["triage"].AdmissionMode)
+	}
+	if cfg.Repos["gl"].ShouldBlockQuickActions() {
+		t.Fatal("expected explicit repos.gl.block_quick_actions=false to be preserved")
+	}
+	if !cfg.Repos["gh"].ShouldBlockQuickActions() {
+		t.Fatal("expected omitted repos.gh.block_quick_actions to default to true")
+	}
+	if cfg.Outbox.DedupTTLDuration() != 12*time.Hour || cfg.Outbox.DeferredTTLDuration() != 48*time.Hour ||
+		cfg.Outbox.DeferredMaxItems != 500 || cfg.Outbox.RetentionDays != 14 {
+		t.Fatalf("unexpected custom outbox settings: %+v", cfg.Outbox)
+	}
+	if cfg.Knowledge.Inject.IsEnabled() {
+		t.Fatal("expected explicit knowledge.inject.enabled=false to be preserved")
+	}
+	if len(cfg.Knowledge.Vaults) != 2 {
+		t.Fatalf("expected 2 vaults, got %d", len(cfg.Knowledge.Vaults))
+	}
+	v0, v1 := cfg.Knowledge.Vaults[0], cfg.Knowledge.Vaults[1]
+	if v0.ID != "default" || v0.DraftsDir != "00-Drafts" || v0.PublishedDir != "01-Notes" || v0.RootPath != filepath.Join(ws, "my-vault") {
+		t.Fatalf("unexpected local vault defaults: %+v", v0)
+	}
+	if v1.ID != "mirror" || v1.GitDefaultBranch != "main" || v1.GitWriteStrategy != GitWritePRBranch {
+		t.Fatalf("unexpected git vault defaults: %+v", v1)
+	}
+	if cfg.Knowledge.Embedding.TimeoutDuration() != 8*time.Second || cfg.Knowledge.Embedding.Model != "text-embedding-3-small" {
+		t.Fatalf("unexpected embedding settings: %+v", cfg.Knowledge.Embedding)
+	}
+}
+
+func TestLoadRejectsInvalidRFC004Config(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid_admission_mode",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents:
+  assistant:
+    admission_mode: shadow
+`,
+		},
+		{
+			name: "invalid_ignore_pattern_regex",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+admission:
+  enabled: true
+  ignore_patterns: ["[unclosed"]
+`,
+		},
+		{
+			name: "negative_min_length",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+admission:
+  min_length: -1
+`,
+		},
+		{
+			name: "invalid_outbox_dedup_ttl",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+outbox:
+  dedup_ttl: "not-a-duration"
+`,
+		},
+		{
+			name: "non_positive_outbox_deferred_ttl",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+outbox:
+  deferred_ttl: "-5s"
+`,
+		},
+		{
+			name: "unsupported_repo_forge",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+repos:
+  r1:
+    forge: bitbucket
+`,
+		},
+		{
+			name: "knowledge_enabled_without_vaults",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+knowledge:
+  enabled: true
+`,
+		},
+		{
+			name: "knowledge_duplicate_vault_ids",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+knowledge:
+  enabled: true
+  vaults:
+    - id: dup
+      mode: local
+    - id: dup
+      mode: local
+`,
+		},
+		{
+			name: "knowledge_git_missing_remote",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+knowledge:
+  enabled: true
+  vaults:
+    - id: kb
+      mode: git
+`,
+		},
+		{
+			name: "knowledge_invalid_write_strategy",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+knowledge:
+  enabled: true
+  vaults:
+    - id: kb
+      mode: git
+      git_remote_url: https://git.example.com/kb.git
+      git_write_strategy: force_push
+`,
+		},
+		{
+			name: "knowledge_invalid_embedding_timeout",
+			yaml: `version: "1"
+roles: { default: assistant }
+agents: { assistant: {} }
+knowledge:
+  embedding:
+    timeout: "0s"
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(ws, "")
+			if !errors.Is(err, errcode.ErrConfigInvalid) {
+				t.Fatalf("expected ErrConfigInvalid for %s, got %v", tc.name, err)
+			}
+		})
+	}
 }
 
 func TestLoadRejectsInvalidGateMode(t *testing.T) {
@@ -68,5 +330,52 @@ agents:
 	}
 	if _, err := Load(ws, ""); err == nil {
 		t.Fatal("expected invalid gate.mode to fail validation")
+	}
+}
+
+func TestLoadAdmissionMinLengthZeroPreserved(t *testing.T) {
+	if got := (AdmissionConfig{}).MinLengthValue(); got != 2 {
+		t.Fatalf("expected zero-value AdmissionConfig.MinLengthValue()=2, got %d", got)
+	}
+
+	wsZero := t.TempDir()
+	zeroYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+admission:
+  enabled: true
+  min_length: 0
+`
+	if err := os.WriteFile(filepath.Join(wsZero, "config.yaml"), []byte(zeroYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgZero, err := Load(wsZero, "")
+	if err != nil {
+		t.Fatalf("Load with min_length=0 failed: %v", err)
+	}
+	if cfgZero.Admission.MinLength == nil || *cfgZero.Admission.MinLength != 0 || cfgZero.Admission.MinLengthValue() != 0 {
+		t.Fatalf("expected explicit admission.min_length=0 to be preserved, got ptr=%v val=%d", cfgZero.Admission.MinLength, cfgZero.Admission.MinLengthValue())
+	}
+
+	wsOmitted := t.TempDir()
+	omittedYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+admission:
+  enabled: true
+`
+	if err := os.WriteFile(filepath.Join(wsOmitted, "config.yaml"), []byte(omittedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgOmitted, err := Load(wsOmitted, "")
+	if err != nil {
+		t.Fatalf("Load with omitted min_length failed: %v", err)
+	}
+	if cfgOmitted.Admission.MinLength == nil || *cfgOmitted.Admission.MinLength != 2 || cfgOmitted.Admission.MinLengthValue() != 2 {
+		t.Fatalf("expected omitted admission.min_length to default to 2, got ptr=%v val=%d", cfgOmitted.Admission.MinLength, cfgOmitted.Admission.MinLengthValue())
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -25,6 +26,29 @@ const (
 const (
 	PresetSolo = "solo"
 	PresetTeam = "team"
+)
+
+// Agent admission mode constants.
+const (
+	AdmissionModeAuto    = "auto"
+	AdmissionModeObserve = "observe"
+)
+
+// Forge kind constants.
+const (
+	ForgeGitHub  = "github"
+	ForgeGitCode = "gitcode"
+	ForgeGitLab  = "gitlab"
+)
+
+// Knowledge vault mode and Git write strategy constants.
+const (
+	VaultModeLocal = "local"
+	VaultModeGit   = "git"
+
+	GitWritePRBranch   = "pr_branch"
+	GitWriteDirectPush = "direct_push"
+	GitWriteReadonly   = "readonly"
 )
 
 // WorkspaceConfig defines paths and naming for a single XTwin workspace.
@@ -58,28 +82,35 @@ type RolesConfig struct {
 
 // AgentConfig defines one specialist or personal twin persona.
 type AgentConfig struct {
-	Description string            `json:"description,omitempty" yaml:"description,omitempty"`
-	SoulFile    string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
-	MemoryFile  string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
-	RoutePrefix string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
-	RouteLabel  string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
-	Executor    string            `json:"executor,omitempty" yaml:"executor,omitempty"`
-	CWD         string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
-	Model       string            `json:"model,omitempty" yaml:"model,omitempty"`
-	Tools       []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
-	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Description   string            `json:"description,omitempty" yaml:"description,omitempty"`
+	SoulFile      string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	MemoryFile    string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
+	RoutePrefix   string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel    string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	Executor      string            `json:"executor,omitempty" yaml:"executor,omitempty"`
+	AdmissionMode string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	CWD           string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	Model         string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools         []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	Env           map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // ExecutorConfig configures the active execution backend.
 type ExecutorConfig struct {
-	Type       string            `json:"type" yaml:"type"`
-	Model      string            `json:"model,omitempty" yaml:"model,omitempty"`
-	BaseURL    string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	APIKeyEnv  string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	Command    []string          `json:"command,omitempty" yaml:"command,omitempty"`
-	Timeout    string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	RenderMode string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
-	Env        map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Type           string            `json:"type" yaml:"type"`
+	Model          string            `json:"model,omitempty" yaml:"model,omitempty"`
+	BaseURL        string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv      string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Command        []string          `json:"command,omitempty" yaml:"command,omitempty"`
+	Timeout        string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	RenderMode     string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
+	StripThinkTags *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
+	Env            map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+// ShouldStripThinkTags reports whether reasoning <think> blocks should be stripped (defaults to true).
+func (e ExecutorConfig) ShouldStripThinkTags() bool {
+	return e.StripThinkTags == nil || *e.StripThinkTags
 }
 
 // TimeoutDuration parses ExecutorConfig.Timeout with a safe 60s fallback.
@@ -312,20 +343,116 @@ type ExecutorsConfig struct {
 
 // RepoConfig describes one managed Git repository and its Forge/convention settings.
 type RepoConfig struct {
-	Short          string            `json:"short,omitempty" yaml:"short,omitempty"`
-	Path           string            `json:"path,omitempty" yaml:"path,omitempty"`
-	Forge          string            `json:"forge,omitempty" yaml:"forge,omitempty"` // github | gitcode
-	APIBase        string            `json:"api_base,omitempty" yaml:"api_base,omitempty"`
-	Owner          string            `json:"owner,omitempty" yaml:"owner,omitempty"`
-	Repo           string            `json:"repo,omitempty" yaml:"repo,omitempty"`
-	TokenEnv       string            `json:"token_env,omitempty" yaml:"token_env,omitempty"`
-	DefaultBranch  string            `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
-	DevAgent       string            `json:"dev_agent,omitempty" yaml:"dev_agent,omitempty"`
-	BranchPrefix   string            `json:"branch_prefix,omitempty" yaml:"branch_prefix,omitempty"`
-	IssuePrefix    string            `json:"issue_prefix,omitempty" yaml:"issue_prefix,omitempty"`
-	Stack          string            `json:"stack,omitempty" yaml:"stack,omitempty"`
-	VerifyCommands []string          `json:"verify_commands,omitempty" yaml:"verify_commands,omitempty"`
-	Env            map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Short             string            `json:"short,omitempty" yaml:"short,omitempty"`
+	Path              string            `json:"path,omitempty" yaml:"path,omitempty"`
+	Forge             string            `json:"forge,omitempty" yaml:"forge,omitempty"` // github | gitcode | gitlab
+	APIBase           string            `json:"api_base,omitempty" yaml:"api_base,omitempty"`
+	Owner             string            `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Repo              string            `json:"repo,omitempty" yaml:"repo,omitempty"`
+	TokenEnv          string            `json:"token_env,omitempty" yaml:"token_env,omitempty"`
+	DefaultBranch     string            `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
+	DevAgent          string            `json:"dev_agent,omitempty" yaml:"dev_agent,omitempty"`
+	BranchPrefix      string            `json:"branch_prefix,omitempty" yaml:"branch_prefix,omitempty"`
+	IssuePrefix       string            `json:"issue_prefix,omitempty" yaml:"issue_prefix,omitempty"`
+	Stack             string            `json:"stack,omitempty" yaml:"stack,omitempty"`
+	VerifyCommands    []string          `json:"verify_commands,omitempty" yaml:"verify_commands,omitempty"`
+	BlockQuickActions *bool             `json:"block_quick_actions,omitempty" yaml:"block_quick_actions,omitempty"`
+	Env               map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+// ShouldBlockQuickActions reports whether Forge quick-action slash commands should be sanitized (defaults to true).
+func (r RepoConfig) ShouldBlockQuickActions() bool {
+	return r.BlockQuickActions == nil || *r.BlockQuickActions
+}
+
+const defaultAdmissionMinLength = 2
+
+// AdmissionConfig configures the Stage-1 deterministic inbound noise filter.
+type AdmissionConfig struct {
+	Enabled        bool     `json:"enabled" yaml:"enabled"`
+	FilterPureAck  *bool    `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
+	MinLength      *int     `json:"min_length,omitempty" yaml:"min_length,omitempty"`
+	MaxInlineChars int      `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
+	IgnorePatterns []string `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
+}
+
+// PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).
+func (a AdmissionConfig) PureAckEnabled() bool {
+	return a.FilterPureAck == nil || *a.FilterPureAck
+}
+
+// MinLengthValue reports the minimum message length threshold (defaults to 2).
+func (a AdmissionConfig) MinLengthValue() int {
+	if a.MinLength == nil {
+		return defaultAdmissionMinLength
+	}
+	return *a.MinLength
+}
+
+// OutboxConfig configures persistent inbound deduplication, deferred replay queue, and retention pruning.
+type OutboxConfig struct {
+	DedupTTL         string `json:"dedup_ttl,omitempty" yaml:"dedup_ttl,omitempty"`
+	DeferredTTL      string `json:"deferred_ttl,omitempty" yaml:"deferred_ttl,omitempty"`
+	DeferredMaxItems int    `json:"deferred_max_items,omitempty" yaml:"deferred_max_items,omitempty"`
+	RetentionDays    int    `json:"retention_days,omitempty" yaml:"retention_days,omitempty"`
+}
+
+// DedupTTLDuration parses OutboxConfig.DedupTTL with a 24h fallback.
+func (o OutboxConfig) DedupTTLDuration() time.Duration {
+	return ParseDurationOr(o.DedupTTL, 24*time.Hour)
+}
+
+// DeferredTTLDuration parses OutboxConfig.DeferredTTL with a 24h fallback.
+func (o OutboxConfig) DeferredTTLDuration() time.Duration {
+	return ParseDurationOr(o.DeferredTTL, 24*time.Hour)
+}
+
+// VaultConfig configures one Markdown/Obsidian or Git-backed knowledge vault.
+type VaultConfig struct {
+	ID                string `json:"id" yaml:"id"`
+	Mode              string `json:"mode" yaml:"mode"` // local | git
+	RootPath          string `json:"root_path,omitempty" yaml:"root_path,omitempty"`
+	ObsidianVaultName string `json:"obsidian_vault_name,omitempty" yaml:"obsidian_vault_name,omitempty"`
+	DraftsDir         string `json:"drafts_dir,omitempty" yaml:"drafts_dir,omitempty"`
+	PublishedDir      string `json:"published_dir,omitempty" yaml:"published_dir,omitempty"`
+	GitRemoteURL      string `json:"git_remote_url,omitempty" yaml:"git_remote_url,omitempty"`
+	GitDefaultBranch  string `json:"git_default_branch,omitempty" yaml:"git_default_branch,omitempty"`
+	GitWriteStrategy  string `json:"git_write_strategy,omitempty" yaml:"git_write_strategy,omitempty"` // pr_branch | direct_push | readonly
+}
+
+// KnowledgeInjectConfig controls Pre-Dispatch knowledge context injection.
+type KnowledgeInjectConfig struct {
+	Enabled              *bool `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	TopK                 int   `json:"top_k,omitempty" yaml:"top_k,omitempty"`
+	MaxChars             int   `json:"max_chars,omitempty" yaml:"max_chars,omitempty"`
+	IncludeCuratedDrafts bool  `json:"include_curated_drafts,omitempty" yaml:"include_curated_drafts,omitempty"`
+}
+
+// IsEnabled reports whether Pre-Dispatch knowledge injection is enabled when KnowledgeConfig.Enabled is true (defaults to true).
+func (k KnowledgeInjectConfig) IsEnabled() bool {
+	return k.Enabled == nil || *k.Enabled
+}
+
+// EmbeddingConfig configures optional dense vector embeddings for hybrid retrieval (Fail-Open).
+type EmbeddingConfig struct {
+	Enabled   bool   `json:"enabled" yaml:"enabled"`
+	BaseURL   string `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv string `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Model     string `json:"model,omitempty" yaml:"model,omitempty"`
+	Timeout   string `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+}
+
+// TimeoutDuration parses EmbeddingConfig.Timeout with a 5s fallback.
+func (e EmbeddingConfig) TimeoutDuration() time.Duration {
+	return ParseDurationOr(e.Timeout, 5*time.Second)
+}
+
+// KnowledgeConfig configures the built-in zero-middleware knowledge engine and memory flywheel.
+type KnowledgeConfig struct {
+	Enabled   bool                  `json:"enabled" yaml:"enabled"`
+	Vaults    []VaultConfig         `json:"vaults,omitempty" yaml:"vaults,omitempty"`
+	Inject    KnowledgeInjectConfig `json:"inject,omitempty" yaml:"inject,omitempty"`
+	Embedding EmbeddingConfig       `json:"embedding,omitempty" yaml:"embedding,omitempty"`
 }
 
 // Config is the resolved runtime configuration for an XTwin workspace.
@@ -342,6 +469,9 @@ type Config struct {
 	Channels      ChannelsConfig         `json:"channels,omitempty" yaml:"channels,omitempty"`
 	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
 	Scheduler     SchedulerConfig        `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
+	Admission     AdmissionConfig        `json:"admission,omitempty" yaml:"admission,omitempty"`
+	Outbox        OutboxConfig           `json:"outbox,omitempty" yaml:"outbox,omitempty"`
+	Knowledge     KnowledgeConfig        `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
 	Web           WebConfig              `json:"web,omitempty" yaml:"web,omitempty"`
 	Budget        BudgetConfig           `json:"budget,omitempty" yaml:"budget,omitempty"`
 	Repos         map[string]RepoConfig  `json:"repos,omitempty" yaml:"repos,omitempty"`
@@ -424,6 +554,19 @@ func resolvePaths(workspaceDir, explicitConfigPath string) (cfgPath, wsRoot stri
 	return filepath.Join(absWS, "config.yaml"), absWS, nil
 }
 
+const (
+	defaultVaultID    = "default"
+	defaultMainBranch = "main"
+)
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
 func applyDefaults(cfg *Config) {
 	if cfg.Version == "" {
 		cfg.Version = "1"
@@ -437,7 +580,7 @@ func applyDefaults(cfg *Config) {
 	if cfg.Workspace.ServiceLabel == "" {
 		safeName := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(cfg.Workspace.Name), " ", "-"))
 		if safeName == "" {
-			safeName = "default"
+			safeName = defaultVaultID
 		}
 		cfg.Workspace.ServiceLabel = "io.xtwin." + safeName
 	}
@@ -472,6 +615,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Executor.RenderMode == "" {
 		cfg.Executor.RenderMode = "markdown"
 	}
+	if cfg.Executor.StripThinkTags == nil {
+		cfg.Executor.StripThinkTags = boolPtr(true)
+	}
 
 	if cfg.Agents == nil {
 		cfg.Agents = map[string]AgentConfig{
@@ -494,6 +640,10 @@ func applyDefaults(cfg *Config) {
 		}
 		if agent.Executor != "" {
 			agent.Executor = strings.ToLower(strings.TrimSpace(agent.Executor))
+		}
+		agent.AdmissionMode = strings.ToLower(strings.TrimSpace(agent.AdmissionMode))
+		if agent.AdmissionMode == "" {
+			agent.AdmissionMode = AdmissionModeAuto
 		}
 		cfg.Agents[name] = agent
 	}
@@ -521,6 +671,89 @@ func applyDefaults(cfg *Config) {
 	}
 	if strings.TrimSpace(cfg.Web.AuthTokenEnv) == "" {
 		cfg.Web.AuthTokenEnv = "XTWIN_WEB_TOKEN"
+	}
+
+	applyReliabilityAndKnowledgeDefaults(cfg)
+}
+
+func applyReliabilityAndKnowledgeDefaults(cfg *Config) {
+	if cfg.Admission.FilterPureAck == nil {
+		cfg.Admission.FilterPureAck = boolPtr(true)
+	}
+	if cfg.Admission.MinLength == nil {
+		cfg.Admission.MinLength = intPtr(defaultAdmissionMinLength)
+	}
+	if cfg.Admission.MaxInlineChars == 0 {
+		cfg.Admission.MaxInlineChars = 16384
+	}
+
+	if strings.TrimSpace(cfg.Outbox.DedupTTL) == "" {
+		cfg.Outbox.DedupTTL = "24h"
+	}
+	if strings.TrimSpace(cfg.Outbox.DeferredTTL) == "" {
+		cfg.Outbox.DeferredTTL = "24h"
+	}
+	if cfg.Outbox.DeferredMaxItems == 0 {
+		cfg.Outbox.DeferredMaxItems = 200
+	}
+	if cfg.Outbox.RetentionDays == 0 {
+		cfg.Outbox.RetentionDays = 30
+	}
+
+	if cfg.Knowledge.Inject.Enabled == nil {
+		cfg.Knowledge.Inject.Enabled = boolPtr(true)
+	}
+	if cfg.Knowledge.Inject.TopK == 0 {
+		cfg.Knowledge.Inject.TopK = 3
+	}
+	if cfg.Knowledge.Inject.MaxChars == 0 {
+		cfg.Knowledge.Inject.MaxChars = 2400
+	}
+	if strings.TrimSpace(cfg.Knowledge.Embedding.APIKeyEnv) == "" {
+		cfg.Knowledge.Embedding.APIKeyEnv = "OPENAI_API_KEY"
+	}
+	if strings.TrimSpace(cfg.Knowledge.Embedding.Model) == "" {
+		cfg.Knowledge.Embedding.Model = "text-embedding-3-small"
+	}
+	if strings.TrimSpace(cfg.Knowledge.Embedding.Timeout) == "" {
+		cfg.Knowledge.Embedding.Timeout = "5s"
+	}
+
+	for i := range cfg.Knowledge.Vaults {
+		v := &cfg.Knowledge.Vaults[i]
+		v.ID = strings.TrimSpace(v.ID)
+		if v.ID == "" && i == 0 {
+			v.ID = defaultVaultID
+		}
+		v.Mode = strings.ToLower(strings.TrimSpace(v.Mode))
+		if v.Mode == "" {
+			v.Mode = VaultModeLocal
+		}
+		if v.Mode == VaultModeLocal {
+			v.RootPath = resolveRelPath(cfg.WorkspaceRoot, v.RootPath, "vault")
+		} else if strings.TrimSpace(v.RootPath) != "" {
+			v.RootPath = resolveRelPath(cfg.WorkspaceRoot, v.RootPath, "")
+		}
+		if strings.TrimSpace(v.DraftsDir) == "" {
+			v.DraftsDir = "00-Drafts"
+		}
+		if strings.TrimSpace(v.PublishedDir) == "" {
+			v.PublishedDir = "01-Notes"
+		}
+		if strings.TrimSpace(v.GitDefaultBranch) == "" {
+			v.GitDefaultBranch = defaultMainBranch
+		}
+		v.GitWriteStrategy = strings.ToLower(strings.TrimSpace(v.GitWriteStrategy))
+		if v.GitWriteStrategy == "" {
+			v.GitWriteStrategy = GitWritePRBranch
+		}
+	}
+
+	for name, repo := range cfg.Repos {
+		if repo.BlockQuickActions == nil {
+			repo.BlockQuickActions = boolPtr(true)
+		}
+		cfg.Repos[name] = repo
 	}
 }
 
@@ -606,10 +839,11 @@ func applyEnvOverrides(cfg *Config) {
 			repo.Repo = name
 		}
 		if repo.DefaultBranch == "" {
-			repo.DefaultBranch = "main"
+			repo.DefaultBranch = defaultMainBranch
 		}
+		repo.Forge = strings.ToLower(strings.TrimSpace(repo.Forge))
 		if repo.Forge == "" {
-			repo.Forge = "github"
+			repo.Forge = ForgeGitHub
 		}
 		cfg.Repos[name] = repo
 	}
@@ -669,6 +903,127 @@ func (c *Config) Validate() error {
 	}
 	if _, ok := c.Agents[c.Roles.Default]; !ok {
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("roles.default %q does not exist in agents", c.Roles.Default))
+	}
+	for name, agent := range c.Agents {
+		switch strings.ToLower(strings.TrimSpace(agent.AdmissionMode)) {
+		case "", AdmissionModeAuto, AdmissionModeObserve:
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("agents.%s.admission_mode %q is invalid (expected auto or observe)", name, agent.AdmissionMode))
+		}
+	}
+	if err := c.validateAdmission(); err != nil {
+		return err
+	}
+	if err := c.validateOutbox(); err != nil {
+		return err
+	}
+	if err := c.validateRepos(); err != nil {
+		return err
+	}
+	return c.validateKnowledge()
+}
+
+func (c *Config) validateAdmission() error {
+	if c.Admission.MinLength != nil && *c.Admission.MinLength < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.min_length must be >= 0")
+	}
+	if c.Admission.MaxInlineChars < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.max_inline_chars must be >= 0")
+	}
+	for i, pat := range c.Admission.IgnorePatterns {
+		if _, err := regexp.Compile(pat); err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateOutbox() error {
+	if err := validatePositiveDuration("outbox.dedup_ttl", c.Outbox.DedupTTL); err != nil {
+		return err
+	}
+	if err := validatePositiveDuration("outbox.deferred_ttl", c.Outbox.DeferredTTL); err != nil {
+		return err
+	}
+	if c.Outbox.DeferredMaxItems < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("outbox.deferred_max_items must be >= 0")
+	}
+	if c.Outbox.RetentionDays < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("outbox.retention_days must be >= 0")
+	}
+	return nil
+}
+
+func (c *Config) validateRepos() error {
+	for name, repo := range c.Repos {
+		forge := strings.ToLower(strings.TrimSpace(repo.Forge))
+		switch forge {
+		case "", ForgeGitHub, ForgeGitCode, ForgeGitLab:
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.forge %q is unsupported (expected github, gitcode, or gitlab)", name, repo.Forge))
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateKnowledge() error {
+	if c.Knowledge.Inject.TopK < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge.inject.top_k must be >= 0")
+	}
+	if c.Knowledge.Inject.MaxChars < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge.inject.max_chars must be >= 0")
+	}
+	if err := validatePositiveDuration("knowledge.embedding.timeout", c.Knowledge.Embedding.Timeout); err != nil {
+		return err
+	}
+	if c.Knowledge.Enabled && len(c.Knowledge.Vaults) == 0 {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge.vaults must define at least one vault when knowledge.enabled is true")
+	}
+	seenIDs := make(map[string]struct{}, len(c.Knowledge.Vaults))
+	for i, v := range c.Knowledge.Vaults {
+		id := strings.TrimSpace(v.ID)
+		if id == "" {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].id must not be empty", i))
+		}
+		if _, dup := seenIDs[id]; dup {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].id %q is duplicated", i, id))
+		}
+		seenIDs[id] = struct{}{}
+
+		mode := strings.ToLower(strings.TrimSpace(v.Mode))
+		switch mode {
+		case VaultModeLocal:
+			if c.Knowledge.Enabled && strings.TrimSpace(v.RootPath) == "" {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].root_path must not be empty for local mode", i))
+			}
+		case VaultModeGit:
+			if c.Knowledge.Enabled && strings.TrimSpace(v.GitRemoteURL) == "" {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].git_remote_url must not be empty for git mode", i))
+			}
+			ws := strings.ToLower(strings.TrimSpace(v.GitWriteStrategy))
+			switch ws {
+			case "", GitWritePRBranch, GitWriteDirectPush, GitWriteReadonly:
+			default:
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].git_write_strategy %q is invalid (expected pr_branch, direct_push, or readonly)", i, v.GitWriteStrategy))
+			}
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].mode %q is invalid (expected local or git)", i, v.Mode))
+		}
+	}
+	return nil
+}
+
+func validatePositiveDuration(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q is not a valid duration: %v", field, raw, err)).Wrap(err)
+	}
+	if d <= 0 {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q must be > 0", field, raw))
 	}
 	return nil
 }
