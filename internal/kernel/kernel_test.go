@@ -278,3 +278,40 @@ func TestEngineBudgetTrackingAndHardStop(t *testing.T) {
 		t.Fatalf("expected ErrBudgetExceeded on second call, got %v", err)
 	}
 }
+
+func TestEngineAllManualAutoQueuesPendingApproval(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "M", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents:   map[string]config.AgentConfig{"triage": {RoutePrefix: "/triage"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": mockExec{}}})
+
+	res, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "tr-1",
+		Channel: "feishu_base",
+		ActorID: "tracker_watcher",
+		Kind:    "tracker_row",
+		Text:    "Fix checkout latency (status=待确认)",
+	})
+	if !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked, got %v", err)
+	}
+	if res.Status != "pending_approval" || res.Approval == nil || res.Approval.ID != "APR-001" {
+		t.Fatalf("expected auto-queued APR-001 approval, got %#v", res)
+	}
+
+	pending, err := st.ListApprovals(ctx, store.ApprovalPending, 10)
+	if err != nil || len(pending) != 1 || pending[0].ID != "APR-001" {
+		t.Fatalf("expected 1 persisted pending approval, got %#v err=%v", pending, err)
+	}
+}

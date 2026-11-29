@@ -209,11 +209,13 @@ func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
 	return gs, nil
 }
 
+const defaultSystemActor = "system"
+
 // SetGateMode updates the persisted approval gate mode.
 func (s *Store) SetGateMode(ctx context.Context, mode, actor string) (GateState, error) {
 	now := nowRFC3339()
 	if actor == "" {
-		actor = "system"
+		actor = defaultSystemActor
 	}
 	if _, err := s.db.ExecContext(
 		ctx,
@@ -234,12 +236,29 @@ func (s *Store) SetPaused(ctx context.Context, paused bool, actor string) (GateS
 		p = 1
 	}
 	if actor == "" {
-		actor = "system"
+		actor = defaultSystemActor
 	}
 	if _, err := s.db.ExecContext(
 		ctx,
 		`UPDATE gate_state SET paused = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
 		p,
+		nowRFC3339(),
+		actor,
+	); err != nil {
+		return GateState{}, errcode.ErrInternal.Wrap(err)
+	}
+	return s.GetGateState(ctx)
+}
+
+// SetExecutorType updates the persisted active executor backend in SQLite.
+func (s *Store) SetExecutorType(ctx context.Context, executorType, actor string) (GateState, error) {
+	if actor == "" {
+		actor = defaultSystemActor
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`UPDATE gate_state SET executor_type = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
+		strings.ToLower(strings.TrimSpace(executorType)),
 		nowRFC3339(),
 		actor,
 	); err != nil {

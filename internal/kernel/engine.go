@@ -28,14 +28,21 @@ type DeclarativeProvider interface {
 	SystemPromptAddendum(agentName string) string
 }
 
+// ChannelProvider is an optional interface implemented by PluginResolver to expose mounted Channels
+// for proactive interactive approval cards when ALL_MANUAL gates an incoming event.
+type ChannelProvider interface {
+	Channels() []sdk.Channel
+}
+
 // HandleResult summarizes the outcome of processing one Event through the microkernel.
 type HandleResult struct {
 	RequestID  string              `json:"request_id"`
-	Status     string              `json:"status"` // ok | control | gate_blocked | ignored | duplicate
+	Status     string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate
 	Route      RouteResult         `json:"route"`
 	Reply      string              `json:"reply"`
 	Dispatch   *sdk.DispatchResult `json:"dispatch,omitempty"`
 	GateState  *store.GateState    `json:"gate_state,omitempty"`
+	Approval   *store.Approval     `json:"approval,omitempty"`
 	DurationMS int64               `json:"duration_ms"`
 }
 
@@ -150,15 +157,34 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}, errcode.ErrGateBlocked.WithMsg("workspace is paused")
 	}
 	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
-		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
+		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+		prompt := nonEmpty(ev.UntrustedPayload, route.Body)
+		apr, aprErr := e.RequestApproval(ctx, "task_dispatch", route.AgentName, subject, ApprovalPayload{
+			Prompt:   prompt,
+			Metadata: meta,
+		}, ev.Channel, ev.ThreadID)
+		if aprErr != nil {
+			e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     "gate_blocked",
+				Route:      route,
+				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			}, errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate")
+		}
+		e.deliverApprovalCard(ctx, apr, ev, prompt)
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "pending_approval", fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
 		return HandleResult{
 			RequestID:  ev.RequestID,
-			Status:     "gate_blocked",
+			Status:     "pending_approval",
 			Route:      route,
-			Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
 			GateState:  &gate,
+			Approval:   &apr,
 			DurationMS: time.Since(start).Milliseconds(),
-		}, errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate")
+		}, errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID))
 	}
 
 	// Stage 5: before_dispatch governance hooks.
@@ -199,7 +225,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}, err
 	}
 
-	execName := nonEmpty(e.cfg.Executor.Type, "echo")
+	execName := nonEmpty(gate.ExecutorType, nonEmpty(e.cfg.Executor.Type, "echo"))
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		return HandleResult{}, errcode.ErrExecutorFailed.
@@ -308,7 +334,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
-		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, e.cfg.Executor.Type)
+		activeExec := nonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
+		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec)
 	case ActionHelp:
 		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /pause, /resume", e.cfg.Identity.ReplyPrefix)
 	case ActionGateSet:
@@ -428,6 +455,63 @@ func (e *Engine) recordAudit(ctx context.Context, actor, action, target, status,
 			DurationMS: durationMS,
 		})
 	}
+}
+
+func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev sdk.Event, summary string) {
+	cp, ok := e.plugins.(ChannelProvider)
+	if !ok || cp == nil {
+		return
+	}
+	channels := cp.Channels()
+	if len(channels) == 0 {
+		return
+	}
+	var targetCh sdk.InteractiveChannel
+	targetThread := strings.TrimSpace(ev.ThreadID)
+	for _, ch := range channels {
+		ic, isIC := ch.(sdk.InteractiveChannel)
+		if !isIC {
+			continue
+		}
+		if ch.Name() == ev.Channel {
+			targetCh = ic
+			break
+		}
+		if targetCh == nil {
+			targetCh = ic
+		}
+	}
+	if targetCh == nil {
+		return
+	}
+	if targetCh.Name() != ev.Channel || targetThread == "" {
+		targetThread = ""
+		if len(e.cfg.Gate.OwnerIDs) > 0 {
+			targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+		}
+	}
+	ref, err := targetCh.SendApprovalCard(ctx, targetThread, sdk.ApprovalCard{
+		ApprovalID: apr.ID,
+		Kind:       apr.Kind,
+		Subject:    apr.Subject,
+		AgentName:  apr.TargetAgent,
+		Summary:    truncateRunes(summary, 400),
+	})
+	if err != nil {
+		logger.Warn(ctx, "failed sending approval card", zap.String("approval_id", apr.ID), zap.String("channel", targetCh.Name()), zap.Error(err))
+		return
+	}
+	if ref != "" {
+		_ = e.store.SetApprovalExternalRef(ctx, apr.ID, ref)
+	}
+}
+
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxLen {
+		return string(r)
+	}
+	return string(r[:maxLen]) + "..."
 }
 
 func cloneMap(src map[string]string) map[string]string {
