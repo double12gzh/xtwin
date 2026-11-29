@@ -604,3 +604,86 @@ func TestToolProvider_ReadTruncationMetadata(t *testing.T) {
 		t.Fatalf("expected has_more=false truncated=false on short note, got %+v", shortOut)
 	}
 }
+
+func TestPreDispatchRetriever_EmitsSummaryAndBodyWithoutDuplication(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Note with both summary and distinct body.
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "both.md"), []byte("---\ntitle: CoreDNSLoopMarker Troubleshooting\nstatus: published\ncuration_tier: published\nsummary: Resolve CoreDNS forwarding loop\n---\n\nCoreDNSLoopMarker resolution: verify /etc/resolv.conf does not point back to cluster DNS.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Note with summary and empty body (should emit summary once, not twice).
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "summary-only.md"), []byte("---\ntitle: EmptyBodySummaryMarker Guide\nstatus: published\ncuration_tier: published\nsummary: UniqueSummaryOnceText for empty body\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Note whose summary is already a substring of body snippet (no redundant summary line).
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "contained.md"), []byte("---\ntitle: ContainedSummaryMarker Guide\nstatus: published\ncuration_tier: published\nsummary: ContainedPrefixPhrase\n---\n\nContainedPrefixPhrase followed by detailed mitigation steps.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	kbCfg := config.KnowledgeConfig{
+		Enabled: true,
+		Vaults:  []config.VaultConfig{{ID: "default", Mode: config.VaultModeLocal, RootPath: vaultDir}},
+	}
+	vaults, _, err := BuildLocalVaults(kbCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewConfiguredSyncer(st, kbCfg).SyncVault(ctx, vaults[0], false); err != nil {
+		t.Fatal(err)
+	}
+
+	retriever := NewPreDispatchRetriever(NewConfiguredSearcher(st, kbCfg, vaults...), st)
+
+	bothOut, err := retriever.RetrieveForDispatch(ctx, "CoreDNSLoopMarker", 3, 2400, false)
+	if err != nil {
+		t.Fatalf("RetrieveForDispatch(both) failed: %v", err)
+	}
+	if !strings.Contains(bothOut, "Resolve CoreDNS forwarding loop") || !strings.Contains(bothOut, "/etc/resolv.conf") {
+		t.Fatalf("expected both summary and body excerpt in output, got:\n%s", bothOut)
+	}
+
+	summaryOnlyOut, err := retriever.RetrieveForDispatch(ctx, "EmptyBodySummaryMarker", 3, 2400, false)
+	if err != nil {
+		t.Fatalf("RetrieveForDispatch(summary-only) failed: %v", err)
+	}
+	if gotCount := strings.Count(summaryOnlyOut, "UniqueSummaryOnceText for empty body"); gotCount != 1 {
+		t.Fatalf("expected summary emitted once when body is empty, got count=%d in:\n%s", gotCount, summaryOnlyOut)
+	}
+
+	containedOut, err := retriever.RetrieveForDispatch(ctx, "ContainedSummaryMarker", 3, 2400, false)
+	if err != nil {
+		t.Fatalf("RetrieveForDispatch(contained) failed: %v", err)
+	}
+	if gotCount := strings.Count(containedOut, "ContainedPrefixPhrase"); gotCount != 1 {
+		t.Fatalf("expected summary not duplicated when already in snippet, got count=%d in:\n%s", gotCount, containedOut)
+	}
+	if !strings.Contains(containedOut, "detailed mitigation steps") {
+		t.Fatalf("expected body excerpt in contained output, got:\n%s", containedOut)
+	}
+
+	// Empty-body note with long summary (> maxSnippetRunes) must also not duplicate summary/snippet.
+	longSummary := strings.Repeat("long-summary-word ", 20)
+	longHit := SearchHit{
+		RelPath: "01-Notes/long-summary.md",
+		Title:   "Long Summary Only",
+		Status:  store.KBStatusPublished,
+		Summary: longSummary,
+		Snippet: buildSearchSnippet(store.KBNote{RelPath: "01-Notes/long-summary.md", Summary: longSummary}),
+	}
+	formattedLong := formatInjectHit(1, longHit)
+	if gotCount := strings.Count(formattedLong, "long-summary-word"); gotCount > 15 {
+		t.Fatalf("expected long summary fallback not duplicated, got count=%d in:\n%s", gotCount, formattedLong)
+	}
+}

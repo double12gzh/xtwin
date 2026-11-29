@@ -1244,3 +1244,77 @@ func TestRunExactLegPreservesPathBonusBeyondLimit(t *testing.T) {
 		t.Fatalf("expected pathBonus=0 note 4 beyond limit not to be added, got %+v", candidates["4"])
 	}
 }
+
+func TestBuildSearchSnippetPrefersBodyPreviewAndSearchHitPreservesSummary(t *testing.T) {
+	// 1. Direct fallback priority: BodyPreview > Summary > path.Base(RelPath).
+	if got := buildSearchSnippet(store.KBNote{
+		RelPath:     "01-Notes/coredns-loop.md",
+		Summary:     "Resolve CoreDNS forwarding loop",
+		BodyPreview: "Verify\t/etc/resolv.conf\ndoes not point back to cluster DNS.",
+	}); got != "Verify /etc/resolv.conf does not point back to cluster DNS." {
+		t.Fatalf("expected BodyPreview snippet, got %q", got)
+	}
+	if got := buildSearchSnippet(store.KBNote{
+		RelPath: "01-Notes/summary-only.md",
+		Summary: "Summary\nfallback   text",
+	}); got != "Summary fallback text" {
+		t.Fatalf("expected Summary fallback snippet, got %q", got)
+	}
+	if got := buildSearchSnippet(store.KBNote{
+		RelPath: "01-Notes/empty-note.md",
+	}); got != "empty-note.md" {
+		t.Fatalf("expected filename fallback snippet, got %q", got)
+	}
+
+	// 2. End-to-end Sync + Search preserves SearchHit.Summary while Snippet uses BodyPreview.
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	vaultDir := filepath.Join(wsDir, "vault")
+
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	vault, err := NewLocalVault(config.VaultConfig{
+		ID:       "ops",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	notePath := filepath.Join(vaultDir, "01-Notes", "coredns-loop.md")
+	if err := os.MkdirAll(filepath.Dir(notePath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	noteContent := "---\ntitle: CoreDNSLoopMarker Troubleshooting\nstatus: published\nsummary: Resolve CoreDNS forwarding loop\n---\n\nCoreDNSLoopMarker resolution: verify /etc/resolv.conf does not point back to cluster DNS.\n"
+	if err := os.WriteFile(notePath, []byte(noteContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewSyncer(st).SyncVault(ctx, vault, false); err != nil {
+		t.Fatalf("SyncVault failed: %v", err)
+	}
+
+	res, err := NewSearcher(st, WithVaults(vault)).Search(ctx, SearchRequest{
+		Query:   "CoreDNSLoopMarker",
+		VaultID: vault.ID(),
+		TopK:    5,
+	})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if len(res.Hits) != 1 {
+		t.Fatalf("expected 1 hit, got %+v", res.Hits)
+	}
+	hit := res.Hits[0]
+	if hit.Summary != "Resolve CoreDNS forwarding loop" {
+		t.Fatalf("expected SearchHit.Summary preserved, got %q", hit.Summary)
+	}
+	if !strings.Contains(hit.Snippet, "/etc/resolv.conf") {
+		t.Fatalf("expected SearchHit.Snippet to contain body excerpt (/etc/resolv.conf), got %q", hit.Snippet)
+	}
+}
