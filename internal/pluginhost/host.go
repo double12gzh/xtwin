@@ -33,6 +33,7 @@ type Host struct {
 	channels  map[string]sdk.Channel
 	trackers  map[string]sdk.Tracker
 	forges    map[string]sdk.Forge
+	packs     []DeclarativePack
 	infos     []PluginInfo
 }
 
@@ -151,10 +152,19 @@ func (h *Host) mountManifest(m sdk.PluginManifest) error {
 
 	switch m.Transport {
 	case sdk.TransportDeclarative, "":
+		pack, err := loadDeclarativePack(m)
+		if err != nil {
+			return err
+		}
+		h.packs = append(h.packs, pack)
+		kind := m.Kind
+		if kind == "" {
+			kind = sdk.PluginKindPack
+		}
 		h.infos = append(h.infos, PluginInfo{
 			Name:        m.Name,
 			Version:     m.Version,
-			Kind:        m.Kind,
+			Kind:        kind,
 			Transport:   sdk.TransportDeclarative,
 			Description: m.Description,
 			Source:      m.SourcePath,

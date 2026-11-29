@@ -1,0 +1,148 @@
+package pluginhost
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// DeclarativePack represents a loaded L1 zero-code persona/route/skill pack.
+type DeclarativePack struct {
+	Manifest      sdk.PluginManifest
+	BaseDir       string
+	AgentName     string
+	RoutePrefix   string
+	RouteLabel    string
+	SoulContent   string
+	SkillContents []string
+	AttachTo      []string
+}
+
+func loadDeclarativePack(m sdk.PluginManifest) (DeclarativePack, error) {
+	baseDir := ""
+	if m.SourcePath != "" {
+		baseDir = filepath.Dir(m.SourcePath)
+	}
+	pack := DeclarativePack{
+		Manifest:    m,
+		BaseDir:     baseDir,
+		AgentName:   strings.TrimSpace(m.AgentName),
+		RoutePrefix: strings.TrimSpace(m.RoutePrefix),
+		RouteLabel:  strings.TrimSpace(m.RouteLabel),
+		AttachTo:    append([]string(nil), m.AttachTo...),
+	}
+	if pack.RoutePrefix != "" && pack.AgentName == "" {
+		pack.AgentName = m.Name
+	}
+
+	if baseDir != "" {
+		// Load explicit soul_file or auto-discover SOUL.md in the pack directory.
+		soulRel := strings.TrimSpace(m.SoulFile)
+		if soulRel != "" {
+			content, err := readPackFile(baseDir, soulRel, true)
+			if err != nil {
+				return DeclarativePack{}, err
+			}
+			pack.SoulContent = content
+		} else if content, err := readPackFile(baseDir, "SOUL.md", false); err == nil && content != "" {
+			pack.SoulContent = content
+		}
+
+		// Load explicit skill_files or auto-discover SKILL.md in the pack directory.
+		if len(m.SkillFiles) > 0 {
+			for _, rel := range m.SkillFiles {
+				content, err := readPackFile(baseDir, rel, true)
+				if err != nil {
+					return DeclarativePack{}, err
+				}
+				if content != "" {
+					pack.SkillContents = append(pack.SkillContents, content)
+				}
+			}
+		} else if content, err := readPackFile(baseDir, "SKILL.md", false); err == nil && content != "" {
+			pack.SkillContents = append(pack.SkillContents, content)
+		}
+	}
+	return pack, nil
+}
+
+// readPackFile reads a relative file strictly contained within baseDir (blocking path traversal).
+func readPackFile(baseDir, relPath string, required bool) (string, error) {
+	cleanBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", errcode.ErrPluginInvalid.Wrap(err)
+	}
+	if filepath.IsAbs(relPath) {
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("declarative pack file %q must be relative to plugin directory", relPath))
+	}
+	target := filepath.Clean(filepath.Join(cleanBase, relPath))
+	rel, err := filepath.Rel(cleanBase, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("declarative pack file %q escapes plugin directory", relPath))
+	}
+	raw, err := os.ReadFile(target) // #nosec G304 -- path verified to stay strictly within cleanBase
+	if err != nil {
+		if os.IsNotExist(err) && !required {
+			return "", nil
+		}
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("failed reading pack file %q: %v", relPath, err)).Wrap(err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// DeclarativeAgents exposes agents and routes contributed by loaded L1 declarative packs.
+func (h *Host) DeclarativeAgents() map[string]config.AgentConfig {
+	out := make(map[string]config.AgentConfig, len(h.packs))
+	for _, p := range h.packs {
+		if p.AgentName == "" {
+			continue
+		}
+		label := p.RouteLabel
+		if label == "" {
+			label = p.AgentName
+		}
+		out[p.AgentName] = config.AgentConfig{
+			Description: p.Manifest.Description,
+			RoutePrefix: p.RoutePrefix,
+			RouteLabel:  label,
+		}
+	}
+	return out
+}
+
+// SystemPromptAddendum returns SOUL.md and SKILL.md snippets contributed by L1 declarative packs for agentName.
+func (h *Host) SystemPromptAddendum(agentName string) string {
+	needle := strings.TrimSpace(agentName)
+	var sections []string
+	for _, p := range h.packs {
+		isOwner := p.AgentName != "" && strings.EqualFold(p.AgentName, needle)
+		isAttached := packAttachesTo(p.AttachTo, needle)
+		if !isOwner && !isAttached {
+			continue
+		}
+		if isOwner && p.SoulContent != "" {
+			sections = append(sections, p.SoulContent)
+		}
+		for _, sk := range p.SkillContents {
+			if sk != "" {
+				sections = append(sections, fmt.Sprintf("## Plugin Skill (%s)\n\n%s", p.Manifest.Name, sk))
+			}
+		}
+	}
+	return strings.Join(sections, "\n\n---\n\n")
+}
+
+func packAttachesTo(targets []string, agentName string) bool {
+	for _, t := range targets {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "*" || strings.EqualFold(trimmed, agentName) {
+			return true
+		}
+	}
+	return false
+}

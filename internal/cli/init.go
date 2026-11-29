@@ -21,11 +21,11 @@ func (a *app) newInitCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "Scaffold a ready-to-run XTwin workspace (solo or team preset)",
+		Short: "Scaffold a ready-to-run XTwin workspace (solo, team, or rd-team preset)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			preset = strings.ToLower(strings.TrimSpace(preset))
-			if preset != config.PresetSolo && preset != config.PresetTeam {
-				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported preset %q (expected solo or team)", preset))
+			if preset != config.PresetSolo && preset != config.PresetTeam && preset != "rd-team" {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported preset %q (expected solo, team, or rd-team)", preset))
 			}
 			targetDir := strings.TrimSpace(dir)
 			if targetDir == "" {
@@ -65,7 +65,7 @@ func (a *app) newInitCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&preset, "preset", config.PresetSolo, "Workspace preset: solo | team")
+	cmd.Flags().StringVar(&preset, "preset", config.PresetSolo, "Workspace preset: solo | team | rd-team")
 	cmd.Flags().StringVar(&dir, "dir", "", "Target directory for the new workspace")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing config.yaml if present")
 	return cmd
@@ -83,7 +83,16 @@ func scaffoldWorkspace(root, preset string) ([]string, error) {
 		".env.example": envExampleTemplate,
 	}
 
-	if preset == config.PresetTeam {
+	switch preset {
+	case "rd-team":
+		dirs = append(dirs,
+			filepath.Join(root, "agents", "triage"),
+			filepath.Join(root, "agents", "worker"),
+		)
+		files["config.yaml"] = fmt.Sprintf(rdTeamConfigTemplate, wsName)
+		files[filepath.Join("agents", "triage", "SOUL.md")] = teamTriageSoulTemplate
+		files[filepath.Join("agents", "worker", "SOUL.md")] = teamWorkerSoulTemplate
+	case config.PresetTeam:
 		dirs = append(dirs,
 			filepath.Join(root, "agents", "triage"),
 			filepath.Join(root, "agents", "worker"),
@@ -91,7 +100,7 @@ func scaffoldWorkspace(root, preset string) ([]string, error) {
 		files["config.yaml"] = fmt.Sprintf(teamConfigTemplate, wsName)
 		files[filepath.Join("agents", "triage", "SOUL.md")] = teamTriageSoulTemplate
 		files[filepath.Join("agents", "worker", "SOUL.md")] = teamWorkerSoulTemplate
-	} else {
+	default:
 		dirs = append(dirs, filepath.Join(root, "agents", "assistant"))
 		files["config.yaml"] = fmt.Sprintf(soloConfigTemplate, wsName)
 		files[filepath.Join("agents", "assistant", "SOUL.md")] = soloSoulTemplate
@@ -206,6 +215,70 @@ executor:
   api_key_env: OPENAI_API_KEY
   timeout: 120s
   render_mode: markdown
+
+plugins: []
+mcp_servers: []
+`
+
+const rdTeamConfigTemplate = `# XTwin R&D Team Workspace — Multi-Repo AI Engineering Workforce
+version: "1"
+preset: team
+
+workspace:
+  name: %s
+  task_id_prefix: RD
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+
+identity:
+  display_name: RD-XTwin
+  reply_prefix: "[RD-XTwin]"
+
+gate:
+  mode: ALL_MANUAL
+  paused: false
+  owner_ids: []
+
+roles:
+  default: triage
+  coordinator: pm
+
+agents:
+  triage:
+    description: Front-desk intake and read-only diagnostics router.
+    soul_file: ./agents/triage/SOUL.md
+    route_prefix: /triage
+    route_label: Triage
+  pm:
+    description: Multi-repo task coordinator and concurrency slot manager.
+    route_prefix: /pm
+    route_label: Coordinator
+  backend-dev:
+    description: Backend service specialist working in isolated git worktrees.
+    soul_file: ./agents/worker/SOUL.md
+    route_prefix: /api
+    route_label: Backend Q&A
+  qa:
+    description: Independent verification and Pull Request release engineer.
+    route_prefix: /qa
+    route_label: QA Verification
+
+executor:
+  type: echo # Switch to multica | orca | openai | cli
+  render_mode: markdown
+
+repos:
+  backend-service:
+    short: api
+    forge: github # github | gitcode
+    owner: your-org
+    repo: backend-service
+    token_env: GITHUB_TOKEN
+    default_branch: main
+    dev_agent: backend-dev
+    branch_prefix: agent
+    issue_prefix: RD
 
 plugins: []
 mcp_servers: []

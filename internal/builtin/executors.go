@@ -22,9 +22,14 @@ import (
 
 // DefaultExecutors constructs the standard built-in executors bound to cfg.
 func DefaultExecutors(cfg *config.Config) []sdk.Executor {
+	return DefaultExecutorsWithTools(cfg, nil)
+}
+
+// DefaultExecutorsWithTools constructs built-in executors with an optional ToolProvider (e.g. MCP Manager).
+func DefaultExecutorsWithTools(cfg *config.Config, tools sdk.ToolProvider) []sdk.Executor {
 	return []sdk.Executor{
 		NewEchoExecutor(cfg),
-		NewOpenAIExecutor(cfg),
+		NewOpenAIExecutorWithTools(cfg, tools),
 		NewCLIExecutor(cfg),
 	}
 }
@@ -68,15 +73,26 @@ func (e *EchoExecutor) Health(_ context.Context) sdk.HealthReport {
 	}
 }
 
+const (
+	maxToolCallRounds = 8
+	maxToolOutputLen  = 16384
+)
+
 // OpenAIExecutor calls any OpenAI-compatible /chat/completions endpoint
-// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM).
+// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling.
 type OpenAIExecutor struct {
 	cfg    config.ExecutorConfig
 	client *http.Client
+	tools  sdk.ToolProvider
 }
 
 // NewOpenAIExecutor constructs an OpenAIExecutor from workspace configuration.
 func NewOpenAIExecutor(cfg *config.Config) *OpenAIExecutor {
+	return NewOpenAIExecutorWithTools(cfg, nil)
+}
+
+// NewOpenAIExecutorWithTools constructs an OpenAIExecutor wired with a ToolProvider for MCP tool calling.
+func NewOpenAIExecutorWithTools(cfg *config.Config, tools sdk.ToolProvider) *OpenAIExecutor {
 	ec := config.ExecutorConfig{}
 	if cfg != nil {
 		ec = cfg.Executor
@@ -84,20 +100,47 @@ func NewOpenAIExecutor(cfg *config.Config) *OpenAIExecutor {
 	return &OpenAIExecutor{
 		cfg:    ec,
 		client: &http.Client{Timeout: ec.TimeoutDuration()},
+		tools:  tools,
 	}
 }
 
 // Name returns "openai".
 func (o *OpenAIExecutor) Name() string { return "openai" }
 
+type openAIToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type openAIToolSpec struct {
+	Type     string             `json:"type"`
+	Function openAIToolFunction `json:"function"`
+}
+
+type openAIToolCallFn struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type openAIToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function openAIToolCallFn `json:"function"`
+}
+
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string           `json:"role"`
+	Content    string           `json:"content,omitempty"`
+	Name       string           `json:"name,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
 }
 
 type chatCompletionReq struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
+	Model    string           `json:"model"`
+	Messages []chatMessage    `json:"messages"`
+	Tools    []openAIToolSpec `json:"tools,omitempty"`
 }
 
 type chatCompletionResp struct {
@@ -115,7 +158,8 @@ type chatCompletionResp struct {
 	} `json:"usage"`
 }
 
-// Execute invokes the configured OpenAI-compatible Chat Completions endpoint.
+// Execute invokes the configured OpenAI-compatible Chat Completions endpoint,
+// automatically executing any MCP tool calls in a bounded multi-turn loop.
 func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
 	start := time.Now()
 	baseURL := strings.TrimRight(strings.TrimSpace(o.cfg.BaseURL), "/")
@@ -135,24 +179,126 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", envName))
 	}
 
-	msgs := make([]chatMessage, 0, 2)
+	toolSpecs := o.discoverToolSpecs(ctx, req.Tools)
+	msgs := make([]chatMessage, 0, 4)
 	if sp := strings.TrimSpace(req.SystemPrompt); sp != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: sp})
 	}
 	msgs = append(msgs, chatMessage{Role: "user", Content: req.RenderedPrompt})
 
-	body, err := json.Marshal(chatCompletionReq{Model: model, Messages: msgs})
-	if err != nil {
-		return sdk.DispatchResult{}, errcode.ErrInternal.Wrap(err)
+	totalUsage := &sdk.UsageMetrics{}
+	var (
+		lastID    string
+		toolsUsed []string
+		toolCount int
+	)
+
+	for round := 0; round < maxToolCallRounds; round++ {
+		parsed, err := o.callCompletion(ctx, baseURL, apiKey, chatCompletionReq{
+			Model:    model,
+			Messages: msgs,
+			Tools:    toolSpecs,
+		})
+		if err != nil {
+			return sdk.DispatchResult{}, err
+		}
+		lastID = parsed.ID
+		totalUsage.PromptTokens += parsed.Usage.PromptTokens
+		totalUsage.CompletionTokens += parsed.Usage.CompletionTokens
+		totalUsage.CacheReadTokens += parsed.Usage.PromptTokensDetails.CachedTokens
+		totalUsage.TotalTokens += parsed.Usage.TotalTokens
+
+		if len(parsed.Choices) == 0 {
+			return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg("upstream returned zero completion choices")
+		}
+		assistantMsg := parsed.Choices[0].Message
+		if len(assistantMsg.ToolCalls) == 0 || o.tools == nil {
+			meta := map[string]string{}
+			if toolCount > 0 {
+				meta["tool_calls_count"] = fmt.Sprintf("%d", toolCount)
+				meta["tools_used"] = strings.Join(toolsUsed, ",")
+			}
+			return sdk.DispatchResult{
+				Executor:   o.Name(),
+				AgentName:  req.AgentName,
+				Output:     strings.TrimSpace(assistantMsg.Content),
+				ExternalID: lastID,
+				Metadata:   meta,
+				Usage:      totalUsage,
+				DurationMS: time.Since(start).Milliseconds(),
+			}, nil
+		}
+
+		assistantMsg.Role = "assistant"
+		msgs = append(msgs, assistantMsg)
+
+		for _, tc := range assistantMsg.ToolCalls {
+			toolCount++
+			toolsUsed = append(toolsUsed, tc.Function.Name)
+			callRes, callErr := o.tools.CallTool(ctx, tc.Function.Name, tc.Function.Arguments)
+			toolOut := callRes.Content
+			if callErr != nil {
+				toolOut = "tool error: " + logger.RedactSecrets(callErr.Error())
+			} else if callRes.IsError {
+				toolOut = "tool returned error: " + logger.RedactSecrets(toolOut)
+			}
+			if len(toolOut) > maxToolOutputLen {
+				toolOut = toolOut[:maxToolOutputLen] + "\n...[truncated]"
+			}
+			msgs = append(msgs, chatMessage{
+				Role:       "tool",
+				Name:       tc.Function.Name,
+				ToolCallID: tc.ID,
+				Content:    toolOut,
+			})
+		}
 	}
 
+	return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+		WithMsg(fmt.Sprintf("exceeded maximum tool calling rounds (%d)", maxToolCallRounds)).
+		WithHint("refine the prompt or narrow exposed MCP tools to avoid recursive tool loops")
+}
+
+func (o *OpenAIExecutor) discoverToolSpecs(ctx context.Context, preloaded []sdk.ToolDefinition) []openAIToolSpec {
+	defs := preloaded
+	if len(defs) == 0 && o.tools != nil {
+		if listed, err := o.tools.ListTools(ctx); err == nil {
+			defs = listed
+		}
+	}
+	if len(defs) == 0 {
+		return nil
+	}
+	specs := make([]openAIToolSpec, 0, len(defs))
+	for _, d := range defs {
+		schema := d.InputSchema
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		specs = append(specs, openAIToolSpec{
+			Type: "function",
+			Function: openAIToolFunction{
+				Name:        d.QualifiedName,
+				Description: d.Description,
+				Parameters:  schema,
+			},
+		})
+	}
+	return specs
+}
+
+func (o *OpenAIExecutor) callCompletion(ctx context.Context, baseURL, apiKey string, reqBody chatCompletionReq) (chatCompletionResp, error) {
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return chatCompletionResp{}, errcode.ErrInternal.Wrap(err)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, o.cfg.TimeoutDuration())
 	defer cancel()
 
 	endpoint := baseURL + "/chat/completions"
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.Wrap(err)
+		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
@@ -164,7 +310,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 
 	resp, err := o.client.Do(httpReq)
 	if err != nil {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+		return chatCompletionResp{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("upstream request to %s failed: %s", baseURL, logger.RedactSecrets(err.Error()))).
 			WithHint("verify executor.base_url and network reachability").
 			Wrap(err)
@@ -173,33 +319,17 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.Wrap(err)
+		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return sdk.DispatchResult{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw))
+		return chatCompletionResp{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw))
 	}
 
 	var parsed chatCompletionResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg("invalid JSON response from OpenAI-compatible endpoint").Wrap(err)
+		return chatCompletionResp{}, errcode.ErrExecutorFailed.WithMsg("invalid JSON response from OpenAI-compatible endpoint").Wrap(err)
 	}
-	if len(parsed.Choices) == 0 {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg("upstream returned zero completion choices")
-	}
-
-	return sdk.DispatchResult{
-		Executor:   o.Name(),
-		AgentName:  req.AgentName,
-		Output:     strings.TrimSpace(parsed.Choices[0].Message.Content),
-		ExternalID: parsed.ID,
-		Usage: &sdk.UsageMetrics{
-			PromptTokens:     parsed.Usage.PromptTokens,
-			CompletionTokens: parsed.Usage.CompletionTokens,
-			CacheReadTokens:  parsed.Usage.PromptTokensDetails.CachedTokens,
-			TotalTokens:      parsed.Usage.TotalTokens,
-		},
-		DurationMS: time.Since(start).Milliseconds(),
-	}, nil
+	return parsed, nil
 }
 
 // Health verifies OpenAI-compatible executor configuration without leaking credentials.

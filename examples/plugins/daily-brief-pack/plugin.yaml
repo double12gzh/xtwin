@@ -1,0 +1,11 @@
+api_version: xtwin.io/v1alpha1
+name: daily-brief-pack
+version: 0.1.0
+kind: pack
+transport: declarative
+description: Zero-code L1 pack adding a /brief executive briefing persona and attaching structured-brief skill to all agents.
+agent_name: briefer
+route_prefix: /brief
+route_label: Daily Briefing
+attach_to:
+  - "*"

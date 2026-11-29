@@ -9,18 +9,20 @@
 ## Directory Layout
 
 - `cmd/xtwin/` — Minimal binary entrypoint (~15 lines)
-- `pkg/sdk/` — Public, stable, non-invasive plugin SDK interfaces & Go compile-time registry
+- `pkg/sdk/` — Public, stable, non-invasive plugin SDK interfaces (`Channel`, `Executor`, `Tracker`, `Forge`, `Hook`, `ToolProvider`) & L3 compile-time registry
+- `pkg/app/` — Public CLI launcher (`app.Run()`) for external L3 Go SDK custom distributions
 - `pkg/{errcode,logger,response,version}/` — Shared error codes, structured `X-Request-Id` logging, JSON response contract, build metadata
 - `internal/config/` — Layered `config.yaml` + `.env` loader (zero company/personal hardcoding)
 - `internal/kernel/` — Microkernel: dynamic router, policy gate, secure `PromptPayload` fencing, execution pipeline
+- `internal/mcp/` — Pure-Go MCP Client runtime (`stdio` & Streamable HTTP / SSE) wired into `OpenAIExecutor` multi-turn tool calling
 - `internal/store/` — Pure-Go SQLite state store (tasks, slots, gate, `audit_logs`, `sync_cursors`)
-- `internal/pluginhost/` — L1 declarative manifest discovery, L2 `stdio` JSON-RPC / HTTP Webhook / MCP host, L3 `pkg/sdk` bridge
-- `internal/doctor/` — Actionable health & freshness diagnostics with secret redaction
-- `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai`, `cli`)
+- `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
+- `internal/doctor/` — Actionable health, live MCP probe, and sync freshness diagnostics with secret redaction
+- `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai` with multi-turn MCP tool calling, `cli`)
 - `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu`, `multica`, `orca`, `forge` for GitHub & GitCode)
-- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `plugin`, `gate`, `audit`, `task`, `forge`, `version`)
+- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `plugin`, `mcp`, `gate`, `audit`, `task`, `forge`, `version`)
 - `presets/` — Out-of-the-box workspace templates (`solo`, `team`, `rd-team`)
-- `examples/plugins/` — Non-invasive plugin examples (HTTP Webhook Hook + Go SDK custom build)
+- `examples/plugins/` — Runnable L1 (`daily-brief-pack`), L2 (`webhook-guard`, `mcp-notes-server`), and L3 (`sdk-custom-build`) plugin examples
 
 ## Common Commands
 

@@ -1,40 +1,18 @@
-# L3 Example: Custom Go Distribution via `pkg/sdk`
+# L3 Example: Compilable Custom Go Distribution (`xcaddy` Style)
 
-Power users and enterprise platform teams can compile a customized single-binary
-distribution of XTwin (`xcaddy` style) **without forking or modifying upstream XTwin**.
+Build your own customized single-binary XTwin distribution with private Go Hooks,
+Executors, Channels, Trackers, or Forges **without forking or modifying upstream XTwin**.
 
-Create a tiny external Go module that registers your private `Executor`, `Hook`,
-`Channel`, or `Tracker` via `pkg/sdk`, then invokes XTwin's CLI entrypoint:
+## Build & Run
 
-```go
-package main
+```bash
+cd examples/plugins/sdk-custom-build
+go mod tidy
+CGO_ENABLED=0 go build -o ./xtwin-custom .
 
-import (
-	"context"
-	"os"
+# Verify L3 plugins are registered automatically
+./xtwin-custom plugin list --workspace /path/to/my-twin
 
-	"github.com/double12gzh/xtwin/pkg/sdk"
-)
-
-type corporateAuditHook struct{}
-
-func (corporateAuditHook) Name() string            { return "corp-audit" }
-func (corporateAuditHook) Stages() []sdk.HookStage { return []sdk.HookStage{sdk.HookStageBeforeDispatch} }
-func (corporateAuditHook) Evaluate(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
-	return sdk.HookDecision{
-		Allow:     true,
-		ExtraMeta: map[string]string{"compliance": "verified"},
-	}, nil
-}
-func (corporateAuditHook) Health(_ context.Context) sdk.HealthReport {
-	return sdk.HealthReport{Name: "corp-audit", Kind: "hook", State: sdk.HealthHealthy, Detail: "ready"}
-}
-
-func init() {
-	sdk.MustRegisterHook(corporateAuditHook{})
-}
-
-func main() {
-	os.Exit(0) // Wire your custom launcher or embed internal CLI runner in your distribution.
-}
+# Run using the compiled L3 `upper` executor & `corp-compliance` hook
+XTWIN_EXECUTOR_TYPE=upper ./xtwin-custom chat --workspace /path/to/my-twin "ship open source"
 ```

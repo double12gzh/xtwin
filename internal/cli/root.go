@@ -14,6 +14,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/orca"
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/mcp"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -57,10 +58,17 @@ type runtimeDeps struct {
 	cfg   *config.Config
 	store *store.Store
 	host  *pluginhost.Host
+	mcp   *mcp.Manager
 }
 
 func (r *runtimeDeps) close() {
-	if r != nil && r.store != nil {
+	if r == nil {
+		return
+	}
+	if r.mcp != nil {
+		_ = r.mcp.Close()
+	}
+	if r.store != nil {
 		_ = r.store.Close()
 	}
 }
@@ -130,6 +138,7 @@ func NewRootCmd() *cobra.Command {
 		a.newChatCmd(),
 		a.newServeCmd(),
 		a.newPluginCmd(),
+		a.newMCPCmd(),
 		a.newGateCmd(),
 		a.newAuditCmd(),
 		a.newTaskCmd(),
@@ -158,14 +167,16 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		return nil, err
 	}
 
-	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutors(cfg)...)
+	mcpMgr := mcp.NewManager(cfg.MCPServers)
+	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, mcpMgr)...)
 	if err != nil {
+		_ = mcpMgr.Close()
 		_ = st.Close()
 		return nil, err
 	}
 	mountConfiguredAdapters(cfg, host)
 
-	return &runtimeDeps{cfg: cfg, store: st, host: host}, nil
+	return &runtimeDeps{cfg: cfg, store: st, host: host, mcp: mcpMgr}, nil
 }
 
 func mountConfiguredAdapters(cfg *config.Config, host *pluginhost.Host) {
