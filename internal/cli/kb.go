@@ -48,7 +48,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				return knowledgeDisabledError()
 			}
 
-			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			vaults, err := resolveRuntimeKBVaults(deps)
 			if err != nil {
 				return err
 			}
@@ -128,7 +128,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				return knowledgeDisabledError()
 			}
 
-			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			vaults, err := resolveRuntimeKBVaults(deps)
 			if err != nil {
 				return err
 			}
@@ -188,7 +188,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				return knowledgeDisabledError()
 			}
 
-			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			vaults, err := resolveRuntimeKBVaults(deps)
 			if err != nil {
 				return err
 			}
@@ -247,7 +247,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			}
 
 			if strings.TrimSpace(draftsVaultID) != "" {
-				vaults, _, buildErr := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+				vaults, buildErr := resolveRuntimeKBVaults(deps)
 				if buildErr != nil {
 					return buildErr
 				}
@@ -348,7 +348,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				})
 			}
 
-			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			vaults, err := resolveRuntimeKBVaults(deps)
 			if err != nil {
 				return err
 			}
@@ -406,7 +406,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				return knowledgeDisabledError()
 			}
 
-			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			vaults, err := resolveRuntimeKBVaults(deps)
 			if err != nil {
 				return err
 			}
@@ -432,6 +432,17 @@ func (a *app) newKBCmd() *cobra.Command {
 
 	kbCmd.AddCommand(syncCmd, searchCmd, lintCmd, draftsCmd, promoteCmd, archiveCmd)
 	return kbCmd
+}
+
+func resolveRuntimeKBVaults(deps *runtimeDeps) ([]knowledge.VaultProvider, error) {
+	if deps != nil && deps.kbVaults != nil {
+		return deps.kbVaults, nil
+	}
+	if deps == nil || deps.cfg == nil {
+		return nil, nil
+	}
+	vaults, _, err := knowledge.BuildVaults(deps.cfg.Knowledge, buildGitVaultOptions(deps.cfg, deps.store)...)
+	return vaults, err
 }
 
 func knowledgeDisabledError() error {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -956,5 +957,223 @@ knowledge:
 	assertErr4006(err, "probe-11b-prompt-crosscheck")
 	if _, statErr := os.Stat(filepath.Join(ws, "vault", "01-Notes", "probe-11b.md")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("probe-11b must not promote forged draft, stat err=%v", statErr)
+	}
+}
+
+func runCLITestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Stdin = nil
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\noutput:\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestKBCLI_ModeBGitSyncPromoteJobAndReadonly(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	t.Setenv("GITLAB_TOKEN", "glpat-cli-test-token-123456")
+
+	gitRoot := t.TempDir()
+	bareDir := filepath.Join(gitRoot, "kb.git")
+	seedDir := filepath.Join(gitRoot, "seed")
+	runCLITestGit(t, "", "init", "--bare", "--initial-branch=main", bareDir)
+	runCLITestGit(t, "", "clone", bareDir, seedDir)
+	if err := os.MkdirAll(filepath.Join(seedDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "01-Notes", "handbook.md"), []byte("---\ntitle: Team Handbook\nstatus: published\n---\nInitial cli mode b note.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLITestGit(t, seedDir, "add", "-A")
+	runCLITestGit(t, seedDir, "-c", "commit.gpgsign=false", "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "commit", "-m", "seed")
+	runCLITestGit(t, seedDir, "push", "origin", "HEAD:refs/heads/main")
+	initSHA := runCLITestGit(t, seedDir, "rev-parse", "HEAD")
+
+	var (
+		mu      sync.Mutex
+		created []map[string]any
+	)
+	glSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/merge_requests") {
+			_ = json.NewEncoder(w).Encode([]any{})
+			return
+		}
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/merge_requests") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			created = append(created, body)
+			iid := len(created)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":           iid,
+				"title":         body["title"],
+				"state":         "opened",
+				"source_branch": body["source_branch"],
+				"target_branch": body["target_branch"],
+				"web_url":       fmt.Sprintf("https://gitlab.local/acme/kb/-/merge_requests/%d", iid),
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer glSrv.Close()
+
+	ws := filepath.Join(t.TempDir(), "modeb-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	cfgYAML := fmt.Sprintf(`version: "1"
+preset: solo
+workspace:
+  name: modeb-ws
+  task_id_prefix: KB
+  data_dir: data
+  log_dir: logs
+  plugins_dir: plugins
+identity:
+  display_name: XTwin
+  reply_prefix: "[XTwin]"
+gate:
+  mode: AUTO
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+    soul_file: agents/assistant/SOUL.md
+executor:
+  type: echo
+repos:
+  default:
+    forge: gitlab
+    owner: acme
+    repo: kb
+    token_env: GITLAB_TOKEN
+    api_base: %s/api/v4
+    default_branch: main
+    block_quick_actions: true
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: git
+      root_path: vault-git
+      git_remote_url: file://%s
+      git_default_branch: main
+      git_write_strategy: pr_branch
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+`, glSrv.URL, bareDir)
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. xtwin kb sync clones and indexes Mode B git vault, and records kb_git:default cursor.
+	syncOut, err := runCLIForTest(t, "kb", "sync", "--workspace", ws, "--vault", "default")
+	if err != nil {
+		t.Fatalf("kb sync failed: %v\nout=%s", err, syncOut)
+	}
+	var syncRes struct {
+		OK      bool `json:"ok"`
+		Indexed int  `json:"indexed"`
+	}
+	if err := json.Unmarshal([]byte(syncOut), &syncRes); err != nil || !syncRes.OK || syncRes.Indexed != 1 {
+		t.Fatalf("expected ok=true indexed=1 in kb sync output:\n%s", syncOut)
+	}
+
+	db, err := sql.Open("sqlite", filepath.Join(ws, "data", "xtwin.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var cursorID string
+	if err := db.QueryRowContext(ctx, `SELECT cursor_id FROM sync_cursors WHERE key = 'kb_git:default'`).Scan(&cursorID); err != nil || cursorID != initSHA {
+		t.Fatalf("expected kb_git:default cursor %q, got %q err=%v", initSHA, cursorID, err)
+	}
+
+	// 2. Runtime kb__propose_draft + xtwin kb promote creates Outbox kb.git_publish effect and sanitized GitLab MR.
+	a := &app{workspaceDir: ws}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatalf("loadRuntime failed: %v", err)
+	}
+	propRes, err := deps.tools.CallTool(ctx, "kb__propose_draft", `{"title":"Git Mode Draft","markdown_body":"/merge\n/approve\n/label ~p0\nMode B draft body.","target_rel_path":"01-Notes/mode-b-promoted.md"}`)
+	deps.close()
+	if err != nil {
+		t.Fatalf("kb__propose_draft failed: %v", err)
+	}
+	var prop knowledge.DraftProposeResult
+	if err := json.Unmarshal([]byte(propRes.Content), &prop); err != nil {
+		t.Fatal(err)
+	}
+
+	promOut, err := runCLIForTest(t, "kb", "promote", "--workspace", ws, prop.DraftID)
+	if err != nil {
+		t.Fatalf("kb promote failed: %v\nout=%s", err, promOut)
+	}
+	var promRes struct {
+		OK     bool   `json:"ok"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(promOut), &promRes); err != nil || !promRes.OK || promRes.Status != store.KBDraftStatusPromoted {
+		t.Fatalf("expected ok=true status=promoted in kb promote output:\n%s", promOut)
+	}
+
+	var effCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM effects WHERE effect_kind = 'kb.git_publish' AND status = 'succeeded'`).Scan(&effCount); err != nil || effCount < 2 {
+		t.Fatalf("expected >= 2 succeeded kb.git_publish effects, got %d err=%v", effCount, err)
+	}
+
+	mu.Lock()
+	if len(created) < 2 {
+		mu.Unlock()
+		t.Fatalf("expected >= 2 GitLab MRs created, got %d", len(created))
+	}
+	desc0, _ := created[0]["description"].(string)
+	mu.Unlock()
+	for _, line := range strings.Split(desc0, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "/merge") || strings.HasPrefix(trim, "/approve") || strings.HasPrefix(trim, "/label") {
+			t.Fatalf("expected quick action sanitized in MR description, got line %q", line)
+		}
+	}
+
+	// 3. Push upstream commit and run xtwin job run kb_vault_sync -> updates cursor and makes note searchable.
+	if err := os.WriteFile(filepath.Join(seedDir, "01-Notes", "upstream.md"), []byte("---\ntitle: Upstream Note\nstatus: published\n---\nUpstreamMarkerCLI\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLITestGit(t, seedDir, "add", "-A")
+	runCLITestGit(t, seedDir, "-c", "commit.gpgsign=false", "-c", "user.name=Upstream", "-c", "user.email=up@example.com", "commit", "-m", "upstream")
+	runCLITestGit(t, seedDir, "push", "origin", "HEAD:refs/heads/main")
+	newSHA := runCLITestGit(t, seedDir, "rev-parse", "HEAD")
+
+	if jobOut, err := runCLIForTest(t, "job", "run", "--workspace", ws, "kb_vault_sync"); err != nil {
+		t.Fatalf("job run kb_vault_sync failed: %v\nout=%s", err, jobOut)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT cursor_id FROM sync_cursors WHERE key = 'kb_git:default'`).Scan(&cursorID); err != nil || cursorID != newSHA {
+		t.Fatalf("expected updated kb_git:default cursor %q, got %q err=%v", newSHA, cursorID, err)
+	}
+	searchOut, err := runCLIForTest(t, "kb", "search", "--workspace", ws, "UpstreamMarkerCLI")
+	if err != nil || !strings.Contains(searchOut, "01-Notes/upstream.md") {
+		t.Fatalf("expected upstream.md in kb search after kb_vault_sync, got err=%v out=%s", err, searchOut)
+	}
+
+	// 4. Readonly strategy rejects kb archive with ErrEffectRejected.
+	roCfg := strings.Replace(cfgYAML, "git_write_strategy: pr_branch", "git_write_strategy: readonly", 1)
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(roCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLIForTest(t, "kb", "archive", "--workspace", ws, "01-Notes/handbook.md"); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected ErrEffectRejected on readonly kb archive, got %v", err)
 	}
 }

@@ -1,0 +1,735 @@
+package knowledge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+type testStoreEffectExecutor struct {
+	st    *store.Store
+	mu    sync.Mutex
+	calls int
+}
+
+func (e *testStoreEffectExecutor) RunEffect(
+	ctx context.Context,
+	kind, idempotencyKey string,
+	payload any,
+	fn func(context.Context) (string, error),
+) (string, bool, error) {
+	rawPayload, _ := json.Marshal(payload)
+	eff, cached, err := e.st.ReserveEffect(ctx, kind, idempotencyKey, string(rawPayload), 1, false)
+	if err != nil {
+		return eff.ResultJSON, false, err
+	}
+	if cached {
+		return eff.ResultJSON, true, nil
+	}
+
+	e.mu.Lock()
+	e.calls++
+	e.mu.Unlock()
+
+	resJSON, fnErr := fn(ctx)
+	if fnErr != nil {
+		status := store.EffectStatusUnknown
+		if errors.Is(fnErr, errcode.ErrEffectRejected) {
+			status = store.EffectStatusDropped
+		}
+		_, _ = e.st.FinalizeEffect(ctx, eff.ID, status, fmt.Sprintf(`{"error":%q}`, fnErr.Error()))
+		return "", false, fnErr
+	}
+	if strings.TrimSpace(resJSON) == "" {
+		resJSON = "{}"
+	}
+	fin, finErr := e.st.FinalizeEffect(ctx, eff.ID, store.EffectStatusSucceeded, resJSON)
+	if finErr != nil {
+		return "", false, finErr
+	}
+	return fin.ResultJSON, false, nil
+}
+
+type mockGitForge struct {
+	mu          sync.Mutex
+	kind        string
+	openPRs     []sdk.PRSummary
+	createdPRs  []sdk.CreatePRRequest
+	nextPRNum   int
+	createCalls int
+}
+
+func (f *mockGitForge) Name() string {
+	if f.kind == "" {
+		return "gitlab"
+	}
+	return f.kind
+}
+
+func (f *mockGitForge) ListPRs(_ context.Context, owner, repo, state string, _ int) ([]sdk.PRSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []sdk.PRSummary
+	for _, pr := range f.openPRs {
+		if pr.Owner == owner && pr.Repo == repo && (state == "" || pr.State == state) {
+			out = append(out, pr)
+		}
+	}
+	return out, nil
+}
+
+func (f *mockGitForge) GetPR(_ context.Context, owner, repo string, number int) (sdk.PRSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, pr := range f.openPRs {
+		if pr.Owner == owner && pr.Repo == repo && pr.Number == number {
+			return pr, nil
+		}
+	}
+	return sdk.PRSummary{}, errcode.ErrTaskNotFound
+}
+
+func (f *mockGitForge) CreatePR(_ context.Context, req sdk.CreatePRRequest) (sdk.PRSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createCalls++
+	f.nextPRNum++
+	f.createdPRs = append(f.createdPRs, req)
+	pr := sdk.PRSummary{
+		Forge:   f.Name(),
+		Owner:   req.Owner,
+		Repo:    req.Repo,
+		Number:  f.nextPRNum,
+		Title:   req.Title,
+		State:   "open",
+		Head:    req.Head,
+		Base:    req.Base,
+		HTMLURL: fmt.Sprintf("https://forge.example.com/%s/%s/-/merge_requests/%d", req.Owner, req.Repo, f.nextPRNum),
+	}
+	f.openPRs = append(f.openPRs, pr)
+	return pr, nil
+}
+
+func (f *mockGitForge) ListComments(_ context.Context, _ string, _ string, _ int) ([]sdk.PRComment, error) {
+	return nil, nil
+}
+
+func (f *mockGitForge) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: f.Name(), Kind: "forge", State: sdk.HealthHealthy}
+}
+
+func setHeadlessGitEnvForTest(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Stdin = nil
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\noutput:\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setupBareRepoWithInitialCommit(t *testing.T, initialFiles map[string]string) (bareDir, workDir, initialSHA string) {
+	t.Helper()
+	setHeadlessGitEnvForTest(t)
+
+	root := t.TempDir()
+	bareDir = filepath.Join(root, "remote.git")
+	workDir = filepath.Join(root, "seed")
+
+	runTestGit(t, "", "init", "--bare", "--initial-branch=main", bareDir)
+	runTestGit(t, "", "clone", bareDir, workDir)
+	for rel, content := range initialFiles {
+		dst := filepath.Join(workDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runTestGit(t, workDir, "add", "-A")
+	runTestGit(t, workDir, "-c", "commit.gpgsign=false", "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "commit", "-m", "initial kb seed")
+	runTestGit(t, workDir, "push", "origin", "HEAD:refs/heads/main")
+	initialSHA = runTestGit(t, workDir, "rev-parse", "HEAD")
+	return bareDir, workDir, initialSHA
+}
+
+func pushUpstreamCommit(t *testing.T, seedDir string, files map[string]string, message string) string {
+	t.Helper()
+	runTestGit(t, seedDir, "fetch", "origin", "main")
+	runTestGit(t, seedDir, "reset", "--hard", "origin/main")
+	for rel, content := range files {
+		dst := filepath.Join(seedDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "-c", "user.name=Upstream", "-c", "user.email=upstream@example.com", "commit", "-m", message)
+	runTestGit(t, seedDir, "push", "origin", "HEAD:refs/heads/main")
+	return runTestGit(t, seedDir, "rev-parse", "HEAD")
+}
+
+func TestGitVault_InboundSyncDiffCursorsAndSameSecondCommits(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, initSHA := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/handbook.md": "---\ntitle: Team Handbook\nstatus: published\n---\nInitial handbook content.\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vaultCfg := config.VaultConfig{
+		ID:               "team",
+		Mode:             config.VaultModeGit,
+		GitRemoteURL:     "file://" + bareDir,
+		GitDefaultBranch: "main",
+		GitWriteStrategy: config.GitWritePRBranch,
+		DraftsDir:        "00-Drafts",
+		PublishedDir:     "01-Notes",
+	}
+	vaults, cfgMap, err := BuildVaults(
+		config.KnowledgeConfig{Enabled: true, Vaults: []config.VaultConfig{vaultCfg}},
+		WithGitStore(st),
+		WithGitDataDir(filepath.Join(ws, "data")),
+	)
+	if err != nil || len(vaults) != 1 || cfgMap["team"].Mode != config.VaultModeGit {
+		t.Fatalf("BuildVaults failed: vaults=%d cfgMap=%#v err=%v", len(vaults), cfgMap, err)
+	}
+	gv, ok := vaults[0].(*GitVault)
+	if !ok {
+		t.Fatalf("expected *GitVault, got %T", vaults[0])
+	}
+
+	// Uncloned state reports HealthWarning.
+	if rep := gv.Health(ctx); rep.State != sdk.HealthWarning {
+		t.Fatalf("expected HealthWarning before clone, got %+v", rep)
+	}
+
+	syncer := NewSyncer(st)
+	stats1, err := syncer.SyncVault(ctx, gv, false)
+	if err != nil {
+		t.Fatalf("first SyncVault failed: %v", err)
+	}
+	if stats1.Indexed != 1 {
+		t.Fatalf("expected 1 indexed note, got %+v", stats1)
+	}
+	if rep := gv.Health(ctx); rep.State != sdk.HealthHealthy {
+		t.Fatalf("expected HealthHealthy after clone, got %+v", rep)
+	}
+
+	cursor1, found, err := gv.lookupGitCursor(ctx)
+	if err != nil || !found || cursor1.CursorID != initSHA {
+		t.Fatalf("expected sync_cursor %q, got found=%v cursor=%+v err=%v", initSHA, found, cursor1, err)
+	}
+
+	// Untracked local draft inside 00-Drafts/ must survive inbound syncs.
+	localDraftAbs := filepath.Join(gv.absRoot, "00-Drafts", "local-unpushed.md")
+	if err := atomicWriteFile(localDraftAbs, []byte("---\ntitle: Local Draft\nstatus: draft\n---\nUntracked draft.\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push two rapid same-second commits upstream and verify monotonic cursor always advances to the latest SHA.
+	sha2 := pushUpstreamCommit(t, seedDir, map[string]string{
+		"01-Notes/update-1.md": "---\ntitle: Update 1\nstatus: published\n---\nFirst upstream update.\n",
+	}, "upstream update 1")
+	prepState, err := gv.PrepareInboundSync(ctx, false)
+	if err != nil {
+		t.Fatalf("PrepareInboundSync failed: %v", err)
+	}
+	if prepState.PreviousCommit != initSHA || prepState.RemoteCommit != sha2 {
+		t.Fatalf("unexpected inbound sync state: %+v (init=%s sha2=%s)", prepState, initSHA, sha2)
+	}
+	if len(prepState.ChangedFiles) != 1 || prepState.ChangedFiles[0] != "01-Notes/update-1.md" {
+		t.Fatalf("expected changed file 01-Notes/update-1.md from git diff, got %#v", prepState.ChangedFiles)
+	}
+	if err := gv.CommitInboundSync(ctx, prepState); err != nil {
+		t.Fatalf("CommitInboundSync failed: %v", err)
+	}
+
+	sha3 := pushUpstreamCommit(t, seedDir, map[string]string{
+		"01-Notes/update-2.md": "---\ntitle: Update 2\nstatus: published\n---\nSecond upstream update.\n",
+	}, "upstream update 2")
+	stats3, err := syncer.SyncVault(ctx, gv, false)
+	if err != nil {
+		t.Fatalf("second SyncVault failed: %v", err)
+	}
+	if stats3.Scanned != 4 || stats3.Indexed != 3 || stats3.Skipped != 1 {
+		t.Fatalf("expected 4 scanned, 3 new notes indexed (2 upstream + 1 local draft), 1 skipped, got %+v", stats3)
+	}
+	cursor3, found, err := gv.lookupGitCursor(ctx)
+	if err != nil || !found || cursor3.CursorID != sha3 {
+		t.Fatalf("expected sync_cursor updated to sha3=%q even in same second, got %+v (err=%v)", sha3, cursor3, err)
+	}
+	if _, statErr := os.Stat(localDraftAbs); statErr != nil {
+		t.Fatalf("expected untracked local draft preserved after inbound reset, statErr=%v", statErr)
+	}
+}
+
+func TestGitVault_PRBranchWithAndWithoutForgeAndIdempotentReplay(t *testing.T) {
+	ctx := context.Background()
+	bareDir, _, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/base.md": "# Base\nBase note.\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	outbox := &testStoreEffectExecutor{st: st}
+	fg := &mockGitForge{kind: "gitlab"}
+
+	gv, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "kb",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-git"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWritePRBranch,
+		},
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+		WithGitForge(fg, "acme", "kb"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	muts := []VaultMutation{{
+		Kind:    MutationWrite,
+		RelPath: "00-Drafts/quick-actions-draft.md",
+		Content: []byte("---\ntitle: Quick Actions Test\nstatus: draft\n---\n/merge\n/approve\n/label ~p0\nReal content.\n"),
+		Reason:  "kb.propose_draft",
+		Author:  "alice",
+	}}
+	res1, err := gv.ApplyMutations(ctx, muts)
+	if err != nil {
+		t.Fatalf("ApplyMutations pr_branch failed: %v", err)
+	}
+	if res1.Mode != config.GitWritePRBranch || !strings.HasPrefix(res1.Branch, "xtwin/kb-") || !strings.Contains(res1.Ref, "/merge_requests/1") {
+		t.Fatalf("unexpected pr_branch result: %+v", res1)
+	}
+	if fg.createCalls != 1 || len(fg.createdPRs) != 1 {
+		t.Fatalf("expected 1 CreatePR call, got %d", fg.createCalls)
+	}
+	prBody := fg.createdPRs[0].Body
+	if strings.TrimSpace(fg.createdPRs[0].Title) == "" || strings.TrimSpace(prBody) == "" {
+		t.Fatalf("expected non-empty PR title and body, got %+v", fg.createdPRs[0])
+	}
+	for _, line := range strings.Split(prBody, "\n") {
+		trimmed := strings.TrimSpace(line)
+		for _, forbidden := range []string{"/merge", "/approve", "/label"} {
+			if strings.HasPrefix(trimmed, forbidden) {
+				t.Fatalf("expected quick action %q neutralized in PR body, got line %q", forbidden, line)
+			}
+		}
+	}
+
+	// Verify branch exists on bare remote.
+	branches := runTestGit(t, bareDir, "branch", "--list", res1.Branch)
+	if !strings.Contains(branches, res1.Branch) {
+		t.Fatalf("expected branch %q on bare remote, got %q", res1.Branch, branches)
+	}
+
+	// Idempotent Outbox replay returns cached result without calling Forge or pushing again.
+	resReplay, err := gv.ApplyMutations(ctx, muts)
+	if err != nil {
+		t.Fatalf("replay ApplyMutations failed: %v", err)
+	}
+	if resReplay != res1 || outbox.calls != 1 || fg.createCalls != 1 {
+		t.Fatalf("expected cached Outbox replay, got res=%+v outboxCalls=%d forgeCalls=%d", resReplay, outbox.calls, fg.createCalls)
+	}
+
+	// Existing open PR reuse: createOrReusePR returns the existing open PR without calling CreatePR again.
+	validatedMuts, err := validateGitMutations(muts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reusedPR, err := gv.createOrReusePR(ctx, res1.Branch, "deadbeef", validatedMuts)
+	if err != nil {
+		t.Fatalf("createOrReusePR failed: %v", err)
+	}
+	if reusedPR.HTMLURL != res1.Ref || fg.createCalls != 1 {
+		t.Fatalf("expected existing PR %q reused without extra CreatePR call, got pr=%+v createCalls=%d", res1.Ref, reusedPR, fg.createCalls)
+	}
+
+	// Fallback when Forge is nil still pushes xtwin/kb-* branch and returns commit SHA.
+	gvNoForge, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "kb-noforge",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-git-noforge"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWritePRBranch,
+		},
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resNoForge, err := gvNoForge.ApplyMutations(ctx, []VaultMutation{{
+		Kind:    MutationWrite,
+		RelPath: "01-Notes/no-forge.md",
+		Content: []byte("# No Forge\nOK\n"),
+		Reason:  "kb.note",
+	}})
+	if err != nil {
+		t.Fatalf("ApplyMutations without Forge failed: %v", err)
+	}
+	if resNoForge.Mode != config.GitWritePRBranch || !strings.HasPrefix(resNoForge.Branch, "xtwin/kb-") || resNoForge.Ref == "" {
+		t.Fatalf("unexpected no-forge pr_branch result: %+v", resNoForge)
+	}
+}
+
+func TestGitVault_DirectPushSuccessAndConflictFallbackWithoutForce(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/base.md": "# Base\nInitial\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	outbox := &testStoreEffectExecutor{st: st}
+	fg := &mockGitForge{kind: "github"}
+
+	gv, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "direct",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-direct"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWriteDirectPush,
+		},
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+		WithGitForge(fg, "acme", "kb"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clean direct_push succeeds directly on main.
+	resDirect, err := gv.ApplyMutations(ctx, []VaultMutation{{
+		Kind:    MutationWrite,
+		RelPath: "01-Notes/direct-ok.md",
+		Content: []byte("# Direct OK\nLanded on main.\n"),
+		Reason:  "kb.direct",
+	}})
+	if err != nil {
+		t.Fatalf("direct_push failed: %v", err)
+	}
+	if resDirect.Mode != config.GitWriteDirectPush || resDirect.Branch != "main" || resDirect.Ref == "" {
+		t.Fatalf("unexpected direct_push result: %+v", resDirect)
+	}
+	mainContent := runTestGit(t, bareDir, "show", "main:01-Notes/direct-ok.md")
+	if !strings.Contains(mainContent, "Landed on main.") {
+		t.Fatalf("expected direct-ok.md on bare main, got %q", mainContent)
+	}
+
+	// 2. Wrap git in PATH so pushes to main suffer concurrent non-fast-forward conflicts on all 3 attempts.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(ws, "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pushLog := filepath.Join(ws, "push.log")
+	counterFile := filepath.Join(ws, "conflict-counter.txt")
+	wrapperScript := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+REAL_GIT=%q
+SEED_DIR=%q
+PUSH_LOG=%q
+COUNTER_FILE=%q
+
+is_push=0
+is_pr_branch=0
+for arg in "$@"; do
+  if [[ "$arg" == "push" ]]; then
+    is_push=1
+  fi
+  if [[ "$arg" == *"xtwin/kb-"* ]]; then
+    is_pr_branch=1
+  fi
+done
+
+if [[ "$is_push" == "1" ]]; then
+  echo "$*" >> "$PUSH_LOG"
+  if [[ "$is_pr_branch" == "0" ]]; then
+    n=0
+    if [[ -f "$COUNTER_FILE" ]]; then
+      n=$(cat "$COUNTER_FILE")
+    fi
+    n=$((n + 1))
+    echo "$n" > "$COUNTER_FILE"
+    (
+      cd "$SEED_DIR"
+      "$REAL_GIT" -c core.hooksPath=/dev/null fetch origin main >/dev/null 2>&1
+      "$REAL_GIT" -c core.hooksPath=/dev/null reset --hard origin/main >/dev/null 2>&1
+      echo "conflict-$n" >> "01-Notes/concurrent-$n.md"
+      "$REAL_GIT" -c core.hooksPath=/dev/null add -A
+      "$REAL_GIT" -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=Racer -c user.email=racer@example.com commit -m "concurrent-$n" >/dev/null 2>&1
+      "$REAL_GIT" -c core.hooksPath=/dev/null push origin HEAD:refs/heads/main >/dev/null 2>&1
+    )
+  fi
+fi
+
+exec "$REAL_GIT" "$@"
+`, realGit, seedDir, pushLog, counterFile)
+	wrapperPath := filepath.Join(binDir, "git")
+	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	resFallback, err := gv.ApplyMutations(ctx, []VaultMutation{{
+		Kind:    MutationWrite,
+		RelPath: "01-Notes/fallback-note.md",
+		Content: []byte("# Fallback Note\nShould land on pr_branch.\n"),
+		Reason:  "kb.conflict_fallback",
+	}})
+	if err != nil {
+		t.Fatalf("direct_push conflict fallback failed: %v", err)
+	}
+	if resFallback.Mode != config.GitWritePRBranch || !strings.HasPrefix(resFallback.Branch, "xtwin/kb-") || fg.createCalls != 1 {
+		t.Fatalf("expected fallback to pr_branch with 1 PR created, got res=%+v createCalls=%d", resFallback, fg.createCalls)
+	}
+
+	logBytes, err := os.ReadFile(pushLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	if len(lines) != 4 { // 3 conflicted main pushes + 1 pr_branch push
+		t.Fatalf("expected 4 push invocations (3 main + 1 pr_branch), got %d:\n%s", len(lines), string(logBytes))
+	}
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		for _, tok := range fields {
+			if tok == "--force" || tok == "-f" || strings.HasPrefix(tok, "+") {
+				t.Fatalf("FORBIDDEN force push flag/refspec detected in %q", line)
+			}
+		}
+	}
+}
+
+func TestGitVault_ReadonlySandboxForceGuardDeepLinkAndGovernFlow(t *testing.T) {
+	ctx := context.Background()
+	bareDir, _, initSHA := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/readonly.md": "---\ntitle: Readonly\nstatus: published\n---\nLocked.\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	outbox := &testStoreEffectExecutor{st: st}
+
+	// 1. Readonly strategy immediately rejects mutations with ErrEffectRejected and creates zero effects.
+	roVault, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "ro",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-ro"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWriteReadonly,
+		},
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roVault.ApplyMutations(ctx, []VaultMutation{{
+		Kind:    MutationWrite,
+		RelPath: "01-Notes/should-fail.md",
+		Content: []byte("nope"),
+	}}); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected ErrEffectRejected on readonly vault, got %v", err)
+	}
+	if outbox.calls != 0 {
+		t.Fatalf("expected zero Outbox calls on readonly rejection, got %d", outbox.calls)
+	}
+	headAfterRO := runTestGit(t, bareDir, "rev-parse", "main")
+	if headAfterRO != initSHA {
+		t.Fatalf("expected bare main HEAD unchanged (%s), got %s", initSHA, headAfterRO)
+	}
+
+	// 2. Physical push guard forbids --force, -f, and + refspecs.
+	for _, badArgs := range [][]string{
+		{"push", "--force", "origin", "HEAD:refs/heads/main"},
+		{"push", "-f", "origin", "HEAD:refs/heads/main"},
+		{"push", "origin", "+HEAD:refs/heads/main"},
+		{"-c", "core.hooksPath=/dev/null", "push", "--force-with-lease", "origin", "main"},
+	} {
+		if err := guardGitPushArgs(badArgs); !errors.Is(err, errcode.ErrEffectRejected) {
+			t.Fatalf("expected guardGitPushArgs(%v) to reject with ErrEffectRejected, got %v", badArgs, err)
+		}
+	}
+
+	// 3. DeepLink and Health redact credentials in git_remote_url.
+	secretToken := "glpat-supersecret123456"
+	glVault, err := NewGitVault(
+		config.VaultConfig{
+			ID:               "gl",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-gl"),
+			GitRemoteURL:     "https://oauth2:" + secretToken + "@gitlab.example.com/acme/kb.git",
+			GitDefaultBranch: "main",
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dl := glVault.DeepLink("01-Notes/runbook guide.md")
+	if strings.Contains(dl, secretToken) || strings.Contains(dl, "oauth2") {
+		t.Fatalf("DeepLink leaked credentials: %q", dl)
+	}
+	if dl != "https://gitlab.example.com/acme/kb/-/blob/main/01-Notes/runbook%20guide.md" {
+		t.Fatalf("unexpected GitLab DeepLink: %q", dl)
+	}
+	rep := glVault.Health(ctx)
+	if strings.Contains(rep.Detail, secretToken) {
+		t.Fatalf("Health leaked secret token: %+v", rep)
+	}
+
+	// 4. ProposeDraft -> VerifyDraft -> PromoteDraft end-to-end in pr_branch mode.
+	fg := &mockGitForge{kind: "gitlab"}
+	kbCfg := config.KnowledgeConfig{
+		Enabled: true,
+		Vaults: []config.VaultConfig{{
+			ID:               "default",
+			Mode:             config.VaultModeGit,
+			RootPath:         filepath.Join(ws, "vault-gov"),
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWritePRBranch,
+			DraftsDir:        "00-Drafts",
+			PublishedDir:     "01-Notes",
+		}},
+	}
+	vaults, _, err := BuildVaults(
+		kbCfg,
+		WithGitStore(st),
+		WithGitEffectExecutor(outbox),
+		WithGitForge(fg, "acme", "kb"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Traversal & hidden path mutations rejected up front without calling Outbox.
+	prevCalls := outbox.calls
+	for _, badRel := range []string{"../escape.md", ".git/config", "01-Notes/not-md.txt"} {
+		if _, mutErr := vaults[0].ApplyMutations(ctx, []VaultMutation{{
+			Kind:    MutationWrite,
+			RelPath: badRel,
+			Content: []byte("bad"),
+		}}); !errors.Is(mutErr, errcode.ErrEffectRejected) {
+			t.Fatalf("expected ErrEffectRejected for %q, got %v", badRel, mutErr)
+		}
+	}
+	if outbox.calls != prevCalls {
+		t.Fatalf("expected invalid path mutations rejected before Outbox")
+	}
+
+	syncer := NewConfiguredSyncer(st, kbCfg)
+	if _, err := syncer.SyncVault(ctx, vaults[0], false); err != nil {
+		t.Fatal(err)
+	}
+	searcher := NewConfiguredSearcher(st, kbCfg, vaults...)
+	gov := NewGovernor(kbCfg, st, searcher, syncer, vaults...)
+
+	prop, err := gov.ProposeDraft(ctx, DraftProposeRequest{
+		Title:         "Mode B Draft",
+		Tags:          []string{"git", "kb"},
+		Summary:       "Draft proposed against Mode B pr_branch vault",
+		MarkdownBody:  "Draft body content.\n/approve\n",
+		TargetRelPath: "01-Notes/mode-b-note.md",
+	})
+	if err != nil {
+		t.Fatalf("ProposeDraft in Mode B failed: %v", err)
+	}
+	apr, err := st.GetApproval(ctx, prop.ApprovalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aprPayload store.ApprovalPayload
+	if err := json.Unmarshal([]byte(apr.PayloadJSON), &aprPayload); err != nil {
+		t.Fatal(err)
+	}
+	if err := gov.VerifyDraft(ctx, PromoteRequest{
+		DraftID:     prop.DraftID,
+		DraftSHA256: aprPayload.Metadata["draft_sha256"],
+		Prompt:      aprPayload.Prompt,
+	}); err != nil {
+		t.Fatalf("VerifyDraft in Mode B failed: %v", err)
+	}
+	prom, err := gov.PromoteDraft(ctx, PromoteRequest{
+		DraftID:     prop.DraftID,
+		ApprovalID:  prop.ApprovalID,
+		DraftSHA256: aprPayload.Metadata["draft_sha256"],
+		Prompt:      aprPayload.Prompt,
+		ActorID:     "owner-1",
+	})
+	if err != nil {
+		t.Fatalf("PromoteDraft in Mode B failed: %v", err)
+	}
+	if prom.Status != store.KBDraftStatusPromoted || prom.Mode != config.GitWritePRBranch || !strings.HasPrefix(prom.Writeback.Branch, "xtwin/kb-") {
+		t.Fatalf("unexpected PromoteDraft result: %+v", prom)
+	}
+	// Promoted draft should no longer exist in local 00-Drafts mirror.
+	if _, readErr := vaults[0].ReadFile(ctx, prop.DraftRelPath); !errors.Is(readErr, errcode.ErrTaskNotFound) {
+		t.Fatalf("expected local draft removed after promote, got err=%v", readErr)
+	}
+	// Promoted note exists on the pushed PR branch on bare remote.
+	promotedOnBranch := runTestGit(t, bareDir, "show", prom.Writeback.Branch+":01-Notes/mode-b-note.md")
+	if !strings.Contains(promotedOnBranch, "status: published") {
+		t.Fatalf("expected promoted note on remote PR branch %s, got:\n%s", prom.Writeback.Branch, promotedOnBranch)
+	}
+}

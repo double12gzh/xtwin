@@ -4,6 +4,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -65,6 +66,7 @@ type runtimeDeps struct {
 	host        *pluginhost.Host
 	mcp         *mcp.Manager
 	tools       sdk.ToolProvider
+	kbVaults    []knowledge.VaultProvider
 	kbRetriever kernel.KnowledgeRetriever
 	kbPromoter  kernel.KBPromoter
 }
@@ -202,16 +204,18 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	mcpMgr := mcp.NewManager(cfg.MCPServers)
 	var (
 		tools       sdk.ToolProvider = mcpMgr
+		kbVaults    []knowledge.VaultProvider
 		kbRetriever kernel.KnowledgeRetriever
 		kbPromoter  kernel.KBPromoter
 	)
 	if cfg.Knowledge.Enabled {
-		vaults, _, kbErr := knowledge.BuildLocalVaults(cfg.Knowledge)
+		vaults, _, kbErr := knowledge.BuildVaults(cfg.Knowledge, buildGitVaultOptions(cfg, st)...)
 		if kbErr != nil {
 			_ = mcpMgr.Close()
 			_ = st.Close()
 			return nil, kbErr
 		}
+		kbVaults = vaults
 		syncer := knowledge.NewConfiguredSyncer(st, cfg.Knowledge)
 		searcher := knowledge.NewConfiguredSearcher(st, cfg.Knowledge, vaults...)
 		kbTools := knowledge.NewToolProvider(cfg.Knowledge, st, searcher, vaults...)
@@ -236,6 +240,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		host:        host,
 		mcp:         mcpMgr,
 		tools:       tools,
+		kbVaults:    kbVaults,
 		kbRetriever: kbRetriever,
 		kbPromoter:  kbPromoter,
 	}, nil
@@ -365,4 +370,94 @@ func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.K
 		Mode:           res.Mode,
 		DeepLink:       res.DeepLink,
 	}, nil
+}
+
+type kernelEffectExecutor struct {
+	runner *kernel.EffectRunner
+}
+
+func (e *kernelEffectExecutor) RunEffect(
+	ctx context.Context,
+	kind, idempotencyKey string,
+	payload any,
+	fn func(context.Context) (string, error),
+) (string, bool, error) {
+	out, err := e.runner.Run(ctx, kind, idempotencyKey, payload, fn)
+	return out.ResultJSON, out.Cached, err
+}
+
+func buildGitVaultOptions(cfg *config.Config, st *store.Store) []knowledge.GitVaultOption {
+	var opts []knowledge.GitVaultOption
+	if st != nil {
+		opts = append(opts,
+			knowledge.WithGitStore(st),
+			knowledge.WithGitEffectExecutor(&kernelEffectExecutor{runner: kernel.NewEffectRunner(st)}),
+		)
+	}
+	if cfg != nil {
+		if dataDir := strings.TrimSpace(cfg.Workspace.DataDir); dataDir != "" {
+			opts = append(opts, knowledge.WithGitDataDir(dataDir))
+		}
+		opts = append(opts, knowledge.WithGitForgeResolver(func(vCfg config.VaultConfig) (sdk.Forge, string, string, error) {
+			repoCfg, ok := resolveVaultRepoConfig(cfg, vCfg)
+			if !ok {
+				return nil, "", "", nil
+			}
+			fg, err := forge.ForRepo(repoCfg)
+			if err != nil {
+				return nil, "", "", err
+			}
+			return fg, repoCfg.Owner, repoCfg.Repo, nil
+		}))
+	}
+	return opts
+}
+
+func resolveVaultRepoConfig(cfg *config.Config, vCfg config.VaultConfig) (config.RepoConfig, bool) {
+	if cfg == nil || len(cfg.Repos) == 0 {
+		return config.RepoConfig{}, false
+	}
+	if _, repoCfg, ok := cfg.ResolveRepo(vCfg.ID); ok {
+		return repoCfg, true
+	}
+	owner, repo := parseGitRemoteOwnerRepo(vCfg.GitRemoteURL)
+	if owner == "" || repo == "" {
+		return config.RepoConfig{}, false
+	}
+	for _, r := range cfg.Repos {
+		if strings.EqualFold(strings.TrimSpace(r.Owner), owner) && strings.EqualFold(strings.TrimSpace(r.Repo), repo) {
+			return r, true
+		}
+	}
+	if _, repoCfg, ok := cfg.ResolveRepo(repo); ok {
+		return repoCfg, true
+	}
+	return config.RepoConfig{}, false
+}
+
+func parseGitRemoteOwnerRepo(rawURL string) (owner, repo string) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", ""
+	}
+	var cleanPath string
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
+		if strings.EqualFold(u.Scheme, "file") || u.Host == "" {
+			return "", ""
+		}
+		cleanPath = u.Path
+	} else if atIdx := strings.IndexByte(trimmed, '@'); atIdx >= 0 {
+		if colonIdx := strings.IndexByte(trimmed[atIdx+1:], ':'); colonIdx >= 0 {
+			cleanPath = trimmed[atIdx+1+colonIdx+1:]
+		}
+	}
+	cleanPath = strings.Trim(strings.TrimSuffix(strings.TrimSpace(cleanPath), ".git"), "/")
+	if cleanPath == "" {
+		return "", ""
+	}
+	slashIdx := strings.LastIndexByte(cleanPath, '/')
+	if slashIdx <= 0 || slashIdx == len(cleanPath)-1 {
+		return "", ""
+	}
+	return cleanPath[:slashIdx], cleanPath[slashIdx+1:]
 }
