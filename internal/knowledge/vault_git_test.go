@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -1099,5 +1101,170 @@ exec "$REAL_GIT" "$@"
 				t.Fatalf("FORBIDDEN force push flag/refspec detected in %q", line)
 			}
 		}
+	}
+}
+
+func TestGitVault_ConcurrentSeparateInstancesShareRootLock(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, _ := setupBareRepoWithInitialCommit(t, map[string]string{
+		"01-Notes/handbook.md": "---\ntitle: Handbook\nstatus: published\n---\nInitial content.\n",
+	})
+
+	ws := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	vaultCfg := config.VaultConfig{
+		ID:               "team",
+		Mode:             config.VaultModeGit,
+		RootPath:         filepath.Join(ws, "data", "kb-git", "team"),
+		GitRemoteURL:     "file://" + bareDir,
+		GitDefaultBranch: "main",
+		GitWriteStrategy: config.GitWritePRBranch,
+	}
+
+	// 1. Cold start: 6 separate GitVault instances concurrently cloning/syncing/listing/reading the same RootPath.
+	const coldWorkers = 6
+	coldErrs := make(chan error, coldWorkers)
+	var coldStart sync.WaitGroup
+	coldGate := make(chan struct{})
+	for i := 0; i < coldWorkers; i++ {
+		coldStart.Add(1)
+		go func(idx int) {
+			defer coldStart.Done()
+			gv, gErr := NewGitVault(vaultCfg, WithGitStore(st))
+			if gErr != nil {
+				coldErrs <- gErr
+				return
+			}
+			<-coldGate
+			switch idx % 3 {
+			case 0:
+				_, sErr := gv.PrepareInboundSync(ctx, false)
+				coldErrs <- sErr
+			case 1:
+				files, lErr := gv.ListFiles(ctx)
+				if lErr != nil {
+					coldErrs <- lErr
+					return
+				}
+				if len(files) != 1 || files[0].RelPath != "01-Notes/handbook.md" {
+					coldErrs <- fmt.Errorf("unexpected cold file list: %+v", files)
+					return
+				}
+				coldErrs <- nil
+			default:
+				vf, rErr := gv.ReadFile(ctx, "01-Notes/handbook.md")
+				if rErr != nil {
+					coldErrs <- rErr
+					return
+				}
+				if !strings.Contains(string(vf.Content), "Initial content.") {
+					coldErrs <- fmt.Errorf("unexpected handbook content: %q", string(vf.Content))
+					return
+				}
+				coldErrs <- nil
+			}
+		}(i)
+	}
+	close(coldGate)
+	coldStart.Wait()
+	close(coldErrs)
+	for e := range coldErrs {
+		if e != nil {
+			t.Fatalf("concurrent cold-start GitVault operation failed: %v", e)
+		}
+	}
+
+	// 2. Warm clone with upstream update: concurrent PrepareInboundSync + ListFiles + ReadFile across fresh instances.
+	pushUpstreamCommit(t, seedDir, map[string]string{
+		"01-Notes/update-1.md": "---\ntitle: Update 1\nstatus: published\n---\nFresh upstream note.\n",
+	}, "concurrent warm update")
+
+	const warmWorkers = 9
+	warmErrs := make(chan error, warmWorkers)
+	var warmWG sync.WaitGroup
+	warmGate := make(chan struct{})
+	for i := 0; i < warmWorkers; i++ {
+		warmWG.Add(1)
+		go func(idx int) {
+			defer warmWG.Done()
+			gv, gErr := NewGitVault(vaultCfg, WithGitStore(st))
+			if gErr != nil {
+				warmErrs <- gErr
+				return
+			}
+			<-warmGate
+			switch idx % 3 {
+			case 0:
+				_, sErr := gv.PrepareInboundSync(ctx, false)
+				warmErrs <- sErr
+			case 1:
+				files, lErr := gv.ListFiles(ctx)
+				if lErr != nil {
+					warmErrs <- lErr
+					return
+				}
+				if len(files) < 1 || len(files) > 2 {
+					warmErrs <- fmt.Errorf("unexpected warm file count: %+v", files)
+					return
+				}
+				warmErrs <- nil
+			default:
+				vf, rErr := gv.ReadFile(ctx, "01-Notes/handbook.md")
+				if rErr != nil {
+					warmErrs <- rErr
+					return
+				}
+				if !strings.Contains(string(vf.Content), "Initial content.") {
+					warmErrs <- fmt.Errorf("unexpected handbook content during concurrent sync: %q", string(vf.Content))
+					return
+				}
+				warmErrs <- nil
+			}
+		}(i)
+	}
+	close(warmGate)
+	warmWG.Wait()
+	close(warmErrs)
+	for e := range warmErrs {
+		if e != nil {
+			t.Fatalf("concurrent warm GitVault operation failed: %v", e)
+		}
+	}
+
+	// 3. Cross-process advisory lock respects context cancellation and serializes holders.
+	canon := canonicalGitLockKey(vaultCfg.RootPath)
+	unlock1, err := acquireGitVaultProcessLock(ctx, canon)
+	if err != nil {
+		t.Fatalf("acquireGitVaultProcessLock 1 failed: %v", err)
+	}
+	shortCtx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer cancel()
+	if _, err := acquireGitVaultProcessLock(shortCtx, canon); !errors.Is(err, context.DeadlineExceeded) {
+		unlock1()
+		t.Fatalf("expected context.DeadlineExceeded while lock held, got %v", err)
+	}
+	var acquired atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		u2, err2 := acquireGitVaultProcessLock(ctx, canon)
+		if err2 == nil {
+			acquired.Store(true)
+			u2()
+		}
+		done <- err2
+	}()
+	time.Sleep(40 * time.Millisecond)
+	if acquired.Load() {
+		unlock1()
+		t.Fatal("second lock holder acquired lock before first released")
+	}
+	unlock1()
+	if err2 := <-done; err2 != nil || !acquired.Load() {
+		t.Fatalf("expected second lock holder to succeed after release, err=%v acquired=%v", err2, acquired.Load())
 	}
 }
