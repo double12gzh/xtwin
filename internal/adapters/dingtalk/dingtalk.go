@@ -21,6 +21,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -29,28 +30,45 @@ import (
 // ExecFunc allows unit tests to stub out `dws` CLI executions cleanly.
 type ExecFunc func(ctx context.Context, bin string, args []string) (stdout, stderr string, err error)
 
+// AuditRecorder persists security/rejection audit entries into XTwin's local store.
+type AuditRecorder interface {
+	RecordAudit(ctx context.Context, entry store.AuditEntry) error
+}
+
 const (
-	sendAsUser     = "user"
-	sendAsBot      = "bot"
-	replyModeQuote = "quote"
-	replyModeSend  = "send"
-	kindAtMe       = "at-me"
-	kindSender     = "sender"
-	kindGroup      = "group"
-	kindAllDirect  = "all-direct"
-	kindAllGroup   = "all-group"
+	channelName            = "dingtalk"
+	eventKindAction        = "action"
+	sendAsUser             = "user"
+	sendAsBot              = "bot"
+	replyModeQuote         = "quote"
+	replyModeSend          = "send"
+	kindAtMe               = "at-me"
+	kindSender             = "sender"
+	kindGroup              = "group"
+	kindAllDirect          = "all-direct"
+	kindAllGroup           = "all-group"
+	envDWSDisableKeychain  = "DWS_DISABLE_KEYCHAIN"
+	maxEventFrameBytes     = 2 * 1024 * 1024
+	maxFutureCommandSkew   = 60 * time.Second
+	maxTrackedSentMessages = 512
 )
 
 var (
-	reLeadingAt = regexp.MustCompile(`^@\S+\s+`)
+	reLeadingAt = regexp.MustCompile(`^(@\S+\s+)+`)
 	reSpaces    = regexp.MustCompile(`\s+`)
 )
 
 // Channel implements sdk.ServeableChannel for DingTalk strictly via the `dws` CLI.
 type Channel struct {
-	cfg    config.DingTalkChannelConfig
-	bin    string
-	execFn ExecFunc
+	cfg          config.DingTalkChannelConfig
+	bin          string
+	execFn       ExecFunc
+	replyPrefix  string
+	auditStore   AuditRecorder
+	nowFn        func() time.Time
+	sentMu       sync.Mutex
+	sentMsgOrder []string
+	sentMsgIDs   map[string]struct{}
 }
 
 // NewChannel constructs a DingTalk Channel bound to cfg.
@@ -65,16 +83,34 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 		cfg.ReplyMode = replyModeQuote
 	}
 	return &Channel{
-		cfg: cfg,
-		bin: ResolveDWSBinary(cfg.CLIBin),
+		cfg:        cfg,
+		bin:        ResolveDWSBinary(cfg.CLIBin),
+		nowFn:      func() time.Time { return time.Now().UTC() },
+		sentMsgIDs: make(map[string]struct{}),
 	}
 }
 
 // Name returns "dingtalk".
-func (c *Channel) Name() string { return "dingtalk" }
+func (c *Channel) Name() string { return channelName }
 
 // Binary returns the resolved `dws` executable path.
 func (c *Channel) Binary() string { return c.bin }
+
+// SetReplyPrefix configures the twin's outbound reply prefix so echoed replies can be ignored.
+func (c *Channel) SetReplyPrefix(prefix string) {
+	if c == nil {
+		return
+	}
+	c.replyPrefix = strings.TrimSpace(prefix)
+}
+
+// SetAuditStore configures an AuditRecorder for rejected stale/skewed inbound control commands.
+func (c *Channel) SetAuditStore(st AuditRecorder) {
+	if c == nil {
+		return
+	}
+	c.auditStore = st
+}
 
 // Health checks `dws` availability and runs read-only `dws auth status --readonly --format json`.
 func (c *Channel) Health(ctx context.Context) sdk.HealthReport {
@@ -138,8 +174,14 @@ func (c *Channel) Send(ctx context.Context, threadID, text string, meta map[stri
 	if err != nil {
 		return err
 	}
-	_, err = c.runJSON(ctx, args)
-	return err
+	res, err := c.runJSON(ctx, args)
+	if err != nil {
+		return err
+	}
+	if sentID := extractSentMessageID(res); sentID != "" {
+		c.recordSentMessageID(sentID)
+	}
+	return nil
 }
 
 // BuildSendArgs constructs exact `dws chat` CLI arguments following the dws event-to-chat handoff contract.
@@ -353,22 +395,17 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 
 func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent func(context.Context, sdk.Event)) bool {
 	cmd := exec.Command(c.bin, args...) // #nosec G204 -- configured dws binary
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return false
-	}
+	cmd.Env = dwsEnv()
+	cmd.Stdin = nil
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = stdinPipe.Close()
 		return false
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		_ = stdinPipe.Close()
 		return false
 	}
 	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
 		logger.Warn(ctx, "failed starting dingtalk dws event consumer", zap.Error(err))
 		return false
 	}
@@ -377,7 +414,6 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = stdinPipe.Close()
 			if cmd.Process != nil {
 				_ = cmd.Process.Signal(syscall.SIGTERM)
 			}
@@ -393,7 +429,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 	go func() {
 		defer close(errDone)
 		errScanner := bufio.NewScanner(stderr)
-		errScanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		errScanner.Buffer(make([]byte, 0, 64*1024), maxEventFrameBytes)
 		for errScanner.Scan() {
 			line := strings.TrimSpace(errScanner.Text())
 			if line == "" {
@@ -411,41 +447,106 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 	}()
 
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxEventFrameBytes)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		if ev, ok := ParseInboundEvent(line); ok && onEvent != nil {
-			evCtx, _ := logger.EnsureRequestID(ctx, "dt")
+		evCtx, _ := logger.EnsureRequestID(ctx, "dt")
+		if ev, ok := c.AcceptInboundEvent(evCtx, line); ok && onEvent != nil {
 			ev.RequestID = logger.RequestIDFromContext(evCtx)
 			onEvent(evCtx, ev)
+		}
+	}
+	if scanErr := scanner.Err(); scanErr != nil && ctx.Err() == nil {
+		logger.Warn(ctx, "dingtalk dws event stream scanner stopped",
+			zap.Error(scanErr),
+		)
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
 		}
 	}
 	<-errDone
 	_ = cmd.Wait()
 	close(doneCh)
-	_ = stdinPipe.Close()
 
 	readyMu.Lock()
 	defer readyMu.Unlock()
 	return sawReady
 }
 
+// AcceptInboundEvent parses one flattened `dws event` NDJSON line and enforces Channel-level
+// self-echo suppression and control-command freshness / clock-skew guardrails.
+func (c *Channel) AcceptInboundEvent(ctx context.Context, rawLine string) (sdk.Event, bool) {
+	return c.acceptInboundEventAt(ctx, rawLine, c.now())
+}
+
+func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now time.Time) (sdk.Event, bool) {
+	raw, err := unmarshalJSONMap(rawLine)
+	if err != nil {
+		return sdk.Event{}, false
+	}
+	ev, ok, hasTimestamp := parseInboundEventMap(raw, now)
+	if !ok {
+		return sdk.Event{}, false
+	}
+	if c.isSelfEcho(raw, ev) {
+		logger.Debug(ctx, "ignoring dingtalk self-echo event",
+			zap.String("event_id", ev.ID),
+			zap.String("message_id", ev.Metadata["message_id"]),
+		)
+		return sdk.Event{}, false
+	}
+	if !c.checkCommandFreshness(ctx, ev, hasTimestamp, now) {
+		return sdk.Event{}, false
+	}
+	if reqID := logger.RequestIDFromContext(ctx); reqID != "" && ev.RequestID == "" {
+		ev.RequestID = reqID
+	}
+	return ev, true
+}
+
 // ParseInboundEvent converts one flattened `dws event` NDJSON line into a canonical sdk.Event.
 // Supports both IM message events and `user_card_action_triggered` interactive card callbacks.
 func ParseInboundEvent(rawLine string) (sdk.Event, bool) {
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(rawLine), &raw); err != nil {
+	raw, err := unmarshalJSONMap(rawLine)
+	if err != nil {
 		return sdk.Event{}, false
 	}
+	ev, ok, _ := parseInboundEventMap(raw, time.Now().UTC())
+	return ev, ok
+}
+
+func unmarshalJSONMap(rawLine string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(rawLine))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("empty json object")
+	}
+	return raw, nil
+}
+
+func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, bool) {
+	if isBotOrSelfPayload(raw) {
+		return sdk.Event{}, false, false
+	}
+	ts, hasTS := parseEventTimestamp(raw)
+	if !hasTS {
+		ts = now.UTC()
+	}
+
 	evType, _ := raw["type"].(string)
 	eventID, _ := raw["event_id"].(string)
 	subID, _ := raw["subscribe_id"].(string)
 
 	if evType == "user_card_action_triggered" {
-		return parseCardActionEvent(raw, eventID, subID)
+		ev, ok := parseCardActionEvent(raw, eventID, subID, ts)
+		return ev, ok, hasTS
 	}
 
 	msgID, _ := raw["message_id"].(string)
@@ -454,7 +555,7 @@ func ParseInboundEvent(rawLine string) (sdk.Event, bool) {
 	senderOpenID, _ := raw["sender_open_dingtalk_id"].(string)
 	text := extractMessageText(raw["content"])
 	if text == "" {
-		return sdk.Event{}, false
+		return sdk.Event{}, false, false
 	}
 	if eventID == "" {
 		eventID = msgID
@@ -472,18 +573,18 @@ func ParseInboundEvent(rawLine string) (sdk.Event, bool) {
 
 	return sdk.Event{
 		ID:        eventID,
-		Channel:   "dingtalk",
+		Channel:   channelName,
 		ActorID:   senderOpenID,
 		ActorName: senderName,
 		ThreadID:  convID,
 		Kind:      nonEmpty(evType, "message"),
 		Text:      text,
 		Metadata:  meta,
-		Timestamp: time.Now().UTC(),
-	}, true
+		Timestamp: ts,
+	}, true, hasTS
 }
 
-func parseCardActionEvent(raw map[string]any, eventID, subID string) (sdk.Event, bool) {
+func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Time) (sdk.Event, bool) {
 	payload, _ := raw["payload"].(map[string]any)
 	body, _ := payload["body"].(map[string]any)
 	if len(body) == 0 {
@@ -501,7 +602,7 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string) (sdk.Event,
 	ctxObj, _ := actionData["context"].(map[string]any)
 
 	approvalID, _ := ctxObj["approval_id"].(string)
-	action, _ := ctxObj["action"].(string)
+	action, _ := ctxObj[eventKindAction].(string)
 	if approvalID == "" && action == "" {
 		outcome, _ := ctxObj["outcome"].(string)
 		if outcome == "" {
@@ -515,32 +616,32 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string) (sdk.Event,
 		}
 		return sdk.Event{
 			ID:        nonEmpty(eventID, "dt:card:"+bizID),
-			Channel:   "dingtalk",
+			Channel:   channelName,
 			ActorID:   actorID,
 			ThreadID:  cid,
 			Kind:      "card",
 			Text:      outcome,
 			Metadata:  meta,
-			Timestamp: time.Now().UTC(),
+			Timestamp: ts,
 		}, true
 	}
 
 	return sdk.Event{
 		ID:       nonEmpty(eventID, fmt.Sprintf("dt:card:%s:%s", approvalID, action)),
-		Channel:  "dingtalk",
+		Channel:  channelName,
 		ActorID:  actorID,
 		ThreadID: cid,
-		Kind:     "action",
+		Kind:     eventKindAction,
 		Text:     action,
 		Metadata: map[string]string{
 			"approval_id":     approvalID,
-			"action":          action,
+			eventKindAction:   action,
 			"conversation_id": cid,
 			"biz_id":          bizID,
 			"event_type":      "user_card_action_triggered",
 			"subscribe_id":    subID,
 		},
-		Timestamp: time.Now().UTC(),
+		Timestamp: ts,
 	}, true
 }
 
@@ -601,6 +702,8 @@ func (c *Channel) runJSON(ctx context.Context, args []string) (map[string]any, e
 		stdout, stderr, err = c.execFn(ctx, c.bin, args)
 	} else {
 		cmd := exec.CommandContext(ctx, c.bin, args...) // #nosec G204 -- configured dws binary
+		cmd.Env = dwsEnv()
+		cmd.Stdin = nil
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
@@ -657,6 +760,8 @@ func anyToString(v any) string {
 	switch val := v.(type) {
 	case string:
 		return strings.TrimSpace(val)
+	case json.Number:
+		return strings.TrimSpace(val.String())
 	case float64:
 		return strconv.FormatInt(int64(val), 10)
 	case int64:
@@ -673,4 +778,335 @@ func nonEmpty(a, b string) string {
 		return strings.TrimSpace(a)
 	}
 	return strings.TrimSpace(b)
+}
+
+func dwsEnv() []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+1)
+	prefix := envDWSDisableKeychain + "="
+	for _, entry := range base {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, prefix+"1")
+	return env
+}
+
+func (c *Channel) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (c *Channel) recordSentMessageID(id string) {
+	id = strings.TrimSpace(id)
+	if c == nil || id == "" {
+		return
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	if c.sentMsgIDs == nil {
+		c.sentMsgIDs = make(map[string]struct{})
+	}
+	if _, exists := c.sentMsgIDs[id]; exists {
+		return
+	}
+	if len(c.sentMsgOrder) >= maxTrackedSentMessages {
+		oldest := c.sentMsgOrder[0]
+		c.sentMsgOrder = c.sentMsgOrder[1:]
+		delete(c.sentMsgIDs, oldest)
+	}
+	c.sentMsgOrder = append(c.sentMsgOrder, id)
+	c.sentMsgIDs[id] = struct{}{}
+}
+
+func (c *Channel) hasSentMessageID(id string) bool {
+	id = strings.TrimSpace(id)
+	if c == nil || id == "" {
+		return false
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	_, ok := c.sentMsgIDs[id]
+	return ok
+}
+
+func extractSentMessageID(res map[string]any) string {
+	if len(res) == 0 {
+		return ""
+	}
+	for _, key := range []string{"messageId", "message_id"} {
+		if id := anyToString(res[key]); id != "" {
+			return id
+		}
+	}
+	if data, ok := res["data"].(map[string]any); ok {
+		for _, key := range []string{"messageId", "message_id"} {
+			if id := anyToString(data[key]); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func isBotOrSelfPayload(raw map[string]any) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	containers := []map[string]any{raw}
+	if payload, ok := raw["payload"].(map[string]any); ok {
+		containers = append(containers, payload)
+	}
+	for _, m := range containers {
+		for _, key := range []string{"sender_type", "senderType"} {
+			st := strings.ToLower(strings.TrimSpace(anyToString(m[key])))
+			if st == "bot" || st == "app" {
+				return true
+			}
+		}
+		for _, key := range []string{"is_self", "isSelf", "is_bot", "isBot", "sender_is_bot", "senderIsBot"} {
+			if isTruthyBool(m[key]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTruthyBool(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		lower := strings.ToLower(strings.TrimSpace(val))
+		return lower == "true" || lower == "1"
+	case json.Number:
+		return strings.TrimSpace(val.String()) == "1"
+	case float64:
+		return val == 1
+	case int:
+		return val == 1
+	case int64:
+		return val == 1
+	default:
+		return false
+	}
+}
+
+func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
+	if c == nil {
+		return false
+	}
+	if msgID := ev.Metadata["message_id"]; msgID != "" && c.hasSentMessageID(msgID) {
+		return true
+	}
+	if robotCode := strings.TrimSpace(c.cfg.RobotCode); robotCode != "" {
+		if ev.ActorID == robotCode {
+			return true
+		}
+		for _, key := range []string{
+			"sender_id", "senderId",
+			"sender_open_dingtalk_id", "senderOpenDingtalkId",
+			"sender_chatbot_user_id", "senderChatbotUserId",
+		} {
+			if anyToString(raw[key]) == robotCode {
+				return true
+			}
+		}
+	}
+	if c.replyPrefix != "" && ev.Kind != eventKindAction {
+		if strings.HasPrefix(strings.TrimSpace(ev.Text), c.replyPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isControlCommand(ev sdk.Event) bool {
+	if ev.Kind == eventKindAction {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(ev.Text), "/")
+}
+
+func commandVerb(ev sdk.Event) string {
+	if ev.Kind == eventKindAction {
+		return logger.RedactSecrets(nonEmpty(ev.Metadata[eventKindAction], eventKindAction))
+	}
+	fields := strings.Fields(strings.TrimSpace(ev.Text))
+	if len(fields) == 0 {
+		return "/"
+	}
+	return logger.RedactSecrets(fields[0])
+}
+
+func (c *Channel) checkCommandFreshness(ctx context.Context, ev sdk.Event, hasTimestamp bool, now time.Time) bool {
+	if !hasTimestamp || !isControlCommand(ev) {
+		return true
+	}
+	maxAge := c.cfg.MaxCommandAgeDuration()
+	maxSkew := maxAge
+	if maxSkew > maxFutureCommandSkew {
+		maxSkew = maxFutureCommandSkew
+	}
+	age := now.Sub(ev.Timestamp)
+	if age > maxAge {
+		summary := fmt.Sprintf("rejected stale dingtalk command %s (age=%s max_command_age=%s)", commandVerb(ev), age.Round(time.Second), maxAge)
+		c.recordRejectedAudit(ctx, ev, "dingtalk.command_stale", summary)
+		logger.Warn(ctx, "rejected stale dingtalk control command",
+			zap.String("action", "dingtalk.command_stale"),
+			zap.String("actor", ev.ActorID),
+			zap.Duration("age", age.Round(time.Second)),
+			zap.Duration("max_command_age", maxAge),
+		)
+		return false
+	}
+	if age < -maxSkew {
+		skew := (-age).Round(time.Second)
+		summary := fmt.Sprintf("rejected future clock-skewed dingtalk command %s (skew=%s max_skew=%s)", commandVerb(ev), skew, maxSkew)
+		c.recordRejectedAudit(ctx, ev, "dingtalk.command_skew", summary)
+		logger.Warn(ctx, "rejected future clock-skewed dingtalk control command",
+			zap.String("action", "dingtalk.command_skew"),
+			zap.String("actor", ev.ActorID),
+			zap.Duration("skew", skew),
+			zap.Duration("max_skew", maxSkew),
+		)
+		return false
+	}
+	return true
+}
+
+func (c *Channel) recordRejectedAudit(ctx context.Context, ev sdk.Event, action, summary string) {
+	if c == nil || c.auditStore == nil {
+		return
+	}
+	entry := store.AuditEntry{
+		RequestID: logger.RequestIDFromContext(ctx),
+		Actor:     nonEmpty(ev.ActorID, "anonymous"),
+		Action:    action,
+		Target:    nonEmpty(ev.ThreadID, channelName),
+		Status:    "rejected",
+		Summary:   logger.RedactSecrets(summary),
+	}
+	if err := c.auditStore.RecordAudit(ctx, entry); err != nil {
+		logger.Warn(ctx, "failed recording dingtalk rejected command audit",
+			zap.String("action", action),
+			zap.Error(err),
+		)
+	}
+}
+
+func parseEventTimestamp(raw map[string]any) (time.Time, bool) {
+	if len(raw) == 0 {
+		return time.Time{}, false
+	}
+	containers := []map[string]any{raw}
+	if payload, ok := raw["payload"].(map[string]any); ok {
+		containers = append(containers, payload)
+		if body, ok := payload["body"].(map[string]any); ok {
+			containers = append(containers, body)
+		}
+	}
+	tsKeys := []string{
+		"timestamp", "create_at", "created_at", "createAt",
+		"send_time", "sendTime", "event_time", "time",
+	}
+	for _, m := range containers {
+		for _, k := range tsKeys {
+			if val, exists := m[k]; exists && val != nil {
+				if ts, ok := parseTimestampValue(val); ok {
+					return ts, true
+				}
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+func parseTimestampValue(v any) (time.Time, bool) {
+	switch val := v.(type) {
+	case json.Number:
+		if n, err := val.Int64(); err == nil {
+			return epochToTime(n)
+		}
+		if f, err := val.Float64(); err == nil {
+			return epochFloatToTime(f)
+		}
+		return time.Time{}, false
+	case float64:
+		return epochFloatToTime(val)
+	case int64:
+		return epochToTime(val)
+	case int:
+		return epochToTime(int64(val))
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return time.Time{}, false
+		}
+		layouts := []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02T15:04:05.999999999-0700",
+			"2006-01-02T15:04:05-0700",
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02T15:04:05.999999999",
+			"2006-01-02T15:04:05",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+		}
+		for _, layout := range layouts {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t.UTC(), true
+			}
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return epochToTime(n)
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return epochFloatToTime(f)
+		}
+		return time.Time{}, false
+	default:
+		return time.Time{}, false
+	}
+}
+
+func epochToTime(n int64) (time.Time, bool) {
+	if n <= 0 {
+		return time.Time{}, false
+	}
+	switch {
+	case n >= 1e17:
+		return time.Unix(0, n).UTC(), true
+	case n >= 1e14:
+		return time.UnixMicro(n).UTC(), true
+	case n >= 1e11:
+		return time.UnixMilli(n).UTC(), true
+	default:
+		return time.Unix(n, 0).UTC(), true
+	}
+}
+
+func epochFloatToTime(f float64) (time.Time, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return time.Time{}, false
+	}
+	switch {
+	case f >= 1e17:
+		return time.Unix(0, int64(f)).UTC(), true
+	case f >= 1e14:
+		return time.UnixMicro(int64(f)).UTC(), true
+	case f >= 1e11:
+		return time.UnixMilli(int64(f)).UTC(), true
+	default:
+		sec := int64(f)
+		nsec := int64((f - float64(sec)) * float64(time.Second))
+		return time.Unix(sec, nsec).UTC(), true
+	}
 }

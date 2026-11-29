@@ -169,6 +169,14 @@ type DingTalkChannelConfig struct {
 	RobotCode     string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
 	ReplyMode     string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
 	AITag         *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
+	MaxCommandAge string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
+}
+
+const defaultDingTalkMaxCommandAge = 90 * time.Second
+
+// MaxCommandAgeDuration parses DingTalkChannelConfig.MaxCommandAge with a safe 90s fallback.
+func (d DingTalkChannelConfig) MaxCommandAgeDuration() time.Duration {
+	return ParseDurationOr(d.MaxCommandAge, defaultDingTalkMaxCommandAge)
 }
 
 // ChannelsConfig holds optional inbound/outbound IM channel adapter configurations.
@@ -755,6 +763,10 @@ func applyReliabilityAndKnowledgeDefaults(cfg *Config) {
 		}
 		cfg.Repos[name] = repo
 	}
+
+	if cfg.Channels.DingTalk != nil && strings.TrimSpace(cfg.Channels.DingTalk.MaxCommandAge) == "" {
+		cfg.Channels.DingTalk.MaxCommandAge = "90s"
+	}
 }
 
 func applyEnvOverrides(cfg *Config) {
@@ -919,6 +931,11 @@ func (c *Config) Validate() error {
 	}
 	if err := c.validateRepos(); err != nil {
 		return err
+	}
+	if c.Channels.DingTalk != nil {
+		if err := validatePositiveDuration("channels.dingtalk.max_command_age", c.Channels.DingTalk.MaxCommandAge); err != nil {
+			return err
+		}
 	}
 	return c.validateKnowledge()
 }

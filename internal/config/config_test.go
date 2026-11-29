@@ -379,3 +379,84 @@ admission:
 		t.Fatalf("expected omitted admission.min_length to default to 2, got ptr=%v val=%d", cfgOmitted.Admission.MinLength, cfgOmitted.Admission.MinLengthValue())
 	}
 }
+
+func TestDingTalkMaxCommandAgeConfig(t *testing.T) {
+	if got := (DingTalkChannelConfig{}).MaxCommandAgeDuration(); got != 90*time.Second {
+		t.Fatalf("expected zero-value MaxCommandAgeDuration()=90s, got %v", got)
+	}
+
+	wsDefault := t.TempDir()
+	defaultYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+channels:
+  dingtalk:
+    enabled: true
+`
+	if err := os.WriteFile(filepath.Join(wsDefault, "config.yaml"), []byte(defaultYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgDefault, err := Load(wsDefault, "")
+	if err != nil {
+		t.Fatalf("Load default dingtalk config failed: %v", err)
+	}
+	if cfgDefault.Channels.DingTalk == nil || cfgDefault.Channels.DingTalk.MaxCommandAge != "90s" ||
+		cfgDefault.Channels.DingTalk.MaxCommandAgeDuration() != 90*time.Second {
+		t.Fatalf("expected default max_command_age=90s, got %+v", cfgDefault.Channels.DingTalk)
+	}
+
+	wsCustom := t.TempDir()
+	customYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+channels:
+  dingtalk:
+    enabled: true
+    max_command_age: 5s
+`
+	if err := os.WriteFile(filepath.Join(wsCustom, "config.yaml"), []byte(customYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgCustom, err := Load(wsCustom, "")
+	if err != nil {
+		t.Fatalf("Load custom dingtalk config failed: %v", err)
+	}
+	if cfgCustom.Channels.DingTalk.MaxCommandAge != "5s" ||
+		cfgCustom.Channels.DingTalk.MaxCommandAgeDuration() != 5*time.Second {
+		t.Fatalf("expected custom max_command_age=5s, got %+v", cfgCustom.Channels.DingTalk)
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{name: "invalid_string", val: "not-a-duration"},
+		{name: "zero", val: "0s"},
+		{name: "negative", val: "-5s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			badYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+channels:
+  dingtalk:
+    enabled: true
+    max_command_age: "` + tc.val + `"
+`
+			if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(badYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(ws, "")
+			if !errors.Is(err, errcode.ErrConfigInvalid) {
+				t.Fatalf("expected ErrConfigInvalid for %s (%q), got %v", tc.name, tc.val, err)
+			}
+		})
+	}
+}
