@@ -1,0 +1,112 @@
+run:
+  timeout: 5m
+  issues-exit-code: 1
+  tests: true
+  go: '1.24'
+
+linters:
+  disable-all: true
+  enable:
+    # Default recommended linters
+    - errcheck
+    - gosimple
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+    # Code formatting & style
+    - gofmt
+    - goimports
+    - gci
+    - revive
+    - misspell
+    - whitespace
+    - goconst
+
+    # Correctness and bug prevention
+    - bodyclose
+    - contextcheck
+    - nilerr
+    - noctx
+    - errorlint
+    - copyloopvar
+
+    # Quality & security
+    - gosec
+    - gocritic
+    - prealloc
+    - unconvert
+
+linters-settings:
+  govet:
+    enable-all: true
+    disable:
+      - fieldalignment
+      - shadow
+
+  revive:
+    severity: warning
+    confidence: 0.8
+    rules:
+      - name: blank-imports
+      - name: context-as-argument
+      - name: context-keys-type
+      - name: dot-imports
+      - name: error-return
+      - name: error-strings
+      - name: error-naming
+      - name: exported
+      - name: if-return
+      - name: increment-decrement
+      - name: var-naming
+      - name: var-declaration
+      - name: package-comments
+      - name: range
+      - name: receiver-naming
+      - name: time-naming
+      - name: unexported-return
+      - name: indent-error-flow
+      - name: errorf
+
+  gocritic:
+    enabled-tags:
+      - diagnostic
+      - style
+      - performance
+    disabled-checks:
+      - hugeParam
+      - rangeValCopy
+      - unnamedResult
+      - paramTypeCombine
+
+  gosec:
+    excludes:
+      - G104
+      - G115
+
+  goconst:
+    min-len: 3
+    min-occurrences: 3
+
+  gci:
+    sections:
+      - standard
+      - default
+      - prefix(github.com/double12gzh/xtwin)
+
+issues:
+  exclude-rules:
+    - path: _test\.go
+      linters:
+        - gosec
+        - goconst
+        - errcheck
+        - bodyclose
+        - noctx
+        - contextcheck
+        - prealloc
+        - gocritic
+
+  max-issues-per-linter: 0
+  max-same-issues: 0

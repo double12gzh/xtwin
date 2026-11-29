@@ -1,0 +1,202 @@
+// Package doctor aggregates actionable workspace, store, executor, plugin, MCP, and sync-freshness health checks.
+package doctor
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// Summary is the full JSON health diagnosis returned by `xtwin doctor`.
+type Summary struct {
+	OK           bool               `json:"ok"`
+	OverallState sdk.HealthState    `json:"overall_state"`
+	Workspace    string             `json:"workspace"`
+	Preset       string             `json:"preset"`
+	ExecutorType string             `json:"executor_type"`
+	GateMode     string             `json:"gate_mode"`
+	Paused       bool               `json:"paused"`
+	Checks       []sdk.HealthReport `json:"checks"`
+	PluginCount  int                `json:"plugin_count"`
+	MCPCount     int                `json:"mcp_count"`
+	CheckedAt    string             `json:"checked_at"`
+}
+
+// Run evaluates all workspace components and returns a structured, actionable Summary.
+func Run(ctx context.Context, cfg *config.Config, st *store.Store, host *pluginhost.Host) Summary {
+	checks := make([]sdk.HealthReport, 0, 8)
+
+	// 1. Workspace config check.
+	checks = append(checks, sdk.HealthReport{
+		Name:   "workspace_config",
+		Kind:   "core",
+		State:  sdk.HealthHealthy,
+		Detail: fmt.Sprintf("loaded %s (preset=%s, agents=%d)", cfg.ConfigPath, cfg.Preset, len(cfg.Agents)),
+	})
+
+	// 2. Agent SOUL files check.
+	missingSouls := 0
+	for _, agent := range cfg.Agents {
+		if agent.SoulFile != "" {
+			if _, err := os.Stat(agent.SoulFile); err != nil {
+				missingSouls++
+			}
+		}
+	}
+	if missingSouls > 0 {
+		checks = append(checks, sdk.HealthReport{
+			Name:       "agent_souls",
+			Kind:       "core",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%d configured SOUL.md file(s) not found", missingSouls),
+			ActionHint: "verify soul_file paths in config.yaml or regenerate via 'xtwin init'",
+		})
+	} else {
+		checks = append(checks, sdk.HealthReport{
+			Name:   "agent_souls",
+			Kind:   "core",
+			State:  sdk.HealthHealthy,
+			Detail: fmt.Sprintf("all %d agent persona file(s) verified", len(cfg.Agents)),
+		})
+	}
+
+	// 3. SQLite store & gate check.
+	gateMode := cfg.Gate.Mode
+	paused := cfg.Gate.Paused
+	if st != nil {
+		if gs, err := st.GetGateState(ctx); err == nil {
+			gateMode = gs.Mode
+			paused = gs.Paused
+			checks = append(checks, sdk.HealthReport{
+				Name:   "sqlite_store",
+				Kind:   "store",
+				State:  sdk.HealthHealthy,
+				Detail: fmt.Sprintf("SQLite ready at %s (gate=%s, paused=%v)", st.DBPath(), gs.Mode, gs.Paused),
+			})
+		} else {
+			checks = append(checks, sdk.HealthReport{
+				Name:       "sqlite_store",
+				Kind:       "store",
+				State:      sdk.HealthDanger,
+				Detail:     err.Error(),
+				ActionHint: "verify write permissions on workspace.data_dir",
+			})
+		}
+		checks = append(checks, checkCursorFreshness(ctx, st))
+	}
+
+	// 4. Active executor & external hook plugins check.
+	if host != nil {
+		if ex, ok := host.ResolveExecutor(cfg.Executor.Type); ok {
+			checks = append(checks, ex.Health(ctx))
+		} else {
+			checks = append(checks, sdk.HealthReport{
+				Name:       "active_executor",
+				Kind:       "executor",
+				State:      sdk.HealthDanger,
+				Detail:     fmt.Sprintf("configured executor %q is not registered", cfg.Executor.Type),
+				ActionHint: "set executor.type to echo, openai, cli, or install the matching plugin",
+			})
+		}
+		for _, rep := range host.HealthReports(ctx) {
+			if rep.Kind == string(sdk.PluginKindExecutor) {
+				continue // Active executor already checked above; avoid flagging unused built-ins.
+			}
+			checks = append(checks, rep)
+		}
+	}
+
+	// 5. MCP servers declaration check.
+	if len(cfg.MCPServers) > 0 {
+		checks = append(checks, sdk.HealthReport{
+			Name:   "mcp_servers",
+			Kind:   "mcp",
+			State:  sdk.HealthHealthy,
+			Detail: fmt.Sprintf("%d MCP server(s) declared in workspace config", len(cfg.MCPServers)),
+		})
+	}
+
+	overall := aggregateState(checks)
+	pluginCount := 0
+	if host != nil {
+		pluginCount = len(host.List())
+	}
+
+	return Summary{
+		OK:           overall != sdk.HealthDanger,
+		OverallState: overall,
+		Workspace:    cfg.Workspace.Name,
+		Preset:       cfg.Preset,
+		ExecutorType: cfg.Executor.Type,
+		GateMode:     gateMode,
+		Paused:       paused,
+		Checks:       checks,
+		PluginCount:  pluginCount,
+		MCPCount:     len(cfg.MCPServers),
+		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport {
+	cursors, err := st.ListCursors(ctx)
+	if err != nil {
+		return sdk.HealthReport{
+			Name:       "sync_freshness",
+			Kind:       "sync",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed reading sync cursors: %v", err),
+			ActionHint: "inspect SQLite sync_cursors table",
+		}
+	}
+	if len(cursors) == 0 {
+		return sdk.HealthReport{
+			Name:   "sync_freshness",
+			Kind:   "sync",
+			State:  sdk.HealthHealthy,
+			Detail: "no background sync watchers active yet",
+		}
+	}
+	now := time.Now().UTC()
+	stale := 0
+	for _, c := range cursors {
+		if ts, parseErr := time.Parse(time.RFC3339, c.UpdatedAt); parseErr == nil {
+			if now.Sub(ts) > 60*time.Minute {
+				stale++
+			}
+		}
+	}
+	if stale > 0 {
+		return sdk.HealthReport{
+			Name:       "sync_freshness",
+			Kind:       "sync",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%d/%d sync cursor(s) have not updated in >60m", stale, len(cursors)),
+			ActionHint: "check background daemon and external connector logs",
+		}
+	}
+	return sdk.HealthReport{
+		Name:   "sync_freshness",
+		Kind:   "sync",
+		State:  sdk.HealthHealthy,
+		Detail: fmt.Sprintf("all %d sync cursor(s) fresh (<60m)", len(cursors)),
+	}
+}
+
+func aggregateState(checks []sdk.HealthReport) sdk.HealthState {
+	overall := sdk.HealthHealthy
+	for _, c := range checks {
+		switch c.State {
+		case sdk.HealthDanger:
+			return sdk.HealthDanger
+		case sdk.HealthWarning:
+			overall = sdk.HealthWarning
+		}
+	}
+	return overall
+}

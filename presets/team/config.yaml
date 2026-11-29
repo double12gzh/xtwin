@@ -1,0 +1,46 @@
+# XTwin Team Preset — Multi-Agent Digital Workforce
+version: "1"
+preset: team
+
+workspace:
+  name: team-hub
+  task_id_prefix: TASK
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+
+identity:
+  display_name: Team XTwin
+  reply_prefix: "[Team XTwin]"
+
+gate:
+  mode: ALL_MANUAL # Safe enterprise default: require human approval before mutating work
+  paused: false
+  owner_ids: [] # Populate allowed operator IDs (e.g. from .env XTWIN_OWNER_IDS)
+
+roles:
+  default: triage
+  coordinator: coordinator
+
+agents:
+  triage:
+    description: Front-desk intake and intent router for team requests.
+    soul_file: ./agents/triage/SOUL.md
+    route_prefix: /triage
+    route_label: Request Triage
+  worker:
+    description: Specialist execution agent for scoped team tasks.
+    soul_file: ./agents/worker/SOUL.md
+    route_prefix: /work
+    route_label: Specialist Execution
+
+executor:
+  type: echo # echo | openai | cli | webhook | stdio
+  model: gpt-4o-mini
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+  timeout: 120s
+  render_mode: markdown
+
+plugins: []
+mcp_servers: []

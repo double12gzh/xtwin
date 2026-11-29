@@ -1,0 +1,146 @@
+// Package sdk defines the public, stable, non-invasive plugin contracts and
+// compile-time extension registry for XTwin.
+package sdk
+
+import "time"
+
+// HealthState classifies the operational state of a component or plugin.
+type HealthState string
+
+// Supported health state levels.
+const (
+	HealthHealthy HealthState = "healthy"
+	HealthWarning HealthState = "warning"
+	HealthDanger  HealthState = "danger"
+	HealthUnknown HealthState = "unknown"
+)
+
+// HealthReport is the unified health check card emitted by core checks and plugins.
+type HealthReport struct {
+	Name       string      `json:"name"`
+	Kind       string      `json:"kind"`
+	State      HealthState `json:"state"`
+	Detail     string      `json:"detail"`
+	ActionHint string      `json:"action_hint,omitempty"`
+}
+
+// Event is the unified incoming message or trigger envelope entering the microkernel.
+type Event struct {
+	ID               string            `json:"id"`
+	RequestID        string            `json:"request_id"`
+	Channel          string            `json:"channel"`
+	ActorID          string            `json:"actor_id"`
+	ActorName        string            `json:"actor_name,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	Kind             string            `json:"kind"` // message | card | comment | trigger | cli
+	Text             string            `json:"text"`
+	UntrustedPayload string            `json:"untrusted_payload,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
+	Timestamp        time.Time         `json:"timestamp"`
+}
+
+// DispatchRequest is the sanitized, policy-checked work unit passed to an Executor.
+type DispatchRequest struct {
+	RequestID        string            `json:"request_id"`
+	AgentName        string            `json:"agent_name"`
+	SystemPrompt     string            `json:"system_prompt,omitempty"`
+	Instruction      string            `json:"instruction"`
+	UntrustedContent string            `json:"untrusted_content"`
+	RenderedPrompt   string            `json:"rendered_prompt"`
+	RenderMode       string            `json:"render_mode"` // markdown | compact
+	Metadata         map[string]string `json:"metadata,omitempty"`
+}
+
+// UsageMetrics records token consumption when reported by an Executor.
+type UsageMetrics struct {
+	PromptTokens        int `json:"prompt_tokens,omitempty"`
+	CompletionTokens    int `json:"completion_tokens,omitempty"`
+	CacheReadTokens     int `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	TotalTokens         int `json:"total_tokens,omitempty"`
+}
+
+// DispatchResult is returned by an Executor after handling a DispatchRequest.
+type DispatchResult struct {
+	Executor   string            `json:"executor"`
+	AgentName  string            `json:"agent_name"`
+	Output     string            `json:"output"`
+	ExternalID string            `json:"external_id,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	Usage      *UsageMetrics     `json:"usage,omitempty"`
+	DurationMS int64             `json:"duration_ms"`
+}
+
+// HookStage identifies when a governance Hook runs in the microkernel pipeline.
+type HookStage string
+
+// Standard hook lifecycle stages.
+const (
+	HookStageBeforeRoute    HookStage = "before_route"
+	HookStageBeforeDispatch HookStage = "before_dispatch"
+	HookStageAfterResult    HookStage = "after_result"
+	HookStageOnAudit        HookStage = "on_audit"
+)
+
+// HookPayload carries the contextual snapshot passed to a Hook plugin.
+type HookPayload struct {
+	Stage      HookStage         `json:"stage"`
+	RequestID  string            `json:"request_id"`
+	Channel    string            `json:"channel,omitempty"`
+	ActorID    string            `json:"actor_id,omitempty"`
+	AgentName  string            `json:"agent_name,omitempty"`
+	Text       string            `json:"text,omitempty"`
+	Output     string            `json:"output,omitempty"`
+	Action     string            `json:"action,omitempty"`
+	Status     string            `json:"status,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	DurationMS int64             `json:"duration_ms,omitempty"`
+}
+
+// HookDecision is the verdict returned by a Hook plugin.
+type HookDecision struct {
+	Allow       bool              `json:"allow"`
+	DenyReason  string            `json:"deny_reason,omitempty"`
+	MutatedText string            `json:"mutated_text,omitempty"`
+	ExtraMeta   map[string]string `json:"extra_meta,omitempty"`
+}
+
+// PluginKind categorizes what extension point a plugin implements.
+type PluginKind string
+
+// Supported plugin kinds.
+const (
+	PluginKindHook     PluginKind = "hook"
+	PluginKindExecutor PluginKind = "executor"
+	PluginKindChannel  PluginKind = "channel"
+	PluginKindTracker  PluginKind = "tracker"
+	PluginKindPack     PluginKind = "pack" // L1 declarative persona / skill pack
+)
+
+// PluginTransport specifies how XTwin communicates with an external plugin.
+type PluginTransport string
+
+// Supported plugin transports.
+const (
+	TransportBuiltin     PluginTransport = "builtin"
+	TransportDeclarative PluginTransport = "declarative"
+	TransportWebhook     PluginTransport = "webhook"
+	TransportStdio       PluginTransport = "stdio"
+)
+
+// PluginManifest mirrors plugins/<name>/plugin.yaml.
+type PluginManifest struct {
+	APIVersion  string            `json:"api_version" yaml:"api_version"`
+	Name        string            `json:"name" yaml:"name"`
+	Version     string            `json:"version" yaml:"version"`
+	Kind        PluginKind        `json:"kind" yaml:"kind"`
+	Transport   PluginTransport   `json:"transport" yaml:"transport"`
+	Description string            `json:"description,omitempty" yaml:"description,omitempty"`
+	Endpoint    string            `json:"endpoint,omitempty" yaml:"endpoint,omitempty"`
+	Command     []string          `json:"command,omitempty" yaml:"command,omitempty"`
+	Hooks       []HookStage       `json:"hooks,omitempty" yaml:"hooks,omitempty"`
+	Timeout     string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	FailOpen    bool              `json:"fail_open,omitempty" yaml:"fail_open,omitempty"`
+	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	SourcePath  string            `json:"source_path,omitempty" yaml:"-"`
+}

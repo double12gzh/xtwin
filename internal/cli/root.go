@@ -1,0 +1,166 @@
+// Package cli organizes XTwin's Cobra command tree and runtime wiring.
+package cli
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/double12gzh/xtwin/internal/builtin"
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/response"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+	"github.com/double12gzh/xtwin/pkg/version"
+)
+
+// ExitError signals a non-zero exit code to main after structured JSON output has already been emitted.
+type ExitError struct {
+	Code    int
+	Printed bool
+	Err     error
+}
+
+// Error implements the error interface.
+func (e *ExitError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *ExitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+type app struct {
+	workspaceDir string
+	configPath   string
+	requestID    string
+	logLevel     string
+}
+
+type runtimeDeps struct {
+	cfg   *config.Config
+	store *store.Store
+	host  *pluginhost.Host
+}
+
+func (r *runtimeDeps) close() {
+	if r != nil && r.store != nil {
+		_ = r.store.Close()
+	}
+}
+
+// Run executes the root Cobra command and returns the process exit code.
+func Run() int {
+	ctx := context.Background()
+	cmd := NewRootCmd()
+	err := cmd.ExecuteContext(ctx)
+	if err == nil {
+		return 0
+	}
+	failCtx := cmd.Context()
+	if failCtx == nil {
+		failCtx = ctx
+	}
+	var exitErr *ExitError
+	if errors.As(err, &exitErr) {
+		if !exitErr.Printed && exitErr.Err != nil {
+			_ = response.Fail(failCtx, exitErr.Err)
+		}
+		if exitErr.Code > 0 {
+			return exitErr.Code
+		}
+		return 1
+	}
+	_ = response.Fail(failCtx, err)
+	var ec *errcode.ErrCode
+	if errors.As(err, &ec) {
+		return ec.EffectiveExitCode()
+	}
+	return 1
+}
+
+// NewRootCmd constructs the complete XTwin Cobra command tree.
+func NewRootCmd() *cobra.Command {
+	a := &app{}
+	root := &cobra.Command{
+		Use:           "xtwin",
+		Short:         "XTwin — lightweight, pluggable AI Twin & Digital Workforce Hub",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if strings.TrimSpace(a.requestID) != "" {
+				ctx = logger.WithRequestID(ctx, a.requestID)
+			} else {
+				ctx, _ = logger.EnsureRequestID(ctx, "cli")
+			}
+			cmd.SetContext(ctx)
+			cmd.Root().SetContext(ctx)
+		},
+	}
+
+	root.PersistentFlags().StringVarP(&a.workspaceDir, "workspace", "w", "", "Workspace directory containing config.yaml (or env XTWIN_WORKSPACE)")
+	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", "", "Explicit path to config.yaml")
+	root.PersistentFlags().StringVar(&a.requestID, "request-id", "", "Trace X-Request-Id propagated across logs, hooks, and audit entries")
+	root.PersistentFlags().StringVar(&a.logLevel, "log-level", "info", "Structured log level: debug|info|warn|error")
+
+	root.AddCommand(
+		a.newVersionCmd(),
+		a.newInitCmd(),
+		a.newDoctorCmd(),
+		a.newChatCmd(),
+		a.newPluginCmd(),
+		a.newGateCmd(),
+		a.newAuditCmd(),
+	)
+	return root
+}
+
+func (a *app) loadRuntime(ctx context.Context) (*runtimeDeps, error) {
+	cfg, err := config.Load(a.workspaceDir, a.configPath)
+	if err != nil {
+		return nil, err
+	}
+	_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
+
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		return nil, err
+	}
+
+	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+
+	return &runtimeDeps{cfg: cfg, store: st, host: host}, nil
+}
+
+func (a *app) newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print XTwin binary version and build metadata",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return response.OK(cmd.Context(), map[string]any{
+				"binary":  "xtwin",
+				"version": version.Get(),
+			})
+		},
+	}
+}
