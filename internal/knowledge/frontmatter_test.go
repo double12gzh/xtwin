@@ -214,6 +214,17 @@ Trailing link: [[00-Drafts/guide.md|Guide MD]].
 	if _, noChange := RewriteWikiLinks(md, "00-Drafts/nonexistent", "01-Notes/x"); noChange {
 		t.Fatalf("expected changed=false for unmatched target")
 	}
+
+	// Explicit .markdown extension is normalized on extraction and preserved on rewrite.
+	altMD := "See [[00-Drafts/alt-note.markdown]] and [[00-Drafts/alt-note.MARKDOWN#sec|Alt]].\n"
+	altTargets := ExtractWikiLinkTargets(altMD)
+	if len(altTargets) != 1 || altTargets[0] != "00-Drafts/alt-note" {
+		t.Fatalf("expected .markdown wikilink target normalized to %q, got %#v", "00-Drafts/alt-note", altTargets)
+	}
+	altRewritten, altChanged := RewriteWikiLinks(altMD, "00-Drafts/alt-note.markdown", "01-Notes/alt-note.markdown")
+	if !altChanged || !strings.Contains(altRewritten, "[[01-Notes/alt-note.markdown]]") || !strings.Contains(altRewritten, "[[01-Notes/alt-note.markdown#sec|Alt]]") {
+		t.Fatalf("expected .markdown wikilinks rewritten with extension preserved, changed=%v got:\n%s", altChanged, altRewritten)
+	}
 }
 
 func TestParseDocumentYAMLNullHandling(t *testing.T) {
