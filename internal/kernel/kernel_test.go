@@ -34,24 +34,42 @@ func (f *fakeResolver) ResolveExecutor(name string) (sdk.Executor, bool) {
 
 func (f *fakeResolver) EvaluateHooks(ctx context.Context, stage sdk.HookStage, payload sdk.HookPayload) (sdk.HookDecision, error) {
 	combined := sdk.HookDecision{Allow: true, ExtraMeta: map[string]string{}}
+	current := payload
 	for _, h := range f.hooks {
+		subscribed := false
 		for _, s := range h.Stages() {
-			if s != stage {
-				continue
+			if s == stage {
+				subscribed = true
+				break
 			}
-			d, err := h.Evaluate(ctx, stage, payload)
-			if err != nil {
-				return sdk.HookDecision{}, err
-			}
-			if !d.Allow {
-				return d, nil
-			}
-			if d.MutatedText != "" {
-				combined.MutatedText = d.MutatedText
-			}
-			for k, v := range d.ExtraMeta {
-				combined.ExtraMeta[k] = v
-			}
+		}
+		if !subscribed {
+			continue
+		}
+		d, err := h.Evaluate(ctx, stage, current)
+		if err != nil {
+			return sdk.HookDecision{}, err
+		}
+		if !d.Allow {
+			return d, nil
+		}
+		if d.MutatedText != "" {
+			combined.MutatedText = d.MutatedText
+			current.Text = d.MutatedText
+			current.Output = d.MutatedText
+		}
+		for k, v := range d.ExtraMeta {
+			combined.ExtraMeta[k] = v
+		}
+		if override := strings.TrimSpace(d.OverrideAgent); override != "" {
+			combined.OverrideAgent = override
+			current.AgentName = override
+		}
+		if d.ShortCircuit {
+			combined.ShortCircuit = true
+			combined.ShortCircuitStatus = strings.TrimSpace(d.ShortCircuitStatus)
+			combined.ShortCircuitReply = d.ShortCircuitReply
+			return combined, nil
 		}
 	}
 	return combined, nil
@@ -1203,4 +1221,337 @@ VALUES
 			t.Fatalf("expected no additional executor calls after tamper, got %d", exec.calls)
 		}
 	})
+}
+
+type kernelFuncHook struct {
+	name   string
+	stages []sdk.HookStage
+	fn     func(ctx context.Context, stage sdk.HookStage, p sdk.HookPayload) (sdk.HookDecision, error)
+}
+
+func (k kernelFuncHook) Name() string            { return k.name }
+func (k kernelFuncHook) Stages() []sdk.HookStage { return k.stages }
+func (k kernelFuncHook) Evaluate(ctx context.Context, stage sdk.HookStage, p sdk.HookPayload) (sdk.HookDecision, error) {
+	return k.fn(ctx, stage, p)
+}
+func (k kernelFuncHook) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: k.name, Kind: string(sdk.PluginKindHook), State: sdk.HealthHealthy}
+}
+
+type declarativeFakeResolver struct {
+	*fakeResolver
+	agents  map[string]config.AgentConfig
+	addenda map[string]string
+}
+
+func (d *declarativeFakeResolver) DeclarativeAgents() map[string]config.AgentConfig {
+	return d.agents
+}
+
+func (d *declarativeFakeResolver) SystemPromptAddendum(agentName string) string {
+	return d.addenda[agentName]
+}
+
+func TestRouterKnownAgentsAndDeclarativePackRegistration(t *testing.T) {
+	cfg := &config.Config{
+		Roles: config.RolesConfig{Default: "fallback-role"},
+		Agents: map[string]config.AgentConfig{
+			"assistant":  {RoutePrefix: "/ask", RouteLabel: "Assistant"},
+			"specialist": {RouteLabel: "Specialist"}, // no RoutePrefix
+		},
+	}
+	r := NewRouter(cfg)
+	r.RegisterAgents(map[string]config.AgentConfig{
+		"reviewer": {RouteLabel: "Reviewer"}, // L1 declarative pack without RoutePrefix
+	})
+
+	for _, name := range []string{"assistant", "specialist", "SPECIALIST", "fallback-role", "reviewer", "REVIEWER"} {
+		if !r.HasAgent(name) {
+			t.Fatalf("expected HasAgent(%q) to be true", name)
+		}
+	}
+	if r.HasAgent("missing") {
+		t.Fatalf("expected HasAgent(missing) to be false")
+	}
+	resolved, label, ok := r.ResolveAgent("SPECIALIST")
+	if !ok || resolved != "specialist" || label != "Specialist" {
+		t.Fatalf("unexpected ResolveAgent(SPECIALIST): resolved=%q label=%q ok=%v", resolved, label, ok)
+	}
+	if r.AgentLabel("reviewer") != "Reviewer" || r.AgentLabel("unknown") != "unknown" {
+		t.Fatalf("unexpected AgentLabel results: reviewer=%q unknown=%q", r.AgentLabel("reviewer"), r.AgentLabel("unknown"))
+	}
+}
+
+func TestEngineBeforeRouteShortCircuitFastReplyAndIgnored(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "S", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	exec := &countingExec{}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+
+	var hookCalls int
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": exec},
+		hooks: []sdk.Hook{
+			kernelFuncHook{
+				name:   "before-route-sc",
+				stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+				fn: func(_ context.Context, _ sdk.HookStage, p sdk.HookPayload) (sdk.HookDecision, error) {
+					hookCalls++
+					switch p.Text {
+					case "ping":
+						return sdk.HookDecision{
+							Allow:             true,
+							ShortCircuit:      true,
+							ShortCircuitReply: "pong",
+						}, nil
+					case "noise":
+						return sdk.HookDecision{
+							Allow:              true,
+							ShortCircuit:       true,
+							ShortCircuitStatus: "ignored",
+						}, nil
+					default:
+						return sdk.HookDecision{
+							Allow:              false,
+							DenyReason:         "denied-first",
+							ShortCircuit:       true,
+							ShortCircuitStatus: "fast_reply",
+							ShortCircuitReply:  "should-not-bypass",
+						}, nil
+					}
+				},
+			},
+		},
+	})
+
+	// 1. Default ShortCircuitStatus -> "fast_reply".
+	res1, err := eng.HandleEvent(ctx, sdk.Event{ID: "sc-1", Channel: "cli", ActorID: "u1", Text: "ping"})
+	if err != nil || res1.Status != "fast_reply" || res1.Reply != "pong" || exec.calls != 0 {
+		t.Fatalf("unexpected before_route fast_reply result: %#v calls=%d err=%v", res1, exec.calls, err)
+	}
+	// Duplicate ID must return duplicate without invoking hook again.
+	dupRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "sc-1", Channel: "cli", ActorID: "u1", Text: "ping"})
+	if err != nil || dupRes.Status != "duplicate" || hookCalls != 1 {
+		t.Fatalf("expected duplicate without re-running hook, got %#v hookCalls=%d err=%v", dupRes, hookCalls, err)
+	}
+
+	// 2. Explicit "ignored" status with empty reply.
+	res2, err := eng.HandleEvent(ctx, sdk.Event{ID: "sc-2", Channel: "cli", ActorID: "u1", Text: "noise"})
+	if err != nil || res2.Status != "ignored" || res2.Reply != "" || exec.calls != 0 {
+		t.Fatalf("unexpected before_route ignored result: %#v calls=%d err=%v", res2, exec.calls, err)
+	}
+
+	// 3. Allow=false takes precedence over ShortCircuit=true -> ErrHookDenied.
+	_, err3 := eng.HandleEvent(ctx, sdk.Event{ID: "sc-3", Channel: "cli", ActorID: "u1", Text: "bad"})
+	if !errors.Is(err3, errcode.ErrHookDenied) || exec.calls != 0 {
+		t.Fatalf("expected ErrHookDenied when Allow=false even with ShortCircuit=true, got err=%v calls=%d", err3, exec.calls)
+	}
+
+	audits, err := st.ListAudits(ctx, 10)
+	if err != nil || len(audits) < 3 {
+		t.Fatalf("expected audit entries for before_route outcomes, got %#v err=%v", audits, err)
+	}
+}
+
+func TestEngineBeforeDispatchShortCircuitSkipsExecutor(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "D", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	exec := &countingExec{}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask", RouteLabel: "Assistant"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+
+	var gotStageAgent string
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": exec},
+		hooks: []sdk.Hook{
+			kernelFuncHook{
+				name:   "before-dispatch-sc",
+				stages: []sdk.HookStage{sdk.HookStageBeforeDispatch},
+				fn: func(_ context.Context, _ sdk.HookStage, p sdk.HookPayload) (sdk.HookDecision, error) {
+					gotStageAgent = p.AgentName
+					return sdk.HookDecision{
+						Allow:              true,
+						ShortCircuit:       true,
+						ShortCircuitStatus: "fast_reply",
+						ShortCircuitReply:  "dispatch-cached",
+					}, nil
+				},
+			},
+		},
+	})
+
+	res, err := eng.HandleEvent(ctx, sdk.Event{ID: "bd-1", Channel: "cli", ActorID: "u1", Text: "/ask hello"})
+	if err != nil {
+		t.Fatalf("HandleEvent before_dispatch short-circuit failed: %v", err)
+	}
+	if res.Status != "fast_reply" || res.Reply != "dispatch-cached" || res.Route.AgentName != "assistant" || res.GateState == nil {
+		t.Fatalf("unexpected before_dispatch short-circuit result: %#v", res)
+	}
+	if exec.calls != 0 || gotStageAgent != "assistant" {
+		t.Fatalf("expected 0 executor calls and agent=assistant, got calls=%d agent=%q", exec.calls, gotStageAgent)
+	}
+
+	audits, err := st.ListAudits(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range audits {
+		if a.Action == auditActionBeforeDispatch && a.Target == "assistant" && a.Status == "fast_reply" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected event.before_dispatch audit entry for assistant, got %#v", audits)
+	}
+}
+
+func TestEngineBeforeRouteOverrideAgentAndFallback(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "O", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	workspaceDir := t.TempDir()
+	specDir := filepath.Join(workspaceDir, "agents", "specialist")
+	if err := os.MkdirAll(specDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(specDir, "SOUL.md"), []byte("SPECIALIST_SOUL_MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	defaultExec := &recordReqExec{name: "echo"}
+	specExec := &recordReqExec{name: "spec-exec"}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask", RouteLabel: "Assistant"},
+			"specialist": {
+				RouteLabel: "Specialist",
+				Executor:   "spec-exec",
+				SoulFile:   filepath.Join(specDir, "SOUL.md"),
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+
+	var overrideTo string
+	var beforeDispatchAgent string
+	res := &declarativeFakeResolver{
+		fakeResolver: &fakeResolver{
+			executors: map[string]sdk.Executor{
+				"echo":      defaultExec,
+				"spec-exec": specExec,
+			},
+			hooks: []sdk.Hook{
+				kernelFuncHook{
+					name:   "route-override",
+					stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+					fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+						return sdk.HookDecision{Allow: true, OverrideAgent: overrideTo}, nil
+					},
+				},
+				kernelFuncHook{
+					name:   "capture-dispatch-agent",
+					stages: []sdk.HookStage{sdk.HookStageBeforeDispatch},
+					fn: func(_ context.Context, _ sdk.HookStage, p sdk.HookPayload) (sdk.HookDecision, error) {
+						beforeDispatchAgent = p.AgentName
+						return sdk.HookDecision{Allow: true}, nil
+					},
+				},
+			},
+		},
+		agents: map[string]config.AgentConfig{
+			"l1-pack": {RouteLabel: "L1 Pack"},
+		},
+		addenda: map[string]string{
+			"l1-pack": "L1_PACK_ADDENDUM",
+		},
+	}
+	eng := NewEngine(cfg, st, res)
+
+	// 1. Valid override to agent without RoutePrefix ("specialist").
+	overrideTo = "specialist"
+	r1, err := eng.HandleEvent(ctx, sdk.Event{ID: "ov-1", Channel: "cli", ActorID: "u1", Text: "need specialist"})
+	if err != nil {
+		t.Fatalf("override to specialist failed: %v", err)
+	}
+	if r1.Status != "ok" || r1.Route.AgentName != "specialist" || r1.Route.Label != "Specialist" {
+		t.Fatalf("unexpected override route result: %#v", r1)
+	}
+	if beforeDispatchAgent != "specialist" || specExec.lastReq.AgentName != "specialist" || !strings.Contains(specExec.lastReq.SystemPrompt, "SPECIALIST_SOUL_MARKER") {
+		t.Fatalf("expected specialist soul & executor, got beforeDispatchAgent=%q req=%#v", beforeDispatchAgent, specExec.lastReq)
+	}
+
+	// 2. Case-insensitive canonical override ("SPECIALIST") over direct /ask prefix.
+	overrideTo = "SPECIALIST"
+	r2, err := eng.HandleEvent(ctx, sdk.Event{ID: "ov-2", Channel: "cli", ActorID: "u1", Text: "/ask question"})
+	if err != nil || r2.Route.AgentName != "specialist" || specExec.lastReq.UntrustedContent != "question" {
+		t.Fatalf("unexpected case-insensitive override result: %#v req=%#v err=%v", r2, specExec.lastReq, err)
+	}
+
+	// 3. Valid override to L1 declarative agent without RoutePrefix.
+	overrideTo = "l1-pack"
+	r3, err := eng.HandleEvent(ctx, sdk.Event{ID: "ov-3", Channel: "cli", ActorID: "u1", Text: "use pack"})
+	if err != nil || r3.Route.AgentName != "l1-pack" || !strings.Contains(defaultExec.lastReq.SystemPrompt, "L1_PACK_ADDENDUM") {
+		t.Fatalf("unexpected L1 override result: %#v req=%#v err=%v", r3, defaultExec.lastReq, err)
+	}
+
+	// 4. Unknown override_agent safely falls back to router-resolved "assistant" and records ignored audit.
+	overrideTo = "missing-agent"
+	r4, err := eng.HandleEvent(ctx, sdk.Event{ID: "ov-4", Channel: "cli", ActorID: "u1", Text: "fallback test"})
+	if err != nil || r4.Status != "ok" || r4.Route.AgentName != "assistant" || defaultExec.lastReq.AgentName != "assistant" {
+		t.Fatalf("expected safe fallback to assistant, got %#v req=%#v err=%v", r4, defaultExec.lastReq, err)
+	}
+
+	// 5. Control command (/status) is NOT hijacked by OverrideAgent.
+	overrideTo = "specialist"
+	r5, err := eng.HandleEvent(ctx, sdk.Event{ID: "ov-5", Channel: "cli", ActorID: "u1", Text: "/status"})
+	if err != nil || r5.Status != "control" || r5.Route.Action != ActionStatus {
+		t.Fatalf("expected control command /status not to be hijacked, got %#v err=%v", r5, err)
+	}
+
+	audits, err := st.ListAudits(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSpecOK, sawMissingIgnored bool
+	for _, a := range audits {
+		if a.Action == auditActionRouteOverride && a.Target == "specialist" && a.Status == "ok" {
+			sawSpecOK = true
+		}
+		if a.Action == auditActionRouteOverride && a.Target == "missing-agent" && a.Status == "ignored" {
+			sawMissingIgnored = true
+		}
+	}
+	if !sawSpecOK || !sawMissingIgnored {
+		t.Fatalf("expected route_override audits (ok=%v, ignored=%v), got %#v", sawSpecOK, sawMissingIgnored, audits)
+	}
 }

@@ -36,10 +36,17 @@ type ChannelProvider interface {
 	Channels() []sdk.Channel
 }
 
+const (
+	defaultShortCircuitStatus = "fast_reply"
+	auditActionBeforeRoute    = "event.before_route"
+	auditActionBeforeDispatch = "event.before_dispatch"
+	auditActionRouteOverride  = "event.route_override"
+)
+
 // HandleResult summarizes the outcome of processing one Event through the microkernel.
 type HandleResult struct {
 	RequestID  string              `json:"request_id"`
-	Status     string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate
+	Status     string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate | fast_reply
 	Route      RouteResult         `json:"route"`
 	Reply      string              `json:"reply"`
 	Dispatch   *sdk.DispatchResult `json:"dispatch,omitempty"`
@@ -215,6 +222,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 	}
 
 	// Stage 1: before_route governance hooks.
+	var overrideAgent string
 	if e.plugins != nil {
 		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
 			Stage:     sdk.HookStageBeforeRoute,
@@ -229,13 +237,25 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}
 		if !dec.Allow {
 			reason := nonEmpty(dec.DenyReason, "blocked at before_route")
-			e.recordAudit(ctx, ev.ActorID, "event.before_route", ev.Channel, "denied", reason, time.Since(start).Milliseconds())
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeRoute, ev.Channel, "denied", reason, time.Since(start).Milliseconds())
 			return HandleResult{}, errcode.ErrHookDenied.WithMsg(reason)
 		}
 		if dec.MutatedText != "" {
 			text = dec.MutatedText
 		}
 		mergeMap(meta, dec.ExtraMeta)
+		overrideAgent = strings.TrimSpace(dec.OverrideAgent)
+		if dec.ShortCircuit {
+			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeRoute, nonEmpty(ev.Channel, "cli"), status, "short-circuited by before_route hook", durationMS)
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     status,
+				Reply:      dec.ShortCircuitReply,
+				DurationMS: durationMS,
+			}, nil
+		}
 	}
 
 	// Stage 2: deterministic zero-token routing.
@@ -252,6 +272,25 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 	// Stage 3: deterministic control commands (/status, /help, /gate, /pause, /resume).
 	if route.Mode == RouteModeControl {
 		return e.handleControl(ctx, ev, route, start)
+	}
+
+	if overrideAgent != "" {
+		if resolvedName, resolvedLabel, ok := e.resolveKnownAgent(overrideAgent); ok {
+			prevAgent := route.AgentName
+			route.AgentName = resolvedName
+			route.Label = resolvedLabel
+			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, route.AgentName, "ok",
+				fmt.Sprintf("before_route hook overrode agent from %q to %q", prevAgent, route.AgentName),
+				time.Since(start).Milliseconds())
+		} else {
+			logger.Warn(ctx, "ignoring unknown override_agent from before_route hook",
+				zap.String("override_agent", overrideAgent),
+				zap.String("fallback_agent", route.AgentName),
+			)
+			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, overrideAgent, "ignored",
+				fmt.Sprintf("unknown override_agent %q; keeping %q", overrideAgent, route.AgentName),
+				time.Since(start).Milliseconds())
+		}
 	}
 
 	// Stage 4: approval gate & pause enforcement.
@@ -321,13 +360,26 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}
 		if !dec.Allow {
 			reason := nonEmpty(dec.DenyReason, "blocked at before_dispatch")
-			e.recordAudit(ctx, ev.ActorID, "event.before_dispatch", route.AgentName, "denied", reason, time.Since(start).Milliseconds())
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, "denied", reason, time.Since(start).Milliseconds())
 			return HandleResult{}, errcode.ErrHookDenied.WithMsg(reason)
 		}
 		if dec.MutatedText != "" {
 			untrusted = dec.MutatedText
 		}
 		mergeMap(meta, dec.ExtraMeta)
+		if dec.ShortCircuit {
+			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, status, "short-circuited by before_dispatch hook", durationMS)
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     status,
+				Route:      route,
+				Reply:      dec.ShortCircuitReply,
+				GateState:  &gate,
+				DurationMS: durationMS,
+			}, nil
+		}
 	}
 
 	// Stage 6: budget hard-stop guardrail, secure prompt composition & executor resolution.
@@ -555,6 +607,52 @@ func (e *Engine) resolveExecutorName(agentName, gateExecutor string) string {
 	return nonEmpty(gateExecutor, nonEmpty(e.cfg.Executor.Type, "echo"))
 }
 
+func (e *Engine) resolveKnownAgent(name string) (string, string, bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if e.cfg != nil {
+		if ag, exists := e.cfg.Agents[trimmed]; exists {
+			return trimmed, nonEmpty(strings.TrimSpace(ag.RouteLabel), trimmed), true
+		}
+		keys := make([]string, 0, len(e.cfg.Agents))
+		for k := range e.cfg.Agents {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.EqualFold(k, trimmed) {
+				ag := e.cfg.Agents[k]
+				return k, nonEmpty(strings.TrimSpace(ag.RouteLabel), k), true
+			}
+		}
+	}
+	if e.router != nil {
+		if resolved, label, exists := e.router.ResolveAgent(trimmed); exists {
+			return resolved, label, true
+		}
+	}
+	if dp, isDP := e.plugins.(DeclarativeProvider); isDP && dp != nil {
+		decl := dp.DeclarativeAgents()
+		if ag, exists := decl[trimmed]; exists {
+			return trimmed, nonEmpty(strings.TrimSpace(ag.RouteLabel), trimmed), true
+		}
+		keys := make([]string, 0, len(decl))
+		for k := range decl {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.EqualFold(k, trimmed) {
+				ag := decl[k]
+				return k, nonEmpty(strings.TrimSpace(ag.RouteLabel), k), true
+			}
+		}
+	}
+	return "", "", false
+}
+
 func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispRes sdk.DispatchResult) {
 	if e.store == nil || dispRes.Usage == nil {
 		return
@@ -597,6 +695,9 @@ func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispR
 }
 
 func (e *Engine) recordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {
+	if e.store == nil {
+		return
+	}
 	if actor == "" {
 		actor = "anonymous"
 	}

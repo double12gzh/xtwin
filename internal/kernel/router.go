@@ -4,6 +4,7 @@ package kernel
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
@@ -56,6 +57,8 @@ type Router struct {
 	defaultAgent      string
 	coordinatorPrefix string
 	routes            map[string]prefixRoute
+	agents            map[string]prefixRoute
+	agentsLower       map[string]prefixRoute
 	ownerSet          map[string]struct{}
 }
 
@@ -95,7 +98,29 @@ var (
 // NewRouter builds a dynamic Router directly from workspace configuration.
 func NewRouter(cfg *config.Config) *Router {
 	routes := make(map[string]prefixRoute, len(cfg.Agents))
-	for name, agent := range cfg.Agents {
+	agents := make(map[string]prefixRoute, len(cfg.Agents)+1)
+	agentsLower := make(map[string]prefixRoute, len(cfg.Agents)+1)
+
+	agentNames := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		agentNames = append(agentNames, name)
+	}
+	sort.Strings(agentNames)
+
+	for _, name := range agentNames {
+		agent := cfg.Agents[name]
+		trimmedName := strings.TrimSpace(name)
+		if trimmedName == "" {
+			continue
+		}
+		label := strings.TrimSpace(agent.RouteLabel)
+		if label == "" {
+			label = trimmedName
+		}
+		pr := prefixRoute{AgentName: trimmedName, Label: label}
+		agents[trimmedName] = pr
+		agentsLower[strings.ToLower(trimmedName)] = pr
+
 		pfx := strings.ToLower(strings.TrimSpace(agent.RoutePrefix))
 		if pfx == "" {
 			continue
@@ -103,11 +128,14 @@ func NewRouter(cfg *config.Config) *Router {
 		if !strings.HasPrefix(pfx, "/") {
 			pfx = "/" + pfx
 		}
-		label := strings.TrimSpace(agent.RouteLabel)
-		if label == "" {
-			label = name
+		routes[pfx] = pr
+	}
+	if def := strings.TrimSpace(cfg.Roles.Default); def != "" {
+		if _, exists := agentsLower[strings.ToLower(def)]; !exists {
+			pr := prefixRoute{AgentName: def, Label: def}
+			agents[def] = pr
+			agentsLower[strings.ToLower(def)] = pr
 		}
-		routes[pfx] = prefixRoute{AgentName: name, Label: label}
 	}
 	owners := make(map[string]struct{}, len(cfg.Gate.OwnerIDs))
 	for _, id := range cfg.Gate.OwnerIDs {
@@ -131,6 +159,8 @@ func NewRouter(cfg *config.Config) *Router {
 		defaultAgent:      cfg.Roles.Default,
 		coordinatorPrefix: coordPrefix,
 		routes:            routes,
+		agents:            agents,
+		agentsLower:       agentsLower,
 		ownerSet:          owners,
 	}
 }
@@ -138,7 +168,37 @@ func NewRouter(cfg *config.Config) *Router {
 // RegisterAgents dynamically merges additional agents/routes (e.g. from L1 declarative plugin packs)
 // without overriding explicit routes already configured in config.yaml.
 func (r *Router) RegisterAgents(extra map[string]config.AgentConfig) {
-	for name, agent := range extra {
+	if r.routes == nil {
+		r.routes = make(map[string]prefixRoute)
+	}
+	if r.agents == nil {
+		r.agents = make(map[string]prefixRoute)
+	}
+	if r.agentsLower == nil {
+		r.agentsLower = make(map[string]prefixRoute)
+	}
+	names := make([]string, 0, len(extra))
+	for name := range extra {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		agent := extra[name]
+		trimmedName := strings.TrimSpace(name)
+		if trimmedName == "" {
+			continue
+		}
+		label := strings.TrimSpace(agent.RouteLabel)
+		if label == "" {
+			label = trimmedName
+		}
+		pr := prefixRoute{AgentName: trimmedName, Label: label}
+		if _, exists := r.agentsLower[strings.ToLower(trimmedName)]; !exists {
+			r.agents[trimmedName] = pr
+			r.agentsLower[strings.ToLower(trimmedName)] = pr
+		}
+
 		pfx := strings.ToLower(strings.TrimSpace(agent.RoutePrefix))
 		if pfx == "" {
 			continue
@@ -149,12 +209,41 @@ func (r *Router) RegisterAgents(extra map[string]config.AgentConfig) {
 		if _, exists := r.routes[pfx]; exists {
 			continue
 		}
-		label := strings.TrimSpace(agent.RouteLabel)
-		if label == "" {
-			label = name
-		}
-		r.routes[pfx] = prefixRoute{AgentName: name, Label: label}
+		r.routes[pfx] = pr
 	}
+}
+
+// ResolveAgent resolves an agent name (exact match first, then case-insensitive) to its
+// canonical configured/declarative agent name and display label.
+func (r *Router) ResolveAgent(name string) (agentName, label string, ok bool) {
+	if r == nil {
+		return "", "", false
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if pr, exists := r.agents[trimmed]; exists {
+		return pr.AgentName, pr.Label, true
+	}
+	if pr, exists := r.agentsLower[strings.ToLower(trimmed)]; exists {
+		return pr.AgentName, pr.Label, true
+	}
+	return "", "", false
+}
+
+// HasAgent returns true when name matches any configured or declarative agent.
+func (r *Router) HasAgent(name string) bool {
+	_, _, ok := r.ResolveAgent(name)
+	return ok
+}
+
+// AgentLabel returns the display label for a known agent, or the trimmed name when unset.
+func (r *Router) AgentLabel(name string) string {
+	if _, label, ok := r.ResolveAgent(name); ok {
+		return label
+	}
+	return strings.TrimSpace(name)
 }
 
 // IsOwnerAllowed returns true when no owner whitelist is configured or actorID is explicitly allowed.

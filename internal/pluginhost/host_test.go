@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
@@ -206,4 +207,255 @@ func indexStr(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+type funcHook struct {
+	name   string
+	stages []sdk.HookStage
+	fn     func(ctx context.Context, stage sdk.HookStage, payload sdk.HookPayload) (sdk.HookDecision, error)
+}
+
+func (f funcHook) Name() string            { return f.name }
+func (f funcHook) Stages() []sdk.HookStage { return f.stages }
+func (f funcHook) Evaluate(ctx context.Context, stage sdk.HookStage, payload sdk.HookPayload) (sdk.HookDecision, error) {
+	return f.fn(ctx, stage, payload)
+}
+func (f funcHook) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: f.name, Kind: string(sdk.PluginKindHook), State: sdk.HealthHealthy}
+}
+
+func TestEvaluateHooksShortCircuitStopsChainAndPropagatesOverride(t *testing.T) {
+	var hook3Calls atomic.Int32
+	var gotWebhookPayload sdk.HookPayload
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotWebhookPayload)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sdk.HookDecision{
+			Allow:              true,
+			ShortCircuit:       true,
+			ShortCircuitStatus: " fast_reply ",
+			ShortCircuitReply:  "cached-reply",
+			ExtraMeta:          map[string]string{"h2": "2"},
+		})
+	}))
+	defer srv.Close()
+
+	reg := sdk.NewRegistry()
+	if err := reg.RegisterHook(funcHook{
+		name:   "01-first",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			return sdk.HookDecision{
+				Allow:         true,
+				MutatedText:   "cleaned",
+				ExtraMeta:     map[string]string{"h1": "1"},
+				OverrideAgent: " specialist ",
+			}, nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterHook(funcHook{
+		name:   "03-never",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			hook3Calls.Add(1)
+			return sdk.HookDecision{Allow: true}, nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Note: L3 hooks run before L2 manifest hooks; register a second L3 hook sorted between 01 and 03,
+	// and also verify L2 webhook short-circuit independently below.
+	var l3AfterStopCalls atomic.Int32
+	reg2 := sdk.NewRegistry()
+	if err := reg2.RegisterHook(funcHook{
+		name:   "01-first",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			return sdk.HookDecision{
+				Allow:         true,
+				MutatedText:   "cleaned",
+				ExtraMeta:     map[string]string{"h1": "1"},
+				OverrideAgent: " specialist ",
+			}, nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg2.RegisterHook(funcHook{
+		name:   "02-stop",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, p sdk.HookPayload) (sdk.HookDecision, error) {
+			if p.Text != "cleaned" || p.AgentName != "specialist" {
+				t.Fatalf("expected mutated text and overridden agent in subsequent hook payload, got %#v", p)
+			}
+			return sdk.HookDecision{
+				Allow:              true,
+				ShortCircuit:       true,
+				ShortCircuitStatus: " fast_reply ",
+				ShortCircuitReply:  "l3-cached",
+				ExtraMeta:          map[string]string{"h2": "2"},
+			}, nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg2.RegisterHook(funcHook{
+		name:   "03-never",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			l3AfterStopCalls.Add(1)
+			return sdk.HookDecision{Allow: true}, nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hostL3, err := Load(&config.Config{}, reg2)
+	if err != nil {
+		t.Fatalf("Load L3 host failed: %v", err)
+	}
+	dec, err := hostL3.EvaluateHooks(context.Background(), sdk.HookStageBeforeRoute, sdk.HookPayload{Text: "raw"})
+	if err != nil {
+		t.Fatalf("EvaluateHooks L3 failed: %v", err)
+	}
+	if l3AfterStopCalls.Load() != 0 {
+		t.Fatalf("expected hook after short-circuit not to be invoked, got %d calls", l3AfterStopCalls.Load())
+	}
+	if !dec.Allow || !dec.ShortCircuit || dec.ShortCircuitStatus != "fast_reply" || dec.ShortCircuitReply != "l3-cached" || dec.OverrideAgent != "specialist" || dec.MutatedText != "cleaned" || dec.ExtraMeta["h1"] != "1" || dec.ExtraMeta["h2"] != "2" {
+		t.Fatalf("unexpected combined L3 decision: %#v", dec)
+	}
+
+	// Verify L2 webhook short-circuit receives mutated text & override agent from prior hook and stops chain before second webhook.
+	var secondWebhookCalls atomic.Int32
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		secondWebhookCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sdk.HookDecision{Allow: true})
+	}))
+	defer srv2.Close()
+
+	regOnlyFirst := sdk.NewRegistry()
+	_ = regOnlyFirst.RegisterHook(funcHook{
+		name:   "01-first",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			return sdk.HookDecision{Allow: true, MutatedText: "cleaned", OverrideAgent: "specialist"}, nil
+		},
+	})
+	hostL2, err := Load(&config.Config{
+		Plugins: []sdk.PluginManifest{
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "wh-stop",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindHook,
+				Transport:  sdk.TransportWebhook,
+				Endpoint:   srv.URL + "/hook",
+				Hooks:      []sdk.HookStage{sdk.HookStageBeforeRoute},
+			},
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "wh-after",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindHook,
+				Transport:  sdk.TransportWebhook,
+				Endpoint:   srv2.URL + "/hook",
+				Hooks:      []sdk.HookStage{sdk.HookStageBeforeRoute},
+			},
+		},
+	}, regOnlyFirst)
+	if err != nil {
+		t.Fatalf("Load L2 host failed: %v", err)
+	}
+	dec2, err := hostL2.EvaluateHooks(context.Background(), sdk.HookStageBeforeRoute, sdk.HookPayload{Text: "raw"})
+	if err != nil {
+		t.Fatalf("EvaluateHooks L2 failed: %v", err)
+	}
+	if secondWebhookCalls.Load() != 0 || hook3Calls.Load() != 0 {
+		t.Fatalf("expected subsequent webhook not to be invoked, got %d", secondWebhookCalls.Load())
+	}
+	if gotWebhookPayload.Text != "cleaned" || gotWebhookPayload.AgentName != "specialist" {
+		t.Fatalf("expected webhook payload to carry cleaned text and specialist agent, got %#v", gotWebhookPayload)
+	}
+	if !dec2.ShortCircuit || dec2.ShortCircuitReply != "cached-reply" || dec2.ShortCircuitStatus != "fast_reply" {
+		t.Fatalf("unexpected L2 webhook short-circuit decision: %#v", dec2)
+	}
+}
+
+func TestEvaluateHooksDenyPrecedenceOverShortCircuit(t *testing.T) {
+	var secondCalls atomic.Int32
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterHook(funcHook{
+		name:   "01-deny",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			return sdk.HookDecision{
+				Allow:              false,
+				DenyReason:         "blocked",
+				ShortCircuit:       true,
+				ShortCircuitStatus: "fast_reply",
+				ShortCircuitReply:  "should-not-bypass",
+			}, nil
+		},
+	})
+	_ = reg.RegisterHook(funcHook{
+		name:   "02-after",
+		stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			secondCalls.Add(1)
+			return sdk.HookDecision{Allow: true}, nil
+		},
+	})
+
+	host, err := Load(&config.Config{}, reg)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	dec, err := host.EvaluateHooks(context.Background(), sdk.HookStageBeforeRoute, sdk.HookPayload{Text: "hi"})
+	if err != nil {
+		t.Fatalf("EvaluateHooks failed: %v", err)
+	}
+	if dec.Allow || dec.DenyReason != "blocked" {
+		t.Fatalf("expected Allow=false precedence over ShortCircuit, got %#v", dec)
+	}
+	if secondCalls.Load() != 0 {
+		t.Fatalf("expected second hook not to be called after deny")
+	}
+}
+
+func TestEvaluateHooksStdioShortCircuitAndOverride(t *testing.T) {
+	scriptPath := filepath.Join(t.TempDir(), "hook.sh")
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"allow\":true,\"short_circuit\":true,\"short_circuit_status\":\"ignored\",\"short_circuit_reply\":\"\",\"override_agent\":\"ops\"}}\\n'\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := Load(&config.Config{
+		Plugins: []sdk.PluginManifest{
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "stdio-sc",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindHook,
+				Transport:  sdk.TransportStdio,
+				Command:    []string{scriptPath},
+				Hooks:      []sdk.HookStage{sdk.HookStageBeforeRoute},
+				Timeout:    "3s",
+			},
+		},
+	}, sdk.NewRegistry())
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	dec, err := host.EvaluateHooks(context.Background(), sdk.HookStageBeforeRoute, sdk.HookPayload{Text: "ping"})
+	if err != nil {
+		t.Fatalf("EvaluateHooks failed: %v", err)
+	}
+	if !dec.Allow || !dec.ShortCircuit || dec.ShortCircuitStatus != "ignored" || dec.ShortCircuitReply != "" || dec.OverrideAgent != "ops" {
+		t.Fatalf("unexpected stdio short-circuit decision: %#v", dec)
+	}
 }
