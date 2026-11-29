@@ -3,10 +3,12 @@ package builtin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -448,5 +450,122 @@ func TestOpenAIExecutorThinkTagsMultiTurnToolCalling(t *testing.T) {
 				t.Fatalf("final Output = %q, want %q", res.Output, tc.wantFinalOutput)
 			}
 		})
+	}
+}
+
+type staticToolProvider struct {
+	output string
+}
+
+func (s staticToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinition, error) {
+	return []sdk.ToolDefinition{
+		{
+			Server:        "kb",
+			Name:          "read",
+			QualifiedName: "kb__read",
+			Description:   "Read note",
+			InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+	}, nil
+}
+
+func (s staticToolProvider) CallTool(_ context.Context, _, _ string) (sdk.ToolCallResult, error) {
+	return sdk.ToolCallResult{Content: s.output}, nil
+}
+
+func (s staticToolProvider) Health(_ context.Context) []sdk.HealthReport { return nil }
+func (s staticToolProvider) Close() error                                { return nil }
+
+func TestOpenAIExecutorToolOutputUTF8SafeTruncation(t *testing.T) {
+	for _, pad := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("cjk_pad_%d", pad), func(t *testing.T) {
+			round := 0
+			var capturedToolContent string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				round++
+				var req chatCompletionReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				if round == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "call-utf8-1",
+						"choices": []map[string]any{
+							{
+								"message": map[string]any{
+									"role": "assistant",
+									"tool_calls": []map[string]any{
+										{
+											"id":   "tc-utf8",
+											"type": "function",
+											"function": map[string]any{
+												"name":      "kb__read",
+												"arguments": `{}`,
+											},
+										},
+									},
+								},
+							},
+						},
+					})
+					return
+				}
+				if len(req.Messages) > 0 {
+					capturedToolContent = req.Messages[len(req.Messages)-1].Content
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "call-utf8-2",
+					"choices": []map[string]any{
+						{"message": map[string]any{"role": "assistant", "content": "done"}},
+					},
+				})
+			}))
+			defer srv.Close()
+
+			payload := strings.Repeat("a", pad) + strings.Repeat("中", 6000)
+			cfg := &config.Config{
+				Executor: config.ExecutorConfig{
+					Type:    "openai",
+					Model:   "gpt-4o-mini",
+					BaseURL: srv.URL,
+					Timeout: "5s",
+				},
+			}
+			ex := NewOpenAIExecutorWithTools(cfg, staticToolProvider{output: payload})
+			res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+				RequestID:      "req-utf8",
+				AgentName:      "assistant",
+				RenderedPrompt: "Read note",
+			})
+			if err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if res.Output != "done" {
+				t.Fatalf("unexpected Output %q", res.Output)
+			}
+			if !utf8.ValidString(capturedToolContent) {
+				t.Fatalf("captured round-2 tool content is not valid UTF-8")
+			}
+			if strings.Contains(capturedToolContent, "\ufffd") {
+				t.Fatalf("captured round-2 tool content contains U+FFFD replacement char")
+			}
+			if !strings.HasSuffix(capturedToolContent, "\n...[truncated]") {
+				t.Fatalf("expected truncated suffix on round-2 tool content, got tail=%q", capturedToolContent[max(0, len(capturedToolContent)-32):])
+			}
+			prefix := strings.TrimSuffix(capturedToolContent, "\n...[truncated]")
+			if len(prefix) > maxToolOutputLen {
+				t.Fatalf("expected truncated prefix len <= %d, got %d", maxToolOutputLen, len(prefix))
+			}
+		})
+	}
+
+	// Verify 4-byte emoji boundary and HTTP error snippet helper.
+	emojiOut := truncateUTF8Bytes(strings.Repeat("🚀", 5), 6, "...")
+	if !utf8.ValidString(emojiOut) || strings.Contains(emojiOut, "\ufffd") || emojiOut != "🚀..." {
+		t.Fatalf("unexpected 4-byte emoji truncation: %q", emojiOut)
+	}
+	errBody := strings.Repeat("错", 100)
+	mapped := mapUpstreamHTTPError(http.StatusInternalServerError, "http://127.0.0.1", errBody)
+	if !utf8.ValidString(mapped.Error()) || strings.Contains(mapped.Error(), "\ufffd") {
+		t.Fatalf("mapUpstreamHTTPError produced invalid UTF-8: %q", mapped.Error())
 	}
 }
