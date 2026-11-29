@@ -302,6 +302,9 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 	if err := migrateReliabilityTx(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateKnowledgeTx(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
