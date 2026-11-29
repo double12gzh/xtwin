@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 
@@ -363,7 +364,7 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := c.redactErrorText(strings.TrimSpace(string(rawBytes)))
 		if len(snippet) > 240 {
-			snippet = snippet[:240] + "..."
+			snippet = truncateUTF8Bytes(snippet, 240, "...")
 		}
 		return errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s API HTTP %d (%s %s): %s", c.kind, resp.StatusCode, method, u.Path, snippet)).
@@ -384,6 +385,29 @@ func (c *Client) redactErrorText(raw string) string {
 		out = strings.ReplaceAll(out, c.token, redactedMask)
 	}
 	return forgeSecretPattern.ReplaceAllString(out, redactedMask)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	limit := maxBytes
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	prefix := s[:limit]
+	for prefix != "" {
+		r, size := utf8.DecodeLastRuneInString(prefix)
+		if r == utf8.RuneError && size == 1 {
+			prefix = prefix[:len(prefix)-1]
+			continue
+		}
+		break
+	}
+	return prefix + suffix
 }
 
 func (c *Client) gitLabProjectURL(owner, repo, suffix string) string {
