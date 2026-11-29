@@ -460,3 +460,56 @@ channels:
 		})
 	}
 }
+
+func TestWebExpectedHostsConfig(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+web:
+  enabled: true
+  expected_hosts:
+    - " Console.Internal.Test "
+    - ""
+    - "console.internal.test:8443"
+    - "[::1]:8080"
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load with web.expected_hosts failed: %v", err)
+	}
+	want := []string{"console.internal.test", "console.internal.test:8443", "[::1]:8080"}
+	if len(cfg.Web.ExpectedHosts) != len(want) {
+		t.Fatalf("expected %d normalized hosts, got %#v", len(want), cfg.Web.ExpectedHosts)
+	}
+	for i := range want {
+		if cfg.Web.ExpectedHosts[i] != want[i] {
+			t.Fatalf("expected host[%d]=%q, got %q", i, want[i], cfg.Web.ExpectedHosts[i])
+		}
+	}
+
+	for _, badHost := range []string{"https://console.internal.test", "console.internal.test/path", "user@console.internal.test"} {
+		badWS := t.TempDir()
+		badYAML := `version: "1"
+roles:
+  default: assistant
+agents:
+  assistant: {}
+web:
+  enabled: true
+  expected_hosts:
+    - "` + badHost + `"
+`
+		if err := os.WriteFile(filepath.Join(badWS, "config.yaml"), []byte(badYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(badWS, ""); !errors.Is(err, errcode.ErrConfigInvalid) {
+			t.Fatalf("expected ErrConfigInvalid for malformed expected_host %q, got %v", badHost, err)
+		}
+	}
+}

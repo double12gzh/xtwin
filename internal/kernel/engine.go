@@ -3,11 +3,13 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -39,11 +41,31 @@ type ChannelProvider interface {
 }
 
 const (
-	defaultShortCircuitStatus = "fast_reply"
-	auditActionBeforeRoute    = "event.before_route"
-	auditActionBeforeDispatch = "event.before_dispatch"
-	auditActionRouteOverride  = "event.route_override"
+	defaultShortCircuitStatus   = "fast_reply"
+	auditActionBeforeRoute      = "event.before_route"
+	auditActionBeforeDispatch   = "event.before_dispatch"
+	auditActionRouteOverride    = "event.route_override"
+	metricOtherLabel            = "other"
+	metricChannelFeishu         = "feishu"
+	metricStatusDenied          = "denied"
+	metricStatusDuplicate       = "duplicate"
+	metricStatusError           = "error"
+	metricStatusPendingApproval = "pending_approval"
+	metricStatusGateBlocked     = "gate_blocked"
 )
+
+// EventMetricKey identifies a low-cardinality (channel, status) runtime counter bucket.
+type EventMetricKey struct {
+	Channel string
+	Status  string
+}
+
+// EngineMetricsSnapshot holds zero-PII runtime counters captured by Engine.
+type EngineMetricsSnapshot struct {
+	EventsByChannelStatus  map[EventMetricKey]int64
+	AdmissionDropsByReason map[string]int64
+	ObserveShadowTotal     int64
+}
 
 // HandleResult summarizes the outcome of processing one Event through the microkernel.
 type HandleResult struct {
@@ -59,13 +81,17 @@ type HandleResult struct {
 
 // Engine executes the end-to-end XTwin microkernel pipeline.
 type Engine struct {
-	cfg       *config.Config
-	store     *store.Store
-	router    *Router
-	admission *AdmissionFilter
-	plugins   PluginResolver
-	dedup     *IdempotencyCache
-	outbox    *EffectRunner
+	cfg                 *config.Config
+	store               *store.Store
+	router              *Router
+	admission           *AdmissionFilter
+	plugins             PluginResolver
+	dedup               *IdempotencyCache
+	outbox              *EffectRunner
+	metricsMu           sync.Mutex
+	eventCounts         map[EventMetricKey]int64
+	admissionDropCounts map[string]int64
+	observeShadowCount  int64
 }
 
 // NewEngine creates an Engine wired with workspace config, local store, and plugin host.
@@ -88,13 +114,105 @@ func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Eng
 		outbox = NewEffectRunner(st)
 	}
 	return &Engine{
-		cfg:       cfg,
-		store:     st,
-		router:    r,
-		admission: admFilter,
-		plugins:   plugins,
-		dedup:     NewIdempotencyCache(2000),
-		outbox:    outbox,
+		cfg:                 cfg,
+		store:               st,
+		router:              r,
+		admission:           admFilter,
+		plugins:             plugins,
+		dedup:               NewIdempotencyCache(2000),
+		outbox:              outbox,
+		eventCounts:         make(map[EventMetricKey]int64),
+		admissionDropCounts: make(map[string]int64),
+	}
+}
+
+// MetricsSnapshot returns a zero-PII defensive copy of Engine runtime counters.
+func (e *Engine) MetricsSnapshot() EngineMetricsSnapshot {
+	if e == nil {
+		return EngineMetricsSnapshot{}
+	}
+	e.metricsMu.Lock()
+	defer e.metricsMu.Unlock()
+
+	evCopy := make(map[EventMetricKey]int64, len(e.eventCounts))
+	for k, v := range e.eventCounts {
+		evCopy[k] = v
+	}
+	dropCopy := make(map[string]int64, len(e.admissionDropCounts))
+	for k, v := range e.admissionDropCounts {
+		dropCopy[k] = v
+	}
+	return EngineMetricsSnapshot{
+		EventsByChannelStatus:  evCopy,
+		AdmissionDropsByReason: dropCopy,
+		ObserveShadowTotal:     e.observeShadowCount,
+	}
+}
+
+func (e *Engine) recordEventMetric(channel, status string) {
+	if e == nil {
+		return
+	}
+	key := EventMetricKey{
+		Channel: sanitizeMetricChannel(channel),
+		Status:  sanitizeMetricStatus(status),
+	}
+	e.metricsMu.Lock()
+	if e.eventCounts == nil {
+		e.eventCounts = make(map[EventMetricKey]int64)
+	}
+	e.eventCounts[key]++
+	e.metricsMu.Unlock()
+}
+
+func (e *Engine) recordAdmissionDropMetric(reason string) {
+	if e == nil {
+		return
+	}
+	r := sanitizeAdmissionReason(reason)
+	e.metricsMu.Lock()
+	if e.admissionDropCounts == nil {
+		e.admissionDropCounts = make(map[string]int64)
+	}
+	e.admissionDropCounts[r]++
+	e.metricsMu.Unlock()
+}
+
+func (e *Engine) recordObserveShadowMetric() {
+	if e == nil {
+		return
+	}
+	e.metricsMu.Lock()
+	e.observeShadowCount++
+	e.metricsMu.Unlock()
+}
+
+func sanitizeMetricChannel(ch string) string {
+	switch strings.ToLower(strings.TrimSpace(ch)) {
+	case "":
+		return RouteModeDefault
+	case "cli", "web", metricChannelFeishu, "telegram", "dingtalk", "slack", "discord", "webhook", RouteModeDefault, "deferred":
+		return strings.ToLower(strings.TrimSpace(ch))
+	default:
+		return metricOtherLabel
+	}
+}
+
+func sanitizeMetricStatus(st string) string {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "ok", RouteModeControl, metricStatusPendingApproval, metricStatusGateBlocked, AdmissionDecisionIgnored, metricStatusDuplicate, defaultShortCircuitStatus, AdmissionDecisionObserveShadow, metricStatusDenied, metricStatusError:
+		return strings.ToLower(strings.TrimSpace(st))
+	default:
+		return metricOtherLabel
+	}
+}
+
+func sanitizeAdmissionReason(reason string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "empty_message", "pure_ack", "min_length", "ignore_pattern":
+		return strings.ToLower(strings.TrimSpace(reason))
+	default:
+		return metricOtherLabel
 	}
 }
 
@@ -199,8 +317,23 @@ func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Ev
 
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
 // before_dispatch hooks -> fenced prompt -> executor -> after_result hooks -> audit log -> on_audit hooks.
-func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, error) {
+func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResult, retErr error) {
 	start := time.Now()
+	defer func() {
+		status := res.Status
+		if status == "" {
+			if retErr != nil {
+				if errors.Is(retErr, errcode.ErrHookDenied) || errors.Is(retErr, errcode.ErrUnauthorized) {
+					status = metricStatusDenied
+				} else {
+					status = metricStatusError
+				}
+			} else {
+				status = metricOtherLabel
+			}
+		}
+		e.recordEventMetric(ev.Channel, status)
+	}()
 	ctx, reqID := logger.EnsureRequestID(ctx, "evt")
 	if ev.RequestID == "" {
 		ev.RequestID = reqID
@@ -261,6 +394,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		adm := e.admission.Evaluate(text)
 		if adm.Decision == AdmissionDecisionIgnore {
 			durationMS := time.Since(start).Milliseconds()
+			e.recordAdmissionDropMetric(adm.Reason)
 			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
 				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
 			return HandleResult{
@@ -375,6 +509,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 	// Stage 3b: route-level observe shadow mode (zero LLM execution, zero approvals, zero external reply).
 	if e.resolveAgentAdmissionMode(route.AgentName) == config.AdmissionModeObserve {
 		durationMS := time.Since(start).Milliseconds()
+		e.recordObserveShadowMetric()
 		matchedRule := "agent.admission_mode=observe"
 		if meta["admission_truncated"] == metaFlagTrue {
 			matchedRule = "max_inline_chars,agent.admission_mode=observe"
@@ -400,7 +535,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "workspace is paused", time.Since(start).Milliseconds())
 		return HandleResult{
 			RequestID:  ev.RequestID,
-			Status:     "gate_blocked",
+			Status:     metricStatusGateBlocked,
 			Route:      route,
 			Reply:      fmt.Sprintf("%s Workspace is currently paused. Run '/resume' to continue.", e.cfg.Identity.ReplyPrefix),
 			GateState:  &gate,
@@ -418,7 +553,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 			e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
 			return HandleResult{
 				RequestID:  ev.RequestID,
-				Status:     "gate_blocked",
+				Status:     metricStatusGateBlocked,
 				Route:      route,
 				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
 				GateState:  &gate,
@@ -426,10 +561,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 			}, errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate")
 		}
 		e.deliverApprovalCard(ctx, apr, ev, prompt)
-		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "pending_approval", fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
 		return HandleResult{
 			RequestID:  ev.RequestID,
-			Status:     "pending_approval",
+			Status:     metricStatusPendingApproval,
 			Route:      route,
 			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
 			GateState:  &gate,
@@ -484,7 +619,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
 		return HandleResult{
 			RequestID:  ev.RequestID,
-			Status:     "gate_blocked",
+			Status:     metricStatusGateBlocked,
 			Route:      route,
 			Reply:      fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, err.Error()),
 			GateState:  &gate,

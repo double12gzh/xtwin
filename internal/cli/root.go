@@ -150,6 +150,7 @@ func NewRootCmd() *cobra.Command {
 		a.newDeferredCmd(),
 		a.newJobCmd(),
 		a.newServiceCmd(),
+		a.newWebCmd(),
 		a.newAuditCmd(),
 		a.newUsageCmd(),
 		a.newSecurityCmd(),
