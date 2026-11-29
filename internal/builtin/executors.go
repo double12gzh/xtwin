@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -256,7 +257,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 				toolOut = "tool returned error: " + logger.RedactSecrets(toolOut)
 			}
 			if len(toolOut) > maxToolOutputLen {
-				toolOut = toolOut[:maxToolOutputLen] + "\n...[truncated]"
+				toolOut = truncateUTF8Bytes(toolOut, maxToolOutputLen, "\n...[truncated]")
 			}
 			msgs = append(msgs, chatMessage{
 				Role:       "tool",
@@ -394,10 +395,33 @@ func isLocalEndpoint(baseURL string) bool {
 	return strings.Contains(lower, "://127.0.0.1") || strings.Contains(lower, "://localhost")
 }
 
+func truncateUTF8Bytes(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	limit := maxBytes
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	prefix := s[:limit]
+	for len(prefix) > 0 {
+		r, size := utf8.DecodeLastRuneInString(prefix)
+		if r == utf8.RuneError && size == 1 {
+			prefix = prefix[:len(prefix)-1]
+			continue
+		}
+		break
+	}
+	return prefix + suffix
+}
+
 func mapUpstreamHTTPError(status int, baseURL, rawBody string) error {
 	snippet := logger.RedactSecrets(strings.TrimSpace(rawBody))
 	if len(snippet) > 240 {
-		snippet = snippet[:240] + "..."
+		snippet = truncateUTF8Bytes(snippet, 240, "...")
 	}
 	switch status {
 	case http.StatusUnauthorized:
