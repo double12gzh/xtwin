@@ -223,6 +223,24 @@ func (s *Store) HasInboundDedup(ctx context.Context, channel, eventID string) (b
 	return s.hasInboundDedupAt(ctx, channel, eventID, time.Now().UTC())
 }
 
+// DeleteInboundDedup removes an inbound deduplication record for (channel, eventID) so a failed
+// processing attempt does not poison subsequent retries.
+func (s *Store) DeleteInboundDedup(ctx context.Context, channel, eventID string) error {
+	evID := strings.TrimSpace(eventID)
+	if evID == "" {
+		return nil
+	}
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = defaultDedupChannel
+	}
+	dedupKey := ch + ":" + evID
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbound_dedup WHERE dedup_key = ?`, dedupKey); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
 func (s *Store) hasInboundDedupAt(ctx context.Context, channel, eventID string, now time.Time) (bool, error) {
 	evID := strings.TrimSpace(eventID)
 	if evID == "" {

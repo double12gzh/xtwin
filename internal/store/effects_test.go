@@ -111,6 +111,14 @@ func TestInboundDedupAndExpiry(t *testing.T) {
 	if ok, err := st.hasInboundDedupAt(ctx, "telegram", "evt-2", t0.Add(2*time.Hour)); err != nil || !ok {
 		t.Fatalf("expected evt-2 to survive prune, got %v err=%v", ok, err)
 	}
+
+	// DeleteInboundDedup releases evt-2 while leaving other records untouched.
+	if err := st.DeleteInboundDedup(ctx, "telegram", "evt-2"); err != nil {
+		t.Fatalf("DeleteInboundDedup failed: %v", err)
+	}
+	if ok, err := st.HasInboundDedup(ctx, "telegram", "evt-2"); err != nil || ok {
+		t.Fatalf("expected evt-2 removed after DeleteInboundDedup, got %v err=%v", ok, err)
+	}
 }
 
 func TestOutboxReserveFinalizeRetryAndConcurrent(t *testing.T) {
