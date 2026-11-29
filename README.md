@@ -85,9 +85,17 @@ To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or AIHelms), swi
 
 ## Extending XTwin Without Touching Core Code
 
-### L2 · HTTP Webhook Governance Hook (Python / Any Language)
+### L1 · Zero-Code Declarative Persona & Skill Pack
 
-See [`examples/plugins/webhook-guard/`](examples/plugins/webhook-guard/) for a complete zero-dependency Python plugin that inspects requests at `before_dispatch` and blocks unsafe prompts:
+Drop [`examples/plugins/daily-brief-pack/`](examples/plugins/daily-brief-pack/) into `<workspace>/plugins/` to immediately inject the `/brief` route, `SOUL.md` persona, and `SKILL.md` instructions — zero code, zero `config.yaml` edits.
+
+### L2 · Native MCP Tool Servers (`stdio` & Streamable HTTP)
+
+Declare any community MCP server in `config.yaml` (`mcp_servers:`). XTwin discovers tools via `xtwin mcp list`, probes live health in `xtwin doctor`, and automatically runs multi-turn Tool Calling inside `executor.type: openai`. See [`examples/plugins/mcp-notes-server/`](examples/plugins/mcp-notes-server/).
+
+### L2 · HTTP Webhook / `stdio` JSON-RPC Governance Hook
+
+See [`examples/plugins/webhook-guard/`](examples/plugins/webhook-guard/) for a zero-dependency Python plugin that blocks unsafe prompts at `before_dispatch`:
 
 ```yaml
 # plugins/webhook-guard/plugin.yaml
@@ -103,15 +111,15 @@ timeout: 3s
 fail_open: false
 ```
 
-### L3 · Go SDK Custom Distribution
+### L3 · Compilable Go SDK Custom Distribution (`xcaddy` Style)
 
-See [`examples/plugins/sdk-custom-build/`](examples/plugins/sdk-custom-build/) to register custom Go `Executor` / `Hook` / `Channel` plugins via `pkg/sdk` and compile your own single binary without forking XTwin.
+See [`examples/plugins/sdk-custom-build/`](examples/plugins/sdk-custom-build/) — an independently buildable Go module that registers custom `pkg/sdk` Hooks & Executors and launches `pkg/app.Run()` with zero modifications to upstream XTwin.
 
 ## Roadmap
 
 - **v0.1**: Pure-Go microkernel, `pkg/sdk`, dynamic config-driven router, `PromptPayload` security fencing, SQLite store (`tasks`, `slots`, `gate`, `audit_logs`, `sync_cursors`), L1/L2/L3 plugin host, built-in `echo`/`openai`/`cli` executors, `init` / `doctor` / `chat` / `plugin` / `gate` / `audit` CLI.
-- **v0.2 (Current)**: Built-in zero-hardcoding `pkg/sdk` adapters for **Feishu** (`lark-cli` native Go Sidecar + Card 2.0 + Base Tracker), **Multica**, **Orca**, and **Forge** (**GitHub** + **GitCode** PR & branch convention checks), plus `xtwin serve` daemon, `xtwin forge`, `xtwin task`, and generic `presets/rd-team`.
-- **v0.3**: Telegram / Slack / DingTalk Channels, Linear / Notion Trackers, MCP client runtime bridge, Homebrew & Docker official releases.
+- **v0.2 (Current)**: Native pure-Go **MCP Client** (`stdio` & Streamable HTTP/SSE) + multi-turn `openai` Tool Calling + `xtwin mcp` CLI, **L1 declarative pack hot injection** (`SOUL.md`/`SKILL.md`/routes), **L3 `pkg/app` custom binary launcher**, built-in **Feishu** (`lark-cli` + Card 2.0 + Base Tracker), **Multica**, **Orca**, and **Forge** (**GitHub** + **GitCode**) adapters, plus `xtwin serve`, `xtwin forge`, `xtwin task`, and `init --preset rd-team`.
+- **v0.3**: Telegram / Slack / DingTalk Channels, Linear / Notion Trackers, background 0-Token reconciler/scheduler, cost & budget guardrails, Homebrew & Docker official releases.
 
 ## Documentation
 

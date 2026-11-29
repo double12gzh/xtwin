@@ -39,6 +39,21 @@ type Event struct {
 	Timestamp        time.Time         `json:"timestamp"`
 }
 
+// ToolDefinition describes one callable tool exposed by an MCP server or built-in provider.
+type ToolDefinition struct {
+	Server        string         `json:"server"`
+	Name          string         `json:"name"`
+	QualifiedName string         `json:"qualified_name"`
+	Description   string         `json:"description,omitempty"`
+	InputSchema   map[string]any `json:"input_schema,omitempty"`
+}
+
+// ToolCallResult is the normalized result returned from invoking a tool.
+type ToolCallResult struct {
+	Content string `json:"content"`
+	IsError bool   `json:"is_error,omitempty"`
+}
+
 // DispatchRequest is the sanitized, policy-checked work unit passed to an Executor.
 type DispatchRequest struct {
 	RequestID        string            `json:"request_id"`
@@ -49,6 +64,7 @@ type DispatchRequest struct {
 	RenderedPrompt   string            `json:"rendered_prompt"`
 	RenderMode       string            `json:"render_mode"` // markdown | compact
 	Metadata         map[string]string `json:"metadata,omitempty"`
+	Tools            []ToolDefinition  `json:"tools,omitempty"`
 }
 
 // UsageMetrics records token consumption when reported by an Executor.
@@ -178,5 +194,12 @@ type PluginManifest struct {
 	Timeout     string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	FailOpen    bool              `json:"fail_open,omitempty" yaml:"fail_open,omitempty"`
 	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
-	SourcePath  string            `json:"source_path,omitempty" yaml:"-"`
+	// L1 declarative pack fields (zero-code persona, route, and SKILL.md injection).
+	AgentName   string   `json:"agent_name,omitempty" yaml:"agent_name,omitempty"`
+	RoutePrefix string   `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel  string   `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	SoulFile    string   `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	SkillFiles  []string `json:"skill_files,omitempty" yaml:"skill_files,omitempty"`
+	AttachTo    []string `json:"attach_to,omitempty" yaml:"attach_to,omitempty"`
+	SourcePath  string   `json:"source_path,omitempty" yaml:"-"`
 }

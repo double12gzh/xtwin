@@ -21,6 +21,13 @@ type PluginResolver interface {
 	EvaluateHooks(ctx context.Context, stage sdk.HookStage, payload sdk.HookPayload) (sdk.HookDecision, error)
 }
 
+// DeclarativeProvider is an optional interface implemented by PluginResolver to contribute
+// L1 declarative pack routes, SOUL.md personas, and SKILL.md prompt instructions.
+type DeclarativeProvider interface {
+	DeclarativeAgents() map[string]config.AgentConfig
+	SystemPromptAddendum(agentName string) string
+}
+
 // HandleResult summarizes the outcome of processing one Event through the microkernel.
 type HandleResult struct {
 	RequestID  string              `json:"request_id"`
@@ -43,10 +50,14 @@ type Engine struct {
 
 // NewEngine creates an Engine wired with workspace config, local store, and plugin host.
 func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Engine {
+	r := NewRouter(cfg)
+	if dp, ok := plugins.(DeclarativeProvider); ok && dp != nil {
+		r.RegisterAgents(dp.DeclarativeAgents())
+	}
 	return &Engine{
 		cfg:     cfg,
 		store:   st,
-		router:  NewRouter(cfg),
+		router:  r,
 		plugins: plugins,
 		dedup:   NewIdempotencyCache(2000),
 	}
@@ -193,10 +204,20 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		Meta:             meta,
 	}
 	rendered := payload.Render(e.cfg.Executor.RenderMode)
+	systemPrompt := e.cfg.ReadAgentSoul(route.AgentName)
+	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
+		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(route.AgentName)); addendum != "" {
+			if systemPrompt != "" {
+				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
+			} else {
+				systemPrompt = addendum
+			}
+		}
+	}
 	req := sdk.DispatchRequest{
 		RequestID:        ev.RequestID,
 		AgentName:        route.AgentName,
-		SystemPrompt:     e.cfg.ReadAgentSoul(route.AgentName),
+		SystemPrompt:     systemPrompt,
 		Instruction:      instruction,
 		UntrustedContent: untrusted,
 		RenderedPrompt:   rendered,

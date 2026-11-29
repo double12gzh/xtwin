@@ -103,6 +103,28 @@ func NewRouter(cfg *config.Config) *Router {
 	}
 }
 
+// RegisterAgents dynamically merges additional agents/routes (e.g. from L1 declarative plugin packs)
+// without overriding explicit routes already configured in config.yaml.
+func (r *Router) RegisterAgents(extra map[string]config.AgentConfig) {
+	for name, agent := range extra {
+		pfx := strings.ToLower(strings.TrimSpace(agent.RoutePrefix))
+		if pfx == "" {
+			continue
+		}
+		if !strings.HasPrefix(pfx, "/") {
+			pfx = "/" + pfx
+		}
+		if _, exists := r.routes[pfx]; exists {
+			continue
+		}
+		label := strings.TrimSpace(agent.RouteLabel)
+		if label == "" {
+			label = name
+		}
+		r.routes[pfx] = prefixRoute{AgentName: name, Label: label}
+	}
+}
+
 // IsOwnerAllowed returns true when no owner whitelist is configured or actorID is explicitly allowed.
 func (r *Router) IsOwnerAllowed(actorID string) bool {
 	if len(r.ownerSet) == 0 {

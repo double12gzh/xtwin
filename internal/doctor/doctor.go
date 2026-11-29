@@ -30,6 +30,11 @@ type Summary struct {
 
 // Run evaluates all workspace components and returns a structured, actionable Summary.
 func Run(ctx context.Context, cfg *config.Config, st *store.Store, host *pluginhost.Host) Summary {
+	return RunWithTools(ctx, cfg, st, host, nil)
+}
+
+// RunWithTools evaluates all workspace components plus live MCP server probes when tools is non-nil.
+func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host *pluginhost.Host, tools sdk.ToolProvider) Summary {
 	checks := make([]sdk.HealthReport, 0, 8)
 
 	// 1. Workspace config check.
@@ -112,14 +117,18 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, host *pluginh
 		}
 	}
 
-	// 5. MCP servers declaration check.
+	// 5. MCP servers live health probes (falls back to declaration count if no ToolProvider wired).
 	if len(cfg.MCPServers) > 0 {
-		checks = append(checks, sdk.HealthReport{
-			Name:   "mcp_servers",
-			Kind:   "mcp",
-			State:  sdk.HealthHealthy,
-			Detail: fmt.Sprintf("%d MCP server(s) declared in workspace config", len(cfg.MCPServers)),
-		})
+		if tools != nil {
+			checks = append(checks, tools.Health(ctx)...)
+		} else {
+			checks = append(checks, sdk.HealthReport{
+				Name:   "mcp_servers",
+				Kind:   "mcp",
+				State:  sdk.HealthHealthy,
+				Detail: fmt.Sprintf("%d MCP server(s) declared in workspace config", len(cfg.MCPServers)),
+			})
+		}
 	}
 
 	overall := aggregateState(checks)

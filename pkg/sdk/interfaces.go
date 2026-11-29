@@ -46,3 +46,11 @@ type Forge interface {
 	ListComments(ctx context.Context, owner, repo string, number int) ([]PRComment, error)
 	Health(ctx context.Context) HealthReport
 }
+
+// ToolProvider exposes discoverable, callable external tools (such as MCP servers) to Executors.
+type ToolProvider interface {
+	ListTools(ctx context.Context) ([]ToolDefinition, error)
+	CallTool(ctx context.Context, qualifiedName string, argsJSON string) (ToolCallResult, error)
+	Health(ctx context.Context) []HealthReport
+	Close() error
+}

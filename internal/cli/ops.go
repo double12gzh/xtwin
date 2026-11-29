@@ -27,7 +27,7 @@ func (a *app) newDoctorCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			summary := doctor.Run(ctx, deps.cfg, deps.store, deps.host)
+			summary := doctor.RunWithTools(ctx, deps.cfg, deps.store, deps.host, deps.mcp)
 			if err := response.JSON(ctx, summary); err != nil {
 				return err
 			}

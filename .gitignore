@@ -1,6 +1,7 @@
 # Binaries & build outputs
 bin/
 dist/
+xtwin-custom
 *.exe
 *.out
 coverage.out

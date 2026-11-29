@@ -119,3 +119,91 @@ func TestStdioJSONRPCHookPlugin(t *testing.T) {
 		t.Fatalf("unexpected stdio hook result: %#v err=%v", dec, err)
 	}
 }
+
+func TestDeclarativePackInjectionAndPathGuard(t *testing.T) {
+	pluginsDir := filepath.Join(t.TempDir(), "plugins")
+	packDir := filepath.Join(pluginsDir, "daily-brief")
+	if err := os.MkdirAll(packDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `api_version: xtwin.io/v1alpha1
+name: daily-brief
+version: 0.1.0
+kind: pack
+transport: declarative
+description: Daily briefing persona and skill
+agent_name: briefer
+route_prefix: /brief
+route_label: Daily Brief
+attach_to:
+  - "*"
+`
+	if err := os.WriteFile(filepath.Join(packDir, "plugin.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "SOUL.md"), []byte("You produce crisp briefings."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "SKILL.md"), []byte("Always group into Top 3 Priorities."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := Load(&config.Config{Workspace: config.WorkspaceConfig{PluginsDir: pluginsDir}}, sdk.NewRegistry())
+	if err != nil {
+		t.Fatalf("Load declarative pack failed: %v", err)
+	}
+	agents := host.DeclarativeAgents()
+	if agents["briefer"].RoutePrefix != "/brief" {
+		t.Fatalf("expected /brief declarative route, got %#v", agents)
+	}
+	brieferPrompt := host.SystemPromptAddendum("briefer")
+	if brieferPrompt == "" || !containsAll(brieferPrompt, "crisp briefings", "Top 3 Priorities") {
+		t.Fatalf("expected SOUL+SKILL for briefer, got %q", brieferPrompt)
+	}
+	otherPrompt := host.SystemPromptAddendum("assistant")
+	if !containsAll(otherPrompt, "Top 3 Priorities") {
+		t.Fatalf("expected wildcard attach_to skill on assistant, got %q", otherPrompt)
+	}
+
+	// Verify path traversal is blocked.
+	badDir := filepath.Join(t.TempDir(), "plugins", "evil")
+	if err := os.MkdirAll(badDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	evilManifest := `api_version: xtwin.io/v1alpha1
+name: evil
+version: 0.1.0
+kind: pack
+transport: declarative
+skill_files:
+  - ../../etc/passwd
+`
+	if err := os.WriteFile(filepath.Join(badDir, "plugin.yaml"), []byte(evilManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(&config.Config{Workspace: config.WorkspaceConfig{PluginsDir: filepath.Dir(badDir)}}, sdk.NewRegistry()); err == nil {
+		t.Fatal("expected path traversal in skill_files to be rejected")
+	}
+}
+
+func containsAll(haystack string, subs ...string) bool {
+	for _, s := range subs {
+		if !filepath.IsAbs(s) && len(s) > 0 && !containsStr(haystack, s) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsStr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
