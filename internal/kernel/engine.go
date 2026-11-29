@@ -534,6 +534,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if ev.ActorID != "" {
 		meta["actor_id"] = ev.ActorID
 	}
+	if ev.ThreadID != "" && meta["thread_id"] == "" {
+		meta["thread_id"] = ev.ThreadID
+	}
 	if e.cfg.Identity.ReplyPrefix != "" && meta["reply_prefix"] == "" {
 		meta["reply_prefix"] = e.cfg.Identity.ReplyPrefix
 	}
