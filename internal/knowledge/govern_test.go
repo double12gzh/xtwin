@@ -240,10 +240,18 @@ func TestGovernor_VerifyPromoteAndGlobalWikiLinkRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Overwrite guard: existing file at targetRelPath rejects with ErrEffectRejected when AllowOverwrite=false.
+	// 3. Overwrite guard: existing file at targetRelPath rejects with ErrEffectRejected in BOTH VerifyDraft and PromoteDraft when AllowOverwrite=false.
 	conflictPath := filepath.Join(vaultDir, "01-Notes", "sqlite-wal.md")
 	if err := os.WriteFile(conflictPath, []byte("# Existing Note\nDo not overwrite.\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := gov.VerifyDraft(ctx, verifyReq); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected VerifyDraft ErrEffectRejected on overwrite conflict, got %v", err)
+	}
+	overwriteVerifyReq := verifyReq
+	overwriteVerifyReq.AllowOverwrite = true
+	if err := gov.VerifyDraft(ctx, overwriteVerifyReq); err != nil {
+		t.Fatalf("expected VerifyDraft to allow overwrite when AllowOverwrite=true, got %v", err)
 	}
 	if _, err := gov.PromoteDraft(ctx, verifyReq); !errors.Is(err, errcode.ErrEffectRejected) {
 		t.Fatalf("expected ErrEffectRejected on overwrite conflict, got %v", err)
@@ -622,7 +630,17 @@ func TestGovernor_ModeBGit_PromoteOverwriteGuardAgainstStaleLocalClone(t *testin
 			outboxCallsBeforePromote := outbox.calls
 			prsBeforePromote := fg.createCalls
 
-			// 1. PromoteDraft with AllowOverwrite=false MUST reject with ErrEffectRejected (4004).
+			// 1. VerifyDraft and PromoteDraft with AllowOverwrite=false MUST reject with ErrEffectRejected (4004) without burning Outbox budget.
+			if err := gov.VerifyDraft(ctx, PromoteRequest{
+				DraftID:        prop.DraftID,
+				ApprovalID:     prop.ApprovalID,
+				DraftSHA256:    aprPayload.Metadata["draft_sha256"],
+				Prompt:         aprPayload.Prompt,
+				ActorID:        "owner-1",
+				AllowOverwrite: false,
+			}); !errors.Is(err, errcode.ErrEffectRejected) {
+				t.Fatalf("[%s] expected VerifyDraft ErrEffectRejected when AllowOverwrite=false on stale clone, got %v", strategy, err)
+			}
 			_, err = gov.PromoteDraft(ctx, PromoteRequest{
 				DraftID:        prop.DraftID,
 				ApprovalID:     prop.ApprovalID,

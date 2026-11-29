@@ -340,10 +340,10 @@ func (g *Governor) VerifyDraft(ctx context.Context, req PromoteRequest) error {
 	if valErr := validateReadableRelPath(cleanDraft, false); valErr != nil {
 		return errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 	}
-	if targetRelPath != "" {
-		if _, valErr := validatePromoteTargetRelPath(targetRelPath, draftsDir, publishedDir); valErr != nil {
-			return errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
-		}
+	effectiveTarget := nonEmptyStr(targetRelPath, path.Join(publishedDir, path.Base(cleanDraft)))
+	resolvedTarget, valErr := validatePromoteTargetRelPath(effectiveTarget, draftsDir, publishedDir)
+	if valErr != nil {
+		return errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 	}
 
 	vf, err := vault.ReadFile(ctx, cleanDraft)
@@ -351,7 +351,25 @@ func (g *Governor) VerifyDraft(ctx context.Context, req PromoteRequest) error {
 		return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("draft file %q is missing or unreadable", cleanDraft)).Wrap(err)
 	}
 
-	return verifyDraftDiskIntegrity(cleanDraft, vf.Content, req, true)
+	if err := verifyDraftDiskIntegrity(cleanDraft, vf.Content, req, true); err != nil {
+		return err
+	}
+
+	if !req.AllowOverwrite {
+		if _, statErr := vault.ReadFile(ctx, resolvedTarget); statErr == nil {
+			return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target note %q already exists in published_dir", resolvedTarget))
+		} else if !errors.Is(statErr, errcode.ErrTaskNotFound) {
+			return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("failed inspecting target path %q", resolvedTarget)).Wrap(statErr)
+		}
+		if checker, ok := vault.(interface {
+			CheckTargetAvailable(context.Context, string) error
+		}); ok {
+			if chkErr := checker.CheckTargetAvailable(ctx, resolvedTarget); chkErr != nil {
+				return chkErr
+			}
+		}
+	}
+	return nil
 }
 
 // PromoteDraft atomically promotes a pending draft from drafts_dir to published_dir, updates frontmatter losslessly,
