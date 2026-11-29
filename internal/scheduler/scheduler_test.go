@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -372,5 +375,171 @@ func TestDataRetentionPrunerJob_DryRun_And_Safety(t *testing.T) {
 	audits, err := st.ListAudits(ctx, 20)
 	if err != nil || len(audits) < 1 {
 		t.Fatalf("expected audit_logs to remain preserved, got %#v err=%v", audits, err)
+	}
+}
+
+func TestKBVaultSyncJob_DisabledDryRunIncrementalAndCursor(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ws := t.TempDir()
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "n1.md"), []byte("---\ntitle: Note One\nstatus: published\n---\nhello world\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Disabled -> healthy no-op.
+	disabledCfg := &config.Config{Knowledge: config.KnowledgeConfig{Enabled: false}}
+	disabledJob := NewKBVaultSyncJob(disabledCfg, st)
+	if disabledJob.Name() != JobKBVaultSync || disabledJob.Interval() <= 0 || disabledJob.Interval() > 60*time.Minute {
+		t.Fatalf("unexpected job metadata: name=%s interval=%s", disabledJob.Name(), disabledJob.Interval())
+	}
+	disRes, err := disabledJob.Run(ctx, false)
+	if err != nil || !strings.Contains(disRes.Summary, "disabled") {
+		t.Fatalf("expected disabled no-op, got %#v err=%v", disRes, err)
+	}
+
+	// 2. Enabled -> dry-run reports pending change without mutating kb_notes.
+	cfg := &config.Config{
+		WorkspaceRoot: ws,
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults:  []config.VaultConfig{{ID: "default", Mode: config.VaultModeLocal, RootPath: vaultDir}},
+		},
+	}
+	job := NewKBVaultSyncJob(cfg, st)
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.Register(job)
+
+	dryRes, err := runner.RunOnce(ctx, JobKBVaultSync, true)
+	if err != nil || dryRes.Checked != 1 || dryRes.Changed != 1 {
+		t.Fatalf("expected dry-run checked=1 changed=1, got %#v err=%v", dryRes, err)
+	}
+	notesAfterDry, err := st.ListKBNotes(ctx, "default")
+	if err != nil || len(notesAfterDry) != 0 {
+		t.Fatalf("expected 0 kb_notes after dry-run, got %d err=%v", len(notesAfterDry), err)
+	}
+
+	// 3. Live run indexes note and advances sync_cursors["job:kb_vault_sync"].
+	live1, err := runner.RunOnce(ctx, JobKBVaultSync, false)
+	if err != nil || live1.Checked != 1 || live1.Changed != 1 {
+		t.Fatalf("expected live1 checked=1 changed=1, got %#v err=%v", live1, err)
+	}
+	notesAfterLive, err := st.ListKBNotes(ctx, "default")
+	if err != nil || len(notesAfterLive) != 1 {
+		t.Fatalf("expected 1 kb_note after live run, got %d err=%v", len(notesAfterLive), err)
+	}
+
+	// 4. Unchanged second live run skips without changes.
+	live2, err := runner.RunOnce(ctx, JobKBVaultSync, false)
+	if err != nil || live2.Checked != 1 || live2.Changed != 0 {
+		t.Fatalf("expected live2 checked=1 changed=0, got %#v err=%v", live2, err)
+	}
+
+	cursors, err := st.ListCursors(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCursor := false
+	for _, c := range cursors {
+		if c.Key == "job:"+JobKBVaultSync {
+			foundCursor = true
+		}
+	}
+	if !foundCursor {
+		t.Fatalf("expected sync_cursor for job:%s, got %#v", JobKBVaultSync, cursors)
+	}
+}
+
+func TestKBVaultSyncJob_AllVaultsFailDoesNotAdvanceCursor(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ws := t.TempDir()
+	blocker := filepath.Join(ws, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brokenVaultDir := filepath.Join(blocker, "vault")
+
+	// 1. All vaults fail -> returns error with alert and does NOT advance sync_cursors["job:kb_vault_sync"].
+	allFailCfg := &config.Config{
+		WorkspaceRoot: ws,
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults:  []config.VaultConfig{{ID: "broken", Mode: config.VaultModeLocal, RootPath: brokenVaultDir}},
+		},
+	}
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.Register(NewKBVaultSyncJob(allFailCfg, st))
+
+	failRes, failErr := runner.RunOnce(ctx, JobKBVaultSync, false)
+	if failErr == nil {
+		t.Fatalf("expected error when all vaults fail to sync, got nil (res=%#v)", failRes)
+	}
+	if len(failRes.Alerts) != 1 || failRes.Alerts[0].Key != "kb_vault_sync:broken" {
+		t.Fatalf("expected 1 alert for broken vault, got %#v", failRes.Alerts)
+	}
+	cursors, err := st.ListCursors(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cursors {
+		if c.Key == "job:"+JobKBVaultSync {
+			t.Fatalf("expected job:%s cursor NOT to advance when all vaults fail, got %#v", JobKBVaultSync, c)
+		}
+	}
+
+	// 2. Partial failure (1 healthy + 1 broken) -> succeeds with alert and advances cursor.
+	healthyVaultDir := filepath.Join(ws, "healthy-vault")
+	if err := os.MkdirAll(filepath.Join(healthyVaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(healthyVaultDir, "01-Notes", "ok.md"), []byte("# OK\ncontent\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partialCfg := &config.Config{
+		WorkspaceRoot: ws,
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults: []config.VaultConfig{
+				{ID: "healthy", Mode: config.VaultModeLocal, RootPath: healthyVaultDir},
+				{ID: "broken", Mode: config.VaultModeLocal, RootPath: brokenVaultDir},
+			},
+		},
+	}
+	partialRunner := NewRunner(st, nil, nil, time.Hour)
+	partialRunner.Register(NewKBVaultSyncJob(partialCfg, st))
+
+	partRes, partErr := partialRunner.RunOnce(ctx, JobKBVaultSync, false)
+	if partErr != nil {
+		t.Fatalf("expected nil error on partial vault sync failure, got %v", partErr)
+	}
+	if partRes.Checked != 1 || partRes.Changed != 1 || len(partRes.Alerts) != 1 {
+		t.Fatalf("expected checked=1 changed=1 alerts=1, got %#v", partRes)
+	}
+	cursors, err = st.ListCursors(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCursor := false
+	for _, c := range cursors {
+		if c.Key == "job:"+JobKBVaultSync {
+			foundCursor = true
+		}
+	}
+	if !foundCursor {
+		t.Fatalf("expected job:%s cursor advanced on partial success, got %#v", JobKBVaultSync, cursors)
 	}
 }

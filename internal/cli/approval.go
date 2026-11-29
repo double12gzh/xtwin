@@ -82,7 +82,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			if effectiveDraft == "" && kind == "draft_reply" {
 				effectiveDraft = prompt
 			}
-			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			eng := deps.newEngine()
 			apr, err := eng.RequestApproval(ctx, kind, targetAgent, subject, kernel.ApprovalPayload{
 				TaskID:          taskID,
 				Prompt:          prompt,
@@ -179,7 +179,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				if fp := strings.TrimSpace(expectedFP); fp != "" {
 					meta = map[string]string{expectedFingerprintMeta: fp}
 				}
-				eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+				eng := deps.newEngine()
 				out, err := eng.HandleAction(ctx, sdk.ActionEvent{
 					ApprovalID: args[0],
 					Action:     verb,
@@ -219,7 +219,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			if fp := strings.TrimSpace(decideExpectedFP); fp != "" {
 				meta = map[string]string{expectedFingerprintMeta: fp}
 			}
-			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			eng := deps.newEngine()
 			out, err := eng.HandleAction(ctx, sdk.ActionEvent{
 				ApprovalID: args[0],
 				Action:     decideAction,

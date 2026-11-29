@@ -17,6 +17,8 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/telegram"
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/mcp"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -58,17 +60,29 @@ type app struct {
 }
 
 type runtimeDeps struct {
-	cfg   *config.Config
-	store *store.Store
-	host  *pluginhost.Host
-	mcp   *mcp.Manager
+	cfg         *config.Config
+	store       *store.Store
+	host        *pluginhost.Host
+	mcp         *mcp.Manager
+	tools       sdk.ToolProvider
+	kbRetriever kernel.KnowledgeRetriever
+}
+
+func (r *runtimeDeps) newEngine() *kernel.Engine {
+	eng := kernel.NewEngine(r.cfg, r.store, r.host)
+	if r.kbRetriever != nil {
+		eng.SetKnowledgeRetriever(r.kbRetriever)
+	}
+	return eng
 }
 
 func (r *runtimeDeps) close() {
 	if r == nil {
 		return
 	}
-	if r.mcp != nil {
+	if r.tools != nil {
+		_ = r.tools.Close()
+	} else if r.mcp != nil {
 		_ = r.mcp.Close()
 	}
 	if r.store != nil {
@@ -156,6 +170,7 @@ func NewRootCmd() *cobra.Command {
 		a.newSecurityCmd(),
 		a.newTaskCmd(),
 		a.newForgeCmd(),
+		a.newKBCmd(),
 	)
 	return root
 }
@@ -181,15 +196,39 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	}
 
 	mcpMgr := mcp.NewManager(cfg.MCPServers)
-	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, mcpMgr)...)
+	var (
+		tools       sdk.ToolProvider = mcpMgr
+		kbRetriever kernel.KnowledgeRetriever
+	)
+	if cfg.Knowledge.Enabled {
+		vaults, _, kbErr := knowledge.BuildLocalVaults(cfg.Knowledge)
+		if kbErr != nil {
+			_ = mcpMgr.Close()
+			_ = st.Close()
+			return nil, kbErr
+		}
+		searcher := knowledge.NewConfiguredSearcher(st, cfg.Knowledge, vaults...)
+		kbTools := knowledge.NewToolProvider(cfg.Knowledge, st, searcher, vaults...)
+		tools = mcp.NewCompositeToolProvider(mcpMgr, kbTools)
+		kbRetriever = knowledge.NewPreDispatchRetriever(searcher, st)
+	}
+
+	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, tools)...)
 	if err != nil {
-		_ = mcpMgr.Close()
+		_ = tools.Close()
 		_ = st.Close()
 		return nil, err
 	}
 	mountConfiguredAdapters(cfg, st, host)
 
-	return &runtimeDeps{cfg: cfg, store: st, host: host, mcp: mcpMgr}, nil
+	return &runtimeDeps{
+		cfg:         cfg,
+		store:       st,
+		host:        host,
+		mcp:         mcpMgr,
+		tools:       tools,
+		kbRetriever: kbRetriever,
+	}, nil
 }
 
 func mountConfiguredAdapters(cfg *config.Config, st *store.Store, host *pluginhost.Host) {

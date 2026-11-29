@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,6 +22,35 @@ import (
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
+
+const (
+	markdownAltExtension = ".markdown"
+	errMsgHiddenOrNonMD  = "hidden or non-markdown path not allowed"
+)
+
+func isMarkdownRelPath(cleanRel string) bool {
+	ext := strings.ToLower(path.Ext(cleanRel))
+	return ext == markdownExtension || ext == markdownAltExtension
+}
+
+func hasHiddenDotSegment(cleanRel string, rejectDoubleDotPrefix bool) bool {
+	for _, seg := range strings.Split(cleanRel, "/") {
+		if !strings.HasPrefix(seg, ".") {
+			continue
+		}
+		if rejectDoubleDotPrefix || !strings.HasPrefix(seg, "..") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateReadableRelPath(cleanRel string, rejectDoubleDotPrefix bool) error {
+	if hasHiddenDotSegment(cleanRel, rejectDoubleDotPrefix) || !isMarkdownRelPath(cleanRel) {
+		return errcode.ErrParamInvalid.WithMsg(errMsgHiddenOrNonMD)
+	}
+	return nil
+}
 
 // LocalVault implements Mode A sandboxed local directory / Obsidian Vault access.
 type LocalVault struct {
@@ -186,13 +216,32 @@ func (v *LocalVault) inspectWalkEntry(ctx context.Context, realRoot, currPath st
 	}, true
 }
 
-// ReadFile reads one Markdown file inside the vault sandbox, rejecting traversal and symlink escapes.
+// ReadFile reads one Markdown file inside the vault sandbox, rejecting traversal, hidden dotfiles,
+// non-Markdown files, and symlink escapes (including intra-vault symlinks to hidden/non-Markdown targets).
 func (v *LocalVault) ReadFile(ctx context.Context, relPath string) (VaultFile, error) {
 	if err := ctx.Err(); err != nil {
 		return VaultFile{}, err
 	}
-	cleanRel, resolved, err := v.resolveExistingForRead(relPath)
+	normRel, err := NormalizeRelPath(relPath)
 	if err != nil {
+		return VaultFile{}, err
+	}
+	if err := validateReadableRelPath(normRel, false); err != nil {
+		return VaultFile{}, err
+	}
+	cleanRel, resolved, err := v.resolveExistingForRead(normRel)
+	if err != nil {
+		return VaultFile{}, err
+	}
+	rootReal, err := v.resolveRootReal()
+	if err != nil {
+		return VaultFile{}, err
+	}
+	resolvedRel, relErr := filepath.Rel(rootReal, resolved)
+	if relErr != nil {
+		return VaultFile{}, errcode.ErrInternal.Wrap(relErr)
+	}
+	if err := validateReadableRelPath(filepath.ToSlash(resolvedRel), false); err != nil {
 		return VaultFile{}, err
 	}
 	info, err := os.Stat(resolved)
