@@ -2109,3 +2109,288 @@ func TestKBPromote_DraftSHA256FingerprintBindingAndTamperDefense(t *testing.T) {
 		t.Fatalf("expected KBPromoteRequest.Prompt=%q, got %q", basePayload.Prompt, promoter.lastReq.Prompt)
 	}
 }
+
+type failingExec struct {
+	fail  atomicBoolLike
+	calls int
+}
+
+type atomicBoolLike struct{ v bool }
+
+func (f *failingExec) Name() string { return "flaky" }
+func (f *failingExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	f.calls++
+	if f.fail.v {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg("upstream HTTP 500")
+	}
+	return sdk.DispatchResult{Executor: "flaky", AgentName: req.AgentName, Output: "ok:" + req.UntrustedContent}, nil
+}
+func (f *failingExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "flaky", Kind: "executor", State: sdk.HealthHealthy}
+}
+
+func TestEngineHandleEvent_ReleasesDedupOnTransientFailurePreservesOnSuccessAndApproval(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "D", config.GateAuto, "flaky")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	exec := &failingExec{fail: atomicBoolLike{v: true}}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "flaky", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"flaky": exec}})
+
+	// 1. Executor failure releases inbound_dedup so retry succeeds.
+	ev := sdk.Event{ID: "dedup-retry-1", Channel: "cli", ActorID: "u1", Text: "retry me"}
+	if _, err := eng.HandleEvent(ctx, ev); !errors.Is(err, errcode.ErrExecutorFailed) {
+		t.Fatalf("expected ErrExecutorFailed on attempt 1, got %v", err)
+	}
+	if eng.HasSeenEventFor(ctx, "cli", "dedup-retry-1") {
+		t.Fatalf("expected inbound_dedup released after ErrExecutorFailed")
+	}
+	exec.fail.v = false
+	resOK, err := eng.HandleEvent(ctx, ev)
+	if err != nil || resOK.Status != "ok" || exec.calls != 2 {
+		t.Fatalf("expected attempt 2 recovery (calls=2), got %#v calls=%d err=%v", resOK, exec.calls, err)
+	}
+	resDup, err := eng.HandleEvent(ctx, ev)
+	if err != nil || resDup.Status != "duplicate" || exec.calls != 2 {
+		t.Fatalf("expected duplicate after success without re-executing, got %#v calls=%d err=%v", resDup, exec.calls, err)
+	}
+
+	// 2. Fallback IdempotencyCache Delete removes key cleanly without affecting other keys.
+	cache := NewIdempotencyCache(16)
+	if cache.HasOrAdd("cli:mem-retry-1") {
+		t.Fatalf("expected initial HasOrAdd=false")
+	}
+	if cache.HasOrAdd("cli:mem-keep-1") {
+		t.Fatalf("expected initial HasOrAdd=false for mem-keep-1")
+	}
+	cache.Delete("cli:mem-retry-1")
+	if cache.Has("cli:mem-retry-1") {
+		t.Fatalf("expected deleted key absent from IdempotencyCache")
+	}
+	if !cache.Has("cli:mem-keep-1") {
+		t.Fatalf("expected unrelated key retained in IdempotencyCache")
+	}
+	if cache.HasOrAdd("cli:mem-retry-1") {
+		t.Fatalf("expected deleted key re-acceptable in IdempotencyCache")
+	}
+
+	// 3. ALL_MANUAL queueing an approval preserves inbound_dedup so retries never double-queue approvals.
+	if _, err := st.SetGateMode(ctx, config.GateAllManual, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	manualEv := sdk.Event{ID: "manual-ev-1", Channel: "cli", ActorID: "stranger", Text: "deploy"}
+	resMan, err := eng.HandleEvent(ctx, manualEv)
+	if !errors.Is(err, errcode.ErrGateBlocked) || resMan.Approval == nil {
+		t.Fatalf("expected ErrGateBlocked with queued approval, got %#v err=%v", resMan, err)
+	}
+	if !eng.HasSeenEventFor(ctx, "cli", "manual-ev-1") {
+		t.Fatalf("expected inbound_dedup preserved when approval was queued")
+	}
+	resManDup, err := eng.HandleEvent(ctx, manualEv)
+	if err != nil || resManDup.Status != "duplicate" {
+		t.Fatalf("expected duplicate on retry after approval queued, got %#v err=%v", resManDup, err)
+	}
+}
+
+func TestEngineExecuteApprovedAction_ReopensOnPreDispatchFailure(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "R", config.GateAllManual, "missing-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.RecordUsage(ctx, store.UsageEntry{
+		RequestID:   "req-seed",
+		Actor:       "seed",
+		AgentName:   "assistant",
+		Executor:    "openai",
+		Model:       "m1",
+		TotalTokens: 1000,
+		CostUSD:     2.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	blockHook := true
+	hook := kernelFuncHook{
+		name:   "pre-dispatch-guard",
+		stages: []sdk.HookStage{sdk.HookStageBeforeDispatch},
+		fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+			if blockHook {
+				return sdk.HookDecision{Allow: false, DenyReason: "temporary maintenance"}, nil
+			}
+			return sdk.HookDecision{Allow: true}, nil
+		},
+	}
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {}},
+		Executor: config.ExecutorConfig{Type: "missing-exec", RenderMode: "markdown"},
+		Budget:   config.BudgetConfig{MonthlyLimitUSD: 1.0, WarnPercent: 80, HardStop: true},
+	}
+	res := &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": &countingExec{}},
+		hooks:     []sdk.Hook{hook},
+	}
+	eng := NewEngine(cfg, st, res)
+
+	task, err := st.CreateTask(ctx, "Recoverable Task", "assistant", store.TaskStatusPending, "cli", "", "req-t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr, err := eng.RequestApproval(ctx, "task_dispatch", "assistant", "Recoverable Task", ApprovalPayload{
+		TaskID: task.ID,
+		Prompt: "do work",
+	}, "cli", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Budget exceeded reopens approval.
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded, got %v", err)
+	}
+	if got, _ := st.GetApproval(ctx, apr.ID); got.Status != store.ApprovalPending {
+		t.Fatalf("expected approval reopened after budget failure, got %q", got.Status)
+	}
+
+	// 2. Unregistered executor reopens approval.
+	cfg.Budget.MonthlyLimitUSD = 100.0
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrExecutorFailed) {
+		t.Fatalf("expected ErrExecutorFailed for missing executor, got %v", err)
+	}
+	if got, _ := st.GetApproval(ctx, apr.ID); got.Status != store.ApprovalPending {
+		t.Fatalf("expected approval reopened after missing executor, got %q", got.Status)
+	}
+
+	// 3. before_dispatch hook denial reopens approval.
+	if _, err := st.SetExecutorType(ctx, "echo", "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Executor.Type = "echo"
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrHookDenied) {
+		t.Fatalf("expected ErrHookDenied, got %v", err)
+	}
+	if got, _ := st.GetApproval(ctx, apr.ID); got.Status != store.ApprovalPending {
+		t.Fatalf("expected approval reopened after before_dispatch hook denial, got %q", got.Status)
+	}
+
+	// 4. Retry succeeds cleanly once blockers clear.
+	blockHook = false
+	out, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"})
+	if err != nil || out.Status != store.ApprovalApproved {
+		t.Fatalf("expected approval retry to succeed, got %#v err=%v", out, err)
+	}
+}
+
+func TestKBPromote_RepeatedNonOverwriteFailuresDoNotExhaustOutboxBudget(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "K", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": &countingExec{}}})
+
+	apr, err := eng.RequestApproval(ctx, ApprovalKindKBPromote, "default", "Promote Collision", ApprovalPayload{
+		TaskID: "KBD-1",
+		Repo:   "default",
+		Prompt: "# Note",
+		Metadata: map[string]string{
+			"draft_id":        "KBD-1",
+			"vault_id":        "default",
+			"draft_rel_path":  "00-Drafts/c.md",
+			"target_rel_path": "01-Notes/c.md",
+			"draft_sha256":    "abc",
+		},
+	}, "cli", "th-kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	targetExists := true
+	promoter := &collisionAwareStubPromoter{targetExists: &targetExists}
+	eng.SetKBPromoter(promoter)
+
+	// 4 consecutive non-overwrite attempts fail in VerifyDraft without touching Outbox budget.
+	for i := 0; i < 4; i++ {
+		_, err := eng.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID: apr.ID,
+			Action:     "approve",
+			ActorID:    "owner-1",
+			Channel:    "cli",
+		})
+		if !errors.Is(err, errcode.ErrEffectRejected) {
+			t.Fatalf("attempt %d: expected ErrEffectRejected, got %v", i+1, err)
+		}
+	}
+	if effs, err := st.ListEffects(ctx, store.EffectFilterAll, 10); err != nil || len(effs) != 0 {
+		t.Fatalf("expected 0 outbox effects consumed on pre-outbox collision rejections, got %#v err=%v", effs, err)
+	}
+
+	// Follow-up overwrite succeeds with canonical approval:<id>:<fp> Outbox key.
+	out, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+		Metadata:   map[string]string{metaAllowOverwrite: "true"},
+	})
+	if err != nil || out.Status != store.ApprovalApproved {
+		t.Fatalf("expected --overwrite approval to succeed, got %#v err=%v", out, err)
+	}
+	effs, err := st.ListEffects(ctx, store.EffectFilterAll, 10)
+	if err != nil || len(effs) != 1 || effs[0].Status != store.EffectStatusSucceeded {
+		t.Fatalf("expected 1 succeeded outbox effect, got %#v err=%v", effs, err)
+	}
+	wantKey := "approval:" + apr.ID + ":" + apr.TargetFingerprint
+	if effs[0].IdempotencyKey != wantKey {
+		t.Fatalf("expected outbox key %q, got %q", wantKey, effs[0].IdempotencyKey)
+	}
+}
+
+type collisionAwareStubPromoter struct {
+	targetExists *bool
+}
+
+func (p *collisionAwareStubPromoter) VerifyDraft(_ context.Context, req KBPromoteRequest) error {
+	if *p.targetExists && !req.AllowOverwrite {
+		return errcode.ErrEffectRejected.WithMsg("target note already exists")
+	}
+	return nil
+}
+
+func (p *collisionAwareStubPromoter) Promote(_ context.Context, req KBPromoteRequest) (KBPromoteResult, error) {
+	if *p.targetExists && !req.AllowOverwrite {
+		return KBPromoteResult{}, errcode.ErrEffectRejected.WithMsg("target note already exists")
+	}
+	return KBPromoteResult{
+		DraftID:       req.DraftID,
+		VaultID:       req.VaultID,
+		DraftRelPath:  req.DraftRelPath,
+		TargetRelPath: req.TargetRelPath,
+		Status:        store.KBDraftStatusPromoted,
+	}, nil
+}
