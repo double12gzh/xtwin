@@ -12,6 +12,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -95,7 +96,11 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host
 				ActionHint: "verify write permissions on workspace.data_dir",
 			})
 		}
-		checks = append(checks, checkCursorFreshness(ctx, st))
+		checks = append(checks,
+			checkCursorFreshness(ctx, st),
+			checkOutboxUncertain(ctx, st),
+			checkDeferredQueue(ctx, cfg, st),
+		)
 		if cfg.Budget.MonthlyLimitUSD > 0 {
 			checks = append(checks, checkBudgetHealth(ctx, cfg, st))
 		}
@@ -290,4 +295,114 @@ func aggregateState(checks []sdk.HealthReport) sdk.HealthState {
 		}
 	}
 	return overall
+}
+
+const (
+	doctorKindOutbox           = "outbox"
+	doctorCheckOutboxUncertain = "outbox_uncertain"
+	doctorCheckDeferredQueue   = "deferred_queue"
+	outboxStallThreshold       = 5 * time.Minute
+	outboxUncertainHint        = "inspect via 'xtwin effect list --status uncertain' and resolve with 'xtwin effect reconcile <id> --to succeeded|dropped --evidence \"...\"'"
+	defaultDeferredCapacity    = 200
+)
+
+func checkOutboxUncertain(ctx context.Context, st *store.Store) sdk.HealthReport {
+	items, err := st.ListEffects(ctx, store.EffectFilterUncertain, 200)
+	if err != nil {
+		return sdk.HealthReport{
+			Name:       doctorCheckOutboxUncertain,
+			Kind:       doctorKindOutbox,
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed reading uncertain outbox effects: %s", logger.RedactSecrets(err.Error())),
+			ActionHint: outboxUncertainHint,
+		}
+	}
+	if len(items) == 0 {
+		return sdk.HealthReport{
+			Name:   doctorCheckOutboxUncertain,
+			Kind:   doctorKindOutbox,
+			State:  sdk.HealthHealthy,
+			Detail: "no uncertain outbox effects",
+		}
+	}
+
+	now := time.Now().UTC()
+	stalled := 0
+	var oldestAge time.Duration
+	for _, eff := range items {
+		if ts, parseErr := time.Parse(time.RFC3339, eff.UpdatedAt); parseErr == nil {
+			age := now.Sub(ts)
+			if age < 0 {
+				age = 0
+			}
+			if age > oldestAge {
+				oldestAge = age
+			}
+			if age > outboxStallThreshold {
+				stalled++
+			}
+		}
+	}
+	if stalled > 0 {
+		return sdk.HealthReport{
+			Name:       doctorCheckOutboxUncertain,
+			Kind:       doctorKindOutbox,
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%d stalled (>5m) of %d uncertain outbox effect(s) (oldest=%s)", stalled, len(items), oldestAge.Round(time.Second)),
+			ActionHint: outboxUncertainHint,
+		}
+	}
+	return sdk.HealthReport{
+		Name:       doctorCheckOutboxUncertain,
+		Kind:       doctorKindOutbox,
+		State:      sdk.HealthHealthy,
+		Detail:     fmt.Sprintf("%d recent uncertain outbox effect(s) (oldest=%s)", len(items), oldestAge.Round(time.Second)),
+		ActionHint: outboxUncertainHint,
+	}
+}
+
+func checkDeferredQueue(ctx context.Context, cfg *config.Config, st *store.Store) sdk.HealthReport {
+	capacity := defaultDeferredCapacity
+	if cfg != nil && cfg.Outbox.DeferredMaxItems > 0 {
+		capacity = cfg.Outbox.DeferredMaxItems
+	}
+	items, err := st.ListPendingDeferredEvents(ctx, 200)
+	if err != nil {
+		return sdk.HealthReport{
+			Name:       doctorCheckDeferredQueue,
+			Kind:       doctorKindOutbox,
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed reading deferred event queue: %s", logger.RedactSecrets(err.Error())),
+			ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
+		}
+	}
+	if len(items) == 0 {
+		return sdk.HealthReport{
+			Name:   doctorCheckDeferredQueue,
+			Kind:   doctorKindOutbox,
+			State:  sdk.HealthHealthy,
+			Detail: fmt.Sprintf("no pending deferred events (capacity=%d)", capacity),
+		}
+	}
+
+	now := time.Now().UTC()
+	var oldestAge time.Duration
+	for _, ev := range items {
+		if ts, parseErr := time.Parse(time.RFC3339, ev.CreatedAt); parseErr == nil {
+			age := now.Sub(ts)
+			if age < 0 {
+				age = 0
+			}
+			if age > oldestAge {
+				oldestAge = age
+			}
+		}
+	}
+	return sdk.HealthReport{
+		Name:       doctorCheckDeferredQueue,
+		Kind:       doctorKindOutbox,
+		State:      sdk.HealthWarning,
+		Detail:     fmt.Sprintf("%d pending deferred event(s) awaiting replay (capacity=%d, oldest=%s)", len(items), capacity, oldestAge.Round(time.Second)),
+		ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
+	}
 }

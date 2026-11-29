@@ -25,15 +25,19 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 		}
 	}
 
-	runner.Register(scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers))
-	runner.Register(scheduler.NewTrackerWatcherJob(deps.cfg, deps.store, watchables, func(ctx context.Context, ev sdk.Event) error {
-		if eng == nil {
-			return nil
+	var sink scheduler.TrackerEventSink
+	if eng != nil {
+		sink = func(ctx context.Context, ev sdk.Event) error {
+			_, err := eng.HandleEvent(ctx, ev)
+			return err
 		}
-		_, err := eng.HandleEvent(ctx, ev)
-		return err
-	}))
+	}
+
+	runner.Register(scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers))
+	runner.Register(scheduler.NewTrackerWatcherJob(deps.cfg, deps.store, watchables, sink))
 	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.mcp))
+	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
+	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
 
 	for _, customJob := range sdk.DefaultRegistry().Jobs() {
 		runner.Register(customJob)

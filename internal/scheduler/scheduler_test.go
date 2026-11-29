@@ -2,10 +2,15 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -105,5 +110,267 @@ func TestForgePRReconcilerAndTrackerWatcherJobs(t *testing.T) {
 	cursors, err := st.ListCursors(ctx)
 	if err != nil || len(cursors) < 2 {
 		t.Fatalf("expected job & tracker sync cursors recorded, got %#v err=%v", cursors, err)
+	}
+}
+
+type stubChannel struct {
+	name  string
+	state sdk.HealthState
+}
+
+func (c *stubChannel) Name() string { return c.name }
+func (c *stubChannel) Send(_ context.Context, _, _ string, _ map[string]string) error {
+	return nil
+}
+func (c *stubChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: c.name, Kind: "channel", State: c.state, Detail: "stub health: " + string(c.state)}
+}
+
+func execTestSQL(t *testing.T, dbPath, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("execTestSQL(%q) failed: %v", query, err)
+	}
+}
+
+func TestDeferredReplayerJob_FIFO_DryRun_HealthAndErrors(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "RD", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{PluginsDir: t.TempDir()},
+		Outbox:    config.OutboxConfig{DeferredMaxItems: 200},
+	}
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := &stubChannel{name: "feishu", state: sdk.HealthDanger}
+	host.MountChannel(ch, "test")
+
+	// Nil-sink tolerance for `xtwin job list` / dry-run.
+	nilSinkJob := NewDeferredReplayerJob(cfg, st, host, nil)
+	if nilSinkJob.Name() != JobDeferredReplayer || nilSinkJob.Interval() != 2*time.Minute {
+		t.Fatalf("unexpected job metadata: name=%s interval=%s", nilSinkJob.Name(), nilSinkJob.Interval())
+	}
+
+	// Enqueue 3 events: 2 valid CLI events (out-of-order created_at to test FIFO) + 1 unhealthy channel event + 1 expired event.
+	dLater, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-later", `{"text":"second"}`, "remote timeout", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dFirst, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-first", `{"text":"first"}`, "remote timeout", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dBlocked, _, err := st.EnqueueDeferredEvent(ctx, "feishu", "ext-feishu", `{"text":"from feishu"}`, "feishu down", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dExpired, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-expired", `{"text":"expired"}`, "stale", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Now().UTC()
+	execTestSQL(t, st.DBPath(), `UPDATE deferred_events SET created_at = ? WHERE id = ?`, base.Add(-20*time.Minute).Format(time.RFC3339), dFirst.ID)
+	execTestSQL(t, st.DBPath(), `UPDATE deferred_events SET created_at = ? WHERE id = ?`, base.Add(-10*time.Minute).Format(time.RFC3339), dLater.ID)
+	execTestSQL(t, st.DBPath(), `UPDATE deferred_events SET created_at = ? WHERE id = ?`, base.Add(-5*time.Minute).Format(time.RFC3339), dBlocked.ID)
+	execTestSQL(t, st.DBPath(), `UPDATE deferred_events SET expires_at = ? WHERE id = ?`, base.Add(-1*time.Minute).Format(time.RFC3339), dExpired.ID)
+
+	// Dry-run with nil sink must not panic and must mutate zero rows.
+	dryRes, err := nilSinkJob.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dryRes.Checked != 3 || dryRes.Changed != 2 {
+		t.Fatalf("expected checked=3 (excluding expired), changed=2 (excluding danger feishu), got %#v", dryRes)
+	}
+	pendingAfterDry, err := st.ListPendingDeferredEvents(ctx, 50)
+	if err != nil || len(pendingAfterDry) != 3 {
+		t.Fatalf("expected 3 pending rows untouched after dry-run, got %d err=%v", len(pendingAfterDry), err)
+	}
+
+	// Live run with nil sink returns informative error and never panics or marks replayed.
+	if _, err := nilSinkJob.Run(ctx, false); err == nil {
+		t.Fatalf("expected error when running live with nil sink")
+	}
+
+	// Sink error on first item should increment attempts without marking replayed.
+	failFirst := true
+	var replayed []sdk.Event
+	job := NewDeferredReplayerJob(cfg, st, host, func(_ context.Context, ev sdk.Event) error {
+		if failFirst && ev.ID == "ext-first" {
+			failFirst = false
+			return errors.New("transient replay error token=secret123")
+		}
+		replayed = append(replayed, ev)
+		return nil
+	})
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.Register(job)
+
+	res1, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("run1 failed: %v", err)
+	}
+	// ext-first failed (attempt bumped), ext-later succeeded, ext-feishu skipped on HealthDanger.
+	if res1.Checked != 3 || res1.Changed != 1 {
+		t.Fatalf("expected checked=3 changed=1 on run1, got %#v", res1)
+	}
+	if len(replayed) != 1 || replayed[0].ID != "ext-later" || replayed[0].Channel != "cli" {
+		t.Fatalf("unexpected replayed slice on run1: %#v", replayed)
+	}
+
+	// Recover feishu health; now ext-first and ext-feishu should replay in FIFO order.
+	ch.state = sdk.HealthHealthy
+	res2, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("run2 failed: %v", err)
+	}
+	if res2.Checked != 2 || res2.Changed != 2 {
+		t.Fatalf("expected checked=2 changed=2 on run2, got %#v", res2)
+	}
+	if len(replayed) != 3 || replayed[1].ID != "ext-first" || replayed[2].ID != "ext-feishu" {
+		t.Fatalf("expected FIFO replay [ext-later, ext-first, ext-feishu], got %#v", replayed)
+	}
+
+	// Queue should now be empty.
+	pendingFinal, err := st.ListPendingDeferredEvents(ctx, 50)
+	if err != nil || len(pendingFinal) != 0 {
+		t.Fatalf("expected 0 pending deferred events, got %d err=%v", len(pendingFinal), err)
+	}
+}
+
+func TestDataRetentionPrunerJob_DryRun_And_Safety(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "RD", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Outbox: config.OutboxConfig{RetentionDays: 30},
+	}
+	pruner := NewDataRetentionPrunerJob(cfg, st)
+	if pruner.Name() != JobDataRetentionPruner {
+		t.Fatalf("unexpected name: %s", pruner.Name())
+	}
+	if pruner.Interval() > 60*time.Minute || pruner.Interval() <= 0 {
+		t.Fatalf("data_retention_pruner interval must be >0 and <=60m to avoid sync_freshness warnings, got %s", pruner.Interval())
+	}
+
+	// Seed inbound_dedup (1 expired, 1 fresh).
+	if _, err := st.RecordInboundDedup(ctx, "cli", "ev-exp", "accepted", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordInboundDedup(ctx, "cli", "ev-fresh", "accepted", 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	// Seed deferred_events (1 expired, 1 fresh).
+	dExp, _, err := st.EnqueueDeferredEvent(ctx, "cli", "def-exp", `{"text":"old"}`, "timeout", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dFresh, _, err := st.EnqueueDeferredEvent(ctx, "cli", "def-fresh", `{"text":"new"}`, "timeout", 24*time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed effects (old succeeded, old dropped, recent succeeded, old running, old unknown).
+	effOldSucc, _, err := st.ReserveEffect(ctx, "reply", "k-old-succ", "{}", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinalizeEffect(ctx, effOldSucc.ID, store.EffectStatusSucceeded, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	effOldDrop, _, err := st.ReserveEffect(ctx, "reply", "k-old-drop", "{}", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinalizeEffect(ctx, effOldDrop.ID, store.EffectStatusDropped, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	effNewSucc, _, err := st.ReserveEffect(ctx, "reply", "k-new-succ", "{}", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinalizeEffect(ctx, effNewSucc.ID, store.EffectStatusSucceeded, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	effOldRun, _, err := st.ReserveEffect(ctx, "reply", "k-old-run", "{}", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effOldUnk, _, err := st.ReserveEffect(ctx, "reply", "k-old-unk", "{}", 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinalizeEffect(ctx, effOldUnk.ID, store.EffectStatusUnknown, "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.RecordAudit(ctx, store.AuditEntry{Actor: "tester", Action: "keep.audit", Target: "x", Status: "ok", Summary: "must survive"}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTS := time.Now().UTC().Add(-45 * 24 * time.Hour).Format(time.RFC3339)
+	expiredTS := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339)
+	execTestSQL(t, st.DBPath(), `UPDATE inbound_dedup SET expires_at = ? WHERE event_id = 'ev-exp'`, expiredTS)
+	execTestSQL(t, st.DBPath(), `UPDATE deferred_events SET expires_at = ? WHERE id = ?`, expiredTS, dExp.ID)
+	execTestSQL(t, st.DBPath(), `UPDATE effects SET updated_at = ? WHERE id IN (?, ?, ?, ?)`, oldTS, effOldSucc.ID, effOldDrop.ID, effOldRun.ID, effOldUnk.ID)
+	execTestSQL(t, st.DBPath(), `UPDATE audit_logs SET created_at = ?`, oldTS)
+
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.Register(pruner)
+
+	// Dry-run deletes zero rows.
+	dryRes, err := runner.RunOnce(ctx, JobDataRetentionPruner, true)
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dryRes.Changed != 0 {
+		t.Fatalf("expected 0 changed on dry-run, got %#v", dryRes)
+	}
+
+	// Live prune deletes 1 dedup + 1 deferred + 2 old terminal effects = 4.
+	liveRes, err := runner.RunOnce(ctx, JobDataRetentionPruner, false)
+	if err != nil {
+		t.Fatalf("live prune failed: %v", err)
+	}
+	if liveRes.Changed != 4 {
+		t.Fatalf("expected 4 pruned records, got %#v", liveRes)
+	}
+
+	// Verify running and unknown and fresh succeeded survive.
+	remainingEffects, err := st.ListEffects(ctx, store.EffectFilterAll, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remainingEffects) != 3 {
+		t.Fatalf("expected 3 surviving effects (old running, old unknown, new succeeded), got %#v", remainingEffects)
+	}
+	pendingDef, err := st.ListPendingDeferredEvents(ctx, 50)
+	if err != nil || len(pendingDef) != 1 || pendingDef[0].ID != dFresh.ID {
+		t.Fatalf("expected only fresh deferred event to survive, got %#v err=%v", pendingDef, err)
+	}
+	dup, err := st.RecordInboundDedup(ctx, "cli", "ev-fresh", "accepted", time.Hour)
+	if err != nil || !dup {
+		t.Fatalf("expected ev-fresh dedup key to survive, dup=%v err=%v", dup, err)
+	}
+	audits, err := st.ListAudits(ctx, 20)
+	if err != nil || len(audits) < 1 {
+		t.Fatalf("expected audit_logs to remain preserved, got %#v err=%v", audits, err)
 	}
 }

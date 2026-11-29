@@ -145,6 +145,8 @@ func NewRootCmd() *cobra.Command {
 		a.newMCPCmd(),
 		a.newGateCmd(),
 		a.newApprovalCmd(),
+		a.newEffectCmd(),
+		a.newDeferredCmd(),
 		a.newJobCmd(),
 		a.newServiceCmd(),
 		a.newAuditCmd(),
