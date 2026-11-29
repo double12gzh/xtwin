@@ -117,7 +117,10 @@ var (
 
 // 4xxx: Domain state & resource lock errors.
 var (
-	ErrSlotLocked   = &ErrCode{Code: 4001, Category: "slot_locked", Msg: "resource slot is already locked", ExitCode: 2}
-	ErrSlotMismatch = &ErrCode{Code: 4002, Category: "slot_mismatch", Msg: "resource slot holder does not match", ExitCode: 2}
-	ErrTaskNotFound = &ErrCode{Code: 4003, Category: "task_not_found", Msg: "task not found", ExitCode: 1}
+	ErrSlotLocked          = &ErrCode{Code: 4001, Category: "slot_locked", Msg: "resource slot is already locked", ExitCode: 2}
+	ErrSlotMismatch        = &ErrCode{Code: 4002, Category: "slot_mismatch", Msg: "resource slot holder does not match", ExitCode: 2}
+	ErrTaskNotFound        = &ErrCode{Code: 4003, Category: "task_not_found", Msg: "task not found", ExitCode: 1}
+	ErrEffectRejected      = &ErrCode{Code: 4004, Category: "effect_rejected", Msg: "external side effect was deterministically rejected", ExitCode: 1}
+	ErrEffectUncertain     = &ErrCode{Code: 4005, Category: "effect_uncertain", Msg: "external side effect outcome is uncertain; manual reconciliation required", ActionHint: "inspect via 'xtwin effect list --status uncertain' and reconcile with evidence", ExitCode: 2}
+	ErrFingerprintMismatch = &ErrCode{Code: 4006, Category: "fingerprint_mismatch", Msg: "approval target fingerprint no longer matches current execution target", ActionHint: "request a fresh approval for the updated target", ExitCode: 2}
 )
