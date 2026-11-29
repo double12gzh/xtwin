@@ -15,7 +15,10 @@ import (
 type fakeResolver struct {
 	executors map[string]sdk.Executor
 	hooks     []sdk.Hook
+	channels  []sdk.Channel
 }
+
+func (f *fakeResolver) Channels() []sdk.Channel { return f.channels }
 
 func (f *fakeResolver) ResolveExecutor(name string) (sdk.Executor, bool) {
 	e, ok := f.executors[name]
@@ -415,5 +418,159 @@ func TestEngineControlAliasesEngineSwitchAndDynamicHelp(t *testing.T) {
 	}
 	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" {
 		t.Fatalf("expected enriched metadata on dispatch, got %#v", alt.lastMeta)
+	}
+}
+
+type fakeDraftChannel struct {
+	sentThreads  []string
+	sentTexts    []string
+	sentMetas    []map[string]string
+	commentCalls []string
+	cardsSent    []sdk.ApprovalCard
+	failReply    bool
+}
+
+func (f *fakeDraftChannel) Name() string { return "feishu" }
+func (f *fakeDraftChannel) Send(_ context.Context, threadID, text string, meta map[string]string) error {
+	if f.failReply {
+		return errors.New("transient send failure")
+	}
+	f.sentThreads = append(f.sentThreads, threadID)
+	f.sentTexts = append(f.sentTexts, text)
+	f.sentMetas = append(f.sentMetas, meta)
+	return nil
+}
+func (f *fakeDraftChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "feishu", Kind: "channel", State: sdk.HealthHealthy}
+}
+func (f *fakeDraftChannel) SendApprovalCard(_ context.Context, _ string, card sdk.ApprovalCard) (string, error) {
+	f.cardsSent = append(f.cardsSent, card)
+	return "card-ref-1", nil
+}
+func (f *fakeDraftChannel) UpdateCallbackCard(_ context.Context, _ string, _ sdk.ActionOutcome, _ string) error {
+	return nil
+}
+func (f *fakeDraftChannel) ReplyComment(_ context.Context, fileToken, fileType, commentID, text string) error {
+	if f.failReply {
+		return errors.New("transient comment failure")
+	}
+	f.commentCalls = append(f.commentCalls, fileToken+"|"+fileType+"|"+commentID+"|"+text)
+	return nil
+}
+
+func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "D", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage", Coordinator: "pm"},
+		Agents:   map[string]config.AgentConfig{"triage": {}, "pm": {}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	ch := &fakeDraftChannel{}
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": mockExec{}},
+		channels:  []sdk.Channel{ch},
+	})
+
+	// 1. Doc comment draft reply + rollback on transient error + idempotent replay.
+	aprDoc, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Check limit validation", ApprovalPayload{
+		SourceKind:   "doc_comment",
+		FileToken:    "dox_1",
+		FileType:     "docx",
+		CommentID:    "cmt_1",
+		SourceURL:    "https://demo.feishu.cn/docx/dox_1",
+		OriginalText: "How is limit validated?",
+		DraftReply:   "limit is clamped to [1, 100]",
+	}, "feishu", "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate transient delivery failure -> approval must reopen to pending.
+	ch.failReply = true
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"}); err == nil {
+		t.Fatalf("expected error on transient reply failure")
+	}
+	reopened, err := st.GetApproval(ctx, aprDoc.ID)
+	if err != nil || reopened.Status != store.ApprovalPending {
+		t.Fatalf("expected approval reopened to pending after delivery failure, got %#v err=%v", reopened, err)
+	}
+
+	// Retry succeeds and prefixes reply with workspace ReplyPrefix.
+	ch.failReply = false
+	outDoc, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"})
+	if err != nil || outDoc.Status != "sent" || outDoc.Theme != "green" {
+		t.Fatalf("expected sent outcome, got %#v err=%v", outDoc, err)
+	}
+	if len(ch.commentCalls) != 1 || ch.commentCalls[0] != "dox_1|docx|cmt_1|[XTwin]\nlimit is clamped to [1, 100]" {
+		t.Fatalf("unexpected ReplyComment calls: %#v", ch.commentCalls)
+	}
+	// Replay is idempotent and does not double-reply.
+	outReplay, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprDoc.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"})
+	if err != nil || outReplay.Status != "already_decided" || len(ch.commentCalls) != 1 {
+		t.Fatalf("expected idempotent replay without second comment, got %#v calls=%d err=%v", outReplay, len(ch.commentCalls), err)
+	}
+
+	// 2. IM group draft reply (quote reply + no double prefix).
+	aprIM, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Group Q&A", ApprovalPayload{
+		SourceKind:      "im_group",
+		SourceChatID:    "oc_grp",
+		SourceMessageID: "om_orig",
+		DraftReply:      "[XTwin] already prefixed reply",
+	}, "feishu", "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outIM, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprIM.ID, Action: "send_draft_reply", ActorID: "owner-1", Channel: "feishu"})
+	if err != nil || outIM.Status != "sent" {
+		t.Fatalf("expected IM draft sent, got %#v err=%v", outIM, err)
+	}
+	if len(ch.sentThreads) != 1 || ch.sentThreads[0] != "oc_grp" || ch.sentMetas[0]["reply_to"] != "om_orig" || ch.sentTexts[0] != "[XTwin] already prefixed reply" {
+		t.Fatalf("unexpected IM Send capture: threads=%v metas=%v texts=%v", ch.sentThreads, ch.sentMetas, ch.sentTexts)
+	}
+
+	// 3. Convert draft to task + follow-up interactive task approval card.
+	aprConv, err := eng.RequestApproval(ctx, "draft_reply", "pm", "Need new health endpoint", ApprovalPayload{
+		SourceKind:   "doc_comment",
+		SourceURL:    "https://demo.feishu.cn/docx/dox_2",
+		OriginalText: "Add GET /healthz endpoint",
+		DraftReply:   "Recommend tracking as an engineering task.",
+	}, "feishu", "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outConv, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprConv.ID, Action: "convert_draft_to_task", ActorID: "owner-1", Channel: "feishu"})
+	if err != nil || outConv.Status != "converted" || outConv.Theme != "orange" {
+		t.Fatalf("expected converted outcome, got %#v err=%v", outConv, err)
+	}
+	tasks, err := st.ListTasks(ctx, 10)
+	if err != nil || len(tasks) != 1 || tasks[0].ID != "D-001" || tasks[0].Status != store.TaskStatusPending {
+		t.Fatalf("expected 1 created pending task D-001, got %#v err=%v", tasks, err)
+	}
+	if len(ch.cardsSent) != 1 || ch.cardsSent[0].Kind != "task_dispatch" {
+		t.Fatalf("expected follow-up task_dispatch approval card sent, got %#v", ch.cardsSent)
+	}
+
+	// 4. Ignore draft -> grey outcome, no external calls.
+	aprIgn, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Noise mention", ApprovalPayload{
+		OriginalText: "FYI only",
+		DraftReply:   "Noted",
+	}, "feishu", "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outIgn, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: aprIgn.ID, Action: "ignore_draft", ActorID: "owner-1", Channel: "feishu"})
+	if err != nil || outIgn.Status != "ignored" || outIgn.Theme != "grey" {
+		t.Fatalf("expected ignored outcome, got %#v err=%v", outIgn, err)
+	}
+	if len(ch.commentCalls) != 1 || len(ch.sentThreads) != 1 {
+		t.Fatalf("ignore_draft must not send external messages or comments")
 	}
 }
