@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -696,5 +697,148 @@ func TestDeferredReplayerJob_TransientFailureThenRetryWithEngineDedup(t *testing
 	}
 	if resResumed.Checked != 1 || resResumed.Changed != 1 || aiCalls.Load() != 3 {
 		t.Fatalf("expected resumed replay to execute once (aiCalls=3), res=%#v aiCalls=%d", resResumed, aiCalls.Load())
+	}
+}
+
+func TestDeferredReplayerJobOverlappingInFlightFailingAttemptDoesNotRetire(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", config.GateAuto, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var (
+		aiCalls      atomic.Int32
+		call1Started = make(chan struct{})
+		releaseCall1 = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := aiCalls.Add(1)
+		if n == 1 {
+			close(call1Started)
+			<-releaseCall1
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"slow upstream 500"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-race-2",
+			"choices":[{"message":{"role":"assistant","content":"recovered after overlap"}}],
+			"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+		}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("OPENAI_API_KEY", "sk-test-race")
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{
+			Type:    "openai",
+			Model:   "gpt-4o-mini",
+			BaseURL: srv.URL,
+			Timeout: "5s",
+		},
+		Outbox: config.OutboxConfig{DedupTTL: "24h", DeferredMaxItems: 200},
+	}
+
+	reg := sdk.NewRegistry()
+	reg.RegisterExecutor(builtin.NewOpenAIExecutor(cfg))
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	evJSON, _ := json.Marshal(sdk.Event{
+		ID:      "ev-overlap-1",
+		Channel: "cli",
+		ActorID: "user-1",
+		Kind:    "message",
+		Text:    "do not retire while in-flight",
+	})
+	def, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ev-overlap-1", string(evJSON), "upstream 500", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		replyMu   sync.Mutex
+		lastReply string
+	)
+	sink := func(runCtx context.Context, ev sdk.Event) error {
+		res, hErr := eng.HandleEvent(runCtx, ev)
+		if hErr == nil && res.Reply != "" {
+			replyMu.Lock()
+			lastReply = res.Reply
+			replyMu.Unlock()
+		}
+		return hErr
+	}
+	job1 := NewDeferredReplayerJob(cfg, st, host, sink)
+	job2 := NewDeferredReplayerJob(cfg, st, host, sink)
+
+	type runOut struct {
+		res sdk.JobResult
+		err error
+	}
+	j1Done := make(chan runOut, 1)
+	go func() {
+		r, rErr := job1.Run(ctx, false)
+		j1Done <- runOut{res: r, err: rErr}
+	}()
+
+	<-call1Started
+
+	// Concurrent job2 pass while job1 is in-flight in OpenAI must NOT mark DEF-* replayed.
+	resOverlap, errOverlap := job2.Run(ctx, false)
+	if errOverlap != nil {
+		close(releaseCall1)
+		t.Fatalf("overlapping job2.Run failed unexpectedly: %v", errOverlap)
+	}
+	if resOverlap.Checked != 1 || resOverlap.Changed != 0 {
+		close(releaseCall1)
+		t.Fatalf("expected overlapping job2.Run to record 0 replayed, got %+v", resOverlap)
+	}
+
+	pendingMid, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pendingMid) != 1 || pendingMid[0].ID != def.ID || pendingMid[0].ReplayedAt != "" {
+		close(releaseCall1)
+		t.Fatalf("expected deferred event NOT retired while attempt 1 in-flight, got %+v err=%v", pendingMid, err)
+	}
+
+	// Release call 1 -> HTTP 500 -> job1 finishes with 0 replayed and releases inbound_dedup.
+	close(releaseCall1)
+	out1 := <-j1Done
+	if out1.err != nil || out1.res.Changed != 0 {
+		t.Fatalf("expected failing job1.Run to leave event un-replayed, got res=%+v err=%v", out1.res, out1.err)
+	}
+
+	pendingAfterFail, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pendingAfterFail) != 1 || pendingAfterFail[0].ID != def.ID || pendingAfterFail[0].ReplayedAt != "" {
+		t.Fatalf("expected deferred event still pending after failing attempt 1, got %+v err=%v", pendingAfterFail, err)
+	}
+	if seen, sErr := st.HasInboundDedup(ctx, "cli", "ev-overlap-1"); sErr != nil || seen {
+		t.Fatalf("expected inbound_dedup released after failing attempt 1, seen=%v err=%v", seen, sErr)
+	}
+
+	// Subsequent retry succeeds with HTTP 200 and retires the deferred event cleanly.
+	resRecover, errRecover := job2.Run(ctx, false)
+	if errRecover != nil || resRecover.Checked != 1 || resRecover.Changed != 1 || aiCalls.Load() != 2 {
+		t.Fatalf("expected recovery replay to succeed (aiCalls=2), got res=%+v aiCalls=%d err=%v", resRecover, aiCalls.Load(), errRecover)
+	}
+	replyMu.Lock()
+	gotReply := lastReply
+	replyMu.Unlock()
+	if gotReply != "recovered after overlap" {
+		t.Fatalf("expected recovered reply, got %q", gotReply)
+	}
+	pendingAfterRecover, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pendingAfterRecover) != 0 {
+		t.Fatalf("expected 0 pending deferred events after recovery, got %+v err=%v", pendingAfterRecover, err)
 	}
 }
