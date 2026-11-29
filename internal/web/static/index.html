@@ -61,8 +61,14 @@
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="page-title" data-i18n="nav_chat">对话与总览</h1>
-          <span class="pill pill-accent" id="top-executor">-</span>
-          <span class="pill" id="top-channels">-</span>
+          <label class="gate-control">
+            <span class="muted" data-i18n="label_executor">执行器</span>
+            <select id="executor-select" class="select select-sm"></select>
+          </label>
+          <button type="button" class="pill pill-btn" id="top-channels" title="查看通道与体检状态">
+            <span class="live-dot"></span>
+            <span id="top-channels-text">-</span>
+          </button>
         </div>
         <div class="topbar-right">
           <label class="gate-control">
@@ -204,6 +210,7 @@
             </label>
             <button type="submit" class="btn btn-primary" id="sec-run" data-i18n="sec_run">开始扫描</button>
           </form>
+          <div class="chip-row sec-chips" id="sec-chips"></div>
           <div id="sec-result" class="hidden">
             <div class="sec-summary" id="sec-summary"></div>
             <div class="table-wrap">

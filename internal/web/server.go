@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -255,29 +256,56 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	channels := make([]string, 0, 3)
+	executors := make([]string, 0, 6)
 	pluginCount := 0
 	if s.opts.Host != nil {
-		pluginCount = len(s.opts.Host.List())
+		list := s.opts.Host.List()
+		pluginCount = len(list)
+		seenExec := make(map[string]struct{}, len(list))
+		for _, p := range list {
+			if p.Kind == sdk.PluginKindExecutor {
+				if _, ok := seenExec[p.Name]; !ok {
+					seenExec[p.Name] = struct{}{}
+					executors = append(executors, p.Name)
+				}
+			}
+		}
+		sort.Strings(executors)
 		for _, ch := range s.opts.Host.Channels() {
 			channels = append(channels, ch.Name())
 		}
 	}
 
+	activeExec := cfg.Executor.Type
+	if strings.TrimSpace(gate.ExecutorType) != "" {
+		activeExec = gate.ExecutorType
+	}
+	agentsDir := ""
+	if cfg.WorkspaceRoot != "" {
+		cand := filepath.Join(cfg.WorkspaceRoot, "agents")
+		if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+			agentsDir = cand
+		}
+	}
+
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"workspace":         cfg.Workspace.Name,
-		"preset":            cfg.Preset,
-		"display_name":      cfg.Identity.DisplayName,
-		"executor_type":     cfg.Executor.Type,
-		"executor_model":    cfg.Executor.Model,
-		"gate":              gate,
-		"agents":            agents,
-		"channels":          channels,
-		"plugin_count":      pluginCount,
-		"mcp_count":         len(cfg.MCPServers),
-		"pending_approvals": len(pending),
-		"plugins_dir":       cfg.Workspace.PluginsDir,
-		"budget_limit_usd":  cfg.Budget.MonthlyLimitUSD,
-		"version":           version.Get(),
+		"workspace":           cfg.Workspace.Name,
+		"preset":              cfg.Preset,
+		"display_name":        cfg.Identity.DisplayName,
+		"executor_type":       activeExec,
+		"executor_model":      cfg.Executor.Model,
+		"available_executors": executors,
+		"gate":                gate,
+		"agents":              agents,
+		"channels":            channels,
+		"plugin_count":        pluginCount,
+		"mcp_count":           len(cfg.MCPServers),
+		"pending_approvals":   len(pending),
+		"plugins_dir":         cfg.Workspace.PluginsDir,
+		"agents_dir":          agentsDir,
+		"workspace_root":      cfg.WorkspaceRoot,
+		"budget_limit_usd":    cfg.Budget.MonthlyLimitUSD,
+		"version":             version.Get(),
 	})
 }
 
@@ -337,8 +365,9 @@ func (s *Server) handleGateGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGateSet(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		Mode   string `json:"mode"`
-		Paused *bool  `json:"paused"`
+		Mode         string `json:"mode"`
+		Paused       *bool  `json:"paused"`
+		ExecutorType string `json:"executor_type"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
@@ -367,6 +396,26 @@ func (s *Server) handleGateSet(w http.ResponseWriter, r *http.Request) {
 			Target:  mode,
 			Status:  "ok",
 			Summary: "updated via web console",
+		})
+	}
+	if execType := strings.ToLower(strings.TrimSpace(req.ExecutorType)); execType != "" {
+		if s.opts.Host != nil {
+			if _, ok := s.opts.Host.ResolveExecutor(execType); !ok {
+				writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("executor %q is not registered", execType)))
+				return
+			}
+		}
+		gs, err = s.opts.Store.SetExecutorType(ctx, execType, actor)
+		if err != nil {
+			writeFail(ctx, w, http.StatusInternalServerError, err)
+			return
+		}
+		_ = s.opts.Store.RecordAudit(ctx, store.AuditEntry{
+			Actor:   actor,
+			Action:  "gate.set_executor",
+			Target:  execType,
+			Status:  "ok",
+			Summary: "switched executor via web console",
 		})
 	}
 	if req.Paused != nil {

@@ -13,6 +13,7 @@
       btn_cancel: "取消",
       btn_save: "保存并刷新",
       label_gate: "闸门",
+      label_executor: "执行器",
       kpi_agents: "智能体角色",
       kpi_pending: "待处理审批",
       kpi_plugins: "插件 / MCP",
@@ -47,6 +48,7 @@
       btn_cancel: "Cancel",
       btn_save: "Save & Reload",
       label_gate: "Gate",
+      label_executor: "Executor",
       kpi_agents: "Agents",
       kpi_pending: "Pending Approvals",
       kpi_plugins: "Plugins / MCP",
@@ -121,9 +123,17 @@
   function pillClass(state) {
     const s = String(state || "").toLowerCase();
     if (["healthy", "safe", "passed", "ok", "approved"].includes(s)) return "pill pill-ok";
-    if (["warning", "attention_required", "pending", "deferred"].includes(s)) return "pill pill-warn";
+    if (["warning", "attention_required", "pending", "pending_approval", "deferred"].includes(s)) return "pill pill-warn";
     if (["danger", "high_risk", "critical", "high", "rejected", "denied", "blocked", "error"].includes(s)) return "pill pill-danger";
     return "pill";
+  }
+
+  function formatLocalTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
   function clearEl(el) {
@@ -142,11 +152,21 @@
     $("ws-name").textContent = data.workspace || "-";
     $("meta-preset").textContent = data.preset || "-";
     $("meta-version").textContent = (data.version && data.version.version) || "dev";
-    $("top-executor").textContent = data.executor_model
-      ? `${data.executor_type}:${data.executor_model}`
-      : data.executor_type || "-";
+
+    const execSel = $("executor-select");
+    const availExecs = Array.isArray(data.available_executors) && data.available_executors.length
+      ? data.available_executors
+      : [data.executor_type || "echo"];
+    clearEl(execSel);
+    availExecs.forEach((name) => {
+      const opt = el("option", "", name);
+      opt.value = name;
+      execSel.appendChild(opt);
+    });
+    if (data.executor_type) execSel.value = data.executor_type;
+
     const chList = Array.isArray(data.channels) && data.channels.length ? data.channels.join(", ") : "web-only";
-    $("top-channels").textContent = chList;
+    $("top-channels-text").textContent = chList;
 
     if (data.gate) {
       $("gate-select").value = data.gate.mode || "AUTO";
@@ -172,6 +192,22 @@
     if (!$("sec-path").value && defaultPluginsDir) {
       $("sec-path").placeholder = defaultPluginsDir;
     }
+
+    const secChips = $("sec-chips");
+    clearEl(secChips);
+    const quickTargets = [];
+    if (data.plugins_dir) quickTargets.push({ label: "plugins/", path: data.plugins_dir });
+    if (data.agents_dir) quickTargets.push({ label: "agents/ (SOUL & MEMORY)", path: data.agents_dir });
+    if (data.workspace_root) quickTargets.push({ label: "workspace", path: data.workspace_root });
+    quickTargets.forEach((item) => {
+      const b = el("button", "chip", item.label);
+      b.type = "button";
+      b.onclick = () => {
+        $("sec-path").value = item.path;
+        $("sec-form").requestSubmit();
+      };
+      secChips.appendChild(b);
+    });
 
     const chips = $("route-chips");
     clearEl(chips);
@@ -263,7 +299,7 @@
       head.appendChild(el("span", "pill", apr.target_agent || "-"));
       left.appendChild(head);
       left.appendChild(el("div", "", apr.subject || "(no subject)"));
-      left.appendChild(el("div", "muted mono", `${apr.kind} · ${apr.created_at || ""}`));
+      left.appendChild(el("div", "muted mono", `${apr.kind} · ${formatLocalTime(apr.created_at)}`));
       box.appendChild(left);
 
       if (apr.status === "pending") {
@@ -368,7 +404,7 @@
     }
     items.forEach((a) => {
       const tr = el("tr");
-      tr.appendChild(el("td", "mono muted", (a.created_at || "").replace("T", " ").replace("Z", "")));
+      tr.appendChild(el("td", "mono muted", formatLocalTime(a.created_at)));
       tr.appendChild(el("td", "mono", a.actor || "-"));
       tr.appendChild(el("td", "mono", a.action || "-"));
       tr.appendChild(el("td", "mono", a.target || "-"));
@@ -450,6 +486,19 @@
     refreshAll();
   };
 
+  $("top-channels").onclick = () => switchTab("doctor");
+
+  $("executor-select").onchange = async (ev) => {
+    try {
+      showError("");
+      await api("/api/gate", { method: "POST", body: JSON.stringify({ executor_type: ev.target.value }) });
+      await loadOverview();
+      if (activeTab === "audit") await loadAudit();
+    } catch (e) {
+      showError(e.message);
+    }
+  };
+
   $("gate-select").onchange = async (ev) => {
     try {
       showError("");
@@ -516,9 +565,14 @@
 
       const sum = $("sec-summary");
       clearEl(sum);
-      sum.appendChild(el("span", pillClass(rep.verdict), `verdict: ${rep.verdict}`));
+      const scannedCount = (rep.stats && rep.stats.files_scanned) || 0;
+      if (scannedCount === 0) {
+        sum.appendChild(el("span", "pill", "empty (0 files)"));
+      } else {
+        sum.appendChild(el("span", pillClass(rep.verdict), `verdict: ${rep.verdict}`));
+      }
       sum.appendChild(el("span", "pill", `risk_score: ${rep.risk_score}/100`));
-      sum.appendChild(el("span", "pill", `files: ${(rep.stats && rep.stats.files_scanned) || 0}`));
+      sum.appendChild(el("span", "pill", `files: ${scannedCount}`));
       sum.appendChild(el("span", "pill", `redlines: ${(rep.stats && rep.stats.redline_hits) || 0}`));
       sum.appendChild(el("span", "pill", `denoised: ${(rep.stats && rep.stats.denoised_hits) || 0}`));
       if (rep.llm_review && rep.llm_review.enabled) {
@@ -533,7 +587,10 @@
       const findings = Array.isArray(rep.findings) ? rep.findings : [];
       if (!findings.length) {
         const tr = el("tr");
-        const td = el("td", "muted", "Clean — zero findings.");
+        const msg = scannedCount === 0
+          ? (lang === "zh" ? "目标目录为空，未发现可扫描文件（可点击上方 agents/ 或输入插件路径）" : "No scannable files found in target directory (try agents/ or a plugin path)")
+          : (lang === "zh" ? "扫描完成 — 未检出风险项" : "Clean — zero findings.");
+        const td = el("td", "muted", msg);
         td.colSpan = 5;
         tr.appendChild(td);
         tbody.appendChild(tr);
