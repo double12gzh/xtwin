@@ -1,11 +1,18 @@
 package cli
 
 import (
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+const (
+	expectedFingerprintFlag = "expected-fingerprint"
+	expectedFingerprintMeta = "expected_fingerprint"
 )
 
 func (a *app) newApprovalCmd() *cobra.Command {
@@ -152,7 +159,10 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	_ = createCmd.MarkFlagRequired("subject")
 
 	makeDecisionCmd := func(verb, short string) *cobra.Command {
-		var actor string
+		var (
+			actor      string
+			expectedFP string
+		)
 		c := &cobra.Command{
 			Use:   verb + " <APR-NNN>",
 			Short: short,
@@ -165,12 +175,17 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				}
 				defer deps.close()
 
+				var meta map[string]string
+				if fp := strings.TrimSpace(expectedFP); fp != "" {
+					meta = map[string]string{expectedFingerprintMeta: fp}
+				}
 				eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
 				out, err := eng.HandleAction(ctx, sdk.ActionEvent{
 					ApprovalID: args[0],
 					Action:     verb,
 					ActorID:    actor,
 					Channel:    "cli",
+					Metadata:   meta,
 				})
 				if err != nil {
 					return err
@@ -179,12 +194,14 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			},
 		}
 		c.Flags().StringVar(&actor, "actor", "cli-operator", "Operator ID checked against owner_ids whitelist")
+		c.Flags().StringVar(&expectedFP, expectedFingerprintFlag, "", "Optional expected target_fingerprint to guard against target drift")
 		return c
 	}
 
 	var (
-		decideAction string
-		decideActor  string
+		decideAction     string
+		decideActor      string
+		decideExpectedFP string
 	)
 	decideCmd := &cobra.Command{
 		Use:   "decide <APR-NNN>",
@@ -198,12 +215,17 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			}
 			defer deps.close()
 
+			var meta map[string]string
+			if fp := strings.TrimSpace(decideExpectedFP); fp != "" {
+				meta = map[string]string{expectedFingerprintMeta: fp}
+			}
 			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
 			out, err := eng.HandleAction(ctx, sdk.ActionEvent{
 				ApprovalID: args[0],
 				Action:     decideAction,
 				ActorID:    decideActor,
 				Channel:    "cli",
+				Metadata:   meta,
 			})
 			if err != nil {
 				return err
@@ -213,6 +235,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	}
 	decideCmd.Flags().StringVar(&decideAction, "action", "approve", "Action: approve | defer | reject | send_draft_reply | convert_draft_to_task | ignore_draft")
 	decideCmd.Flags().StringVar(&decideActor, "actor", "cli-operator", "Operator ID checked against owner_ids whitelist")
+	decideCmd.Flags().StringVar(&decideExpectedFP, expectedFingerprintFlag, "", "Optional expected target_fingerprint to guard against target drift")
 
 	approvalCmd.AddCommand(
 		listCmd,

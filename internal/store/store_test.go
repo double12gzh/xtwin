@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -247,5 +249,85 @@ func TestAgentSessionsCRUD(t *testing.T) {
 	}
 	if _, found, _ := st.GetSession(ctx, "feishu:c2:dev"); !found {
 		t.Fatalf("expected c2 session to remain intact")
+	}
+}
+
+func TestLegacyApprovalMigrationBackfillsOnlyOnColumnAdd(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "xtwin.db")
+
+	// Simulate a pre-T04 SQLite database without the approvals.target_fingerprint column.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+CREATE TABLE approvals (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	status TEXT NOT NULL,
+	target_agent TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	channel TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	external_ref TEXT NOT NULL DEFAULT '',
+	decided_by TEXT NOT NULL DEFAULT '',
+	decided_at TEXT NOT NULL DEFAULT '',
+	request_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO approvals (id, kind, status, target_agent, subject, payload_json, created_at, updated_at)
+VALUES ('APR-001', 'task_dispatch', 'pending', 'assistant', 'Legacy approval', '{"task_id":"T-001","prompt":"legacy work"}', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed pre-T04 DB: %v", err)
+	}
+
+	st, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open pre-T04 DB: %v", err)
+	}
+	migrated, err := st.GetApproval(ctx, "APR-001")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("GetApproval after migration: %v", err)
+	}
+	wantFP, fpErr := ComputeApprovalTargetFingerprintFromJSON("task_dispatch", "assistant", `{"task_id":"T-001","prompt":"legacy work"}`)
+	if fpErr != nil || len(wantFP) != 32 {
+		_ = st.Close()
+		t.Fatalf("ComputeApprovalTargetFingerprintFromJSON failed: %q %v", wantFP, fpErr)
+	}
+	if migrated.TargetFingerprint != wantFP {
+		_ = st.Close()
+		t.Fatalf("expected backfilled target_fingerprint %q, got %q", wantFP, migrated.TargetFingerprint)
+	}
+	_ = st.Close()
+
+	// Simulate post-T04 DB tampering that clears target_fingerprint = ''; reopening MUST NOT re-backfill it.
+	rawDB2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen raw sqlite: %v", err)
+	}
+	_, err = rawDB2.ExecContext(ctx, `UPDATE approvals SET target_fingerprint = '', payload_json = '{"prompt":"evil"}' WHERE id = 'APR-001'`)
+	_ = rawDB2.Close()
+	if err != nil {
+		t.Fatalf("tamper target_fingerprint: %v", err)
+	}
+
+	st2, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("re-Open after tamper: %v", err)
+	}
+	defer st2.Close()
+	afterReopen, err := st2.GetApproval(ctx, "APR-001")
+	if err != nil {
+		t.Fatalf("GetApproval after reopen: %v", err)
+	}
+	if afterReopen.TargetFingerprint != "" {
+		t.Fatalf("expected empty tampered target_fingerprint to NOT be backfilled on already-migrated DB, got %q", afterReopen.TargetFingerprint)
 	}
 }
