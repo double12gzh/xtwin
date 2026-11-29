@@ -24,6 +24,7 @@ const (
 	ActionHelp      = "help"
 	ActionGateSet   = "gate_set"
 	ActionEngineSet = "engine_set"
+	ActionRadarSet  = "radar_set"
 	ActionPause     = "pause"
 	ActionResume    = "resume"
 	ActionReset     = "reset"
@@ -37,6 +38,7 @@ type RouteResult struct {
 	Arg          string `json:"arg,omitempty"`
 	GateMode     string `json:"gate_mode,omitempty"`
 	ExecutorType string `json:"executor_type,omitempty"`
+	RadarMode    string `json:"radar_mode,omitempty"`
 	Prefix       string `json:"prefix,omitempty"`
 	AgentName    string `json:"agent_name,omitempty"`
 	Label        string `json:"label,omitempty"`
@@ -62,6 +64,7 @@ var (
 	reHelp   = regexp.MustCompile(`(?i)^/help$`)
 	reGate   = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
 	reEngine = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
+	reRadar  = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
 	rePause  = regexp.MustCompile(`(?i)^/pause$`)
 	reResume = regexp.MustCompile(`(?i)^/resume$`)
 	reReset  = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
@@ -76,6 +79,16 @@ var (
 		"all_manual":    config.GateAllManual,
 		"manual":        config.GateAllManual,
 		"on":            config.GateAllManual,
+	}
+
+	radarAliases = map[string]string{
+		"off":           "OFF",
+		"on":            "DM_DRAFT",
+		"dm_draft":      "DM_DRAFT",
+		"draft":         "DM_DRAFT",
+		"auto_low":      "AUTO_LOW_RISK",
+		"auto_low_risk": "AUTO_LOW_RISK",
+		"auto_fix_pr":   "AUTO_LOW_RISK",
 	}
 )
 
@@ -211,7 +224,7 @@ func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
 	}
 	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))
-		if sub == "" || sub == ActionStatus || sub == "get" {
+		if isStatusSubcommand(sub) {
 			return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
 		}
 		if resolved, ok := gateAliases[sub]; ok {
@@ -221,12 +234,26 @@ func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
 	}
 	if m := reEngine.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))
-		if sub == "" || sub == ActionStatus || sub == "get" {
+		if isStatusSubcommand(sub) {
 			return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
 		}
 		return RouteResult{Mode: RouteModeControl, Action: ActionEngineSet, ExecutorType: sub, Cleaned: cleaned}, true
 	}
+	if m := reRadar.FindStringSubmatch(cleaned); len(m) > 0 {
+		sub := strings.ToLower(strings.TrimSpace(m[1]))
+		if isStatusSubcommand(sub) {
+			return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
+		}
+		if resolved, ok := radarAliases[sub]; ok {
+			return RouteResult{Mode: RouteModeControl, Action: ActionRadarSet, RadarMode: resolved, Cleaned: cleaned}, true
+		}
+		return RouteResult{Mode: RouteModeControl, Action: ActionInvalid, Arg: sub, Cleaned: cleaned}, true
+	}
 	return RouteResult{}, false
+}
+
+func isStatusSubcommand(sub string) bool {
+	return sub == "" || sub == ActionStatus || sub == "get"
 }
 
 // IdempotencyCache is a concurrency-safe bounded FIFO deduplication cache.
