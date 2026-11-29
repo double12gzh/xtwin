@@ -3,16 +3,22 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -541,5 +547,154 @@ func TestKBVaultSyncJob_AllVaultsFailDoesNotAdvanceCursor(t *testing.T) {
 	}
 	if !foundCursor {
 		t.Fatalf("expected job:%s cursor advanced on partial success, got %#v", JobKBVaultSync, cursors)
+	}
+}
+
+func TestDeferredReplayerJob_TransientFailureThenRetryWithEngineDedup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "RD", config.GateAuto, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var aiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := aiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"transient 500"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cmpl-retry-ok",
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "recovered reply"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{
+			Type:    "openai",
+			Model:   "gpt-4o-mini",
+			BaseURL: srv.URL,
+			Timeout: "5s",
+		},
+		Outbox: config.OutboxConfig{DedupTTL: "24h", DeferredMaxItems: 200},
+	}
+
+	reg := sdk.NewRegistry()
+	reg.RegisterExecutor(builtin.NewOpenAIExecutor(cfg))
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	// 1. Seed a deferred event whose first replay hits OpenAI HTTP 500.
+	ev1JSON, _ := json.Marshal(sdk.Event{
+		ID:      "ev-transient-1",
+		Channel: "cli",
+		ActorID: "user-1",
+		Kind:    "message",
+		Text:    "please process after outage",
+	})
+	def1, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-transient-1", string(ev1JSON), "upstream 500", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lastReply string
+	job := NewDeferredReplayerJob(cfg, st, host, func(runCtx context.Context, ev sdk.Event) error {
+		res, handleErr := eng.HandleEvent(runCtx, ev)
+		if handleErr == nil {
+			lastReply = res.Reply
+		}
+		return handleErr
+	})
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.Register(job)
+
+	// Attempt 1: HTTP 500 fails -> attempts incremented, replayed_at stays empty, inbound_dedup must NOT stay poisoned.
+	res1, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce attempt 1 failed unexpectedly: %v", err)
+	}
+	if res1.Checked != 1 || res1.Changed != 0 || aiCalls.Load() != 1 {
+		t.Fatalf("unexpected attempt 1 state: res=%#v aiCalls=%d", res1, aiCalls.Load())
+	}
+	if seen, err := st.HasInboundDedup(ctx, "cli", "ev-transient-1"); err != nil || seen {
+		t.Fatalf("expected inbound_dedup released after transient replay failure, seen=%v err=%v", seen, err)
+	}
+	pending1, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pending1) != 1 || pending1[0].ID != def1.ID || pending1[0].Attempts != 1 || pending1[0].ReplayedAt != "" {
+		t.Fatalf("expected def1 still pending with attempts=1, got %#v err=%v", pending1, err)
+	}
+
+	// Attempt 2: HTTP 200 recovers -> aiCalls == 2, output delivered, replayed_at set, inbound_dedup recorded.
+	res2, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce attempt 2 failed: %v", err)
+	}
+	if res2.Checked != 1 || res2.Changed != 1 || aiCalls.Load() != 2 || lastReply != "recovered reply" {
+		t.Fatalf("unexpected attempt 2 recovery: res=%#v aiCalls=%d reply=%q", res2, aiCalls.Load(), lastReply)
+	}
+	if seen, err := st.HasInboundDedup(ctx, "cli", "ev-transient-1"); err != nil || !seen {
+		t.Fatalf("expected inbound_dedup recorded after successful replay, seen=%v err=%v", seen, err)
+	}
+	pending2, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pending2) != 0 {
+		t.Fatalf("expected 0 pending deferred events after recovery, got %#v err=%v", pending2, err)
+	}
+
+	// 2. Duplicate deferred replay after successful execution must be deduped without double-executing AI.
+	if _, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-transient-1-dup", string(ev1JSON), "duplicate queue", time.Hour, 200); err != nil {
+		t.Fatal(err)
+	}
+	resDup, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce duplicate failed: %v", err)
+	}
+	if resDup.Checked != 1 || resDup.Changed != 1 || aiCalls.Load() != 2 {
+		t.Fatalf("expected duplicate deferred event marked replayed without extra AI call, res=%#v aiCalls=%d", resDup, aiCalls.Load())
+	}
+
+	// 3. Gate paused (ErrGateBlocked) on Attempt 1 -> resume -> Attempt 2 succeeds.
+	if _, err := st.SetPaused(ctx, true, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	ev2JSON, _ := json.Marshal(sdk.Event{
+		ID:      "ev-paused-1",
+		Channel: "cli",
+		ActorID: "user-1",
+		Kind:    "message",
+		Text:    "replay after resume",
+	})
+	if _, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-paused-1", string(ev2JSON), "gate paused", time.Hour, 200); err != nil {
+		t.Fatal(err)
+	}
+	resPaused, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce while paused failed: %v", err)
+	}
+	if resPaused.Checked != 1 || resPaused.Changed != 0 || aiCalls.Load() != 2 {
+		t.Fatalf("expected paused replay skipped without AI call, res=%#v aiCalls=%d", resPaused, aiCalls.Load())
+	}
+	if _, err := st.SetPaused(ctx, false, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	resResumed, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce after resume failed: %v", err)
+	}
+	if resResumed.Checked != 1 || resResumed.Changed != 1 || aiCalls.Load() != 3 {
+		t.Fatalf("expected resumed replay to execute once (aiCalls=3), res=%#v aiCalls=%d", resResumed, aiCalls.Load())
 	}
 }
