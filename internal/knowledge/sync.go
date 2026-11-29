@@ -310,11 +310,7 @@ func extractFirstMarkdownHeading(body string) string {
 }
 
 func filenameStem(relPath string) string {
-	base := path.Base(relPath)
-	if len(base) >= len(markdownExtension) && strings.EqualFold(base[len(base)-len(markdownExtension):], markdownExtension) {
-		return base[:len(base)-len(markdownExtension)]
-	}
-	return base
+	return trimMarkdownExtension(path.Base(relPath))
 }
 
 func marshalStringSliceJSON(items []string) string {

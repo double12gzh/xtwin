@@ -260,6 +260,61 @@ func TestLocalVaultDoubleDotDirSymmetry(t *testing.T) {
 	}
 }
 
+func TestLocalVaultListFilesSupportsAltMarkdownExtension(t *testing.T) {
+	ctx := context.Background()
+	vaultRoot := filepath.Join(t.TempDir(), "vault")
+
+	v, err := NewLocalVault(config.VaultConfig{
+		ID:                "default",
+		Mode:              config.VaultModeLocal,
+		RootPath:          vaultRoot,
+		ObsidianVaultName: "Team Vault",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	notesDir := filepath.Join(vaultRoot, "01-Notes")
+	if err := os.MkdirAll(notesDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "std.md"), []byte("# Std\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "alt.markdown"), []byte("# Alt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "upper.MARKDOWN"), []byte("# Upper\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(notesDir, "alt.markdown"), filepath.Join(notesDir, "sym.markdown")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "ignore.txt"), []byte("nope\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := v.ListFiles(ctx)
+	if err != nil {
+		t.Fatalf("ListFiles failed: %v", err)
+	}
+	if len(files) != 4 {
+		t.Fatalf("expected 4 markdown files (.md, .markdown, .MARKDOWN, symlink), got %+v", files)
+	}
+	got := make(map[string]bool, len(files))
+	for _, f := range files {
+		got[f.RelPath] = true
+	}
+	for _, want := range []string{"01-Notes/std.md", "01-Notes/alt.markdown", "01-Notes/upper.MARKDOWN", "01-Notes/sym.markdown"} {
+		if !got[want] {
+			t.Fatalf("expected %q in ListFiles output, got %+v", want, files)
+		}
+	}
+	if dl := v.DeepLink("01-Notes/alt.markdown"); dl != "obsidian://open?vault=Team%20Vault&file=01-Notes%2Falt" {
+		t.Fatalf("unexpected DeepLink for .markdown file: %q", dl)
+	}
+}
+
 func TestLocalVaultRenameAndDeleteSafety(t *testing.T) {
 	ctx := context.Background()
 	vaultRoot := filepath.Join(t.TempDir(), "vault")
