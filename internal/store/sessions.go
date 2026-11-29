@@ -20,7 +20,24 @@ type AgentSession struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
+const sessionsMigrationErrMsg = "agent_sessions migration failed"
+
 func (s *Store) migrateSessions(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(sessionsMigrationErrMsg).Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := migrateSessionsTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.WithMsg(sessionsMigrationErrMsg).Wrap(err)
+	}
+	return nil
+}
+
+func migrateSessionsTx(ctx context.Context, tx *sql.Tx) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS agent_sessions (
 	session_key TEXT PRIMARY KEY,
@@ -33,8 +50,8 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated ON agent_sessions(updated_at DESC);
 `
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg("agent_sessions migration failed").Wrap(err)
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return errcode.ErrInternal.WithMsg(sessionsMigrationErrMsg).Wrap(err)
 	}
 	return nil
 }

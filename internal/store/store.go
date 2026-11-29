@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // Pure-Go SQLite driver (CGO_ENABLED=0).
@@ -78,6 +79,93 @@ type SyncCursor struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
+type openLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	openLocksMu sync.Mutex
+	openLocks   = make(map[string]*openLockEntry)
+)
+
+func acquireOpenLock(dbPath string) func() {
+	key := filepath.Clean(dbPath)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+
+	openLocksMu.Lock()
+	entry, ok := openLocks[key]
+	if !ok {
+		entry = &openLockEntry{}
+		openLocks[key] = entry
+	}
+	entry.refs++
+	openLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		openLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(openLocks, key)
+		}
+		openLocksMu.Unlock()
+	}
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqlErr interface{ Code() int }
+	if errors.As(err, &sqlErr) {
+		// SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes (e.g. 517).
+		code := sqlErr.Code() & 0xff
+		if code == 5 || code == 6 {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func retryOnSQLiteBusy(ctx context.Context, budget time.Duration, fn func() error) error {
+	deadline := time.Now().Add(budget)
+	backoff := 10 * time.Millisecond
+	for {
+		err := fn()
+		if err == nil || !isSQLiteBusy(err) {
+			return err
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return err
+		}
+		wait := backoff
+		if remaining := time.Until(deadline); wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+			if backoff > 100*time.Millisecond {
+				backoff = 100 * time.Millisecond
+			}
+		}
+	}
+}
+
 // Open opens or initializes the workspace SQLite store under dataDir.
 func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultExecutor string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
@@ -88,7 +176,10 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 		prefix = "T"
 	}
 	dbPath := filepath.Join(dataDir, "xtwin.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	unlock := acquireOpenLock(dbPath)
+	defer unlock()
+
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
@@ -101,7 +192,12 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 		taskIDPrefix: prefix,
 		taskNumRe:    regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `-(\d+)$`),
 	}
-	if err := st.migrate(ctx, defaultGateMode, defaultExecutor); err != nil {
+	if err := retryOnSQLiteBusy(ctx, 3*time.Second, func() error {
+		if pingErr := db.PingContext(ctx); pingErr != nil {
+			return errcode.ErrInternal.WithMsg("sqlite ping failed").Wrap(pingErr)
+		}
+		return st.migrate(ctx, defaultGateMode, defaultExecutor)
+	}); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -173,26 +269,43 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 	updated_at TEXT NOT NULL
 );
 `
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg("sqlite migration failed").Wrap(err)
-	}
 	if defaultGateMode == "" {
 		defaultGateMode = "AUTO"
 	}
 	if defaultExecutor == "" {
 		defaultExecutor = "echo"
 	}
-	_, err := s.db.ExecContext(
+
+	const sqliteMigrationErrMsg = "sqlite migration failed"
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
+	}
+	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT OR IGNORE INTO gate_state (id, mode, paused, executor_type, updated_at, updated_by) VALUES (1, ?, 0, ?, ?, 'init')`,
 		defaultGateMode,
 		defaultExecutor,
 		nowRFC3339(),
-	)
-	if err != nil {
-		return errcode.ErrInternal.Wrap(err)
+	); err != nil {
+		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
-	return s.migrateControlLoop(ctx)
+	if err := migrateControlLoopTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateReliabilityTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
+	}
+	return nil
 }
 
 // GetGateState reads the current gate configuration from SQLite.

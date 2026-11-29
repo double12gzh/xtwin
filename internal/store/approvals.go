@@ -52,7 +52,24 @@ type Approval struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+const controlLoopMigrationErrMsg = "control-loop migration failed"
+
 func (s *Store) migrateControlLoop(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := migrateControlLoopTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
+	}
+	return nil
+}
+
+func migrateControlLoopTx(ctx context.Context, tx *sql.Tx) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS approvals (
 	id TEXT PRIMARY KEY,
@@ -78,8 +95,8 @@ CREATE TABLE IF NOT EXISTS alert_cooldowns (
 	last_summary TEXT NOT NULL DEFAULT ''
 );
 `
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg("control-loop migration failed").Wrap(err)
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
 	}
 	// Additive task columns for 0-Token Forge PR reconciliation & worktree tracking.
 	for _, col := range []struct {
@@ -92,22 +109,37 @@ CREATE TABLE IF NOT EXISTS alert_cooldowns (
 		{"worktree", "TEXT NOT NULL DEFAULT ''"},
 		{"source_ref", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		if err := s.ensureColumn(ctx, "tasks", col.name, col.def); err != nil {
+		if err := ensureColumnTx(ctx, tx, "tasks", col.name, col.def); err != nil {
 			return err
 		}
 	}
-	if err := s.ensureColumn(ctx, "gate_state", "radar_mode", "TEXT NOT NULL DEFAULT 'DM_DRAFT'"); err != nil {
+	if err := ensureColumnTx(ctx, tx, "gate_state", "radar_mode", "TEXT NOT NULL DEFAULT 'DM_DRAFT'"); err != nil {
 		return err
 	}
-	return s.migrateUsage(ctx)
+	return migrateUsageTx(ctx, tx)
 }
 
 func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
+	defer func() { _ = tx.Rollback() }()
+	if err := ensureColumnTx(ctx, tx, table, column, definition); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
+func hasColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	found := false
 	for rows.Next() {
 		var (
 			cid       int
@@ -118,17 +150,38 @@ func (s *Store) ensureColumn(ctx context.Context, table, column, definition stri
 			pk        int
 		)
 		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
-			return errcode.ErrInternal.Wrap(scanErr)
+			_ = rows.Close()
+			return false, errcode.ErrInternal.Wrap(scanErr)
 		}
 		if strings.EqualFold(name, column) {
-			return nil
+			found = true
+			break
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return errcode.ErrInternal.Wrap(err)
+	rowsErr := rows.Err()
+	if closeErr := rows.Close(); closeErr != nil && rowsErr == nil {
+		rowsErr = closeErr
 	}
-	_, err = s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
+	if rowsErr != nil {
+		return false, errcode.ErrInternal.Wrap(rowsErr)
+	}
+	return found, nil
+}
+
+func ensureColumnTx(ctx context.Context, tx *sql.Tx, table, column, definition string) error {
+	exists, err := hasColumnTx(ctx, tx, table, column)
 	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			if existsNow, chkErr := hasColumnTx(ctx, tx, table, column); chkErr == nil && existsNow {
+				return nil
+			}
+		}
 		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil
