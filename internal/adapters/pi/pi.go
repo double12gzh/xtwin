@@ -1,0 +1,569 @@
+// Package pi implements XTwin's optional Pi and Oh-My-Pi (omp) CLI sdk.Executor adapter.
+// It runs headless JSONL invocations (--mode json), bridges thread sessions via SQLite,
+// injects SOUL.md via --append-system-prompt, streams tool progress, and aggregates
+// cache-aware token and USD usage back into XTwin's budget and audit pipeline.
+package pi
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// Supported Pi family CLI dialects.
+const (
+	DialectAuto = "auto"
+	DialectPi   = "pi"
+	DialectOMP  = "omp"
+)
+
+const (
+	defaultExecutorName     = "pi"
+	defaultSegment          = "default"
+	defaultStdinInstruction = "Follow the fenced XTwin request provided on stdin and respond concisely."
+	maxStderrBytes          = 64 * 1024
+)
+
+// SessionStore persists conversation-thread to Pi/OMP session ID mappings.
+type SessionStore interface {
+	GetSession(ctx context.Context, sessionKey string) (store.AgentSession, bool, error)
+	UpsertSession(ctx context.Context, sess store.AgentSession) error
+	DeleteSession(ctx context.Context, sessionKey string) error
+}
+
+// RunSpec captures a fully resolved headless Pi/OMP subprocess invocation.
+type RunSpec struct {
+	Bin   string
+	Args  []string
+	CWD   string
+	Env   []string
+	Stdin string
+}
+
+// Runner executes a RunSpec and streams its stdout JSONL records into parse.
+// Phase 1 uses jsonRunner; Phase 2 can swap in an rpcRunner without changing Executor's contract.
+type Runner interface {
+	Run(ctx context.Context, spec RunSpec, consume func(stdout io.Reader) error) (stderr string, err error)
+}
+
+// Executor runs XTwin DispatchRequests against local `pi` or `omp` (oh-my-pi) CLI agents.
+type Executor struct {
+	cfg           config.PiExecutorConfig
+	workspaceRoot string
+	sessions      SessionStore
+	runner        Runner
+
+	mu       sync.Mutex
+	keyLocks map[string]*sync.Mutex
+}
+
+// New constructs a Pi/OMP Executor bound to workspace configuration and optional SQLite session storage.
+func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStore) *Executor {
+	if strings.TrimSpace(cfg.CLIBin) == "" {
+		cfg.CLIBin = defaultExecutorName
+	}
+	if strings.TrimSpace(cfg.Mode) == "" {
+		cfg.Mode = "json"
+	}
+	if strings.TrimSpace(cfg.Dialect) == "" {
+		cfg.Dialect = DialectAuto
+	}
+	return &Executor{
+		cfg:           cfg,
+		workspaceRoot: workspaceRoot,
+		sessions:      sessions,
+		runner:        &jsonRunner{},
+		keyLocks:      make(map[string]*sync.Mutex),
+	}
+}
+
+// Name returns "pi".
+func (e *Executor) Name() string { return defaultExecutorName }
+
+// ResolvedDialect resolves "auto" into DialectPi or DialectOMP based on cli_bin.
+func (e *Executor) ResolvedDialect() string {
+	switch strings.ToLower(strings.TrimSpace(e.cfg.Dialect)) {
+	case DialectPi:
+		return DialectPi
+	case DialectOMP:
+		return DialectOMP
+	default:
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(e.cfg.CLIBin)), ".exe"))
+		if base == "omp" || strings.Contains(base, "oh-my-pi") || strings.HasPrefix(base, "omp-") {
+			return DialectOMP
+		}
+		return DialectPi
+	}
+}
+
+// Execute dispatches req to Pi or OMP in headless JSONL mode, persisting per-thread sessions
+// and returning normalized output and cache-aware UsageMetrics.
+func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	start := time.Now()
+	dialect := e.ResolvedDialect()
+	cwd := e.resolveCWD(req.CWD)
+	sessionKey := buildSessionKey(req.Channel, req.ThreadID, req.AgentName)
+
+	if sessionKey != "" {
+		unlock := e.lockSession(sessionKey)
+		defer unlock()
+	}
+
+	resumeID, sessionDir, err := e.prepareSession(ctx, sessionKey, req.AgentName, cwd)
+	if err != nil {
+		return sdk.DispatchResult{}, err
+	}
+
+	var sysPromptPath string
+	if sp := strings.TrimSpace(req.SystemPrompt); sp != "" {
+		tmpFile, tmpErr := os.CreateTemp("", "xtwin-pi-soul-*.md")
+		if tmpErr != nil {
+			return sdk.DispatchResult{}, errcode.ErrInternal.WithMsg("failed creating pi system prompt file").Wrap(tmpErr)
+		}
+		sysPromptPath = tmpFile.Name()
+		defer func() { _ = os.Remove(sysPromptPath) }()
+		if _, wErr := tmpFile.WriteString(sp); wErr != nil {
+			_ = tmpFile.Close()
+			return sdk.DispatchResult{}, errcode.ErrInternal.WithMsg("failed writing pi system prompt file").Wrap(wErr)
+		}
+		if cErr := tmpFile.Close(); cErr != nil {
+			return sdk.DispatchResult{}, errcode.ErrInternal.WithMsg("failed closing pi system prompt file").Wrap(cErr)
+		}
+	}
+
+	args := e.buildArgs(dialect, req, cwd, sessionDir, resumeID, sysPromptPath)
+	runCtx, cancel := e.withTimeout(ctx)
+	defer cancel()
+
+	spec := RunSpec{
+		Bin:   e.cfg.CLIBin,
+		Args:  args,
+		CWD:   cwd,
+		Env:   e.buildEnv(req),
+		Stdin: req.RenderedPrompt,
+	}
+
+	var (
+		parsed   parsedStream
+		parseErr error
+	)
+	stderr, runErr := e.runner.Run(runCtx, spec, func(stdout io.Reader) error {
+		parsed, parseErr = parseJSONLStream(stdout, func(status string) {
+			sdk.ReportProgress(runCtx, status)
+		})
+		return parseErr
+	})
+	if parseErr != nil {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("failed reading %s JSONL stream: %s", dialect, logger.RedactSecrets(parseErr.Error()))).
+			Wrap(parseErr)
+	}
+	if runErr != nil {
+		detail := logger.RedactSecrets(strings.TrimSpace(parsed.ErrorMessage))
+		if detail == "" {
+			detail = logger.RedactSecrets(strings.TrimSpace(stderr))
+		}
+		if detail == "" {
+			detail = logger.RedactSecrets(runErr.Error())
+		}
+		hint := fmt.Sprintf("verify %q is installed, authenticated, and runnable in %q", e.cfg.CLIBin, cwd)
+		if isExitCode(runErr, 3) && dialect == DialectOMP {
+			hint = "omp stopped after reaching executors.pi.max_cost_usd; review cost or raise max_cost_usd"
+		}
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s executor failed: %s", dialect, detail)).
+			WithHint(hint).
+			Wrap(runErr)
+	}
+	if parsed.Aborted {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s run was aborted before completion", dialect))
+	}
+	if parsed.ErrorMessage != "" && strings.TrimSpace(parsed.Output) == "" {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s assistant error: %s", dialect, logger.RedactSecrets(parsed.ErrorMessage)))
+	}
+
+	activeSessionID := parsed.SessionID
+	if activeSessionID == "" {
+		activeSessionID = resumeID
+	}
+	if sessionKey != "" && activeSessionID != "" && e.sessions != nil {
+		_ = e.sessions.UpsertSession(ctx, store.AgentSession{
+			SessionKey: sessionKey,
+			Executor:   e.Name(),
+			AgentName:  req.AgentName,
+			SessionID:  activeSessionID,
+			CWD:        cwd,
+		})
+	}
+
+	meta := map[string]string{
+		"dialect": dialect,
+		"cwd":     cwd,
+	}
+	if model := firstNonEmpty(parsed.Model, req.Model, e.cfg.Model); model != "" {
+		meta["model"] = model
+	}
+	if activeSessionID != "" {
+		meta["session_id"] = activeSessionID
+	}
+	if parsed.ToolCount > 0 {
+		meta["tool_calls_count"] = strconv.Itoa(parsed.ToolCount)
+		meta["tools_used"] = strings.Join(uniqueStrings(parsed.ToolsUsed), ",")
+	}
+
+	var usage *sdk.UsageMetrics
+	if parsed.HasUsage {
+		u := parsed.Usage
+		usage = &u
+	}
+
+	return sdk.DispatchResult{
+		Executor:   e.Name(),
+		AgentName:  req.AgentName,
+		Output:     strings.TrimSpace(parsed.Output),
+		ExternalID: activeSessionID,
+		Metadata:   meta,
+		Usage:      usage,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// Health verifies the Pi/OMP binary, optional working directory, and session storage path.
+func (e *Executor) Health(_ context.Context) sdk.HealthReport {
+	dialect := e.ResolvedDialect()
+	if _, err := exec.LookPath(e.cfg.CLIBin); err != nil {
+		return sdk.HealthReport{
+			Name:       e.Name(),
+			Kind:       string(sdk.PluginKindExecutor),
+			State:      sdk.HealthDanger,
+			Detail:     fmt.Sprintf("%s binary %q not found in PATH", dialect, e.cfg.CLIBin),
+			ActionHint: fmt.Sprintf("install %s or set executors.pi.cli_bin / PI_CLI_COMMAND", dialect),
+		}
+	}
+	if cwd := strings.TrimSpace(e.cfg.CWD); cwd != "" {
+		info, statErr := os.Stat(cwd)
+		if statErr != nil || !info.IsDir() {
+			return sdk.HealthReport{
+				Name:       e.Name(),
+				Kind:       string(sdk.PluginKindExecutor),
+				State:      sdk.HealthDanger,
+				Detail:     fmt.Sprintf("executors.pi.cwd %q does not exist or is not a directory", cwd),
+				ActionHint: "set executors.pi.cwd to an existing directory",
+			}
+		}
+	}
+	if sd := strings.TrimSpace(e.cfg.SessionDir); sd != "" {
+		if err := os.MkdirAll(sd, 0o750); err != nil {
+			return sdk.HealthReport{
+				Name:       e.Name(),
+				Kind:       string(sdk.PluginKindExecutor),
+				State:      sdk.HealthWarning,
+				Detail:     fmt.Sprintf("session_dir %q is not writable: %v", sd, err),
+				ActionHint: "verify write permissions for executors.pi.session_dir",
+			}
+		}
+	}
+	return sdk.HealthReport{
+		Name:   e.Name(),
+		Kind:   string(sdk.PluginKindExecutor),
+		State:  sdk.HealthHealthy,
+		Detail: fmt.Sprintf("%s CLI ready (bin=%s, mode=%s)", dialect, e.cfg.CLIBin, e.cfg.Mode),
+	}
+}
+
+func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessionDir, resumeID, sysPromptPath string) []string {
+	args := []string{"--mode", "json"}
+
+	if model := firstNonEmpty(req.Model, e.cfg.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	if thinking := strings.TrimSpace(e.cfg.Thinking); thinking != "" {
+		args = append(args, "--thinking", thinking)
+	}
+	if sysPromptPath != "" {
+		args = append(args, "--append-system-prompt", sysPromptPath)
+	}
+
+	if sessionDir == "" {
+		args = append(args, "--no-session")
+	} else {
+		args = append(args, "--session-dir", sessionDir)
+		if resumeID != "" {
+			if dialect == DialectOMP {
+				args = append(args, "--resume", resumeID)
+			} else {
+				args = append(args, "--session-id", resumeID)
+			}
+		}
+	}
+
+	tools := req.ToolsAllowlist
+	if len(tools) == 0 {
+		tools = e.cfg.Tools
+	}
+	if clean := cleanNonEmpty(tools); len(clean) > 0 {
+		args = append(args, "--tools", strings.Join(clean, ","))
+	}
+	if e.cfg.NoExtensions {
+		args = append(args, "--no-extensions")
+	}
+
+	if dialect == DialectOMP {
+		if cwd != "" {
+			args = append(args, "--cwd", cwd)
+		}
+		args = append(args, "--no-title")
+		approvalMode := strings.TrimSpace(e.cfg.ApprovalMode)
+		if approvalMode == "" {
+			approvalMode = "yolo"
+		}
+		args = append(args, "--approval-mode", approvalMode)
+		if e.cfg.MaxCostUSD > 0 {
+			args = append(args, "--max-cost", strconv.FormatFloat(e.cfg.MaxCostUSD, 'f', 4, 64))
+		}
+	} else if len(e.cfg.ExcludeTools) > 0 {
+		if clean := cleanNonEmpty(e.cfg.ExcludeTools); len(clean) > 0 {
+			args = append(args, "--exclude-tools", strings.Join(clean, ","))
+		}
+	}
+
+	for _, extra := range e.cfg.ExtraArgs {
+		if s := strings.TrimSpace(extra); s != "" {
+			args = append(args, s)
+		}
+	}
+
+	// Never pass untrusted user input as a positional argument so `@path` file
+	// attachment and `-flag` injection are impossible; the fenced prompt arrives on stdin.
+	args = append(args, "--", defaultStdinInstruction)
+	return args
+}
+
+func (e *Executor) prepareSession(ctx context.Context, sessionKey, agentName, cwd string) (resumeID, sessionDir string, err error) {
+	if sessionKey == "" {
+		return "", "", nil
+	}
+	baseDir := strings.TrimSpace(e.cfg.SessionDir)
+	if baseDir == "" {
+		baseDir = filepath.Join(e.workspaceRoot, "data", "pi-sessions")
+	}
+	sessionDir = filepath.Join(baseDir, sanitizeDirSegment(agentName))
+	if mkErr := os.MkdirAll(sessionDir, 0o750); mkErr != nil {
+		return "", "", errcode.ErrInternal.WithMsg("failed creating pi session directory").Wrap(mkErr)
+	}
+	if e.sessions == nil {
+		return "", sessionDir, nil
+	}
+	existing, found, getErr := e.sessions.GetSession(ctx, sessionKey)
+	if getErr != nil {
+		return "", "", getErr
+	}
+	if !found {
+		return "", sessionDir, nil
+	}
+	ttl := e.cfg.SessionTTLDuration()
+	expired := false
+	if ts, parseErr := time.Parse(time.RFC3339, existing.UpdatedAt); parseErr == nil {
+		if ttl > 0 && time.Since(ts) > ttl {
+			expired = true
+		}
+	}
+	if expired || (existing.CWD != "" && cwd != "" && existing.CWD != cwd) {
+		_ = e.sessions.DeleteSession(ctx, sessionKey)
+		return "", sessionDir, nil
+	}
+	return existing.SessionID, sessionDir, nil
+}
+
+func (e *Executor) resolveCWD(reqCWD string) string {
+	if s := strings.TrimSpace(reqCWD); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(e.cfg.CWD); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(e.workspaceRoot); s != "" {
+		return s
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return "."
+}
+
+func (e *Executor) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := e.cfg.TimeoutDuration()
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
+	env := append(os.Environ(),
+		"XTWIN_AGENT="+req.AgentName,
+		"XTWIN_REQUEST_ID="+req.RequestID,
+		"PI_NO_TITLE=1",
+	)
+	for k, v := range e.cfg.Env {
+		if strings.TrimSpace(k) != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+func (e *Executor) lockSession(sessionKey string) func() {
+	e.mu.Lock()
+	lk, ok := e.keyLocks[sessionKey]
+	if !ok {
+		lk = &sync.Mutex{}
+		e.keyLocks[sessionKey] = lk
+	}
+	e.mu.Unlock()
+	lk.Lock()
+	return lk.Unlock
+}
+
+type jsonRunner struct{}
+
+func (r *jsonRunner) Run(ctx context.Context, spec RunSpec, consume func(stdout io.Reader) error) (string, error) {
+	cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...) // #nosec G204 -- user-configured pi/omp CLI
+	if spec.CWD != "" {
+		cmd.Dir = spec.CWD
+	}
+	if len(spec.Env) > 0 {
+		cmd.Env = spec.Env
+	}
+	cmd.Stdin = strings.NewReader(spec.Stdin)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	var stderrBuf limitedBuffer
+	stderrBuf.limit = maxStderrBytes
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	consumeErr := consume(stdoutPipe)
+	waitErr := cmd.Wait()
+	if consumeErr != nil {
+		return stderrBuf.String(), consumeErr
+	}
+	return stderrBuf.String(), waitErr
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if b.limit > 0 && b.buf.Len() < b.limit {
+		rem := b.limit - b.buf.Len()
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return n, nil
+}
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
+func buildSessionKey(channel, threadID, agentName string) string {
+	th := strings.TrimSpace(threadID)
+	if th == "" {
+		return ""
+	}
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = defaultSegment
+	}
+	ag := strings.TrimSpace(agentName)
+	if ag == "" {
+		ag = defaultSegment
+	}
+	return ch + ":" + th + ":" + ag
+}
+
+func sanitizeDirSegment(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" {
+		return defaultSegment
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return defaultSegment
+	}
+	return out
+}
+
+func cleanNonEmpty(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func uniqueStrings(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func isExitCode(err error, code int) bool {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee != nil {
+		return ee.ExitCode() == code
+	}
+	return false
+}

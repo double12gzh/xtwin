@@ -168,7 +168,10 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 	if baseURL == "" {
 		baseURL = "https://api.openai.com/v1"
 	}
-	model := strings.TrimSpace(o.cfg.Model)
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(o.cfg.Model)
+	}
 	if model == "" {
 		return sdk.DispatchResult{}, errcode.ErrConfigInvalid.WithMsg("executor.model is required when executor.type is openai")
 	}
@@ -447,9 +450,13 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, c.cfg.Command[0], c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
+	if cwd := strings.TrimSpace(req.CWD); cwd != "" {
+		cmd.Dir = cwd
+	}
 	cmd.Env = append(os.Environ(),
 		"XTWIN_AGENT="+req.AgentName,
 		"XTWIN_REQUEST_ID="+req.RequestID,
+		"XTWIN_THREAD_ID="+req.ThreadID,
 	)
 	for k, v := range c.cfg.Env {
 		if strings.TrimSpace(k) != "" {

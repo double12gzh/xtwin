@@ -87,7 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_logs_created ON usage_logs(created_at DESC)
 	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
 		return errcode.ErrInternal.WithMsg("usage migration failed").Wrap(err)
 	}
-	return nil
+	return s.migrateSessions(ctx)
 }
 
 // RecordUsage persists a token consumption and USD cost record.
