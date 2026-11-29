@@ -16,4 +16,4 @@
 5. **Commits**:
    - Strictly follow `<type>(<scope>): <subject>` with a **single** module scope (no bare `feat:`, no comma-joined scopes).
    - Allowed types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI changes).
-   - `subject` in concise Chinese, no trailing period, <= 50 characters; prefer single-line commits unless complex context/breaking changes require multi-`-m` body bullets.
+   - Write concise imperative **English** `subject`, no trailing period, <= 72 characters; prefer single-line commits unless complex context/breaking changes require multi-`-m` body bullets.

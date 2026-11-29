@@ -40,19 +40,19 @@ make check      # lint + test + build + smoke check
 
 ## Commit Convention
 
-格式：`<type>(<scope>): <subject>`（**必须带单一 `<scope>`**，禁止省略或逗号拼接多个 Scope）
+Format: `<type>(<scope>): <subject>` (**single `<scope>` required**; never omit scope or join multiple scopes with commas).
 
-类型：`feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf`（CI 变更统一使用 `chore(ci):`）
+Types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI changes).
 
-推荐 Scope：`kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
 
-示例：
-- `feat(telegram): 新增纯 Go Telegram Bot 通道与内联审批卡片`
-- `feat(dingtalk): 新增基于 dws CLI 的钉钉长连接事件通道`
-- `fix(feishu): 兼容 lark-cli 扁平事件并增加防自回环守卫`
-- `chore(ci): 统一使用 Go 1.26 编译运行 golangci-lint`
+Examples:
+- `feat(telegram): add pure-Go Telegram Bot channel and inline approvals`
+- `feat(dingtalk): add dws-backed DingTalk Stream channel adapter`
+- `fix(feishu): parse flat lark-cli events and guard against bot loops`
+- `chore(ci): build golangci-lint with Go 1.26 and publish GHCR images`
 
-规则：`subject` 用中文，不加句号，不超过 50 字；优先使用单行提交信息，涉及破坏性变更或复杂上下文时使用多段 `-m` 补充正文要点（严禁裸用 `cat` 拼接提交信息）。
+Rules: write concise imperative **English** `subject`, no trailing period, <= 72 characters; prefer single-line commits and add multi-`-m` bullet bodies only for complex context or breaking changes.
 
 ## Detailed Rules
 
