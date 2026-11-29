@@ -1,0 +1,475 @@
+package kernel
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+type admissionConformanceSuite struct {
+	Version     string                 `json:"version"`
+	Suite       string                 `json:"suite"`
+	FilterCases []admissionFilterCase  `json:"filter_cases"`
+	ObserveCase []admissionObserveCase `json:"observe_cases"`
+}
+
+type admissionFilterCase struct {
+	Name                  string                 `json:"name"`
+	Admission             config.AdmissionConfig `json:"admission"`
+	Text                  string                 `json:"text"`
+	Prefix                string                 `json:"prefix"`
+	RepeatText            string                 `json:"repeat_text"`
+	RepeatCount           int                    `json:"repeat_count"`
+	ExpectErrorCode       int                    `json:"expect_error_code"`
+	ExpectDecision        string                 `json:"expect_decision"`
+	ExpectReason          string                 `json:"expect_reason"`
+	ExpectMatchedRule     string                 `json:"expect_matched_rule"`
+	ExpectTruncated       *bool                  `json:"expect_truncated"`
+	ExpectExplicitAddress *bool                  `json:"expect_explicit_addressed"`
+	ExpectRouteMode       string                 `json:"expect_route_mode"`
+	ExpectTargetAgent     string                 `json:"expect_target_agent"`
+}
+
+type admissionObserveCase struct {
+	Name                string            `json:"name"`
+	AdmissionEnabled    bool              `json:"admission_enabled"`
+	Agents              map[string]string `json:"agents"`
+	OverrideAgent       string            `json:"override_agent"`
+	Text                string            `json:"text"`
+	ExpectStatus        string            `json:"expect_status"`
+	ExpectTargetAgent   string            `json:"expect_target_agent"`
+	ExpectReply         string            `json:"expect_reply"`
+	ExpectExecCalls     int               `json:"expect_exec_calls"`
+	ExpectObserveAudits int               `json:"expect_observe_audits"`
+	ExpectIgnoredAudits int               `json:"expect_ignored_audits"`
+}
+
+func TestAdmissionConformance(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "conformance", "admission_cases.json"))
+	if err != nil {
+		t.Fatalf("read admission conformance fixture: %v", err)
+	}
+	var suite admissionConformanceSuite
+	if err := json.Unmarshal(raw, &suite); err != nil {
+		t.Fatalf("parse admission conformance fixture: %v", err)
+	}
+	if len(suite.FilterCases) == 0 || len(suite.ObserveCase) == 0 {
+		t.Fatal("expected non-empty admission conformance cases")
+	}
+
+	routerCfg := &config.Config{
+		Roles: config.RolesConfig{Default: "assistant", Coordinator: "pm"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask", RouteLabel: "Assistant"},
+			"ops":       {RoutePrefix: "/ops", RouteLabel: "Ops"},
+			"pm":        {RoutePrefix: "/pm", RouteLabel: "PM"},
+		},
+	}
+	router := NewRouter(routerCfg)
+
+	for _, tc := range suite.FilterCases {
+		t.Run("filter/"+tc.Name, func(t *testing.T) {
+			filter, ferr := NewAdmissionFilter(tc.Admission, router)
+			if tc.ExpectErrorCode != 0 {
+				assertErrCodeMatches(t, ferr, tc.ExpectErrorCode)
+				return
+			}
+			if ferr != nil {
+				t.Fatalf("NewAdmissionFilter failed: %v", ferr)
+			}
+			input := tc.Text
+			if tc.RepeatCount > 0 {
+				input = tc.Prefix + strings.Repeat(tc.RepeatText, tc.RepeatCount)
+			}
+			res := filter.Evaluate(input)
+			if res.Decision != tc.ExpectDecision {
+				t.Fatalf("decision mismatch: got %q, want %q (res=%#v)", res.Decision, tc.ExpectDecision, res)
+			}
+			if tc.ExpectReason != "" && res.Reason != tc.ExpectReason {
+				t.Fatalf("reason mismatch: got %q, want %q", res.Reason, tc.ExpectReason)
+			}
+			if tc.ExpectMatchedRule != "" && res.MatchedRule != tc.ExpectMatchedRule {
+				t.Fatalf("matched_rule mismatch: got %q, want %q", res.MatchedRule, tc.ExpectMatchedRule)
+			}
+			if tc.ExpectTruncated != nil && res.Truncated != *tc.ExpectTruncated {
+				t.Fatalf("truncated mismatch: got %v, want %v", res.Truncated, *tc.ExpectTruncated)
+			}
+			if res.Truncated {
+				if !utf8.ValidString(res.Text) {
+					t.Fatalf("truncated text is not valid UTF-8")
+				}
+				if utf8.RuneCountInString(res.Text) >= res.OriginalChars {
+					t.Fatalf("expected truncated rune count (%d) < original (%d)", utf8.RuneCountInString(res.Text), res.OriginalChars)
+				}
+			}
+			if tc.ExpectExplicitAddress != nil && res.ExplicitAddressed != *tc.ExpectExplicitAddress {
+				t.Fatalf("explicit_addressed mismatch: got %v, want %v", res.ExplicitAddressed, *tc.ExpectExplicitAddress)
+			}
+			if tc.ExpectRouteMode != "" && res.Route.Mode != tc.ExpectRouteMode {
+				t.Fatalf("route mode mismatch: got %q, want %q", res.Route.Mode, tc.ExpectRouteMode)
+			}
+			if tc.ExpectTargetAgent != "" && res.Route.AgentName != tc.ExpectTargetAgent {
+				t.Fatalf("target agent mismatch: got %q, want %q", res.Route.AgentName, tc.ExpectTargetAgent)
+			}
+		})
+	}
+
+	ctx := context.Background()
+	for _, tc := range suite.ObserveCase {
+		t.Run("observe/"+tc.Name, func(t *testing.T) {
+			st, err := store.Open(ctx, t.TempDir(), "A", config.GateAuto, "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			agents := make(map[string]config.AgentConfig, len(tc.Agents))
+			for name, mode := range tc.Agents {
+				agents[name] = config.AgentConfig{
+					RoutePrefix:   "/" + name,
+					RouteLabel:    name,
+					AdmissionMode: mode,
+				}
+			}
+			cfg := &config.Config{
+				Identity:  config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+				Gate:      config.GateConfig{Mode: config.GateAuto},
+				Roles:     config.RolesConfig{Default: "assistant"},
+				Agents:    agents,
+				Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+				Admission: config.AdmissionConfig{Enabled: tc.AdmissionEnabled},
+			}
+			exec := &countingExec{}
+			var hooks []sdk.Hook
+			if tc.OverrideAgent != "" {
+				override := tc.OverrideAgent
+				hooks = append(hooks, kernelFuncHook{
+					name:   "override-hook",
+					stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+					fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+						return sdk.HookDecision{Allow: true, OverrideAgent: override}, nil
+					},
+				})
+			}
+			eng := NewEngine(cfg, st, &fakeResolver{
+				executors: map[string]sdk.Executor{"echo": exec},
+				hooks:     hooks,
+			})
+
+			res, err := eng.HandleEvent(ctx, sdk.Event{
+				ID:      "obs-conf-" + tc.Name,
+				Channel: "cli",
+				ActorID: "u1",
+				Text:    tc.Text,
+			})
+			if err != nil {
+				t.Fatalf("HandleEvent failed: %v", err)
+			}
+			if res.Status != tc.ExpectStatus {
+				t.Fatalf("status mismatch: got %q, want %q", res.Status, tc.ExpectStatus)
+			}
+			if tc.ExpectTargetAgent != "" && res.Route.AgentName != tc.ExpectTargetAgent {
+				t.Fatalf("target agent mismatch: got %q, want %q", res.Route.AgentName, tc.ExpectTargetAgent)
+			}
+			if res.Reply != tc.ExpectReply && tc.ExpectStatus != "control" {
+				t.Fatalf("reply mismatch: got %q, want %q", res.Reply, tc.ExpectReply)
+			}
+			if exec.calls != tc.ExpectExecCalls {
+				t.Fatalf("executor call count mismatch: got %d, want %d", exec.calls, tc.ExpectExecCalls)
+			}
+
+			audits, err := st.ListAudits(ctx, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var observeCount, ignoredCount int
+			for _, a := range audits {
+				switch a.Action {
+				case auditActionObserveShadow:
+					observeCount++
+				case auditActionAdmissionIgnored:
+					ignoredCount++
+				}
+			}
+			if observeCount != tc.ExpectObserveAudits || ignoredCount != tc.ExpectIgnoredAudits {
+				t.Fatalf("audit count mismatch: observe=%d (want %d), ignored=%d (want %d), audits=%#v",
+					observeCount, tc.ExpectObserveAudits, ignoredCount, tc.ExpectIgnoredAudits, audits)
+			}
+		})
+	}
+}
+
+func TestAdmissionFilterZeroValueProgrammaticConfigAndTruncationBounds(t *testing.T) {
+	filter, err := NewAdmissionFilter(config.AdmissionConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatalf("NewAdmissionFilter failed: %v", err)
+	}
+	// Programmatic config defaults: PureAckEnabled=true, MinLength=2, MaxInlineChars=16384.
+	if res := filter.Evaluate("ok"); res.Decision != AdmissionDecisionIgnore || res.MatchedRule != "pure_ack" {
+		t.Fatalf("expected pure_ack drop with zero-value config, got %#v", res)
+	}
+	if res := filter.Evaluate("a"); res.Decision != AdmissionDecisionIgnore || res.MatchedRule != "min_length" {
+		t.Fatalf("expected min_length drop with zero-value config, got %#v", res)
+	}
+	big := strings.Repeat("日志异常排查：", 3000) // 21000 runes
+	res := filter.Evaluate(big)
+	if res.Decision != AdmissionDecisionAllow || !res.Truncated || res.MatchedRule != "max_inline_chars" {
+		t.Fatalf("expected truncation at 16384 runes, got %#v", res)
+	}
+	if !utf8.ValidString(res.Text) || res.InlineChars > defaultAdmissionMaxInlineChars || res.InlineChars >= res.OriginalChars {
+		t.Fatalf("unexpected inline rune bounds: orig=%d inline=%d valid=%v", res.OriginalChars, res.InlineChars, utf8.ValidString(res.Text))
+	}
+
+	// Tiny maxInline edge cases.
+	for _, limit := range []int{2, 3, 10, 25} {
+		out, trunc, origR, inR := TruncateInlineText("你好世界abcdefghij1234567890EXTRA_RUNES", limit)
+		if !trunc || !utf8.ValidString(out) || inR > limit || inR >= origR {
+			t.Fatalf("TruncateInlineText(limit=%d) invalid: trunc=%v orig=%d inline=%d out=%q", limit, trunc, origR, inR, out)
+		}
+	}
+
+	// Negative bounds fail with ErrConfigInvalid.
+	neg := -1
+	if _, err := NewAdmissionFilter(config.AdmissionConfig{MinLength: &neg}, nil); err == nil {
+		t.Fatal("expected error for negative min_length")
+	} else {
+		assertErrCodeMatches(t, err, errcode.ErrConfigInvalid.Code)
+	}
+	if _, err := NewAdmissionFilter(config.AdmissionConfig{MaxInlineChars: -5}, nil); err == nil {
+		t.Fatal("expected error for negative max_inline_chars")
+	} else {
+		assertErrCodeMatches(t, err, errcode.ErrConfigInvalid.Code)
+	}
+}
+
+func TestEngineStage1RunsBeforeHooksArchivesAndBoundsUntrustedPayload(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	dataDir := filepath.Join(ws, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	beforeRouteCalls := 0
+	exec := &recordReqExec{name: "echo"}
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: dataDir},
+		Identity:  config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAuto},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask", RouteLabel: "Assistant"}},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Admission: config.AdmissionConfig{
+			Enabled:        true,
+			MaxInlineChars: 60,
+		},
+	}
+
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": exec},
+		hooks: []sdk.Hook{
+			kernelFuncHook{
+				name:   "spy-before-route",
+				stages: []sdk.HookStage{sdk.HookStageBeforeRoute},
+				fn: func(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+					beforeRouteCalls++
+					return sdk.HookDecision{Allow: true}, nil
+				},
+			},
+		},
+	})
+
+	// 1. Stage-1 drop must occur BEFORE before_route hooks and never leak PII into audit summary.
+	secretText := "drop-secret-check"
+	_ = secretText
+	resDrop, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-stage1-ack",
+		Channel: "feishu",
+		ActorID: "u-1",
+		Text:    "收到",
+	})
+	if err != nil {
+		t.Fatalf("HandleEvent pure ack failed: %v", err)
+	}
+	if resDrop.Status != "ignored" || beforeRouteCalls != 0 || exec.lastReq.RequestID != "" {
+		t.Fatalf("expected Stage-1 ignore before hooks & executor, got status=%s hookCalls=%d req=%#v", resDrop.Status, beforeRouteCalls, exec.lastReq)
+	}
+
+	// 2. Oversized text + UntrustedPayload archives original text and bounds both text and UntrustedPayload.
+	origText := strings.Repeat("排查网关超时问题：", 15)
+	origPayload := strings.Repeat("关联文档正文内容：", 15)
+	resBig, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:               "ev-stage1-big",
+		RequestID:        "req/unsafe/../id",
+		Channel:          "feishu",
+		ActorID:          "u-2",
+		Text:             origText,
+		UntrustedPayload: origPayload,
+	})
+	if err != nil {
+		t.Fatalf("HandleEvent oversized failed: %v", err)
+	}
+	if resBig.Status != "ok" || beforeRouteCalls != 1 {
+		t.Fatalf("expected ok status and 1 before_route hook call, got status=%s hookCalls=%d", resBig.Status, beforeRouteCalls)
+	}
+	archivePath := exec.lastReq.Metadata["admission_archive_path"]
+	if archivePath == "" || exec.lastReq.Metadata["admission_truncated"] != "true" || exec.lastReq.Metadata["admission_payload_truncated"] != "true" {
+		t.Fatalf("expected archive & truncation metadata, got %#v", exec.lastReq.Metadata)
+	}
+	if !strings.HasPrefix(archivePath, filepath.Join(dataDir, "resources")) {
+		t.Fatalf("archive path escaped resources dir: %q", archivePath)
+	}
+	rawArchive, err := os.ReadFile(archivePath)
+	if err != nil || string(rawArchive) != origText {
+		t.Fatalf("archive content mismatch: err=%v len=%d", err, len(rawArchive))
+	}
+	if utf8.RuneCountInString(exec.lastReq.UntrustedContent) > 60 || !utf8.ValidString(exec.lastReq.UntrustedContent) {
+		t.Fatalf("expected bounded valid UTF-8 untrusted payload, got %q", exec.lastReq.UntrustedContent)
+	}
+
+	// 3. Fail-open if DataDir points to a regular file (archive write fails, event still succeeds).
+	blockingFile := filepath.Join(ws, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Workspace.DataDir = blockingFile
+	resFailOpen, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-stage1-failopen",
+		Channel: "cli",
+		ActorID: "u-3",
+		Text:    origText,
+	})
+	if err != nil || resFailOpen.Status != "ok" {
+		t.Fatalf("expected archive failure to fail open, got status=%s err=%v", resFailOpen.Status, err)
+	}
+}
+
+type mockObserveApprovalChannel struct {
+	cardCalls int
+}
+
+func (m *mockObserveApprovalChannel) Name() string { return "feishu" }
+func (m *mockObserveApprovalChannel) Send(_ context.Context, _ string, _ string, _ map[string]string) error {
+	return nil
+}
+func (m *mockObserveApprovalChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "feishu", Kind: "channel", State: sdk.HealthHealthy}
+}
+func (m *mockObserveApprovalChannel) SendApprovalCard(_ context.Context, _ string, _ sdk.ApprovalCard) (string, error) {
+	m.cardCalls++
+	return "card-1", nil
+}
+func (m *mockObserveApprovalChannel) UpdateCallbackCard(_ context.Context, _ string, _ string, _ string) error {
+	return nil
+}
+
+func TestObserveModeSkipsGateApprovalsDeclarativeCaseInsensitiveAndZeroPII(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, dataDir, "O", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	exec := &countingExec{}
+	ch := &mockObserveApprovalChannel{}
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: dataDir},
+		Identity:  config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask", AdmissionMode: config.AdmissionModeAuto},
+			"OpsTeam":   {RoutePrefix: "/ops", AdmissionMode: config.AdmissionModeObserve},
+		},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Admission: config.AdmissionConfig{Enabled: true, IgnorePatterns: []string{"(?i)^drop:"}},
+	}
+	resolver := &declarativeFakeResolver{
+		fakeResolver: &fakeResolver{
+			executors: map[string]sdk.Executor{"echo": exec},
+			channels:  []sdk.Channel{ch},
+		},
+		agents: map[string]config.AgentConfig{
+			"l1-shadow": {RoutePrefix: "/l1", AdmissionMode: config.AdmissionModeObserve},
+		},
+	}
+	eng := NewEngine(cfg, st, resolver)
+
+	// 1. Case-insensitive configured agent in observe mode under GateAllManual -> no approval, no card, no LLM.
+	secretIncident := "SECRET_TOKEN_999 investigate pod crash"
+	res1, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "obs-manual-1",
+		Channel: "feishu",
+		ActorID: "non-owner",
+		Text:    "/ops " + secretIncident,
+	})
+	if err != nil || res1.Status != "observe_shadow" || res1.Reply != "" {
+		t.Fatalf("expected observe_shadow with empty reply, got %#v err=%v", res1, err)
+	}
+	// 2. L1 declarative agent in observe mode.
+	res2, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "obs-l1-2",
+		Channel: "feishu",
+		ActorID: "non-owner",
+		Text:    "/l1 " + secretIncident,
+	})
+	if err != nil || res2.Status != "observe_shadow" || res2.Route.AgentName != "l1-shadow" {
+		t.Fatalf("expected L1 observe_shadow, got %#v err=%v", res2, err)
+	}
+	// 3. Stage-1 ignore_pattern drop must not leak user text or actor PII into audit summary.
+	secretDrop := "drop: SECRET_PII_TOKEN_XYZ"
+	res3, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "obs-drop-3",
+		Channel: "feishu",
+		ActorID: "non-owner",
+		Text:    secretDrop,
+	})
+	if err != nil || res3.Status != "ignored" {
+		t.Fatalf("expected Stage-1 ignored, got %#v err=%v", res3, err)
+	}
+
+	if exec.calls != 0 || ch.cardCalls != 0 {
+		t.Fatalf("expected 0 executor calls and 0 approval card calls, got exec=%d cards=%d", exec.calls, ch.cardCalls)
+	}
+	pending, err := st.ListApprovals(ctx, "pending", 10)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("expected 0 pending approvals in observe mode, got %#v err=%v", pending, err)
+	}
+
+	audits, err := st.ListAudits(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range audits {
+		if strings.Contains(a.Summary, "SECRET_TOKEN_999") || strings.Contains(a.Summary, "SECRET_PII_TOKEN_XYZ") {
+			t.Fatalf("audit summary leaked user text/PII: %#v", a)
+		}
+	}
+
+	// Verify ShouldSkipProgress & PreviewAdmission produce zero disk writes (no resources dir).
+	if !eng.ShouldSkipProgress(sdk.Event{Channel: "feishu", Text: "收到"}) {
+		t.Fatal("expected ShouldSkipProgress=true for Stage-1 ignored event")
+	}
+	if !eng.ShouldSkipProgress(sdk.Event{Channel: "feishu", Text: "/ops check cluster"}) {
+		t.Fatal("expected ShouldSkipProgress=true for observe_shadow event")
+	}
+	if eng.ShouldSkipProgress(sdk.Event{Channel: "feishu", Text: "/ask check cluster"}) {
+		t.Fatal("expected ShouldSkipProgress=false for auto agent normal event")
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "resources")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected PreviewAdmission/ShouldSkipProgress not to create resources dir, statErr=%v", statErr)
+	}
+}

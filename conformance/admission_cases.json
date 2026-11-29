@@ -1,0 +1,382 @@
+{
+  "version": "1",
+  "suite": "admission",
+  "filter_cases": [
+    {
+      "name": "disabled_passes_pure_ack_en",
+      "admission": {
+        "enabled": false,
+        "filter_pure_ack": true,
+        "min_length": 4
+      },
+      "text": "ok",
+      "expect_decision": "allow",
+      "expect_truncated": false,
+      "expect_route_mode": "default",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "disabled_passes_pure_ack_cn",
+      "admission": {
+        "enabled": false,
+        "filter_pure_ack": true
+      },
+      "text": "收到",
+      "expect_decision": "allow",
+      "expect_truncated": false,
+      "expect_route_mode": "default",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "enabled_drops_empty_whitespace",
+      "admission": {
+        "enabled": true
+      },
+      "text": "   \n\t ",
+      "expect_decision": "ignore",
+      "expect_reason": "empty_message",
+      "expect_matched_rule": "empty_message"
+    },
+    {
+      "name": "enabled_drops_pure_ack_en",
+      "admission": {
+        "enabled": true
+      },
+      "text": "ok",
+      "expect_decision": "ignore",
+      "expect_reason": "pure_ack",
+      "expect_matched_rule": "pure_ack"
+    },
+    {
+      "name": "enabled_drops_pure_ack_en_punct",
+      "admission": {
+        "enabled": true
+      },
+      "text": "OK!",
+      "expect_decision": "ignore",
+      "expect_reason": "pure_ack",
+      "expect_matched_rule": "pure_ack"
+    },
+    {
+      "name": "enabled_drops_pure_ack_cn",
+      "admission": {
+        "enabled": true
+      },
+      "text": "收到",
+      "expect_decision": "ignore",
+      "expect_reason": "pure_ack",
+      "expect_matched_rule": "pure_ack"
+    },
+    {
+      "name": "enabled_drops_pure_ack_cn_thanks",
+      "admission": {
+        "enabled": true
+      },
+      "text": "谢谢。",
+      "expect_decision": "ignore",
+      "expect_reason": "pure_ack",
+      "expect_matched_rule": "pure_ack"
+    },
+    {
+      "name": "enabled_drops_pure_ack_plus_one",
+      "admission": {
+        "enabled": true
+      },
+      "text": "+1",
+      "expect_decision": "ignore",
+      "expect_reason": "pure_ack",
+      "expect_matched_rule": "pure_ack"
+    },
+    {
+      "name": "enabled_drops_pure_ack_emoji",
+      "admission": {
+        "enabled": true
+      },
+      "text": "👍",
+      "expect_decision": "ignore",
+      "expect_reason": "pure_ack",
+      "expect_matched_rule": "pure_ack"
+    },
+    {
+      "name": "filter_pure_ack_false_allows_ack",
+      "admission": {
+        "enabled": true,
+        "filter_pure_ack": false,
+        "min_length": 2
+      },
+      "text": "收到",
+      "expect_decision": "allow",
+      "expect_route_mode": "default",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "substantive_cn_message_with_ack_prefix_passes",
+      "admission": {
+        "enabled": true
+      },
+      "text": "收到，请排查 502",
+      "expect_decision": "allow",
+      "expect_route_mode": "default",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "substantive_en_message_with_ack_prefix_passes",
+      "admission": {
+        "enabled": true
+      },
+      "text": "ok, check logs",
+      "expect_decision": "allow",
+      "expect_route_mode": "default",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "min_length_drops_short_ascii",
+      "admission": {
+        "enabled": true,
+        "min_length": 4
+      },
+      "text": "a",
+      "expect_decision": "ignore",
+      "expect_reason": "min_length",
+      "expect_matched_rule": "min_length"
+    },
+    {
+      "name": "min_length_counts_utf8_runes_not_bytes",
+      "admission": {
+        "enabled": true,
+        "min_length": 4
+      },
+      "text": "好？",
+      "expect_decision": "ignore",
+      "expect_reason": "min_length",
+      "expect_matched_rule": "min_length"
+    },
+    {
+      "name": "min_length_zero_allows_single_char",
+      "admission": {
+        "enabled": true,
+        "min_length": 0
+      },
+      "text": "a",
+      "expect_decision": "allow",
+      "expect_route_mode": "default"
+    },
+    {
+      "name": "control_status_bypasses_filters",
+      "admission": {
+        "enabled": true,
+        "min_length": 20
+      },
+      "text": "/status",
+      "expect_decision": "allow",
+      "expect_route_mode": "control"
+    },
+    {
+      "name": "control_help_bypasses_filters",
+      "admission": {
+        "enabled": true,
+        "min_length": 20
+      },
+      "text": "/help",
+      "expect_decision": "allow",
+      "expect_route_mode": "control"
+    },
+    {
+      "name": "control_gate_bypasses_filters",
+      "admission": {
+        "enabled": true,
+        "min_length": 20
+      },
+      "text": "/gate AUTO",
+      "expect_decision": "allow",
+      "expect_route_mode": "control"
+    },
+    {
+      "name": "control_pm_status_bypasses_filters",
+      "admission": {
+        "enabled": true,
+        "min_length": 20
+      },
+      "text": "/pm status",
+      "expect_decision": "allow",
+      "expect_route_mode": "control"
+    },
+    {
+      "name": "direct_route_prefix_bypasses_pure_ack_and_min_length",
+      "admission": {
+        "enabled": true,
+        "filter_pure_ack": true,
+        "min_length": 10
+      },
+      "text": "/ask ok",
+      "expect_decision": "allow",
+      "expect_explicit_addressed": true,
+      "expect_route_mode": "direct",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "ignore_pattern_drops_cn_broadcast",
+      "admission": {
+        "enabled": true,
+        "ignore_patterns": [
+          "(?i)^\\[通知\\]",
+          "(?i)^FYI:"
+        ]
+      },
+      "text": "[通知] 今晚例行发布",
+      "expect_decision": "ignore",
+      "expect_reason": "ignore_pattern",
+      "expect_matched_rule": "ignore_patterns[0]"
+    },
+    {
+      "name": "ignore_pattern_drops_en_fyi",
+      "admission": {
+        "enabled": true,
+        "ignore_patterns": [
+          "(?i)^\\[通知\\]",
+          "(?i)^FYI:"
+        ]
+      },
+      "text": "FYI: building maintenance tonight",
+      "expect_decision": "ignore",
+      "expect_reason": "ignore_pattern",
+      "expect_matched_rule": "ignore_patterns[1]"
+    },
+    {
+      "name": "direct_route_bypasses_ignore_pattern",
+      "admission": {
+        "enabled": true,
+        "ignore_patterns": [
+          "(?i)^FYI:"
+        ]
+      },
+      "text": "/ops FYI: check ingress",
+      "expect_decision": "allow",
+      "expect_explicit_addressed": true,
+      "expect_route_mode": "direct",
+      "expect_target_agent": "ops"
+    },
+    {
+      "name": "explicit_agent_mention_bypasses_ignore_pattern",
+      "admission": {
+        "enabled": true,
+        "ignore_patterns": [
+          "(?i)^FYI:"
+        ]
+      },
+      "text": "FYI: @ops check ingress",
+      "expect_decision": "allow",
+      "expect_explicit_addressed": true,
+      "expect_route_mode": "default"
+    },
+    {
+      "name": "email_address_not_treated_as_explicit_mention",
+      "admission": {
+        "enabled": true,
+        "ignore_patterns": [
+          "(?i)^FYI:"
+        ]
+      },
+      "text": "FYI: ops@example.com maintenance",
+      "expect_decision": "ignore",
+      "expect_reason": "ignore_pattern",
+      "expect_matched_rule": "ignore_patterns[0]",
+      "expect_explicit_addressed": false
+    },
+    {
+      "name": "oversized_utf8_message_truncated_safely",
+      "admission": {
+        "enabled": true,
+        "max_inline_chars": 120
+      },
+      "repeat_text": "日志异常排查：",
+      "repeat_count": 30,
+      "expect_decision": "allow",
+      "expect_truncated": true,
+      "expect_matched_rule": "max_inline_chars",
+      "expect_route_mode": "default"
+    },
+    {
+      "name": "oversized_direct_route_preserves_prefix",
+      "admission": {
+        "enabled": true,
+        "max_inline_chars": 80
+      },
+      "prefix": "/ask ",
+      "repeat_text": "日志异常排查：",
+      "repeat_count": 20,
+      "expect_decision": "allow",
+      "expect_truncated": true,
+      "expect_matched_rule": "max_inline_chars",
+      "expect_route_mode": "direct",
+      "expect_target_agent": "assistant"
+    },
+    {
+      "name": "invalid_non_re2_lookahead_rejected",
+      "admission": {
+        "enabled": true,
+        "ignore_patterns": [
+          "(?=lookahead)"
+        ]
+      },
+      "expect_error_code": 1004
+    }
+  ],
+  "observe_cases": [
+    {
+      "name": "observe_mode_with_admission_disabled_shadows_with_zero_llm",
+      "admission_enabled": false,
+      "agents": {
+        "assistant": "observe"
+      },
+      "text": "shadow mode test incident",
+      "expect_status": "observe_shadow",
+      "expect_target_agent": "assistant",
+      "expect_reply": "",
+      "expect_exec_calls": 0,
+      "expect_observe_audits": 1,
+      "expect_ignored_audits": 0
+    },
+    {
+      "name": "observe_mode_drops_stage1_pure_ack_before_shadow",
+      "admission_enabled": true,
+      "agents": {
+        "assistant": "observe"
+      },
+      "text": "收到",
+      "expect_status": "ignored",
+      "expect_reply": "",
+      "expect_exec_calls": 0,
+      "expect_observe_audits": 0,
+      "expect_ignored_audits": 1
+    },
+    {
+      "name": "observe_mode_allows_control_status_command",
+      "admission_enabled": true,
+      "agents": {
+        "assistant": "observe"
+      },
+      "text": "/status",
+      "expect_status": "control",
+      "expect_exec_calls": 0,
+      "expect_observe_audits": 0,
+      "expect_ignored_audits": 0
+    },
+    {
+      "name": "before_route_override_to_observe_agent_triggers_shadow",
+      "admission_enabled": false,
+      "agents": {
+        "assistant": "auto",
+        "ops": "observe"
+      },
+      "override_agent": "ops",
+      "text": "please investigate 502",
+      "expect_status": "observe_shadow",
+      "expect_target_agent": "ops",
+      "expect_reply": "",
+      "expect_exec_calls": 0,
+      "expect_observe_audits": 1,
+      "expect_ignored_audits": 0
+    }
+  ]
+}

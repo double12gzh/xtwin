@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -46,7 +48,7 @@ const (
 // HandleResult summarizes the outcome of processing one Event through the microkernel.
 type HandleResult struct {
 	RequestID  string              `json:"request_id"`
-	Status     string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate | fast_reply
+	Status     string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate | fast_reply | observe_shadow
 	Route      RouteResult         `json:"route"`
 	Reply      string              `json:"reply"`
 	Dispatch   *sdk.DispatchResult `json:"dispatch,omitempty"`
@@ -57,12 +59,13 @@ type HandleResult struct {
 
 // Engine executes the end-to-end XTwin microkernel pipeline.
 type Engine struct {
-	cfg     *config.Config
-	store   *store.Store
-	router  *Router
-	plugins PluginResolver
-	dedup   *IdempotencyCache
-	outbox  *EffectRunner
+	cfg       *config.Config
+	store     *store.Store
+	router    *Router
+	admission *AdmissionFilter
+	plugins   PluginResolver
+	dedup     *IdempotencyCache
+	outbox    *EffectRunner
 }
 
 // NewEngine creates an Engine wired with workspace config, local store, and plugin host.
@@ -71,17 +74,27 @@ func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Eng
 	if dp, ok := plugins.(DeclarativeProvider); ok && dp != nil {
 		r.RegisterAgents(dp.DeclarativeAgents())
 	}
+	var admFilter *AdmissionFilter
+	if cfg != nil {
+		var admErr error
+		admFilter, admErr = NewAdmissionFilter(cfg.Admission, r)
+		if admErr != nil {
+			logger.Warn(context.Background(), "failed to initialize admission filter; falling back to pass-through", zap.Error(admErr))
+			admFilter, _ = NewAdmissionFilter(config.AdmissionConfig{Enabled: false}, r)
+		}
+	}
 	var outbox *EffectRunner
 	if st != nil {
 		outbox = NewEffectRunner(st)
 	}
 	return &Engine{
-		cfg:     cfg,
-		store:   st,
-		router:  r,
-		plugins: plugins,
-		dedup:   NewIdempotencyCache(2000),
-		outbox:  outbox,
+		cfg:       cfg,
+		store:     st,
+		router:    r,
+		admission: admFilter,
+		plugins:   plugins,
+		dedup:     NewIdempotencyCache(2000),
+		outbox:    outbox,
 	}
 }
 
@@ -98,6 +111,28 @@ func (e *Engine) EffectRunner() *EffectRunner {
 // ParseRoute exposes deterministic zero-token routing preview for channel progress hooks.
 func (e *Engine) ParseRoute(text string) RouteResult {
 	return e.router.Parse(text)
+}
+
+// PreviewAdmission evaluates Stage-1 admission, routing, and observe mode without side effects.
+func (e *Engine) PreviewAdmission(ev sdk.Event) (AdmissionPreview, error) {
+	if e == nil || e.cfg == nil {
+		return AdmissionPreview{}, nil
+	}
+	var dp DeclarativeProvider
+	if d, ok := e.plugins.(DeclarativeProvider); ok {
+		dp = d
+	}
+	return EvaluateAdmissionPreview(*e.cfg, e.router, dp, ev)
+}
+
+// ShouldSkipProgress returns true when Stage-1 AdmissionFilter or observe shadow mode
+// will swallow the event without producing an external reply or executor dispatch.
+func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
+	preview, err := e.PreviewAdmission(ev)
+	if err != nil {
+		return false
+	}
+	return preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow
 }
 
 // HasSeenEvent returns true if an event ID has already been recorded in persistent inbound_dedup (or fallback cache).
@@ -221,7 +256,51 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}
 	}
 
-	// Stage 1: before_route governance hooks.
+	// Stage 1a: deterministic pure-Go RE2 admission filter (before any hooks or LLM execution).
+	if e.admission != nil {
+		adm := e.admission.Evaluate(text)
+		if adm.Decision == AdmissionDecisionIgnore {
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
+				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     "ignored",
+				Route:      adm.Route,
+				DurationMS: durationMS,
+			}, nil
+		}
+		if adm.Truncated {
+			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+				archiveDir := filepath.Join(e.cfg.Workspace.DataDir, "resources")
+				if mkErr := os.MkdirAll(archiveDir, 0o750); mkErr != nil {
+					logger.Warn(ctx, "failed to create admission archive directory", zap.Error(mkErr))
+				} else {
+					archivePath := filepath.Join(archiveDir, sanitizeRequestID(ev.RequestID)+".txt")
+					if writeErr := os.WriteFile(archivePath, []byte(text), 0o600); writeErr != nil {
+						logger.Warn(ctx, "failed to archive oversized admission text", zap.Error(writeErr))
+					} else {
+						meta["admission_archive_path"] = archivePath
+					}
+				}
+			}
+			text = adm.Text
+			ev.Text = adm.Text
+			meta["admission_truncated"] = metaFlagTrue
+		}
+	}
+	if e.cfg != nil && e.cfg.Admission.Enabled && ev.UntrustedPayload != "" {
+		maxInline := e.cfg.Admission.MaxInlineChars
+		if maxInline <= 0 {
+			maxInline = defaultAdmissionMaxInlineChars
+		}
+		if bounded, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
+			ev.UntrustedPayload = bounded
+			meta["admission_payload_truncated"] = metaFlagTrue
+		}
+	}
+
+	// Stage 1b: before_route governance hooks.
 	var overrideAgent string
 	if e.plugins != nil {
 		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
@@ -291,6 +370,25 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 				fmt.Sprintf("unknown override_agent %q; keeping %q", overrideAgent, route.AgentName),
 				time.Since(start).Milliseconds())
 		}
+	}
+
+	// Stage 3b: route-level observe shadow mode (zero LLM execution, zero approvals, zero external reply).
+	if e.resolveAgentAdmissionMode(route.AgentName) == config.AdmissionModeObserve {
+		durationMS := time.Since(start).Milliseconds()
+		matchedRule := "agent.admission_mode=observe"
+		if meta["admission_truncated"] == metaFlagTrue {
+			matchedRule = "max_inline_chars,agent.admission_mode=observe"
+		}
+		summary := fmt.Sprintf("agent=%s channel=%s reason=admission_mode_observe matched_rule=%s",
+			route.AgentName, nonEmpty(ev.Channel, "cli"), matchedRule)
+		e.recordAudit(ctx, ev.ActorID, auditActionObserveShadow, route.AgentName, "observe_shadow", summary, durationMS)
+		return HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     "observe_shadow",
+			Route:      route,
+			Reply:      "",
+			DurationMS: durationMS,
+		}, nil
 	}
 
 	// Stage 4: approval gate & pause enforcement.
@@ -605,6 +703,14 @@ func (e *Engine) resolveExecutorName(agentName, gateExecutor string) string {
 		}
 	}
 	return nonEmpty(gateExecutor, nonEmpty(e.cfg.Executor.Type, "echo"))
+}
+
+func (e *Engine) resolveAgentAdmissionMode(agentName string) string {
+	var dp DeclarativeProvider
+	if d, ok := e.plugins.(DeclarativeProvider); ok {
+		dp = d
+	}
+	return resolveAgentAdmissionMode(e.cfg, dp, agentName)
 }
 
 func (e *Engine) resolveKnownAgent(name string) (string, string, bool) {
