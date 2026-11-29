@@ -43,17 +43,26 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	listCmd.Flags().IntVar(&listLimit, "limit", 50, "Maximum approvals to return")
 
 	var (
-		kind        string
-		targetAgent string
-		subject     string
-		taskID      string
-		prompt      string
-		channel     string
-		threadID    string
+		kind            string
+		targetAgent     string
+		subject         string
+		taskID          string
+		prompt          string
+		channel         string
+		threadID        string
+		sourceKind      string
+		sourceChatID    string
+		sourceMessageID string
+		fileToken       string
+		fileType        string
+		commentID       string
+		sourceURL       string
+		originalText    string
+		draftReply      string
 	)
 	createCmd := &cobra.Command{
 		Use:   "create",
-		Short: "Create a pending approval request (and optionally send an interactive card)",
+		Short: "Create a pending approval or draft-reply request (and optionally send an interactive card)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
@@ -62,13 +71,40 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			}
 			defer deps.close()
 
+			effectiveDraft := draftReply
+			if effectiveDraft == "" && kind == "draft_reply" {
+				effectiveDraft = prompt
+			}
 			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
 			apr, err := eng.RequestApproval(ctx, kind, targetAgent, subject, kernel.ApprovalPayload{
-				TaskID: taskID,
-				Prompt: prompt,
+				TaskID:          taskID,
+				Prompt:          prompt,
+				SourceKind:      sourceKind,
+				SourceChatID:    sourceChatID,
+				SourceMessageID: sourceMessageID,
+				FileToken:       fileToken,
+				FileType:        fileType,
+				CommentID:       commentID,
+				SourceURL:       sourceURL,
+				OriginalText:    originalText,
+				DraftReply:      effectiveDraft,
 			}, channel, threadID)
 			if err != nil {
 				return err
+			}
+			cardSummary := prompt
+			if kind == "draft_reply" && effectiveDraft != "" {
+				cardSummary = effectiveDraft
+			}
+			cardMeta := map[string]string{}
+			if sourceKind != "" {
+				cardMeta["source_kind"] = sourceKind
+			}
+			if sourceURL != "" {
+				cardMeta["source_url"] = sourceURL
+			}
+			if originalText != "" {
+				cardMeta["original_text"] = originalText
 			}
 			cardRef := ""
 			if channel != "" {
@@ -82,7 +118,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 							Kind:       apr.Kind,
 							Subject:    apr.Subject,
 							AgentName:  apr.TargetAgent,
-							Summary:    prompt,
+							Summary:    cardSummary,
+							Metadata:   cardMeta,
 						}); sendErr == nil && ref != "" {
 							cardRef = ref
 							_ = deps.store.SetApprovalExternalRef(ctx, apr.ID, ref)
@@ -103,6 +140,15 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&prompt, "prompt", "", "Work prompt or draft body executed upon approval")
 	createCmd.Flags().StringVar(&channel, "channel", "", "Optional interactive channel name to push an approval card (e.g. feishu, telegram)")
 	createCmd.Flags().StringVar(&threadID, "thread", "", "Target chat_id or open_id when pushing an approval card")
+	createCmd.Flags().StringVar(&sourceKind, "source-kind", "", "Draft reply origin: im_group | doc_comment | comment_mention")
+	createCmd.Flags().StringVar(&sourceChatID, "source-chat-id", "", "Origin IM chat ID for draft replies")
+	createCmd.Flags().StringVar(&sourceMessageID, "source-message-id", "", "Origin IM message ID to quote-reply")
+	createCmd.Flags().StringVar(&fileToken, "file-token", "", "Origin Feishu Drive/Doc/Bitable file token")
+	createCmd.Flags().StringVar(&fileType, "file-type", "", "Origin Feishu file type (docx | bitable | sheet)")
+	createCmd.Flags().StringVar(&commentID, "comment-id", "", "Origin Feishu comment ID to reply to")
+	createCmd.Flags().StringVar(&sourceURL, "source-url", "", "Clickable link to the origin document or thread")
+	createCmd.Flags().StringVar(&originalText, "original-text", "", "Original question or mention excerpt")
+	createCmd.Flags().StringVar(&draftReply, "draft-reply", "", "Proposed reply body for draft_reply cards")
 	_ = createCmd.MarkFlagRequired("subject")
 
 	makeDecisionCmd := func(verb, short string) *cobra.Command {
@@ -136,9 +182,42 @@ func (a *app) newApprovalCmd() *cobra.Command {
 		return c
 	}
 
+	var (
+		decideAction string
+		decideActor  string
+	)
+	decideCmd := &cobra.Command{
+		Use:   "decide <APR-NNN>",
+		Short: "Apply any approval or draft action (approve|defer|reject|send_draft_reply|convert_draft_to_task|ignore_draft)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			out, err := eng.HandleAction(ctx, sdk.ActionEvent{
+				ApprovalID: args[0],
+				Action:     decideAction,
+				ActorID:    decideActor,
+				Channel:    "cli",
+			})
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{"outcome": out})
+		},
+	}
+	decideCmd.Flags().StringVar(&decideAction, "action", "approve", "Action: approve | defer | reject | send_draft_reply | convert_draft_to_task | ignore_draft")
+	decideCmd.Flags().StringVar(&decideActor, "actor", "cli-operator", "Operator ID checked against owner_ids whitelist")
+
 	approvalCmd.AddCommand(
 		listCmd,
 		createCmd,
+		decideCmd,
 		makeDecisionCmd("approve", "Approve a pending request and dispatch execution"),
 		makeDecisionCmd("defer", "Defer a pending approval request"),
 		makeDecisionCmd("reject", "Reject and close a pending approval request"),
