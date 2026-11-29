@@ -62,7 +62,11 @@ Re-run diagnostics and chat:
 # Launch the embedded single-binary Web Console (chat, approvals, budget, security scan, doctor)
 ./bin/xtwin serve --workspace ~/my-twin --web
 # Open http://127.0.0.1:8080 in your browser (use --web-addr 0.0.0.0:8080 + XTWIN_WEB_TOKEN for remote access)
+# Mint a 30s single-use Web Console login URL (/console/login?ticket=..., never puts XTWIN_WEB_TOKEN in the URL)
+./bin/xtwin web login-url --workspace ~/my-twin
 ```
+
+`GET /metrics` exposes authenticated zero-PII Prometheus metrics alongside the Web Console API.
 
 ---
 
@@ -104,10 +108,10 @@ Inspect spend and linear month-end projections at any time:
 
 An `rd-team` workspace ships with:
 
-- Multi-role agents (`pm`, `coder`, `reviewer`) and slash route prefixes (`/pm`, `/code`, `/review`).
+- Multi-role agents (`triage`, `pm`, `backend-dev`, `qa`) and slash route prefixes (`/triage`, `/pm`, `/api`, `/qa`).
 - Deterministic human-in-the-loop gate (`ALL_MANUAL` default) + atomic `xtwin approval` CLI & interactive Feishu cards.
-- GitHub & GitCode Forge integration (`xtwin forge pr list|get|create|comment`).
-- 0-Token background jobs (`forge_pr_reconciler`, `tracker_watcher`, `health_watchdog`) testable with `--dry-run`:
+- GitHub, GitCode & GitLab Forge integration (`xtwin forge pr list|create` and `xtwin forge check-branch`; set `repos.<name>.forge: gitlab` with optional `api_base`, and `block_quick_actions: true` defaults to sanitizing dangerous leading `/merge`, `/approve`, etc.).
+- 0-Token background jobs (`forge_pr_reconciler`, `tracker_watcher`, `health_watchdog`, `deferred_replayer`, `data_retention_pruner`, `kb_vault_sync`) testable with `--dry-run`:
 
 ```bash
 ./bin/xtwin job list --workspace ~/team-workspace
@@ -147,10 +151,11 @@ channels:
     listen_kind: at-me # at-me | sender | group | all-direct | all-group
     send_as: user      # user | bot (bot requires robot_code)
     reply_mode: quote  # quote (+messages-reply) | send (+messages-send)
+    max_command_age: 90s # default 90s; drops stale replayed control commands
     # profile: "corpId:userId" # optional multi-org dws profile
 ```
 
-`xtwin doctor` runs read-only `dws auth status --readonly --format json`, and `xtwin serve` streams flattened NDJSON events from `dws event +listen-im` (or explicit `dws event consume` keys) with graceful `SIGTERM` cleanup.
+`xtwin doctor` runs read-only `dws auth status --readonly --format json`, and `xtwin serve` streams flattened NDJSON events (2 MiB frame buffer, `DWS_DISABLE_KEYCHAIN=1`, `Stdin=nil`) from `dws event +listen-im` (or explicit `dws event consume` keys) with graceful `SIGTERM` cleanup.
 
 ---
 
@@ -181,3 +186,127 @@ Generate and inspect the OS service manifest (`launchd` on macOS, `systemd --use
 ```
 
 Each workspace gets its own isolated label (`io.xtwin.<workspace>`) so multiple workspaces can run side-by-side cleanly.
+
+---
+
+## 8. Production Reliability: Outbox, Deferred Queue, `target_fingerprint` & `observe` Mode
+
+XTwin persists inbound deduplication (`inbound_dedup`), external write side-effects (`effects` Outbox ledger), and deferred inbound events (`deferred_events`) in embedded SQLite.
+
+### Outbox Side-Effects (`xtwin effect list|reconcile`)
+
+External writes (IM replies, Forge PR/MR creation, Git KB writeback) run through XTwin's 3-phase `EffectRunner` (`Reserve` TX → external I/O outside TX → `Finalize` TX). If an external call times out or crashes mid-flight, the effect transitions to `unknown` and blocks blind auto-retries (`ErrEffectUncertain` / doctor card `outbox_uncertain`). Verify the external system first, then reconcile manually with non-empty evidence:
+
+```bash
+./bin/xtwin effect list --status uncertain --workspace ~/team-workspace
+./bin/xtwin effect reconcile EFF-... --to succeeded --evidence "MR #42 confirmed on GitLab" --workspace ~/team-workspace
+```
+
+`data_retention_pruner` only prunes terminal effects (`succeeded`/`dropped`) after `outbox.retention_days` (default `30`) and never deletes `running` or `unknown` entries.
+
+### Deferred Event Queue (`xtwin deferred list|replay`)
+
+When a remote read dependency is temporarily unreachable, XTwin queues inbound events in `deferred_events` (`outbox.deferred_ttl: 24h`, `outbox.deferred_max_items: 200`) instead of creating duplicate tasks (monitored by doctor card `deferred_queue`):
+
+```bash
+./bin/xtwin deferred list --workspace ~/team-workspace
+./bin/xtwin deferred replay --dry-run --workspace ~/team-workspace
+./bin/xtwin deferred replay --workspace ~/team-workspace
+```
+
+### Stage-1 Noise Filter & Per-Agent `observe` Shadow Mode
+
+Enable zero-token deterministic noise filtering (`filter_pure_ack`, `min_length`, `ignore_patterns`, `max_inline_chars`) and dry-run an agent route safely with `admission_mode: observe` (logs `event.observe_shadow` in `audit_logs` with zero LLM tokens and zero outbound replies):
+
+```yaml
+admission:
+  enabled: true
+  filter_pure_ack: true
+  min_length: 2
+  max_inline_chars: 16384
+  ignore_patterns:
+    - "(?i)^FYI:"
+
+agents:
+  triage:
+    admission_mode: observe # auto | observe
+```
+
+Preview filter verdicts and routing offline with zero tokens and zero DB writes:
+
+```bash
+./bin/xtwin admission test "/triage check build status" --channel dingtalk --actor user-123 --workspace ~/team-workspace
+```
+
+### Approval `target_fingerprint` Guard
+
+Approvals compute a deterministic SHA-256 `target_fingerprint` over the approved action target (`ActorID`-only authorization) and bind execution to the Outbox idempotency key `approval:<approval_id>:<target_fingerprint>`, rejecting target drift (`ErrFingerprintMismatch`).
+
+---
+
+## 9. Knowledge & Memory Flywheel (Local / Obsidian & Mode B Git)
+
+Markdown files on disk or Git remain the single authoritative source of truth; SQLite FTS5 (`kb_notes`, `kb_notes_fts`) acts as a rebuildable zero-middleware search index using pure-Go CJK 2/3-gram + ASCII identifier tokenization, 3-way RRF (`k=60`) ranking, and optional Fail-Open embeddings.
+
+### Mode A: Local Directory or Obsidian Vault
+
+> **Note:** `root_path` must be an absolute path (e.g. `/Users/you/Documents/MyObsidianVault`) or a workspace-relative path (e.g. `./vault`); leading `~` is not shell-expanded in `config.yaml`.
+
+```yaml
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: /path/to/MyObsidianVault # absolute path or workspace-relative (e.g. ./vault); ~ is not shell-expanded
+      obsidian_vault_name: "MyObsidianVault" # emits obsidian://open?vault=...&file=... links
+      drafts_dir: "00-Drafts"
+      published_dir: "01-Notes"
+  inject:
+    enabled: true
+    top_k: 3
+    max_chars: 2400
+    include_curated_drafts: false
+```
+
+### Mode B: Team Git Knowledge Base
+
+Switch `mode: git` to sync via `git fetch` / `git diff` (`sync_cursors`) and write back inside an isolated `git worktree` via Outbox `kb.git_publish` (`pr_branch`, `direct_push` with 3-retry PR fallback, or `readonly`; never uses `git push --force`):
+
+```yaml
+knowledge:
+  enabled: true
+  vaults:
+    - id: team-kb
+      mode: git
+      git_remote_url: "https://gitlab.example.com/org/team-kb.git"
+      git_default_branch: "main"
+      git_write_strategy: "pr_branch" # pr_branch | direct_push | readonly
+      drafts_dir: "00-Drafts"
+      published_dir: "01-Notes"
+```
+
+### Pre-Dispatch Injection, `kb__*` Tools, CLI & Doctor Cards
+
+When enabled, XTwin injects fenced knowledge hits before dispatch, exposes `kb__search`, `kb__read`, and `kb__propose_draft` via `sdk.ToolProvider` alongside MCP tools, runs `kb_vault_sync` in the background, and enables `kb_index_freshness` and `kb_health` in `xtwin doctor`:
+
+```bash
+./bin/xtwin kb sync --workspace ~/my-twin                 # incremental sync (--rebuild for full re-index)
+./bin/xtwin kb search "SQLite WAL" --top-k 5 --workspace ~/my-twin
+./bin/xtwin kb lint --stale-days 90 --workspace ~/my-twin # broken [[wikilink]], invalid frontmatter, expired/zombie notes
+./bin/xtwin kb drafts --status pending_review --workspace ~/my-twin
+./bin/xtwin kb promote KBD-... --workspace ~/my-twin      # approval-gated move + global [[wikilink]] rewrite
+./bin/xtwin kb archive 01-Notes/old.md --workspace ~/my-twin
+```
+
+---
+
+## 10. Control-Plane API & Runtime Hardening Summary
+
+- **Web Console Security & Tickets**: Enforces CSP (`frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `web.expected_hosts` Host validation (loopback-only default), `HttpOnly; SameSite=Strict` session cookies + `X-XTwin-CSRF` double-submit (`GET /console/login?ticket=...`), and Bearer compatibility.
+- **Observability & Operations APIs**:
+  - `GET /metrics` — Authenticated zero-PII Prometheus metrics.
+  - `GET /api/v1/effects` & `POST /api/v1/effects/{id}/reconcile` — Inspect and reconcile Outbox effects.
+  - `GET /api/v1/deferred` & `POST /api/v1/deferred/replay` — Inspect and replay deferred inbound events.
+  - `POST /api/v1/kb/search`, `POST /api/v1/kb/sync`, `GET /api/v1/kb/lint`, `GET /api/v1/kb/drafts` — Query and govern knowledge vaults.
+- **Reasoning Output Hygiene**: `executor.strip_think_tags` defaults to `true` to strip `<think>...</think>` reasoning blocks in `OpenAIExecutor`.

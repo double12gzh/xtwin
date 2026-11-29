@@ -28,6 +28,7 @@ agents:
     soul_file: ./agents/triage/SOUL.md
     route_prefix: /triage
     route_label: Triage
+    # admission_mode: observe # auto | observe (shadow dry-run before enforcing)
   pm:
     description: Multi-repo task coordinator and concurrency slot manager.
     route_prefix: /pm
@@ -77,7 +78,7 @@ trackers:
 repos:
   backend-service:
     short: api
-    forge: github # github | gitcode
+    forge: github # github | gitcode | gitlab
     owner: your-org
     repo: backend-service
     token_env: GITHUB_TOKEN
@@ -85,6 +86,50 @@ repos:
     dev_agent: backend-dev
     branch_prefix: agent
     issue_prefix: RD
+    # block_quick_actions: true # Defaults to true; sanitizes leading /merge, /approve, etc. in Forge descriptions
     stack: Go + PostgreSQL
     verify_commands:
       - go test -race ./...
+
+# Optional RFC-004 Stage-1 inbound noise filter & shadow mode
+# admission:
+#   enabled: true
+#   filter_pure_ack: true
+#   min_length: 2
+#   max_inline_chars: 16384
+#   ignore_patterns:
+#     - "(?i)^\\[通知\\]"
+#     - "(?i)^FYI:"
+
+# Optional RFC-004 persistent inbound dedup, deferred replay & retention
+# outbox:
+#   dedup_ttl: "24h"
+#   deferred_ttl: "24h"
+#   deferred_max_items: 200
+#   retention_days: 30 # Only prunes terminal effects (never running/unknown)
+
+# Optional RFC-004 knowledge flywheel (Mode A local/Obsidian or Mode B Git Worktree + Outbox PR/MR)
+# knowledge:
+#   enabled: true
+#   vaults:
+#     - id: default
+#       mode: local # local | git
+#       root_path: ./vault
+#       obsidian_vault_name: "" # Set non-empty for obsidian:// deep links
+#       drafts_dir: 00-Drafts
+#       published_dir: 01-Notes
+#       # Mode B Git writeback (used when mode: git):
+#       # git_remote_url: https://github.com/your-org/team-kb.git
+#       # git_default_branch: main
+#       # git_write_strategy: pr_branch # pr_branch | direct_push | readonly (never --force)
+#   inject:
+#     enabled: true
+#     top_k: 3
+#     max_chars: 2400
+#     include_curated_drafts: false
+#   embedding: # Optional; Fail-Open to pure-Go CJK/ASCII FTS5 when disabled or unreachable
+#     enabled: false
+#     base_url: https://api.openai.com/v1
+#     api_key_env: OPENAI_API_KEY
+#     model: text-embedding-3-small
+#     timeout: 5s
