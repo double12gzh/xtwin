@@ -349,6 +349,20 @@ func (s *Store) SetApprovalExternalRef(ctx context.Context, id, externalRef stri
 	return err
 }
 
+// ReopenApproval reverts an approval back to pending if external delivery fails transiently,
+// allowing the operator to safely retry the action.
+func (s *Store) ReopenApproval(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		`UPDATE approvals SET status = ?, decided_by = '', decided_at = '', updated_at = ? WHERE id = ?`,
+		ApprovalPending, nowRFC3339(), id,
+	)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
 // ShouldSendAlert returns true if alertKey has not fired within cooldown.
 func (s *Store) ShouldSendAlert(ctx context.Context, alertKey string, cooldown time.Duration) (bool, error) {
 	if cooldown <= 0 {

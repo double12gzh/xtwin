@@ -54,6 +54,12 @@ type ProgressChannel interface {
 	FinishProgress(ctx context.Context, ev Event, cardRef, agentName string, res DispatchResult, dispatchErr error) error
 }
 
+// CommentReplyChannel is an optional Channel extension for posting replies directly back
+// to external document or table comment threads (e.g. Feishu Drive/Doc/Bitable comments).
+type CommentReplyChannel interface {
+	ReplyComment(ctx context.Context, fileToken, fileType, commentID, text string) error
+}
+
 // Tracker synchronizes XTwin tasks with an external ledger (Feishu Base, Linear, Jira, Notion).
 type Tracker interface {
 	Name() string
