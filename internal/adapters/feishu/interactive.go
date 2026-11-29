@@ -142,28 +142,44 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 	return err
 }
 
-// ParseCardActionEvent extracts a canonical sdk.ActionEvent from a Feishu `card.action.trigger` JSON event.
+// ParseCardActionEvent extracts a canonical sdk.ActionEvent from either nested Feishu Event v2
+// or flattened `lark-cli event consume card.action.trigger` JSON.
 func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 	var envelope map[string]any
 	if err := json.Unmarshal([]byte(rawLine), &envelope); err != nil {
 		return sdk.ActionEvent{}, false
 	}
-	evMap, ok := envelope["event"].(map[string]any)
-	if !ok {
-		return sdk.ActionEvent{}, false
+	var (
+		valMap  map[string]any
+		actorID string
+		token   string
+		chatID  string
+	)
+	if evMap, ok := envelope["event"].(map[string]any); ok {
+		actionMap, _ := evMap["action"].(map[string]any)
+		valMap = parseActionValueMap(actionMap["value"])
+		operatorMap, _ := evMap["operator"].(map[string]any)
+		actorID, _ = operatorMap["open_id"].(string)
+		token, _ = evMap["token"].(string)
+		ctxMap, _ := evMap["context"].(map[string]any)
+		chatID, _ = ctxMap["open_chat_id"].(string)
+	} else {
+		valMap = parseActionValueMap(envelope["action_value"])
+		actorID, _ = envelope["operator_id"].(string)
+		token, _ = envelope["token"].(string)
+		chatID, _ = envelope["open_chat_id"].(string)
+		if chatID == "" {
+			chatID, _ = envelope["chat_id"].(string)
+		}
 	}
-	actionMap, _ := evMap["action"].(map[string]any)
-	valMap, _ := actionMap["value"].(map[string]any)
 	action, _ := valMap["action"].(string)
 	approvalID, _ := valMap["approval_id"].(string)
+	if strings.TrimSpace(approvalID) == "" {
+		approvalID, _ = valMap["task_id"].(string)
+	}
 	if strings.TrimSpace(action) == "" || strings.TrimSpace(approvalID) == "" {
 		return sdk.ActionEvent{}, false
 	}
-	operatorMap, _ := evMap["operator"].(map[string]any)
-	actorID, _ := operatorMap["open_id"].(string)
-	token, _ := evMap["token"].(string)
-	ctxMap, _ := evMap["context"].(map[string]any)
-	chatID, _ := ctxMap["open_chat_id"].(string)
 
 	return sdk.ActionEvent{
 		ApprovalID:    strings.TrimSpace(approvalID),
@@ -173,6 +189,19 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		Channel:       "feishu",
 		ThreadID:      strings.TrimSpace(chatID),
 	}, true
+}
+
+func parseActionValueMap(raw any) map[string]any {
+	if m, ok := raw.(map[string]any); ok {
+		return m
+	}
+	if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(s), &m); err == nil {
+			return m
+		}
+	}
+	return nil
 }
 
 // SyncSlashCommands idempotently registers all dynamically derived slash commands on the Feishu app.

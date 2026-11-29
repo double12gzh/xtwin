@@ -16,7 +16,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -112,7 +115,7 @@ func (c *Channel) Send(ctx context.Context, threadID, text string, meta map[stri
 	return err
 }
 
-// Listen starts one managed `lark-cli event consume` goroutine per configured event key
+// Listen starts staggered managed `lark-cli event consume` goroutines per configured event key
 // until ctx is canceled.
 func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.Event)) error {
 	if _, err := exec.LookPath(c.bin); err != nil {
@@ -122,6 +125,8 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 			Wrap(err)
 	}
 	var wg sync.WaitGroup
+	stagger := []time.Duration{0, 2 * time.Second, 3500 * time.Millisecond}
+	idx := 0
 	for _, evKey := range c.cfg.Events {
 		key := strings.TrimSpace(evKey)
 		if key == "" {
@@ -131,11 +136,25 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 		if strings.HasPrefix(key, "drive.") {
 			identity = "user"
 		}
+		var startDelay time.Duration
+		if idx < len(stagger) {
+			startDelay = stagger[idx]
+		} else {
+			startDelay = time.Duration(idx) * 2 * time.Second
+		}
+		idx++
 		wg.Add(1)
-		go func(eventKey, asIdentity string) {
+		go func(eventKey, asIdentity string, delay time.Duration) {
 			defer wg.Done()
+			if delay > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
 			c.consumeLoop(ctx, eventKey, asIdentity, onEvent)
-		}(key, identity)
+		}(key, identity, startDelay)
 	}
 	wg.Wait()
 	return ctx.Err()
@@ -155,10 +174,19 @@ func (c *Channel) consumeLoop(ctx context.Context, eventKey, identity string, on
 		if sawReady {
 			attempt = 0
 		} else {
-			backoff := math.Min(30, 3*math.Pow(2, float64(attempt)))
+			exp := attempt
+			if exp > 3 {
+				exp = 3
+			}
+			backoff := math.Min(30, 3*math.Pow(2, float64(exp)))
 			delay = time.Duration(backoff) * time.Second
 			attempt++
 		}
+		logger.Warn(ctx, "feishu event consumer exited, scheduling retry",
+			zap.String("event_key", eventKey),
+			zap.Bool("saw_ready", sawReady),
+			zap.Duration("retry_in", delay),
+		)
 		select {
 		case <-ctx.Done():
 			return
@@ -168,24 +196,67 @@ func (c *Channel) consumeLoop(ctx context.Context, eventKey, identity string, on
 }
 
 func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string, onEvent func(context.Context, sdk.Event)) bool {
-	cmd := exec.CommandContext(ctx, c.bin, "event", "consume", eventKey, "--as", identity) // #nosec G204 -- configured lark-cli binary
+	cmd := exec.Command(c.bin, "event", "consume", eventKey, "--as", identity) // #nosec G204 -- configured lark-cli binary
 	cmd.Env = larkEnv()
 	// Keep stdin open so lark-cli does not interpret EOF as a shutdown signal.
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return false
 	}
-	defer stdinPipe.Close()
-
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdinPipe.Close()
+		return false
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
 		return false
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		logger.Warn(ctx, "failed starting feishu event consumer", zap.String("event_key", eventKey), zap.Error(err))
 		return false
 	}
 
-	sawReady := false
+	doneCh := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = stdinPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+			}
+		case <-doneCh:
+		}
+	}()
+
+	var (
+		sawReady bool
+		readyMu  sync.Mutex
+		errDone  = make(chan struct{})
+	)
+	go func() {
+		defer close(errDone)
+		errScanner := bufio.NewScanner(stderr)
+		errScanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for errScanner.Scan() {
+			line := strings.TrimSpace(errScanner.Text())
+			if line == "" {
+				continue
+			}
+			if strings.Contains(line, "ready event_key=") || strings.Contains(line, `"type":"ready"`) {
+				readyMu.Lock()
+				sawReady = true
+				readyMu.Unlock()
+			}
+			logger.Info(ctx, "feishu event consumer status",
+				zap.String("event_key", eventKey),
+				zap.String("detail", logger.RedactSecrets(line)),
+			)
+		}
+	}()
+
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -193,22 +264,36 @@ func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string
 		if line == "" {
 			continue
 		}
-		if strings.Contains(line, `"type":"ready"`) || strings.Contains(line, `"ready"`) {
+		if strings.Contains(line, `"type":"ready"`) {
+			readyMu.Lock()
 			sawReady = true
+			readyMu.Unlock()
+			continue
 		}
-		if ev, ok := ParseInboundEvent(eventKey, line); ok && onEvent != nil {
+		if ev, ok := ParseInboundEventWithBot(eventKey, line, c.cfg.BotOpenID); ok && onEvent != nil {
 			evCtx, _ := logger.EnsureRequestID(ctx, "feishu")
 			ev.RequestID = logger.RequestIDFromContext(evCtx)
 			onEvent(evCtx, ev)
 		}
 	}
+	<-errDone
 	_ = cmd.Wait()
+	close(doneCh)
+	_ = stdinPipe.Close()
+
+	readyMu.Lock()
+	defer readyMu.Unlock()
 	return sawReady
 }
 
-// ParseInboundEvent converts a raw lark-cli JSON event line into a canonical sdk.Event
-// (handling both IM messages and card.action.trigger interactive button callbacks).
+// ParseInboundEvent converts a raw lark-cli or webhook JSON event line into a canonical sdk.Event.
 func ParseInboundEvent(eventKey, rawLine string) (sdk.Event, bool) {
+	return ParseInboundEventWithBot(eventKey, rawLine, "")
+}
+
+// ParseInboundEventWithBot converts either flattened lark-cli NDJSON or nested Feishu Event v2 JSON
+// into a canonical sdk.Event, filtering bot self-messages and unmentioned group chatter.
+func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, bool) {
 	if eventKey == "card.action.trigger" {
 		if act, ok := ParseCardActionEvent(rawLine); ok {
 			return sdk.Event{
@@ -229,26 +314,71 @@ func ParseInboundEvent(eventKey, rawLine string) (sdk.Event, bool) {
 		}
 		return sdk.Event{}, false
 	}
+
 	var envelope map[string]any
 	if err := json.Unmarshal([]byte(rawLine), &envelope); err != nil {
 		return sdk.Event{}, false
 	}
-	evMap, ok := envelope["event"].(map[string]any)
-	if !ok {
+
+	var (
+		eventID    string
+		actorID    string
+		senderType string
+		chatID     string
+		chatType   string
+		msgID      string
+		rawContent string
+		mentions   []any
+	)
+
+	if evMap, ok := envelope["event"].(map[string]any); ok {
+		// Standard nested Feishu Event v2 envelope.
+		header, _ := envelope["header"].(map[string]any)
+		eventID, _ = header["event_id"].(string)
+		msgMap, _ := evMap["message"].(map[string]any)
+		senderMap, _ := evMap["sender"].(map[string]any)
+		senderIDMap, _ := senderMap["sender_id"].(map[string]any)
+		actorID, _ = senderIDMap["open_id"].(string)
+		senderType, _ = senderMap["sender_type"].(string)
+		chatID, _ = msgMap["chat_id"].(string)
+		chatType, _ = msgMap["chat_type"].(string)
+		msgID, _ = msgMap["message_id"].(string)
+		rawContent, _ = msgMap["content"].(string)
+		mentions, _ = msgMap["mentions"].([]any)
+	} else {
+		// Flattened native `lark-cli event consume` NDJSON envelope.
+		eventID, _ = envelope["event_id"].(string)
+		actorID, _ = envelope["sender_id"].(string)
+		senderType, _ = envelope["sender_type"].(string)
+		chatID, _ = envelope["chat_id"].(string)
+		chatType, _ = envelope["chat_type"].(string)
+		msgID, _ = envelope["message_id"].(string)
+		if msgID == "" {
+			msgID, _ = envelope["id"].(string)
+		}
+		rawContent, _ = envelope["content"].(string)
+		mentions, _ = envelope["mentions"].([]any)
+	}
+
+	// Ignore bot self-messages to prevent reply loops.
+	stLower := strings.ToLower(strings.TrimSpace(senderType))
+	if stLower == "bot" || stLower == "app" {
 		return sdk.Event{}, false
 	}
-	header, _ := envelope["header"].(map[string]any)
-	eventID, _ := header["event_id"].(string)
+	botID := strings.TrimSpace(botOpenID)
+	if botID != "" && actorID == botID {
+		return sdk.Event{}, false
+	}
 
-	msgMap, _ := evMap["message"].(map[string]any)
-	senderMap, _ := evMap["sender"].(map[string]any)
-	senderIDMap, _ := senderMap["sender_id"].(map[string]any)
-	actorID, _ := senderIDMap["open_id"].(string)
-	chatID, _ := msgMap["chat_id"].(string)
-	msgID, _ := msgMap["message_id"].(string)
-	rawContent, _ := msgMap["content"].(string)
+	// In group chats with a known botOpenID, only respond when the bot is explicitly mentioned.
+	if strings.EqualFold(strings.TrimSpace(chatType), "group") && botID != "" {
+		if !mentionsContain(mentions, botID) {
+			return sdk.Event{}, false
+		}
+	}
 
 	text := extractTextFromContent(rawContent)
+	text = stripMentionNames(text, mentions)
 	if text == "" {
 		return sdk.Event{}, false
 	}
@@ -256,15 +386,59 @@ func ParseInboundEvent(eventKey, rawLine string) (sdk.Event, bool) {
 		eventID = msgID
 	}
 	return sdk.Event{
-		ID:        eventID,
-		Channel:   "feishu",
-		ActorID:   actorID,
-		ThreadID:  chatID,
-		Kind:      eventKey,
-		Text:      text,
-		Metadata:  map[string]string{"chat_id": chatID, "message_id": msgID, "event_key": eventKey},
+		ID:       eventID,
+		Channel:  "feishu",
+		ActorID:  actorID,
+		ThreadID: chatID,
+		Kind:     eventKey,
+		Text:     text,
+		Metadata: map[string]string{
+			"chat_id":    chatID,
+			"chat_type":  chatType,
+			"message_id": msgID,
+			"event_key":  eventKey,
+		},
 		Timestamp: time.Now().UTC(),
 	}, true
+}
+
+func mentionsContain(mentions []any, targetOpenID string) bool {
+	for _, item := range mentions {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, _ := m["id"].(string); id == targetOpenID {
+			return true
+		}
+		if oid, _ := m["open_id"].(string); oid == targetOpenID {
+			return true
+		}
+		if idObj, ok := m["id"].(map[string]any); ok {
+			if oid, _ := idObj["open_id"].(string); oid == targetOpenID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripMentionNames(text string, mentions []any) string {
+	out := text
+	for _, item := range mentions {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if key, _ := m["key"].(string); key != "" {
+			out = strings.ReplaceAll(out, key, " ")
+		}
+		if name, _ := m["name"].(string); name != "" {
+			out = strings.ReplaceAll(out, "@"+name, " ")
+		}
+	}
+	out = reAtPlaceholder.ReplaceAllString(out, " ")
+	return strings.TrimSpace(reMultiSpace.ReplaceAllString(out, " "))
 }
 
 func extractTextFromContent(rawContent string) string {

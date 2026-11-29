@@ -5,6 +5,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -66,29 +67,41 @@ func (a *app) newServeCmd() *cobra.Command {
 					defer wg.Done()
 					logger.Info(ctx, "channel listener starting", zap.String("channel", channel.Name()))
 					listenErr := channel.Listen(ctx, func(evCtx context.Context, ev sdk.Event) {
-						if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
-							handleInboundAction(evCtx, eng, channel, ev)
-							return
-						}
-						res, handleErr := eng.HandleEvent(evCtx, ev)
-						if handleErr != nil {
-							logger.Warn(evCtx, "event handling failed",
-								zap.String("channel", channel.Name()),
-								zap.Error(handleErr),
-							)
-							if res.Reply != "" {
-								_ = channel.Send(evCtx, ev.ThreadID, res.Reply, map[string]string{"reply_to": ev.Metadata["message_id"]})
+						go func() {
+							defer func() {
+								if r := recover(); r != nil {
+									logger.Error(evCtx, "panic recovered in channel event handler",
+										zap.String("channel", channel.Name()),
+										zap.Any("panic", r),
+									)
+								}
+							}()
+							hCtx, cancel := context.WithTimeout(evCtx, 90*time.Second)
+							defer cancel()
+							if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
+								handleInboundAction(hCtx, eng, channel, ev)
+								return
 							}
-							return
-						}
-						if res.Reply != "" {
-							if sendErr := channel.Send(evCtx, ev.ThreadID, res.Reply, map[string]string{"reply_to": ev.Metadata["message_id"]}); sendErr != nil {
-								logger.Warn(evCtx, "failed sending channel reply",
+							res, handleErr := eng.HandleEvent(hCtx, ev)
+							if handleErr != nil {
+								logger.Warn(hCtx, "event handling failed",
 									zap.String("channel", channel.Name()),
-									zap.Error(sendErr),
+									zap.Error(handleErr),
 								)
+								if res.Reply != "" {
+									_ = channel.Send(hCtx, ev.ThreadID, res.Reply, map[string]string{"reply_to": ev.Metadata["message_id"]})
+								}
+								return
 							}
-						}
+							if res.Reply != "" {
+								if sendErr := channel.Send(hCtx, ev.ThreadID, res.Reply, map[string]string{"reply_to": ev.Metadata["message_id"]}); sendErr != nil {
+									logger.Warn(hCtx, "failed sending channel reply",
+										zap.String("channel", channel.Name()),
+										zap.Error(sendErr),
+									)
+								}
+							}
+						}()
 					})
 					if listenErr != nil && ctx.Err() == nil {
 						logger.Error(ctx, "channel listener exited with error",

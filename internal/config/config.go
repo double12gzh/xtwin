@@ -449,6 +449,13 @@ func applyEnvOverrides(cfg *Config) {
 		if v := strings.TrimSpace(os.Getenv("FEISHU_TENANT_DOMAIN")); v != "" && cfg.Channels.Feishu.TenantDomain == "" {
 			cfg.Channels.Feishu.TenantDomain = v
 		}
+		if cfg.Channels.Feishu.DefaultChatID == "" {
+			if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_CHAT_ID")); v != "" {
+				cfg.Channels.Feishu.DefaultChatID = v
+			} else if v := strings.TrimSpace(os.Getenv("FEISHU_GROUP_CHAT_ID")); v != "" {
+				cfg.Channels.Feishu.DefaultChatID = v
+			}
+		}
 		if v := strings.TrimSpace(os.Getenv("LARK_CLI_COMMAND")); v != "" {
 			cfg.Channels.Feishu.CLIBin = v
 		}

@@ -11,7 +11,10 @@ func TestRenderDarwinAndLinuxServices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSpec darwin failed: %v", err)
 	}
-	if !strings.HasSuffix(macSpec.ServiceFile, "io.xtwin.personal.plist") || !strings.Contains(macSpec.Content, "<string>serve</string>") {
+	if !strings.HasSuffix(macSpec.ServiceFile, "io.xtwin.personal.plist") ||
+		!strings.Contains(macSpec.Content, "<string>serve</string>") ||
+		!strings.Contains(macSpec.Content, "<key>EnvironmentVariables</key>") ||
+		!strings.Contains(macSpec.Content, "<key>PATH</key>") {
 		t.Fatalf("unexpected darwin spec: %#v", macSpec)
 	}
 
