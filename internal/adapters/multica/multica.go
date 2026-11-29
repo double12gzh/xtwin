@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -52,10 +53,23 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		status = e.cfg.DefaultStatus
 	}
 
+	tmpFile, tmpErr := os.CreateTemp("", "xtwin-multica-*.md")
+	if tmpErr != nil {
+		return sdk.DispatchResult{}, errcode.ErrInternal.WithMsg("failed creating multica description file").Wrap(tmpErr)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, wErr := tmpFile.WriteString(req.RenderedPrompt); wErr != nil {
+		_ = tmpFile.Close()
+		return sdk.DispatchResult{}, errcode.ErrInternal.WithMsg("failed writing multica description file").Wrap(wErr)
+	}
+	_ = tmpFile.Close()
+
 	args := []string{
 		"issue", "create",
 		"--title", title,
-		"--description", req.RenderedPrompt,
+		"--description-file", tmpPath,
+		"--allow-external-file",
 		"--status", status,
 		"--assignee", req.AgentName,
 	}
