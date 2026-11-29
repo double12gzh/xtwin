@@ -991,6 +991,78 @@ func TestTier2_F3_ReliabilityCLIAndJobs_Boundaries(t *testing.T) {
 			t.Fatalf("expected deferred_queue check in doctor output")
 		}
 	})
+
+	t.Run("DeferredReplayerTransientFailureThenRetry", func(t *testing.T) {
+		t.Parallel()
+		env := newInitializedSoloEnv(t)
+		ai := newMockOpenAIServer(t, nil)
+		ai.setStatus(http.StatusInternalServerError)
+		setupOpenAISoloConfig(t, env, ai.URL, "outbox:\n  dedup_ttl: \"24h\"\n")
+		assertJSONOK(t, env.runCLI(t, "doctor"))
+
+		evJSON, _ := json.Marshal(map[string]any{
+			"id":       "ev-def-retry-1",
+			"channel":  "cli",
+			"actor_id": "cli-user",
+			"kind":     "message",
+			"text":     "recover after 500",
+		})
+		exp := time.Now().UTC().Add(12 * time.Hour).Format(time.RFC3339)
+		env.execSQL(t, `INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at)
+			VALUES ('DEF-e2e-retry-1', 'cli', 'ext-retry-1', ?, 'upstream 500', 0, ?, '', '2026-01-01T00:00:00Z')`,
+			string(evJSON), exp,
+		)
+
+		// Attempt 1: OpenAI returns HTTP 500 -> attempts=1, replayed_at='', inbound_dedup not poisoned.
+		assertJSONOK(t, env.runCLI(t, "job", "run", "deferred_replayer"))
+		if got := len(ai.Requests()); got != 1 {
+			t.Fatalf("expected 1 OpenAI call on attempt 1, got %d", got)
+		}
+		if att := env.queryScalarInt(t, `SELECT attempts FROM deferred_events WHERE id = 'DEF-e2e-retry-1'`); att != 1 {
+			t.Fatalf("expected attempts=1 after failed replay, got %d", att)
+		}
+		if rep := env.queryScalarString(t, `SELECT replayed_at FROM deferred_events WHERE id = 'DEF-e2e-retry-1'`); rep != "" {
+			t.Fatalf("expected replayed_at empty after failed replay, got %q", rep)
+		}
+		if dedupCnt := env.queryScalarInt(t, `SELECT COUNT(*) FROM inbound_dedup WHERE dedup_key = 'cli:ev-def-retry-1'`); dedupCnt != 0 {
+			t.Fatalf("expected 0 inbound_dedup rows after failed replay, got %d", dedupCnt)
+		}
+
+		// Attempt 2: OpenAI recovers with HTTP 200 -> ai_calls==2, output delivered, replayed_at!=''.
+		ai.setStatus(http.StatusOK)
+		res2 := env.runCLI(t, "job", "run", "deferred_replayer")
+		assertJSONOK(t, res2)
+		if got := len(ai.Requests()); got != 2 {
+			t.Fatalf("expected 2 OpenAI calls after attempt 2 recovery, got %d", got)
+		}
+		if rep := env.queryScalarString(t, `SELECT replayed_at FROM deferred_events WHERE id = 'DEF-e2e-retry-1'`); rep == "" {
+			t.Fatalf("expected replayed_at populated after successful retry")
+		}
+		if dedupCnt := env.queryScalarInt(t, `SELECT COUNT(*) FROM inbound_dedup WHERE dedup_key = 'cli:ev-def-retry-1'`); dedupCnt != 1 {
+			t.Fatalf("expected 1 inbound_dedup row after successful retry, got %d", dedupCnt)
+		}
+		if okAud := env.queryScalarInt(t, `SELECT COUNT(*) FROM audit_logs WHERE action = 'event.execute' AND status = 'ok'`); okAud < 1 {
+			t.Fatalf("expected event.execute ok audit record after successful replay")
+		}
+
+		// Duplicate replay after successful execution must be deduped without double-executing.
+		dupCLI := env.runCLI(t, "chat", "--channel", "cli", "--event-id", "ev-def-retry-1", "recover after 500")
+		assertJSONOK(t, dupCLI)
+		if st, _ := dupCLI.RawJSON["status"].(string); st != "duplicate" {
+			t.Fatalf("expected duplicate status on post-recovery chat replay, got %q", st)
+		}
+		env.execSQL(t, `INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at)
+			VALUES ('DEF-e2e-retry-dup', 'cli', 'ext-retry-dup', ?, 'dup check', 0, ?, '', '2026-01-01T00:01:00Z')`,
+			string(evJSON), exp,
+		)
+		assertJSONOK(t, env.runCLI(t, "job", "run", "deferred_replayer"))
+		if repDup := env.queryScalarString(t, `SELECT replayed_at FROM deferred_events WHERE id = 'DEF-e2e-retry-dup'`); repDup == "" {
+			t.Fatalf("expected duplicate deferred entry marked replayed")
+		}
+		if got := len(ai.Requests()); got != 2 {
+			t.Fatalf("expected ai_calls to stay 2 after duplicate replays, got %d", got)
+		}
+	})
 }
 
 func TestTier1_F4_ApprovalFingerprint(t *testing.T) {

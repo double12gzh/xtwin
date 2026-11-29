@@ -1399,4 +1399,132 @@ func TestTier2_F12_KnowledgeGovernanceAndGit_Boundaries(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("KBPromoteRepeatedNonOverwriteDoesNotExhaustOverwriteBudget", func(t *testing.T) {
+		t.Parallel()
+
+		// Part A: Mode A LocalVault — 4x non-overwrite rejections followed by successful --overwrite.
+		envA := newInitializedSoloEnv(t)
+		localYAML := defaultLocalKnowledgeYAML("", "  inject:\n    enabled: false\n")
+		setupKnowledgeSoloConfig(t, envA, "", localYAML)
+
+		draftID, aprID, _ := proposeDraftViaMockChat(
+			t, envA, localYAML,
+			"Mode A Collision Note",
+			[]string{"ops"},
+			"Repeated non-overwrite guard test",
+			"NEW_OVERWRITE_BODY_MODE_A",
+		)
+		targetRel := envA.queryScalarString(t, `SELECT target_rel_path FROM kb_drafts WHERE id = ?`, draftID)
+		envA.writeFile(t, filepath.Join("vault", filepath.FromSlash(targetRel)), "---\ntitle: Existing\nstatus: published\n---\nKEEP_EXISTING_MODE_A\n")
+
+		for i := 0; i < 4; i++ {
+			rej := envA.runCLI(t, "kb", "promote", draftID)
+			assertJSONError(t, rej, 4004, 1)
+			if effCnt := envA.queryScalarInt(t, `SELECT COUNT(*) FROM effects WHERE effect_kind = 'approval.kb_promote'`); effCnt != 0 {
+				t.Fatalf("mode A attempt %d: expected 0 approval.kb_promote outbox effects burned, got %d", i+1, effCnt)
+			}
+			if got := envA.readFile(t, filepath.Join("vault", filepath.FromSlash(targetRel))); !strings.Contains(got, "KEEP_EXISTING_MODE_A") {
+				t.Fatalf("mode A attempt %d: expected existing note untouched, got:\n%s", i+1, got)
+			}
+		}
+
+		okA := envA.runCLI(t, "kb", "promote", draftID, "--overwrite")
+		assertJSONOK(t, okA)
+		if st := envA.queryScalarString(t, `SELECT status FROM kb_drafts WHERE id = ?`, draftID); st != "promoted" {
+			t.Fatalf("mode A: expected draft status=promoted, got %q", st)
+		}
+		if aprSt := envA.queryScalarString(t, `SELECT status FROM approvals WHERE id = ?`, aprID); aprSt != "approved" {
+			t.Fatalf("mode A: expected approval status=approved, got %q", aprSt)
+		}
+		if got := envA.readFile(t, filepath.Join("vault", filepath.FromSlash(targetRel))); !strings.Contains(got, "NEW_OVERWRITE_BODY_MODE_A") {
+			t.Fatalf("mode A: expected target overwritten after --overwrite, got:\n%s", got)
+		}
+
+		// Part B: Mode B GitVault (stale local clone) — 4x non-overwrite rejections followed by successful --overwrite.
+		envB := newInitializedSoloEnv(t)
+		setGitTestEnv(envB)
+		bareDir, workClone := envB.initBareGitRepo(t)
+		gl := newMockGitLabServer(t)
+		gl.mu.Lock()
+		gl.expectedToken = "glpat-e2e-retry-budget"
+		gl.mu.Unlock()
+		envB.env["GITLAB_TOKEN"] = "glpat-e2e-retry-budget"
+
+		notesDir := filepath.Join(workClone, "01-Notes")
+		if err := os.MkdirAll(notesDir, 0o750); err != nil {
+			t.Fatalf("mkdir workClone 01-Notes: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(notesDir, "seed.md"), []byte("---\ntitle: Seed\nstatus: published\ncuration_tier: published\n---\nseed\n"), 0o600); err != nil {
+			t.Fatalf("write seed.md: %v", err)
+		}
+		runCleanGit(t, workClone, "add", "01-Notes/seed.md")
+		runCleanGit(t, workClone, "commit", "-m", "docs: seed")
+		runCleanGit(t, workClone, "push", "origin", "main")
+
+		gitYAML := fmt.Sprintf(`knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: git
+      root_path: ./vault-git
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+      git_remote_url: file://%s
+      git_default_branch: main
+      git_write_strategy: pr_branch
+  inject:
+    enabled: false
+`, bareDir)
+		repoYAML := fmt.Sprintf(`repos:
+  default:
+    forge: gitlab
+    api_base: %s/api/v4
+    owner: acme
+    repo: kb
+    token_env: GITLAB_TOKEN
+    default_branch: main
+`, gl.URL)
+		setupKnowledgeSoloConfig(t, envB, "", gitYAML, repoYAML)
+		assertJSONOK(t, envB.runCLI(t, "kb", "sync", "--vault", "default"))
+
+		draftIDB, aprIDB, _ := proposeDraftViaMockChat(
+			t, envB, gitYAML+repoYAML,
+			"Mode B Collision Note",
+			[]string{"git"},
+			"Mode B repeated non-overwrite test",
+			"NEW_OVERWRITE_BODY_MODE_B",
+		)
+		targetRelB := envB.queryScalarString(t, `SELECT target_rel_path FROM kb_drafts WHERE id = ?`, draftIDB)
+
+		runCleanGit(t, workClone, "fetch", "origin", "main")
+		runCleanGit(t, workClone, "reset", "--hard", "origin/main")
+		upstreamPath := filepath.Join(workClone, filepath.FromSlash(targetRelB))
+		if err := os.MkdirAll(filepath.Dir(upstreamPath), 0o750); err != nil {
+			t.Fatalf("mkdir upstream target dir: %v", err)
+		}
+		if err := os.WriteFile(upstreamPath, []byte("UPSTREAM_EXISTING_MODE_B\n"), 0o600); err != nil {
+			t.Fatalf("write upstream target: %v", err)
+		}
+		runCleanGit(t, workClone, "add", filepath.ToSlash(targetRelB))
+		runCleanGit(t, workClone, "commit", "-m", "docs: upstream collision")
+		runCleanGit(t, workClone, "push", "origin", "main")
+
+		for i := 0; i < 4; i++ {
+			rej := envB.runCLI(t, "kb", "promote", draftIDB)
+			assertJSONError(t, rej, 4004, 1)
+			if effCnt := envB.queryScalarInt(t, `SELECT COUNT(*) FROM effects WHERE effect_kind = 'approval.kb_promote'`); effCnt != 0 {
+				t.Fatalf("mode B attempt %d: expected 0 approval.kb_promote outbox effects burned, got %d", i+1, effCnt)
+			}
+		}
+
+		okB := envB.runCLI(t, "kb", "promote", draftIDB, "--overwrite")
+		assertJSONOK(t, okB)
+		if st := envB.queryScalarString(t, `SELECT status FROM kb_drafts WHERE id = ?`, draftIDB); st != "promoted" {
+			t.Fatalf("mode B: expected draft status=promoted, got %q", st)
+		}
+		if aprSt := envB.queryScalarString(t, `SELECT status FROM approvals WHERE id = ?`, aprIDB); aprSt != "approved" {
+			t.Fatalf("mode B: expected approval status=approved, got %q", aprSt)
+		}
+	})
 }
