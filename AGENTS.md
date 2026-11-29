@@ -37,6 +37,22 @@ make build      # CGO_ENABLED=0 go build -> bin/xtwin
 make check      # lint + test + build + smoke check
 ```
 
+## Commit Convention
+
+格式：`<type>(<scope>): <subject>`（**必须带单一 `<scope>`**，禁止省略或逗号拼接多个 Scope）
+
+类型：`feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf`（CI 变更统一使用 `chore(ci):`）
+
+推荐 Scope：`kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+
+示例：
+- `feat(telegram): 新增纯 Go Telegram Bot 通道与内联审批卡片`
+- `feat(dingtalk): 新增基于 dws CLI 的钉钉长连接事件通道`
+- `fix(feishu): 兼容 lark-cli 扁平事件并增加防自回环守卫`
+- `chore(ci): 统一使用 Go 1.26 编译运行 golangci-lint`
+
+规则：`subject` 用中文，不加句号，不超过 50 字；优先使用单行提交信息，涉及破坏性变更或复杂上下文时使用多段 `-m` 补充正文要点（严禁裸用 `cat` 拼接提交信息）。
+
 ## Detailed Rules
 
 - Architecture invariants & plugin boundaries → `.agents/rules/architecture-rules.md`

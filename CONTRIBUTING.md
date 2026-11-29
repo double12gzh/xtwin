@@ -51,12 +51,18 @@ make check
 
 ## Commit Messages
 
-Follow [Conventional Commits](https://www.conventionalcommits.org/):
+Follow `<type>(<scope>): <subject>` with a **single** module scope (no omitted scope, no comma-separated scopes):
 
-- `feat(security): add stage-3 llm intent consistency review`
-- `fix(store): handle tie-breaker cursor updates atomically`
-- `docs(readme): add budget guardrail configuration examples`
-- `refactor(kernel): extract usage recording helper`
+- Allowed types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI updates)
+- Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+- Rules: concise Chinese `subject`, no trailing period, <= 50 characters; prefer single-line commits and add a body only for complex context or breaking changes.
+
+Examples:
+
+- `feat(security): 新增三阶段插件与技能安全审计管线`
+- `fix(feishu): 修复扁平事件解析与群聊未提及误触发问题`
+- `docs(readme): 补充预算护栏与多通道配置示例`
+- `chore(ci): 修复 Go 1.26 下 golangci-lint 构建问题`
 
 ## Reporting Security Issues
 
