@@ -102,8 +102,8 @@ docker run --rm xtwin:local version
 # 查看当月 Token 消耗、缓存节省、各 Agent 成本分布与月底线性预测
 ./bin/xtwin usage summary --workspace ./my-twin
 
-# 启动统一常驻进程（交互通道 + 0-Token 定时巡检）
-./bin/xtwin serve --workspace ./my-twin
+# 启动统一常驻进程并打开单二进制内嵌 Web 控制台（http://127.0.0.1:8080）
+./bin/xtwin serve --workspace ./my-twin --web
 ```
 
 接入真实大模型（OpenAI、DeepSeek、Ollama、vLLM、LiteLLM 或任意 OpenAI 兼容网关）时，只需在 `my-twin/config.yaml` 中将 `executor.type` 改为 `openai`，配置 `model` 与 `base_url`，并在 `my-twin/.env` 中填入对应 API Key。

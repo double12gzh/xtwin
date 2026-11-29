@@ -54,7 +54,7 @@ make check
 Follow `<type>(<scope>): <subject>` with a **single** module scope (no omitted scope, no comma-separated scopes):
 
 - Allowed types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI updates)
-- Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+- Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
 - Rules: concise Chinese `subject`, no trailing period, <= 50 characters; prefer single-line commits and add a body only for complex context or breaking changes.
 
 Examples:

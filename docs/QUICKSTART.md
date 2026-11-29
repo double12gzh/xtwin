@@ -59,6 +59,9 @@ Re-run diagnostics and chat:
 ```bash
 ./bin/xtwin doctor --workspace ~/my-twin
 ./bin/xtwin chat --workspace ~/my-twin "Summarize what tools you have available"
+# Launch the embedded single-binary Web Console (chat, approvals, budget, security scan, doctor)
+./bin/xtwin serve --workspace ~/my-twin --web
+# Open http://127.0.0.1:8080 in your browser (use --web-addr 0.0.0.0:8080 + XTWIN_WEB_TOKEN for remote access)
 ```
 
 ---

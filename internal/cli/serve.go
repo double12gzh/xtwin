@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -11,15 +12,20 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func (a *app) newServeCmd() *cobra.Command {
-	return &cobra.Command{
+	var (
+		webFlag bool
+		webAddr string
+	)
+	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Run XTwin long-lived daemon (ServeableChannels + Interactive callbacks + 0-Token Scheduler)",
+		Short: "Run XTwin long-lived daemon (ServeableChannels + 0-Token Scheduler + optional embedded Web Console)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
@@ -36,23 +42,54 @@ func (a *app) newServeCmd() *cobra.Command {
 					serveables = append(serveables, sc)
 				}
 			}
-			if len(serveables) == 0 && !deps.cfg.Scheduler.Enabled {
+
+			webEnabled := webFlag || strings.TrimSpace(webAddr) != "" || deps.cfg.Web.Enabled
+			if len(serveables) == 0 && !deps.cfg.Scheduler.Enabled && !webEnabled {
 				return errcode.ErrConfigInvalid.
-					WithMsg("neither serveable channels nor scheduler are enabled in workspace config").
-					WithHint("enable channels.feishu, channels.telegram, channels.dingtalk, or scheduler.enabled in config.yaml, or use 'xtwin chat'")
+					WithMsg("no serveable channels, scheduler, or web console enabled in workspace config").
+					WithHint("pass --web to launch the embedded Web Console, or enable channels/scheduler in config.yaml")
 			}
 
 			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			runner := buildScheduler(deps, eng)
+
+			var webSrv *web.Server
+			if webEnabled {
+				webSrv, err = web.New(web.Options{
+					Addr:      strings.TrimSpace(webAddr),
+					Config:    deps.cfg,
+					Store:     deps.store,
+					Host:      deps.host,
+					Engine:    eng,
+					Tools:     deps.mcp,
+					Scheduler: runner,
+				})
+				if err != nil {
+					return err
+				}
+			}
+
 			logger.Info(ctx, "starting xtwin daemon",
 				zap.String("workspace", deps.cfg.Workspace.Name),
 				zap.Int("channels", len(serveables)),
 				zap.Bool("scheduler_enabled", deps.cfg.Scheduler.Enabled),
+				zap.Bool("web_enabled", webEnabled),
 				zap.String("executor", deps.cfg.Executor.Type),
 			)
 
 			var wg sync.WaitGroup
+			if webSrv != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if serveErr := webSrv.ListenAndServe(ctx); serveErr != nil && ctx.Err() == nil {
+						logger.Error(ctx, "web console exited with error", zap.Error(serveErr))
+						stop()
+					}
+				}()
+			}
+
 			if deps.cfg.Scheduler.Enabled {
-				runner := buildScheduler(deps, eng)
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -117,6 +154,9 @@ func (a *app) newServeCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&webFlag, "web", false, "Enable the embedded single-binary Web Console (default 127.0.0.1:8080)")
+	cmd.Flags().StringVar(&webAddr, "web-addr", "", "Listen address for the embedded Web Console (implies --web, e.g. 127.0.0.1:8080)")
+	return cmd
 }
 
 func replyMeta(ev sdk.Event) map[string]string {
