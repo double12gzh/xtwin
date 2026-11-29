@@ -209,6 +209,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		}, errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID))
 	}
 
+	if gate.RadarMode != "" && meta["radar_mode"] == "" {
+		meta["radar_mode"] = gate.RadarMode
+	}
 	// Stage 5: before_dispatch governance hooks.
 	untrusted := nonEmpty(ev.UntrustedPayload, route.Body)
 	if e.plugins != nil {
@@ -363,10 +366,11 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			return HandleResult{}, err
 		}
 		activeExec := nonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
-		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec)
+		radar := nonEmpty(gate.RadarMode, "DM_DRAFT")
+		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /pause, /resume, /reset%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset%s",
 			e.cfg.Identity.ReplyPrefix, routes)
 	case ActionGateSet:
 		gate, err = e.store.SetGateMode(ctx, route.GateMode, ev.ActorID)
@@ -387,6 +391,13 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		}
 		reply = fmt.Sprintf("%s active executor switched to %s", e.cfg.Identity.ReplyPrefix, gate.ExecutorType)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_executor", gate.ExecutorType, "ok", reply, time.Since(start).Milliseconds())
+	case ActionRadarSet:
+		gate, err = e.store.SetRadarMode(ctx, route.RadarMode, ev.ActorID)
+		if err != nil {
+			return HandleResult{}, err
+		}
+		reply = fmt.Sprintf("%s mention radar mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.RadarMode)
+		e.recordAudit(ctx, ev.ActorID, "gate.set_radar", gate.RadarMode, "ok", reply, time.Since(start).Milliseconds())
 	case ActionPause:
 		gate, err = e.store.SetPaused(ctx, true, ev.ActorID)
 		if err != nil {

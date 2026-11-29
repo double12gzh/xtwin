@@ -28,11 +28,12 @@ type Store struct {
 	taskNumRe    *regexp.Regexp
 }
 
-// GateState holds the persisted approval gate and pause switch state.
+// GateState holds the persisted approval gate, radar policy, and pause switch state.
 type GateState struct {
 	Mode         string `json:"mode"`
 	Paused       bool   `json:"paused"`
 	ExecutorType string `json:"executor_type"`
+	RadarMode    string `json:"radar_mode,omitempty"`
 	UpdatedAt    string `json:"updated_at"`
 	UpdatedBy    string `json:"updated_by"`
 }
@@ -200,12 +201,15 @@ func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
 	var paused int
 	err := s.db.QueryRowContext(
 		ctx,
-		`SELECT mode, paused, executor_type, updated_at, updated_by FROM gate_state WHERE id = 1`,
-	).Scan(&gs.Mode, &paused, &gs.ExecutorType, &gs.UpdatedAt, &gs.UpdatedBy)
+		`SELECT mode, paused, executor_type, radar_mode, updated_at, updated_by FROM gate_state WHERE id = 1`,
+	).Scan(&gs.Mode, &paused, &gs.ExecutorType, &gs.RadarMode, &gs.UpdatedAt, &gs.UpdatedBy)
 	if err != nil {
 		return GateState{}, errcode.ErrInternal.Wrap(err)
 	}
 	gs.Paused = paused != 0
+	if strings.TrimSpace(gs.RadarMode) == "" {
+		gs.RadarMode = "DM_DRAFT"
+	}
 	return gs, nil
 }
 
@@ -259,6 +263,23 @@ func (s *Store) SetExecutorType(ctx context.Context, executorType, actor string)
 		ctx,
 		`UPDATE gate_state SET executor_type = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
 		strings.ToLower(strings.TrimSpace(executorType)),
+		nowRFC3339(),
+		actor,
+	); err != nil {
+		return GateState{}, errcode.ErrInternal.Wrap(err)
+	}
+	return s.GetGateState(ctx)
+}
+
+// SetRadarMode updates the persisted mention-radar action policy (DM_DRAFT | AUTO_LOW_RISK | OFF).
+func (s *Store) SetRadarMode(ctx context.Context, radarMode, actor string) (GateState, error) {
+	if actor == "" {
+		actor = defaultSystemActor
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`UPDATE gate_state SET radar_mode = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
+		strings.ToUpper(strings.TrimSpace(radarMode)),
 		nowRFC3339(),
 		actor,
 	); err != nil {

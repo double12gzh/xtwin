@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS alert_cooldowns (
 			return err
 		}
 	}
+	if err := s.ensureColumn(ctx, "gate_state", "radar_mode", "TEXT NOT NULL DEFAULT 'DM_DRAFT'"); err != nil {
+		return err
+	}
 	return s.migrateUsage(ctx)
 }
 

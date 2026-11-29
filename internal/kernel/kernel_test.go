@@ -411,12 +411,22 @@ func TestEngineControlAliasesEngineSwitchAndDynamicHelp(t *testing.T) {
 		t.Fatalf("expected persisted executor_type=alt, got %#v err=%v", gs, err)
 	}
 
-	// Next dispatch uses hot-switched executor and receives enriched metadata.
+	// Owner inspects and toggles 0-Token /radar policy.
+	radarStatus, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-6", Channel: "cli", ActorID: "stranger", Text: "/radar"})
+	if err != nil || radarStatus.Status != "control" || !strings.Contains(radarStatus.Reply, "radar=DM_DRAFT") {
+		t.Fatalf("expected 0-Token /radar status reply, got %#v err=%v", radarStatus, err)
+	}
+	radarSet, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-7", Channel: "cli", ActorID: "owner-1", Text: "/pm radar auto_fix_pr"})
+	if err != nil || radarSet.Status != "control" || !strings.Contains(radarSet.Reply, "AUTO_LOW_RISK") {
+		t.Fatalf("expected /pm radar update, got %#v err=%v", radarSet, err)
+	}
+
+	// Next dispatch uses hot-switched executor and receives enriched metadata including radar_mode.
 	dispRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ev-alt", Channel: "feishu", ActorID: "owner-1", Text: "/ops check"})
 	if err != nil || dispRes.Reply != "alt:check" {
 		t.Fatalf("expected dispatch on alt executor, got %#v err=%v", dispRes, err)
 	}
-	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" {
+	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" || alt.lastMeta["radar_mode"] != "AUTO_LOW_RISK" {
 		t.Fatalf("expected enriched metadata on dispatch, got %#v", alt.lastMeta)
 	}
 }
