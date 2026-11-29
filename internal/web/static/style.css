@@ -193,6 +193,22 @@ h3 { margin: 0 0 8px; font-size: 16px; }
 .pill-ok { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.4); color: #86efac; }
 .pill-warn, .badge-warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
 .pill-danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+.pill-btn {
+  gap: 6px;
+  cursor: pointer;
+  padding: 4px 11px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.pill-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+}
+.select-sm { padding: 5px 9px; font-size: 12.5px; font-family: var(--mono); }
+.sec-chips { margin: -6px 0 14px; }
 .badge { margin-left: auto; }
 
 .btn {
@@ -324,6 +340,8 @@ h3 { margin: 0 0 8px; font-size: 16px; }
   display: flex;
   flex-direction: column;
   gap: 6px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .health-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .health-name { font-family: var(--mono); font-weight: 600; font-size: 13px; }

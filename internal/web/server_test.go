@@ -156,10 +156,13 @@ func TestWebConsoleStaticAuthAndAPIEndpoints(t *testing.T) {
 		t.Fatalf("unexpected chat response: %d %s", rrChat.Code, rrChat.Body.String())
 	}
 
-	// 5. Gate toggle & pause.
-	rrGate := authReq(http.MethodPost, "/api/gate", map[string]any{"mode": "ALL_MANUAL", "paused": true})
+	// 5. Gate toggle, executor switch & pause.
+	rrGate := authReq(http.MethodPost, "/api/gate", map[string]any{"mode": "ALL_MANUAL", "paused": true, "executor_type": "echo"})
 	if rrGate.Code != http.StatusOK || !strings.Contains(rrGate.Body.String(), `"ALL_MANUAL"`) {
 		t.Fatalf("unexpected gate update response: %d %s", rrGate.Code, rrGate.Body.String())
+	}
+	if rrBadExec := authReq(http.MethodPost, "/api/gate", map[string]any{"executor_type": "nonexistent"}); rrBadExec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unregistered executor, got %d", rrBadExec.Code)
 	}
 	_ = authReq(http.MethodPost, "/api/gate", map[string]any{"paused": false})
 
