@@ -842,6 +842,10 @@ func TestTier2_F12_KnowledgeGovernanceAndGit_Boundaries(t *testing.T) {
 		if !strings.Contains(branches, "xtwin/kb-") {
 			t.Fatalf("expected xtwin/kb-* branch in bare repo after conflict fallback, got:\n%s", branches)
 		}
+		mainTarget := runCleanGit(t, bareDir, "show", "main:"+filepath.ToSlash(targetRel))
+		if !strings.Contains(mainTarget, "CONCURRENT_UPSTREAM_EDIT_") {
+			t.Fatalf("expected main:%s to retain CONCURRENT_UPSTREAM_EDIT_ after fallback, got:\n%s", targetRel, mainTarget)
+		}
 
 		// Assert zero `--force` / `-f` invocations on git push.
 		logBytes, err := os.ReadFile(gitLogFile)
@@ -1263,6 +1267,136 @@ func TestTier2_F12_KnowledgeGovernanceAndGit_Boundaries(t *testing.T) {
 		assertJSONOK(t, lintRes)
 		if issues := extractJSONSlice(t, lintRes.RawJSON, "issues", "findings", "items"); len(issues) != 0 {
 			t.Fatalf("expected 0 lint issues on empty vault, got %d", len(issues))
+		}
+	})
+
+	t.Run("ModeBGitPromoteWithoutOverwriteRejectsPreExistingUpstreamTarget", func(t *testing.T) {
+		t.Parallel()
+		for _, strategy := range []string{"direct_push", "pr_branch"} {
+			env := newInitializedSoloEnv(t)
+			setGitTestEnv(env)
+
+			bareDir, workClone := env.initBareGitRepo(t)
+			gl := newMockGitLabServer(t)
+			gl.mu.Lock()
+			gl.expectedToken = "glpat-e2e-overwrite-guard"
+			gl.mu.Unlock()
+			env.env["GITLAB_TOKEN"] = "glpat-e2e-overwrite-guard"
+
+			notesDir := filepath.Join(workClone, "01-Notes")
+			if err := os.MkdirAll(notesDir, 0o750); err != nil {
+				t.Fatalf("[%s] mkdir workClone 01-Notes: %v", strategy, err)
+			}
+			if err := os.WriteFile(filepath.Join(notesDir, "seed.md"), []byte("---\ntitle: Seed\nstatus: published\ncuration_tier: published\n---\nseed\n"), 0o600); err != nil {
+				t.Fatalf("[%s] write seed.md: %v", strategy, err)
+			}
+			runCleanGit(t, workClone, "add", "01-Notes/seed.md")
+			runCleanGit(t, workClone, "commit", "-m", "docs: seed")
+			runCleanGit(t, workClone, "push", "origin", "main")
+
+			gitYAML := fmt.Sprintf(`knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: git
+      root_path: ./vault-git
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+      git_remote_url: file://%s
+      git_default_branch: main
+      git_write_strategy: %s
+  inject:
+    enabled: false
+`, bareDir, strategy)
+			repoYAML := fmt.Sprintf(`repos:
+  default:
+    forge: gitlab
+    api_base: %s/api/v4
+    owner: acme
+    repo: kb
+    token_env: GITLAB_TOKEN
+    default_branch: main
+`, gl.URL)
+
+			setupKnowledgeSoloConfig(t, env, "", gitYAML, repoYAML)
+			assertJSONOK(t, env.runCLI(t, "kb", "sync", "--vault", "default"))
+
+			draftID, aprID, _ := proposeDraftViaMockChat(
+				t, env, gitYAML+repoYAML,
+				"Same File Target",
+				[]string{"git"},
+				"Conflict overwrite check",
+				"XTWIN_DRAFT_CONTENT_OVERWROTE_UPSTREAM",
+			)
+			targetRel := env.queryScalarString(t, `SELECT target_rel_path FROM kb_drafts WHERE id = ?`, draftID)
+
+			// Collaborator pushes target_rel_path to origin/main while local clone remains stale.
+			runCleanGit(t, workClone, "fetch", "origin", "main")
+			runCleanGit(t, workClone, "reset", "--hard", "origin/main")
+			upstreamPath := filepath.Join(workClone, filepath.FromSlash(targetRel))
+			if err := os.MkdirAll(filepath.Dir(upstreamPath), 0o750); err != nil {
+				t.Fatalf("[%s] mkdir upstream target dir: %v", strategy, err)
+			}
+			if err := os.WriteFile(upstreamPath, []byte("COLLABORATOR_UPSTREAM_CONTENT\n"), 0o600); err != nil {
+				t.Fatalf("[%s] write upstream target: %v", strategy, err)
+			}
+			runCleanGit(t, workClone, "add", filepath.ToSlash(targetRel))
+			runCleanGit(t, workClone, "commit", "-m", "docs: collaborator creates target")
+			runCleanGit(t, workClone, "push", "origin", "main")
+
+			branchesBeforePromote := strings.TrimSpace(runCleanGit(t, bareDir, "branch", "--list", "xtwin/kb-*"))
+			mrsBeforePromote := len(gl.CreatedMRs())
+
+			// Promote without --overwrite MUST fail with code 4004 and leave upstream, draft, and approval intact.
+			rejectRes := env.runCLI(t, "kb", "promote", draftID)
+			assertJSONError(t, rejectRes, 4004, 1)
+
+			if gotMain := runCleanGit(t, bareDir, "show", "main:"+filepath.ToSlash(targetRel)); gotMain != "COLLABORATOR_UPSTREAM_CONTENT" {
+				t.Fatalf("[%s] expected main:%s preserved as COLLABORATOR_UPSTREAM_CONTENT, got:\n%s", strategy, targetRel, gotMain)
+			}
+			if branchesAfter := strings.TrimSpace(runCleanGit(t, bareDir, "branch", "--list", "xtwin/kb-*")); branchesAfter != branchesBeforePromote {
+				t.Fatalf("[%s] expected no new xtwin/kb-* branches after 4004 rejection (before=%q after=%q)", strategy, branchesBeforePromote, branchesAfter)
+			}
+			if mrsAfter := gl.CreatedMRs(); len(mrsAfter) != mrsBeforePromote {
+				t.Fatalf("[%s] expected no new MRs after 4004 rejection (before=%d after=%d)", strategy, mrsBeforePromote, len(mrsAfter))
+			}
+			if st := env.queryScalarString(t, `SELECT status FROM kb_drafts WHERE id = ?`, draftID); st != "pending_review" {
+				t.Fatalf("[%s] expected kb_drafts.status=pending_review after 4004, got %q", strategy, st)
+			}
+			if aprSt := env.queryScalarString(t, `SELECT status FROM approvals WHERE id = ?`, aprID); aprSt != "pending" {
+				t.Fatalf("[%s] expected approvals.status=pending after 4004, got %q", strategy, aprSt)
+			}
+
+			// Follow-up promote WITH --overwrite MUST succeed cleanly.
+			okRes := env.runCLI(t, "kb", "promote", draftID, "--overwrite")
+			assertJSONOK(t, okRes)
+
+			if st := env.queryScalarString(t, `SELECT status FROM kb_drafts WHERE id = ?`, draftID); st != "promoted" {
+				t.Fatalf("[%s] expected kb_drafts.status=promoted after --overwrite, got %q", strategy, st)
+			}
+			if aprSt := env.queryScalarString(t, `SELECT status FROM approvals WHERE id = ?`, aprID); aprSt != "approved" {
+				t.Fatalf("[%s] expected approvals.status=approved after --overwrite, got %q", strategy, aprSt)
+			}
+			if strategy == "direct_push" {
+				if gotMain := runCleanGit(t, bareDir, "show", "main:"+filepath.ToSlash(targetRel)); !strings.Contains(gotMain, "XTWIN_DRAFT_CONTENT_OVERWROTE_UPSTREAM") {
+					t.Fatalf("expected main:%s updated after --overwrite, got:\n%s", targetRel, gotMain)
+				}
+			} else {
+				mrs := gl.CreatedMRs()
+				if len(mrs) != mrsBeforePromote+1 {
+					t.Fatalf("expected 1 new xtwin/kb-* MR after --overwrite in pr_branch mode (before=%d after=%d)", mrsBeforePromote, len(mrs))
+				}
+				latestMR := mrs[len(mrs)-1]
+				if !strings.HasPrefix(latestMR.SourceBranch, "xtwin/kb-") {
+					t.Fatalf("expected xtwin/kb-* source branch on promote MR, got %#v", latestMR)
+				}
+				if gotBranch := runCleanGit(t, bareDir, "show", latestMR.SourceBranch+":"+filepath.ToSlash(targetRel)); !strings.Contains(gotBranch, "XTWIN_DRAFT_CONTENT_OVERWROTE_UPSTREAM") {
+					t.Fatalf("expected %s:%s updated after --overwrite, got:\n%s", latestMR.SourceBranch, targetRel, gotBranch)
+				}
+				if gotMain := runCleanGit(t, bareDir, "show", "main:"+filepath.ToSlash(targetRel)); gotMain != "COLLABORATOR_UPSTREAM_CONTENT" {
+					t.Fatalf("expected main:%s untouched in pr_branch mode, got:\n%s", targetRel, gotMain)
+				}
+			}
 		}
 	})
 }
