@@ -113,7 +113,45 @@ An `rd-team` workspace ships with:
 
 ---
 
-## 5. Audit Third-Party Plugins & Skills Before Installing
+## 5. Connect an IM Channel (Telegram, DingTalk via `dws`, or Feishu)
+
+XTwin ships with three zero-hardcoding `ServeableChannel` adapters you can enable directly in `config.yaml`:
+
+### Telegram Bot (Pure Go, Zero External Dependencies)
+
+1. Obtain a token from `@BotFather` and put `TELEGRAM_BOT_TOKEN=...` in `<workspace>/.env`.
+2. Enable `channels.telegram` in `config.yaml`:
+
+```yaml
+channels:
+  telegram:
+    enabled: true
+    token_env: TELEGRAM_BOT_TOKEN
+    default_chat_id: "123456789" # optional proactive alert / approval chat
+```
+
+Supports long polling, group `@bot` mention filtering, `/cmd@BotName` normalization, and native Inline Keyboard approval buttons (`Approve` / `Defer` / `Reject`).
+
+### DingTalk (Strictly via `dws` CLI)
+
+1. Install and sign in with the official DingTalk CLI: `dws auth login`.
+2. Enable `channels.dingtalk` in `config.yaml`:
+
+```yaml
+channels:
+  dingtalk:
+    enabled: true
+    listen_kind: at-me # at-me | sender | group | all-direct | all-group
+    send_as: user      # user | bot (bot requires robot_code)
+    reply_mode: quote  # quote (+messages-reply) | send (+messages-send)
+    # profile: "corpId:userId" # optional multi-org dws profile
+```
+
+`xtwin doctor` runs read-only `dws auth status --readonly --format json`, and `xtwin serve` streams flattened NDJSON events from `dws event +listen-im` (or explicit `dws event consume` keys) with graceful `SIGTERM` cleanup.
+
+---
+
+## 6. Audit Third-Party Plugins & Skills Before Installing
 
 Before copying any third-party skill pack or plugin into `<workspace>/plugins/`, run XTwin's 3-stage security audit:
 
@@ -129,7 +167,7 @@ Before copying any third-party skill pack or plugin into `<workspace>/plugins/`,
 
 ---
 
-## 6. Run as a Supervised Background Daemon
+## 7. Run as a Supervised Background Daemon
 
 Generate and inspect the OS service manifest (`launchd` on macOS, `systemd --user` on Linux) before installing:
 

@@ -109,9 +109,38 @@ type FeishuChannelConfig struct {
 	Events        []string `json:"events,omitempty" yaml:"events,omitempty"`
 }
 
+// TelegramChannelConfig configures the optional built-in pure-Go Telegram Bot API Channel adapter.
+type TelegramChannelConfig struct {
+	Enabled        bool     `json:"enabled" yaml:"enabled"`
+	TokenEnv       string   `json:"token_env,omitempty" yaml:"token_env,omitempty"`
+	APIBase        string   `json:"api_base,omitempty" yaml:"api_base,omitempty"`
+	BotUsername    string   `json:"bot_username,omitempty" yaml:"bot_username,omitempty"`
+	DefaultChatID  string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	AllowedChatIDs []string `json:"allowed_chat_ids,omitempty" yaml:"allowed_chat_ids,omitempty"`
+	PollTimeoutSec int      `json:"poll_timeout_sec,omitempty" yaml:"poll_timeout_sec,omitempty"`
+}
+
+// DingTalkChannelConfig configures the optional built-in DingTalk Channel backed strictly by `dws` CLI.
+type DingTalkChannelConfig struct {
+	Enabled       bool     `json:"enabled" yaml:"enabled"`
+	CLIBin        string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Profile       string   `json:"profile,omitempty" yaml:"profile,omitempty"`
+	ListenKind    string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
+	Events        []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
+	TargetChatID  string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
+	TargetUserID  string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
+	DefaultChatID string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	SendAs        string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
+	RobotCode     string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
+	ReplyMode     string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
+	AITag         *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
+}
+
 // ChannelsConfig holds optional inbound/outbound IM channel adapter configurations.
 type ChannelsConfig struct {
-	Feishu *FeishuChannelConfig `json:"feishu,omitempty" yaml:"feishu,omitempty"`
+	Feishu   *FeishuChannelConfig   `json:"feishu,omitempty" yaml:"feishu,omitempty"`
+	Telegram *TelegramChannelConfig `json:"telegram,omitempty" yaml:"telegram,omitempty"`
+	DingTalk *DingTalkChannelConfig `json:"dingtalk,omitempty" yaml:"dingtalk,omitempty"`
 }
 
 // FeishuBaseTrackerConfig configures optional Feishu Bitable / Smart Table task synchronization.
@@ -458,6 +487,25 @@ func applyEnvOverrides(cfg *Config) {
 		}
 		if v := strings.TrimSpace(os.Getenv("LARK_CLI_COMMAND")); v != "" {
 			cfg.Channels.Feishu.CLIBin = v
+		}
+	}
+	if cfg.Channels.Telegram != nil {
+		if v := strings.TrimSpace(os.Getenv("TELEGRAM_DEFAULT_CHAT_ID")); v != "" && cfg.Channels.Telegram.DefaultChatID == "" {
+			cfg.Channels.Telegram.DefaultChatID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")); v != "" && cfg.Channels.Telegram.APIBase == "" {
+			cfg.Channels.Telegram.APIBase = v
+		}
+	}
+	if cfg.Channels.DingTalk != nil {
+		if v := strings.TrimSpace(os.Getenv("DWS_CLI_COMMAND")); v != "" {
+			cfg.Channels.DingTalk.CLIBin = v
+		}
+		if v := strings.TrimSpace(os.Getenv("DWS_PROFILE")); v != "" && cfg.Channels.DingTalk.Profile == "" {
+			cfg.Channels.DingTalk.Profile = v
+		}
+		if v := strings.TrimSpace(os.Getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" && cfg.Channels.DingTalk.DefaultChatID == "" {
+			cfg.Channels.DingTalk.DefaultChatID = v
 		}
 	}
 	if cfg.Trackers.FeishuBase != nil {

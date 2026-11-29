@@ -16,8 +16,8 @@
 ## Why XTwin?
 
 - **One Microkernel, Two Worlds**:
-  - **Individuals (`solo` preset)**: Initialize a workspace, edit `config.yaml`, and start a 24/7 personal AI twin in under 5 minutes — single static binary, embedded SQLite (`CGO_ENABLED=0`), zero external database or queue required.
-  - **Enterprises (`team` / `rd-team` presets)**: Enable multi-agent slash routing, human-in-the-loop approval gates (`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`), atomic approval cards, repo concurrency slot locks, 0-Token background reconcilers, and OS daemon supervision (`launchd` / `systemd`).
+  - **Individuals (`solo` preset)**: Initialize a workspace, edit `config.yaml`, and start a 24/7 personal AI twin in under 5 minutes — single static binary, embedded SQLite (`CGO_ENABLED=0`), native pure-Go **Telegram Bot** (`getUpdates` + inline approval buttons), zero external database or queue required.
+  - **Enterprises (`team` / `rd-team` presets)**: Enable multi-agent slash routing, built-in **Feishu (`lark-cli`)** & **DingTalk (`dws`)** Stream channels, human-in-the-loop approval gates (`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`), atomic approval cards, repo concurrency slot locks, 0-Token background reconcilers, and OS daemon supervision (`launchd` / `systemd`).
 - **Built-in Governance, Cost & Security Guardrails**:
   - **Prompt Fencing**: Untrusted inputs are strictly isolated via dynamic-backtick / compact `PromptPayload` fences.
   - **3-Stage Skill & Plugin Security Audit (`xtwin security scan`)**: Confined static scan (`SC01`/`PE01`/`EX01`/`PI01`/`CM01`), file-role contextual denoiser that never downgrades redlines, and optional budget-capped LLM intent review (`--with-llm`).
