@@ -17,9 +17,11 @@ import (
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -732,5 +734,317 @@ func TestV1EffectsAndDeferredEndpoints(t *testing.T) {
 	}
 	if recDry.Code != http.StatusOK || json.Unmarshal(recDry.Body.Bytes(), &dryResp) != nil || !dryResp.OK || !dryResp.DryRun {
 		t.Fatalf("POST /api/v1/deferred/replay with Scheduler failed: %d %s", recDry.Code, recDry.Body.String())
+	}
+}
+
+func TestV1KBEndpointsDisabledReturnsConfigInvalid(t *testing.T) {
+	t.Setenv("TEST_KB_DISABLED_TOKEN", "kb-disabled-token")
+	srv, _, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_KB_DISABLED_TOKEN")
+	h := srv.Handler()
+
+	endpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodPost, path: "/api/v1/kb/search", body: `{"query":"hello"}`},
+		{method: http.MethodPost, path: "/api/v1/kb/sync", body: `{}`},
+		{method: http.MethodGet, path: "/api/v1/kb/lint", body: ""},
+		{method: http.MethodGet, path: "/api/v1/kb/drafts", body: ""},
+	}
+	for _, ep := range endpoints {
+		req := httptest.NewRequest(ep.method, "http://127.0.0.1"+ep.path, strings.NewReader(ep.body))
+		req.Header.Set("Authorization", "Bearer kb-disabled-token")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s when KB disabled: expected 400, got %d (%s)", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+		var errResp struct {
+			OK       bool   `json:"ok"`
+			Code     int    `json:"code"`
+			Category string `json:"category"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("%s %s invalid JSON: %v", ep.method, ep.path, err)
+		}
+		if errResp.OK || errResp.Code != errcode.ErrConfigInvalid.Code || errResp.Category != "config_invalid" {
+			t.Fatalf("%s %s unexpected disabled error payload: %+v", ep.method, ep.path, errResp)
+		}
+	}
+}
+
+func TestV1KBEndpointsAuthCSRFAndWorkflow(t *testing.T) {
+	t.Setenv("TEST_KB_WEB_TOKEN", "kb-secret-token")
+	srv, st, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_KB_WEB_TOKEN")
+	ctx := context.Background()
+
+	vaultDir := filepath.Join(t.TempDir(), "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(vaultDir, "00-Drafts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pubNote := "---\ntitle: Web KB Runbook\nstatus: published\ncuration_tier: published\ntags: [ops, web]\n---\n\nContains WebKBMarker and [[broken-web-link]].\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "web-kb.md"), []byte(pubNote), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	draftNote := "---\ntitle: Draft Note\nstatus: draft\ncuration_tier: raw_candidate\ntags: [draft]\n---\n\nContains ZebraStagingPhrase.\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "00-Drafts", "draft-kb.md"), []byte(draftNote), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.opts.Config.Knowledge = config.KnowledgeConfig{
+		Enabled: true,
+		Vaults: []config.VaultConfig{
+			{
+				ID:       "default",
+				Mode:     config.VaultModeLocal,
+				RootPath: vaultDir,
+			},
+		},
+	}
+
+	draft, err := st.InsertKBDraft(ctx, store.KBDraft{
+		VaultID:       "default",
+		DraftRelPath:  "00-Drafts/draft-kb.md",
+		TargetRelPath: "01-Notes/draft-kb.md",
+		Status:        store.KBDraftStatusPendingReview,
+		CreatedBy:     "assistant",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unauthenticated requests must fail with 401.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/v1/kb/search", `{"query":"WebKBMarker"}`},
+		{http.MethodPost, "/api/v1/kb/sync", `{}`},
+		{http.MethodGet, "/api/v1/kb/lint", ""},
+		{http.MethodGet, "/api/v1/kb/drafts", ""},
+	} {
+		req, reqErr := http.NewRequest(tc.method, ts.URL+tc.path, strings.NewReader(tc.body))
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		resp, doErr := (&http.Client{}).Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s %s: expected 401, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// 2. Cookie session login and CSRF enforcement on POST /api/v1/kb/{sync,search}.
+	rawTicket, _, err := st.CreateWebLoginTicket(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookieClient := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	loginResp, err := cookieClient.Get(ts.URL + "/console/login?ticket=" + url.QueryEscape(rawTicket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from /console/login, got %d", loginResp.StatusCode)
+	}
+	var csrfToken string
+	for _, ck := range loginResp.Cookies() {
+		if ck.Name == csrfCookieName {
+			csrfToken = ck.Value
+		}
+	}
+	if csrfToken == "" {
+		t.Fatalf("missing %s cookie after login", csrfCookieName)
+	}
+
+	postCookie := func(path, body string, withCSRF bool) (int, []byte) {
+		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
+		if withCSRF {
+			req.Header.Set(csrfHeaderName, csrfToken)
+		}
+		resp, doErr := cookieClient.Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	if code, _ := postCookie("/api/v1/kb/sync", "", false); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cookie POST /api/v1/kb/sync without CSRF, got %d", code)
+	}
+	if code, _ := postCookie("/api/v1/kb/search", `{"query":"WebKBMarker"}`, false); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cookie POST /api/v1/kb/search without CSRF, got %d", code)
+	}
+
+	// Cookie POST /api/v1/kb/sync with empty body + valid CSRF succeeds.
+	syncCode, syncRaw := postCookie("/api/v1/kb/sync", "", true)
+	if syncCode != http.StatusOK {
+		t.Fatalf("cookie POST /api/v1/kb/sync failed: %d %s", syncCode, string(syncRaw))
+	}
+	var syncResp struct {
+		OK         bool                  `json:"ok"`
+		VaultID    string                `json:"vault_id"`
+		VaultCount int                   `json:"vault_count"`
+		Scanned    int                   `json:"scanned"`
+		Indexed    int                   `json:"indexed"`
+		Vaults     []knowledge.SyncStats `json:"vaults"`
+	}
+	if err := json.Unmarshal(syncRaw, &syncResp); err != nil || !syncResp.OK || syncResp.VaultCount != 1 || syncResp.VaultID != "default" || syncResp.Indexed != 2 {
+		t.Fatalf("unexpected sync response: %s (err=%v)", string(syncRaw), err)
+	}
+
+	// Cookie POST /api/v1/kb/search with valid CSRF finds published note.
+	searchCode, searchRaw := postCookie("/api/v1/kb/search", `{"query":"WebKBMarker","top_k":5}`, true)
+	if searchCode != http.StatusOK {
+		t.Fatalf("cookie POST /api/v1/kb/search failed: %d %s", searchCode, string(searchRaw))
+	}
+	var searchResp struct {
+		OK      bool                  `json:"ok"`
+		Query   string                `json:"query"`
+		VaultID string                `json:"vault_id"`
+		Total   int                   `json:"total"`
+		Hits    []knowledge.SearchHit `json:"hits"`
+	}
+	if err := json.Unmarshal(searchRaw, &searchResp); err != nil || !searchResp.OK || searchResp.Total != 1 || searchResp.Hits[0].RelPath != "01-Notes/web-kb.md" {
+		t.Fatalf("unexpected search response: %s (err=%v)", string(searchRaw), err)
+	}
+
+	// 3. Bearer endpoints validation, lint, drafts, and zero-PII metrics.
+	doBearer := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer kb-secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := doBearer(http.MethodPost, "/api/v1/kb/search", `{"query":"   "}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on blank query, got %d", rec.Code)
+	}
+	if rec := doBearer(http.MethodPost, "/api/v1/kb/search", `{"query":"WebKBMarker","vault_id":"missing"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown vault_id, got %d", rec.Code)
+	}
+
+	// Zero-hit query still returns non-nil empty hits slice.
+	recZero := doBearer(http.MethodPost, "/api/v1/kb/search", `{"query":"ZeroHitMissingToken"}`)
+	if recZero.Code != http.StatusOK || !strings.Contains(recZero.Body.String(), `"hits": []`) {
+		t.Fatalf("expected non-nil empty hits array for zero-hit query: %d %s", recZero.Code, recZero.Body.String())
+	}
+
+	// Draft exclusion vs inclusion.
+	recNoDraft := doBearer(http.MethodPost, "/api/v1/kb/search", `{"query":"ZebraStagingPhrase","include_drafts":false}`)
+	var noDraftResp struct {
+		OK    bool                  `json:"ok"`
+		Total int                   `json:"total"`
+		Hits  []knowledge.SearchHit `json:"hits"`
+	}
+	if recNoDraft.Code != http.StatusOK || json.Unmarshal(recNoDraft.Body.Bytes(), &noDraftResp) != nil || noDraftResp.Total != 0 || noDraftResp.Hits == nil {
+		t.Fatalf("expected 0 hits with non-nil empty slice when include_drafts=false: %d %s", recNoDraft.Code, recNoDraft.Body.String())
+	}
+
+	recWithDraft := doBearer(http.MethodPost, "/api/v1/kb/search", `{"query":"ZebraStagingPhrase","include_drafts":true}`)
+	var withDraftResp struct {
+		OK    bool                  `json:"ok"`
+		Total int                   `json:"total"`
+		Hits  []knowledge.SearchHit `json:"hits"`
+	}
+	if recWithDraft.Code != http.StatusOK || json.Unmarshal(recWithDraft.Body.Bytes(), &withDraftResp) != nil || withDraftResp.Total != 1 || withDraftResp.Hits[0].DraftBanner == "" {
+		t.Fatalf("expected draft hit with banner when include_drafts=true: %d %s", recWithDraft.Code, recWithDraft.Body.String())
+	}
+
+	// Rebuild sync via Bearer.
+	recRebuild := doBearer(http.MethodPost, "/api/v1/kb/sync", `{"vault_id":"default","rebuild":true}`)
+	if recRebuild.Code != http.StatusOK || !strings.Contains(recRebuild.Body.String(), `"rebuild": true`) || !strings.Contains(recRebuild.Body.String(), `"indexed": 2`) {
+		t.Fatalf("unexpected rebuild sync response: %d %s", recRebuild.Code, recRebuild.Body.String())
+	}
+
+	// GET /api/v1/kb/lint + stale_days validation.
+	if rec := doBearer(http.MethodGet, "/api/v1/kb/lint?stale_days=0", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for stale_days=0, got %d", rec.Code)
+	}
+	recLint := doBearer(http.MethodGet, "/api/v1/kb/lint?vault=default&stale_days=30", "")
+	var lintResp struct {
+		OK         bool                  `json:"ok"`
+		VaultID    string                `json:"vault_id"`
+		VaultCount int                   `json:"vault_count"`
+		Scanned    int                   `json:"scanned"`
+		IssueCount int                   `json:"issue_count"`
+		StaleDays  int                   `json:"stale_days"`
+		Issues     []knowledge.LintIssue `json:"issues"`
+	}
+	if recLint.Code != http.StatusOK || json.Unmarshal(recLint.Body.Bytes(), &lintResp) != nil || !lintResp.OK || lintResp.IssueCount != 1 || lintResp.StaleDays != 30 {
+		t.Fatalf("unexpected lint response: %d %s", recLint.Code, recLint.Body.String())
+	}
+	if !strings.Contains(recLint.Body.String(), "broken-web-link") {
+		t.Fatalf("expected broken-web-link in lint response: %s", recLint.Body.String())
+	}
+
+	// GET /api/v1/kb/drafts + vault filter validation.
+	if rec := doBearer(http.MethodGet, "/api/v1/kb/drafts?vault=missing", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown vault on drafts, got %d", rec.Code)
+	}
+	recDrafts := doBearer(http.MethodGet, "/api/v1/kb/drafts?vault_id=default&status=pending_review&limit=10", "")
+	var draftsResp struct {
+		OK    bool            `json:"ok"`
+		Count int             `json:"count"`
+		Items []store.KBDraft `json:"items"`
+	}
+	if recDrafts.Code != http.StatusOK || json.Unmarshal(recDrafts.Body.Bytes(), &draftsResp) != nil || !draftsResp.OK || draftsResp.Count != 1 || draftsResp.Items[0].ID != draft.ID {
+		t.Fatalf("unexpected drafts response: %d %s", recDrafts.Code, recDrafts.Body.String())
+	}
+
+	// Metrics classify new KB routes with zero PII.
+	recMetrics := doBearer(http.MethodGet, "/metrics", "")
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("GET /metrics failed: %d", recMetrics.Code)
+	}
+	metricsBody := recMetrics.Body.String()
+	for _, want := range []string{
+		`route="/api/v1/kb/sync"`,
+		`route="/api/v1/kb/search"`,
+		`route="/api/v1/kb/lint"`,
+		`route="/api/v1/kb/drafts"`,
+		"xtwin_kb_notes_total 2",
+		"xtwin_kb_search_queries_total",
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("expected %q in /metrics output:\n%s", want, metricsBody)
+		}
+	}
+	for _, forbidden := range []string{"WebKBMarker", "ZebraStagingPhrase", "web-kb.md", "kb-secret-token"} {
+		if strings.Contains(metricsBody, forbidden) {
+			t.Fatalf("forbidden PII/secret %q leaked into /metrics:\n%s", forbidden, metricsBody)
+		}
 	}
 }

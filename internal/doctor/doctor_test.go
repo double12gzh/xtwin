@@ -3,6 +3,8 @@ package doctor
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -183,5 +186,186 @@ func TestDoctorOutboxUncertainAndDeferredQueue(t *testing.T) {
 	defChk := findDoctorCheck(t, sumWarn, "deferred_queue")
 	if defChk.State != sdk.HealthWarning || !strings.Contains(defChk.Detail, "2") || !strings.Contains(defChk.Detail, "capacity=2") {
 		t.Fatalf("unexpected deferred_queue check: %#v", defChk)
+	}
+}
+
+func TestDoctorDisabledKnowledgeOmitsKBCards(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Preset:     config.PresetSolo,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-solo-no-kb",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Description: "demo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy solo summary, got %#v", sum)
+	}
+	for _, c := range sum.Checks {
+		if c.Name == doctorCheckKBIndexFreshness || c.Name == doctorCheckKBHealth {
+			t.Fatalf("expected KB doctor card %q to be omitted when knowledge.enabled=false, got %#v", c.Name, c)
+		}
+	}
+}
+
+func TestDoctorKnowledgeIndexFreshnessAndHealth(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(vaultDir, "01-Notes", "guide.md")
+	cleanNote := "---\ntitle: Guide\nstatus: published\ncuration_tier: published\n---\n\nHealthy note.\n"
+	if err := os.WriteFile(notePath, []byte(cleanNote), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Preset:     config.PresetTeam,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-kb-doc",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Description: "demo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults: []config.VaultConfig{
+				{
+					ID:       "default",
+					Mode:     config.VaultModeLocal,
+					RootPath: vaultDir,
+				},
+			},
+		},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Un-synced vault warns on kb_index_freshness while kb_health is healthy and OK=true.
+	sumUnsynced := Run(ctx, cfg, st, host)
+	if !sumUnsynced.OK || sumUnsynced.OverallState != sdk.HealthWarning {
+		t.Fatalf("expected warning with OK=true before sync, got %#v", sumUnsynced)
+	}
+	freshUnsynced := findDoctorCheck(t, sumUnsynced, doctorCheckKBIndexFreshness)
+	if freshUnsynced.State != sdk.HealthWarning || !strings.Contains(freshUnsynced.Detail, "pending_changes=1") || !strings.Contains(freshUnsynced.ActionHint, "xtwin kb sync") {
+		t.Fatalf("unexpected kb_index_freshness before sync: %#v", freshUnsynced)
+	}
+	healthClean := findDoctorCheck(t, sumUnsynced, doctorCheckKBHealth)
+	if healthClean.State != sdk.HealthHealthy {
+		t.Fatalf("expected healthy kb_health for clean note, got %#v", healthClean)
+	}
+
+	// 2. After SyncVault, both checks become healthy.
+	vaults, _, err := knowledge.BuildVaults(cfg.Knowledge, knowledge.WithGitStore(st), knowledge.WithGitDataDir(cfg.Workspace.DataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := knowledge.NewConfiguredSyncer(st, cfg.Knowledge)
+	if _, syncErr := syncer.SyncVault(ctx, vaults[0], false); syncErr != nil {
+		t.Fatal(syncErr)
+	}
+
+	sumSynced := Run(ctx, cfg, st, host)
+	if !sumSynced.OK || sumSynced.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy summary after sync, got %#v", sumSynced)
+	}
+	if chk := findDoctorCheck(t, sumSynced, doctorCheckKBIndexFreshness); chk.State != sdk.HealthHealthy {
+		t.Fatalf("expected healthy kb_index_freshness after sync, got %#v", chk)
+	}
+	if chk := findDoctorCheck(t, sumSynced, doctorCheckKBHealth); chk.State != sdk.HealthHealthy {
+		t.Fatalf("expected healthy kb_health after sync, got %#v", chk)
+	}
+
+	// 3. Embedding enabled without cached vectors triggers warning (fail-open, never danger).
+	cfg.Knowledge.Embedding.Enabled = true
+	sumNoEmb := Run(ctx, cfg, st, host)
+	if !sumNoEmb.OK || sumNoEmb.OverallState != sdk.HealthWarning {
+		t.Fatalf("expected warning with OK=true when embeddings missing, got %#v", sumNoEmb)
+	}
+	if chk := findDoctorCheck(t, sumNoEmb, doctorCheckKBIndexFreshness); chk.State != sdk.HealthWarning || !strings.Contains(chk.Detail, "missing_embeddings=1") {
+		t.Fatalf("expected missing_embeddings=1 warning, got %#v", chk)
+	}
+	cfg.Knowledge.Embedding.Enabled = false
+
+	// 4. Scheduler enabled with stale job:kb_vault_sync cursor warns (never danger).
+	cfg.Scheduler.Enabled = true
+	staleTS := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339)
+	if _, err := st.AdvanceCursor(ctx, kbSyncCursorKey, staleTS, "run-1"); err != nil {
+		t.Fatal(err)
+	}
+	backdateDoctorSQL(t, st.DBPath(), `UPDATE sync_cursors SET updated_at = ? WHERE key = ?`, staleTS, kbSyncCursorKey)
+	sumStaleCur := Run(ctx, cfg, st, host)
+	if !sumStaleCur.OK {
+		t.Fatalf("expected OK=true on stale kb_vault_sync cursor, got %#v", sumStaleCur)
+	}
+	if chk := findDoctorCheck(t, sumStaleCur, doctorCheckKBIndexFreshness); chk.State != sdk.HealthWarning || !strings.Contains(chk.Detail, kbSyncCursorKey) {
+		t.Fatalf("expected stale cursor warning on kb_index_freshness, got %#v", chk)
+	}
+	cfg.Scheduler.Enabled = false
+
+	// 5. Broken wikilink + expired note + pending draft -> kb_health warns with OK=true (never danger).
+	brokenNote := "---\ntitle: Broken Guide\nstatus: published\ncuration_tier: published\nvalid_until: \"2020-01-01\"\n---\n\nReferences [[missing-target]].\n"
+	if err := os.WriteFile(notePath, []byte(brokenNote), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, syncErr := syncer.SyncVault(ctx, vaults[0], true); syncErr != nil {
+		t.Fatal(syncErr)
+	}
+	if _, err := st.InsertKBDraft(ctx, store.KBDraft{
+		VaultID:       "default",
+		DraftRelPath:  "00-Drafts/pending.md",
+		TargetRelPath: "01-Notes/pending.md",
+		Status:        store.KBDraftStatusPendingReview,
+		CreatedBy:     "assistant",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sumLintWarn := Run(ctx, cfg, st, host)
+	if !sumLintWarn.OK || sumLintWarn.OverallState != sdk.HealthWarning {
+		t.Fatalf("expected warning with OK=true on lint issues, got %#v", sumLintWarn)
+	}
+	healthWarn := findDoctorCheck(t, sumLintWarn, doctorCheckKBHealth)
+	if healthWarn.State != sdk.HealthWarning ||
+		!strings.Contains(healthWarn.Detail, "broken_wikilinks=1") ||
+		!strings.Contains(healthWarn.Detail, "expired=1") ||
+		!strings.Contains(healthWarn.Detail, "pending_drafts=1") ||
+		!strings.Contains(healthWarn.ActionHint, "xtwin kb lint") {
+		t.Fatalf("unexpected kb_health warning: %#v", healthWarn)
 	}
 }
