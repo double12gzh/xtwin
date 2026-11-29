@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"strings"
@@ -65,7 +66,24 @@ type UsageSummary struct {
 	ByAgent             []AgentUsage `json:"by_agent"`
 }
 
+const usageMigrationErrMsg = "usage migration failed"
+
 func (s *Store) migrateUsage(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(usageMigrationErrMsg).Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := migrateUsageTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.WithMsg(usageMigrationErrMsg).Wrap(err)
+	}
+	return nil
+}
+
+func migrateUsageTx(ctx context.Context, tx *sql.Tx) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS usage_logs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,10 +102,10 @@ CREATE TABLE IF NOT EXISTS usage_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_logs_created ON usage_logs(created_at DESC);
 `
-	if _, err := s.db.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg("usage migration failed").Wrap(err)
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return errcode.ErrInternal.WithMsg(usageMigrationErrMsg).Wrap(err)
 	}
-	return s.migrateSessions(ctx)
+	return migrateSessionsTx(ctx, tx)
 }
 
 // RecordUsage persists a token consumption and USD cost record.

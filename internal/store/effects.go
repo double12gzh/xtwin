@@ -1,0 +1,934 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+)
+
+// Outbox effect status constants.
+const (
+	EffectStatusPending   = "pending"
+	EffectStatusRunning   = "running"
+	EffectStatusSucceeded = "succeeded"
+	EffectStatusUnknown   = "unknown"
+	EffectStatusDropped   = "dropped"
+)
+
+// Outbox effect list filter constants.
+const (
+	EffectFilterAll       = "all"
+	EffectFilterUncertain = "uncertain"
+)
+
+const (
+	defaultDedupChannel   = "default"
+	defaultReliabilityTTL = 24 * time.Hour
+	defaultDeferredCap    = 200
+	effectSelectColumns   = `id, effect_kind, idempotency_key, status, max_attempts, attempt_count, payload_json, result_json, prior_dropped_audit, reconcile_evidence, reconciled_by, request_id, created_at, updated_at`
+	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at`
+)
+
+// Effect represents one Outbox ledger record tracking an external side effect.
+type Effect struct {
+	ID                string `json:"id"`
+	EffectKind        string `json:"effect_kind"`
+	IdempotencyKey    string `json:"idempotency_key"`
+	Status            string `json:"status"`
+	MaxAttempts       int    `json:"max_attempts"`
+	AttemptCount      int    `json:"attempt_count"`
+	PayloadJSON       string `json:"payload_json"`
+	ResultJSON        string `json:"result_json,omitempty"`
+	PriorDroppedAudit string `json:"prior_dropped_audit,omitempty"`
+	ReconcileEvidence string `json:"reconcile_evidence,omitempty"`
+	ReconciledBy      string `json:"reconciled_by,omitempty"`
+	RequestID         string `json:"request_id,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+// PriorDroppedEntry captures an audit summary for a previously dropped effect attempt prior to retry.
+type PriorDroppedEntry struct {
+	Attempt   int    `json:"attempt"`
+	Reason    string `json:"reason"`
+	DroppedAt string `json:"dropped_at"`
+}
+
+// DeferredEvent represents a queued inbound event deferred while a read-only dependency was unreachable.
+type DeferredEvent struct {
+	ID              string `json:"id"`
+	Source          string `json:"source"`
+	ExternalEventID string `json:"external_event_id"`
+	EventJSON       string `json:"event_json"`
+	DeferReason     string `json:"defer_reason"`
+	Attempts        int    `json:"attempts"`
+	ExpiresAt       string `json:"expires_at"`
+	ReplayedAt      string `json:"replayed_at,omitempty"`
+	CreatedAt       string `json:"created_at"`
+}
+
+const reliabilityMigrationErrMsg = "reliability migration failed"
+
+func (s *Store) migrateReliability(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(reliabilityMigrationErrMsg).Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := migrateReliabilityTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.WithMsg(reliabilityMigrationErrMsg).Wrap(err)
+	}
+	return nil
+}
+
+func migrateReliabilityTx(ctx context.Context, tx *sql.Tx) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS inbound_dedup (
+	dedup_key TEXT PRIMARY KEY,
+	channel TEXT NOT NULL,
+	event_id TEXT NOT NULL,
+	decision TEXT NOT NULL DEFAULT '',
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbound_dedup_exp ON inbound_dedup(expires_at);
+
+CREATE TABLE IF NOT EXISTS effects (
+	id TEXT PRIMARY KEY,
+	effect_kind TEXT NOT NULL,
+	idempotency_key TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'unknown', 'dropped')),
+	max_attempts INTEGER NOT NULL DEFAULT 1,
+	attempt_count INTEGER NOT NULL DEFAULT 0,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	result_json TEXT NOT NULL DEFAULT '',
+	prior_dropped_audit TEXT NOT NULL DEFAULT '[]',
+	reconcile_evidence TEXT NOT NULL DEFAULT '',
+	reconciled_by TEXT NOT NULL DEFAULT '',
+	request_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	UNIQUE (effect_kind, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_effects_uncertain ON effects(status, updated_at) WHERE status IN ('running', 'unknown');
+
+CREATE TABLE IF NOT EXISTS deferred_events (
+	id TEXT PRIMARY KEY,
+	source TEXT NOT NULL,
+	external_event_id TEXT NOT NULL,
+	event_json TEXT NOT NULL,
+	defer_reason TEXT NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	expires_at TEXT NOT NULL,
+	replayed_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	UNIQUE (source, external_event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_deferred_pending ON deferred_events(created_at ASC) WHERE replayed_at = '';
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return errcode.ErrInternal.WithMsg(reliabilityMigrationErrMsg).Wrap(err)
+	}
+	return nil
+}
+
+// RecordInboundDedup atomically records an inbound event ID for ttl and reports whether it was already active.
+// Timestamps are stored in UTC RFC3339 (1-second resolution), so ttl values >= 1s are expected.
+func (s *Store) RecordInboundDedup(ctx context.Context, channel, eventID, decision string, ttl time.Duration) (bool, error) {
+	return s.recordInboundDedupAt(ctx, channel, eventID, decision, ttl, time.Now().UTC())
+}
+
+func (s *Store) recordInboundDedupAt(ctx context.Context, channel, eventID, decision string, ttl time.Duration, now time.Time) (bool, error) {
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = defaultDedupChannel
+	}
+	evID := strings.TrimSpace(eventID)
+	if evID == "" {
+		return false, errcode.ErrParamMissing.WithMsg("inbound dedup event_id is required")
+	}
+	if ttl <= 0 {
+		ttl = defaultReliabilityTTL
+	}
+	nowUTC := now.UTC()
+	nowStr := nowUTC.Format(time.RFC3339)
+	expiresAt := nowUTC.Add(ttl).Format(time.RFC3339)
+	dedupKey := ch + ":" + evID
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM inbound_dedup WHERE dedup_key = ? AND expires_at <= ?`,
+		dedupKey,
+		nowStr,
+	); err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO inbound_dedup (dedup_key, channel, event_id, decision, expires_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		dedupKey,
+		ch,
+		evID,
+		strings.TrimSpace(decision),
+		expiresAt,
+		nowStr,
+	)
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	return affected == 0, nil
+}
+
+// HasInboundDedup checks whether an unexpired inbound deduplication record exists.
+func (s *Store) HasInboundDedup(ctx context.Context, channel, eventID string) (bool, error) {
+	return s.hasInboundDedupAt(ctx, channel, eventID, time.Now().UTC())
+}
+
+func (s *Store) hasInboundDedupAt(ctx context.Context, channel, eventID string, now time.Time) (bool, error) {
+	evID := strings.TrimSpace(eventID)
+	if evID == "" {
+		return false, nil
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	ch := strings.TrimSpace(channel)
+
+	var marker int
+	var err error
+	if ch != "" {
+		err = s.db.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM inbound_dedup WHERE dedup_key = ? AND expires_at > ? LIMIT 1`,
+			ch+":"+evID,
+			nowStr,
+		).Scan(&marker)
+	} else {
+		err = s.db.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM inbound_dedup WHERE event_id = ? AND expires_at > ? LIMIT 1`,
+			evID,
+			nowStr,
+		).Scan(&marker)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	return true, nil
+}
+
+// PruneExpiredDedup removes expired inbound_dedup entries and returns the deleted row count.
+func (s *Store) PruneExpiredDedup(ctx context.Context) (int64, error) {
+	return s.pruneExpiredDedupAt(ctx, time.Now().UTC())
+}
+
+func (s *Store) pruneExpiredDedupAt(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(
+		ctx,
+		`DELETE FROM inbound_dedup WHERE expires_at <= ?`,
+		now.UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	return affected, nil
+}
+
+// ReserveEffect atomically reserves an Outbox effect record prior to executing an external side effect.
+// It returns cached=true when the effect already succeeded, ErrEffectUncertain for running/unknown,
+// and ErrEffectRejected when a dropped effect cannot be retried.
+func (s *Store) ReserveEffect(ctx context.Context, effectKind, idempotencyKey, payloadJSON string, maxAttempts int, allowRetryDropped bool) (Effect, bool, error) {
+	return s.reserveEffectAt(ctx, effectKind, idempotencyKey, payloadJSON, maxAttempts, allowRetryDropped, time.Now().UTC())
+}
+
+func (s *Store) reserveEffectAt(ctx context.Context, effectKind, idempotencyKey, payloadJSON string, maxAttempts int, allowRetryDropped bool, now time.Time) (Effect, bool, error) {
+	kind := strings.TrimSpace(effectKind)
+	key := strings.TrimSpace(idempotencyKey)
+	if kind == "" || key == "" {
+		return Effect{}, false, errcode.ErrParamMissing.WithMsg("effect_kind and idempotency_key are required")
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	if strings.TrimSpace(payloadJSON) == "" {
+		payloadJSON = "{}"
+	}
+	reqID := logger.RequestIDFromContext(ctx)
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Effect{}, false, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanEffectRow(tx.QueryRowContext(
+		ctx,
+		`SELECT `+effectSelectColumns+` FROM effects WHERE effect_kind = ? AND idempotency_key = ?`,
+		kind,
+		key,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		eff := Effect{
+			ID:                "EFF-" + shortUUID(),
+			EffectKind:        kind,
+			IdempotencyKey:    key,
+			Status:            EffectStatusRunning,
+			MaxAttempts:       maxAttempts,
+			AttemptCount:      1,
+			PayloadJSON:       payloadJSON,
+			PriorDroppedAudit: "[]",
+			RequestID:         reqID,
+			CreatedAt:         nowStr,
+			UpdatedAt:         nowStr,
+		}
+		if _, insErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO effects (
+				id, effect_kind, idempotency_key, status, max_attempts, attempt_count,
+				payload_json, result_json, prior_dropped_audit, reconcile_evidence,
+				reconciled_by, request_id, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, '', '', ?, ?, ?)`,
+			eff.ID, eff.EffectKind, eff.IdempotencyKey, eff.Status, eff.MaxAttempts, eff.AttemptCount,
+			eff.PayloadJSON, eff.PriorDroppedAudit, eff.RequestID, eff.CreatedAt, eff.UpdatedAt,
+		); insErr != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(insErr)
+		}
+		if err := tx.Commit(); err != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(err)
+		}
+		return eff, false, nil
+	}
+	if err != nil {
+		return Effect{}, false, errcode.ErrInternal.Wrap(err)
+	}
+
+	switch existing.Status {
+	case EffectStatusSucceeded:
+		if err := tx.Commit(); err != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(err)
+		}
+		return existing, true, nil
+	case EffectStatusRunning, EffectStatusUnknown:
+		return existing, false, errcode.ErrEffectUncertain.WithMsg(
+			fmt.Sprintf("effect %s (%s) is already %s", existing.ID, existing.EffectKind, existing.Status),
+		)
+	case EffectStatusPending:
+		if _, updErr := tx.ExecContext(
+			ctx,
+			`UPDATE effects
+			 SET status = ?, attempt_count = attempt_count + 1, payload_json = ?, request_id = ?, updated_at = ?
+			 WHERE id = ? AND status = ?`,
+			EffectStatusRunning, payloadJSON, reqID, nowStr, existing.ID, EffectStatusPending,
+		); updErr != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(updErr)
+		}
+		updated, getErr := getEffectTx(ctx, tx, existing.ID)
+		if getErr != nil {
+			return Effect{}, false, getErr
+		}
+		if err := tx.Commit(); err != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(err)
+		}
+		return updated, false, nil
+	case EffectStatusDropped:
+		if !allowRetryDropped || existing.AttemptCount >= existing.MaxAttempts {
+			return existing, false, errcode.ErrEffectRejected.WithMsg(
+				fmt.Sprintf("effect %s (%s) dropped after %d/%d attempts", existing.ID, existing.EffectKind, existing.AttemptCount, existing.MaxAttempts),
+			)
+		}
+		auditJSON := appendPriorDroppedAudit(existing.PriorDroppedAudit, PriorDroppedEntry{
+			Attempt:   existing.AttemptCount,
+			Reason:    logger.RedactSecrets(firstNonEmpty(existing.ResultJSON, existing.ReconcileEvidence)),
+			DroppedAt: existing.UpdatedAt,
+		})
+		if _, updErr := tx.ExecContext(
+			ctx,
+			`UPDATE effects
+			 SET status = ?, attempt_count = attempt_count + 1, payload_json = ?, result_json = '',
+			     prior_dropped_audit = ?, request_id = ?, updated_at = ?
+			 WHERE id = ? AND status = ?`,
+			EffectStatusRunning, payloadJSON, auditJSON, reqID, nowStr, existing.ID, EffectStatusDropped,
+		); updErr != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(updErr)
+		}
+		updated, getErr := getEffectTx(ctx, tx, existing.ID)
+		if getErr != nil {
+			return Effect{}, false, getErr
+		}
+		if err := tx.Commit(); err != nil {
+			return Effect{}, false, errcode.ErrInternal.Wrap(err)
+		}
+		return updated, false, nil
+	default:
+		return Effect{}, false, errcode.ErrInternal.WithMsg(fmt.Sprintf("unexpected effect status %q", existing.Status))
+	}
+}
+
+// FinalizeEffect transitions a running Outbox effect to a post-execution status (succeeded, dropped, or unknown).
+func (s *Store) FinalizeEffect(ctx context.Context, id, newStatus, resultJSON string) (Effect, error) {
+	return s.finalizeEffectAt(ctx, id, newStatus, resultJSON, time.Now().UTC())
+}
+
+func (s *Store) finalizeEffectAt(ctx context.Context, id, newStatus, resultJSON string, now time.Time) (Effect, error) {
+	effectID := strings.TrimSpace(id)
+	if effectID == "" {
+		return Effect{}, errcode.ErrParamMissing.WithMsg("effect id is required")
+	}
+	status := strings.ToLower(strings.TrimSpace(newStatus))
+	switch status {
+	case EffectStatusSucceeded, EffectStatusDropped, EffectStatusUnknown:
+	default:
+		return Effect{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid finalize status %q", newStatus))
+	}
+	redactedResult := logger.RedactSecrets(resultJSON)
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE effects SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		status,
+		redactedResult,
+		nowStr,
+		effectID,
+		EffectStatusRunning,
+	)
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		existing, getErr := getEffectTx(ctx, tx, effectID)
+		if getErr != nil {
+			return Effect{}, getErr
+		}
+		return Effect{}, errcode.ErrParamInvalid.WithMsg(
+			fmt.Sprintf("effect %s is %s, expected %s", effectID, existing.Status, EffectStatusRunning),
+		)
+	}
+
+	updated, err := getEffectTx(ctx, tx, effectID)
+	if err != nil {
+		return Effect{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	return updated, nil
+}
+
+// GetEffect fetches a single Outbox effect record by ID.
+func (s *Store) GetEffect(ctx context.Context, id string) (Effect, error) {
+	effectID := strings.TrimSpace(id)
+	if effectID == "" {
+		return Effect{}, errcode.ErrParamMissing.WithMsg("effect id is required")
+	}
+	eff, err := scanEffectRow(s.db.QueryRowContext(
+		ctx,
+		`SELECT `+effectSelectColumns+` FROM effects WHERE id = ?`,
+		effectID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Effect{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("effect %s not found", effectID))
+	}
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	return eff, nil
+}
+
+// ListEffects returns Outbox effect records filtered by statusFilter ("", "all", "uncertain", or an exact status).
+func (s *Store) ListEffects(ctx context.Context, statusFilter string, limit int) ([]Effect, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	filter := strings.ToLower(strings.TrimSpace(statusFilter))
+
+	var (
+		query string
+		args  []any
+	)
+	switch filter {
+	case "", EffectFilterAll:
+		query = `SELECT ` + effectSelectColumns + ` FROM effects
+		         ORDER BY CASE WHEN status IN ('running', 'unknown') THEN 0 ELSE 1 END ASC, updated_at DESC, id DESC LIMIT ?`
+		args = []any{limit}
+	case EffectFilterUncertain:
+		query = `SELECT ` + effectSelectColumns + ` FROM effects
+		         WHERE status IN ('running', 'unknown') ORDER BY updated_at ASC, id ASC LIMIT ?`
+		args = []any{limit}
+	case EffectStatusPending, EffectStatusRunning, EffectStatusSucceeded, EffectStatusUnknown, EffectStatusDropped:
+		query = `SELECT ` + effectSelectColumns + ` FROM effects
+		         WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?`
+		args = []any{filter, limit}
+	default:
+		return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported effect status filter %q", statusFilter))
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]Effect, 0, limit)
+	for rows.Next() {
+		eff, scanErr := scanEffectRow(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, eff)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return out, nil
+}
+
+// ReconcileEffect manually resolves a running or unknown Outbox effect to succeeded or dropped with required evidence.
+func (s *Store) ReconcileEffect(ctx context.Context, id, targetStatus, evidence, reconciledBy string) (Effect, error) {
+	return s.reconcileEffectAt(ctx, id, targetStatus, evidence, reconciledBy, time.Now().UTC())
+}
+
+func (s *Store) reconcileEffectAt(ctx context.Context, id, targetStatus, evidence, reconciledBy string, now time.Time) (Effect, error) {
+	effectID := strings.TrimSpace(id)
+	if effectID == "" {
+		return Effect{}, errcode.ErrParamMissing.WithMsg("effect id is required")
+	}
+	toStatus := strings.ToLower(strings.TrimSpace(targetStatus))
+	if toStatus != EffectStatusSucceeded && toStatus != EffectStatusDropped {
+		return Effect{}, errcode.ErrParamInvalid.WithMsg(
+			fmt.Sprintf("reconcile target status must be %s or %s, got %q", EffectStatusSucceeded, EffectStatusDropped, targetStatus),
+		)
+	}
+	trimmedEvidence := strings.TrimSpace(evidence)
+	if trimmedEvidence == "" {
+		return Effect{}, errcode.ErrParamMissing.WithMsg("non-empty reconciliation evidence is required")
+	}
+	actor := strings.TrimSpace(reconciledBy)
+	if actor == "" {
+		return Effect{}, errcode.ErrParamMissing.WithMsg("reconciled_by actor id is required")
+	}
+	redactedEvidence := logger.RedactSecrets(trimmedEvidence)
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE effects
+		 SET status = ?, reconcile_evidence = ?, reconciled_by = ?, updated_at = ?
+		 WHERE id = ? AND status IN ('running', 'unknown')`,
+		toStatus,
+		redactedEvidence,
+		actor,
+		nowStr,
+		effectID,
+	)
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		existing, getErr := getEffectTx(ctx, tx, effectID)
+		if getErr != nil {
+			return Effect{}, getErr
+		}
+		return Effect{}, errcode.ErrParamInvalid.WithMsg(
+			fmt.Sprintf("effect %s is already terminal (%s)", effectID, existing.Status),
+		)
+	}
+
+	updated, err := getEffectTx(ctx, tx, effectID)
+	if err != nil {
+		return Effect{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	return updated, nil
+}
+
+// PruneTerminalEffects deletes terminal (succeeded/dropped) effect rows older than olderThan.
+// It permanently excludes 'running' and 'unknown' rows directly in SQL.
+// Timestamps use UTC RFC3339 (1-second resolution), so olderThan values >= 1s are expected.
+func (s *Store) PruneTerminalEffects(ctx context.Context, olderThan time.Duration) (int64, error) {
+	return s.pruneTerminalEffectsAt(ctx, olderThan, time.Now().UTC())
+}
+
+func (s *Store) pruneTerminalEffectsAt(ctx context.Context, olderThan time.Duration, now time.Time) (int64, error) {
+	if olderThan <= 0 {
+		return 0, errcode.ErrParamInvalid.WithMsg("olderThan must be positive")
+	}
+	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339)
+	res, err := s.db.ExecContext(
+		ctx,
+		`DELETE FROM effects
+		 WHERE status NOT IN ('running', 'unknown')
+		   AND status IN ('succeeded', 'dropped')
+		   AND updated_at <= ?`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	return affected, nil
+}
+
+// EnqueueDeferredEvent persists an inbound event for later replay when a remote dependency is unreachable.
+// Expiry timestamps use UTC RFC3339 (1-second resolution), so ttl values >= 1s are expected.
+func (s *Store) EnqueueDeferredEvent(ctx context.Context, source, externalEventID, eventJSON, deferReason string, ttl time.Duration, maxItems int) (DeferredEvent, bool, error) {
+	return s.enqueueDeferredEventAt(ctx, source, externalEventID, eventJSON, deferReason, ttl, maxItems, time.Now().UTC())
+}
+
+func (s *Store) enqueueDeferredEventAt(ctx context.Context, source, externalEventID, eventJSON, deferReason string, ttl time.Duration, maxItems int, now time.Time) (DeferredEvent, bool, error) {
+	src := strings.TrimSpace(source)
+	extID := strings.TrimSpace(externalEventID)
+	rawEvent := strings.TrimSpace(eventJSON)
+	if src == "" || extID == "" || rawEvent == "" {
+		return DeferredEvent{}, false, errcode.ErrParamMissing.WithMsg("source, external_event_id, and event_json are required")
+	}
+	if ttl <= 0 {
+		ttl = defaultReliabilityTTL
+	}
+	if maxItems <= 0 {
+		maxItems = defaultDeferredCap
+	}
+	nowUTC := now.UTC()
+	nowStr := nowUTC.Format(time.RFC3339)
+	expiresAt := nowUTC.Add(ttl).Format(time.RFC3339)
+	redactedReason := logger.RedactSecrets(strings.TrimSpace(deferReason))
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanDeferredRow(tx.QueryRowContext(
+		ctx,
+		`SELECT `+deferredSelectColumns+` FROM deferred_events WHERE source = ? AND external_event_id = ?`,
+		src,
+		extID,
+	))
+	if err == nil {
+		if existing.ReplayedAt == "" && existing.ExpiresAt > nowStr {
+			if err := tx.Commit(); err != nil {
+				return DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
+			}
+			return existing, false, nil
+		}
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM deferred_events WHERE id = ?`, existing.ID); delErr != nil {
+			return DeferredEvent{}, false, errcode.ErrInternal.Wrap(delErr)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
+	}
+
+	var activeCount int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM deferred_events WHERE replayed_at = '' AND expires_at > ?`,
+		nowStr,
+	).Scan(&activeCount); err != nil {
+		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
+	}
+	if activeCount >= maxItems {
+		return DeferredEvent{}, false, errcode.ErrGateBlocked.WithMsg(
+			fmt.Sprintf("deferred_events queue full (%d/%d)", activeCount, maxItems),
+		)
+	}
+
+	ev := DeferredEvent{
+		ID:              "DEF-" + shortUUID(),
+		Source:          src,
+		ExternalEventID: extID,
+		EventJSON:       rawEvent,
+		DeferReason:     redactedReason,
+		Attempts:        0,
+		ExpiresAt:       expiresAt,
+		ReplayedAt:      "",
+		CreatedAt:       nowStr,
+	}
+	if _, insErr := tx.ExecContext(
+		ctx,
+		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)`,
+		ev.ID, ev.Source, ev.ExternalEventID, ev.EventJSON, ev.DeferReason, ev.Attempts, ev.ExpiresAt, ev.CreatedAt,
+	); insErr != nil {
+		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(insErr)
+	}
+	if err := tx.Commit(); err != nil {
+		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
+	}
+	return ev, true, nil
+}
+
+// ListPendingDeferredEvents returns unexpired, un-replayed deferred events in FIFO creation order.
+func (s *Store) ListPendingDeferredEvents(ctx context.Context, limit int) ([]DeferredEvent, error) {
+	return s.listPendingDeferredEventsAt(ctx, limit, time.Now().UTC())
+}
+
+func (s *Store) listPendingDeferredEventsAt(ctx context.Context, limit int, now time.Time) ([]DeferredEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT `+deferredSelectColumns+` FROM deferred_events
+		 WHERE replayed_at = '' AND expires_at > ?
+		 ORDER BY created_at ASC, id ASC LIMIT ?`,
+		nowStr,
+		limit,
+	)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]DeferredEvent, 0, limit)
+	for rows.Next() {
+		ev, scanErr := scanDeferredRow(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return out, nil
+}
+
+// MarkDeferredReplayed atomically marks a deferred event as replayed and increments its attempt counter.
+func (s *Store) MarkDeferredReplayed(ctx context.Context, id string) error {
+	return s.markDeferredReplayedAt(ctx, id, time.Now().UTC())
+}
+
+func (s *Store) markDeferredReplayedAt(ctx context.Context, id string, now time.Time) error {
+	defID := strings.TrimSpace(id)
+	if defID == "" {
+		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE deferred_events SET replayed_at = ?, attempts = attempts + 1 WHERE id = ? AND replayed_at = ''`,
+		nowStr,
+		defID,
+	)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		var marker int
+		chkErr := tx.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = ?`, defID).Scan(&marker)
+		if errors.Is(chkErr, sql.ErrNoRows) {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		}
+		if chkErr != nil {
+			return errcode.ErrInternal.Wrap(chkErr)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
+// IncrementDeferredAttempt increments the retry attempt count and updates defer_reason for a pending deferred event.
+func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string) error {
+	defID := strings.TrimSpace(id)
+	if defID == "" {
+		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE deferred_events SET attempts = attempts + 1, defer_reason = ? WHERE id = ? AND replayed_at = ''`,
+		logger.RedactSecrets(strings.TrimSpace(reason)),
+		defID,
+	)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		var marker int
+		chkErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = ?`, defID).Scan(&marker)
+		if errors.Is(chkErr, sql.ErrNoRows) {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		}
+		if chkErr != nil {
+			return errcode.ErrInternal.Wrap(chkErr)
+		}
+	}
+	return nil
+}
+
+// PruneExpiredDeferredEvents deletes expired deferred_events rows and returns the deleted count.
+func (s *Store) PruneExpiredDeferredEvents(ctx context.Context) (int64, error) {
+	return s.pruneExpiredDeferredEventsAt(ctx, time.Now().UTC())
+}
+
+func (s *Store) pruneExpiredDeferredEventsAt(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(
+		ctx,
+		`DELETE FROM deferred_events WHERE expires_at <= ?`,
+		now.UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	return affected, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanEffectRow(row rowScanner) (Effect, error) {
+	var e Effect
+	err := row.Scan(
+		&e.ID,
+		&e.EffectKind,
+		&e.IdempotencyKey,
+		&e.Status,
+		&e.MaxAttempts,
+		&e.AttemptCount,
+		&e.PayloadJSON,
+		&e.ResultJSON,
+		&e.PriorDroppedAudit,
+		&e.ReconcileEvidence,
+		&e.ReconciledBy,
+		&e.RequestID,
+		&e.CreatedAt,
+		&e.UpdatedAt,
+	)
+	return e, err
+}
+
+func scanDeferredRow(row rowScanner) (DeferredEvent, error) {
+	var d DeferredEvent
+	err := row.Scan(
+		&d.ID,
+		&d.Source,
+		&d.ExternalEventID,
+		&d.EventJSON,
+		&d.DeferReason,
+		&d.Attempts,
+		&d.ExpiresAt,
+		&d.ReplayedAt,
+		&d.CreatedAt,
+	)
+	return d, err
+}
+
+func getEffectTx(ctx context.Context, tx *sql.Tx, id string) (Effect, error) {
+	eff, err := scanEffectRow(tx.QueryRowContext(
+		ctx,
+		`SELECT `+effectSelectColumns+` FROM effects WHERE id = ?`,
+		id,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Effect{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("effect %s not found", id))
+	}
+	if err != nil {
+		return Effect{}, errcode.ErrInternal.Wrap(err)
+	}
+	return eff, nil
+}
+
+func appendPriorDroppedAudit(existingJSON string, entry PriorDroppedEntry) string {
+	var entries []PriorDroppedEntry
+	if trimmed := strings.TrimSpace(existingJSON); trimmed != "" {
+		_ = json.Unmarshal([]byte(trimmed), &entries)
+	}
+	entries = append(entries, entry)
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return existingJSON
+	}
+	return string(raw)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func shortUUID() string {
+	return strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+}
