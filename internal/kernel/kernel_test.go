@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2393,4 +2394,233 @@ func (p *collisionAwareStubPromoter) Promote(_ context.Context, req KBPromoteReq
 		TargetRelPath: req.TargetRelPath,
 		Status:        store.KBDraftStatusPromoted,
 	}, nil
+}
+
+type gatedBlockingExec struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+	release chan struct{}
+	failErr error
+}
+
+func (g *gatedBlockingExec) Name() string { return "echo" }
+
+func (g *gatedBlockingExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	g.mu.Lock()
+	g.calls++
+	callNum := g.calls
+	started := g.started
+	release := g.release
+	failErr := g.failErr
+	g.mu.Unlock()
+
+	if callNum == 1 && started != nil {
+		close(started)
+	}
+	if callNum == 1 && release != nil {
+		<-release
+	}
+	if failErr != nil && callNum == 1 {
+		return sdk.DispatchResult{}, failErr
+	}
+	return sdk.DispatchResult{
+		Executor:  "echo",
+		AgentName: req.AgentName,
+		Output:    "ok:" + req.UntrustedContent,
+		Usage: &sdk.UsageMetrics{
+			PromptTokens:     100,
+			CompletionTokens: 50,
+			TotalTokens:      150,
+			CostUSD:          0.01,
+		},
+	}, nil
+}
+
+func (g *gatedBlockingExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "echo", Kind: "executor", State: sdk.HealthHealthy}
+}
+
+type afterResultTestHook struct {
+	allow bool
+	err   error
+}
+
+func (h afterResultTestHook) Name() string { return "after-result-hook" }
+func (h afterResultTestHook) Stages() []sdk.HookStage {
+	return []sdk.HookStage{sdk.HookStageAfterResult}
+}
+func (h afterResultTestHook) Evaluate(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+	if h.err != nil {
+		return sdk.HookDecision{}, h.err
+	}
+	if !h.allow {
+		return sdk.HookDecision{Allow: false, DenyReason: "blocked after_result"}, nil
+	}
+	return sdk.HookDecision{Allow: true}, nil
+}
+func (h afterResultTestHook) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "after-result-hook", Kind: "hook", State: sdk.HealthHealthy}
+}
+
+func TestEngineInFlightDedupCollisionWithDeferredReplay(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Outbox:   config.OutboxConfig{DedupTTL: "24h"},
+	}
+
+	execStub := &gatedBlockingExec{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		failErr: errors.New("upstream 500"),
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": execStub}})
+
+	ev := sdk.Event{ID: "ev-inflight-1", Channel: "cli", ActorID: "u1", Text: "hello world"}
+
+	type handleOut struct {
+		res HandleResult
+		err error
+	}
+	firstDone := make(chan handleOut, 1)
+	go func() {
+		r, hErr := eng.HandleEvent(ctx, ev)
+		firstDone <- handleOut{res: r, err: hErr}
+	}()
+
+	<-execStub.started
+
+	// While attempt 1 is in-flight, a deferred replay call must return ErrEventInFlight (not silent duplicate nil).
+	inFlightRes, inFlightErr := eng.HandleEvent(WithDeferredReplay(ctx), ev)
+	if !errors.Is(inFlightErr, ErrEventInFlight) || inFlightRes.Status != metricStatusInFlight {
+		close(execStub.release)
+		t.Fatalf("expected ErrEventInFlight with status=in_flight while in flight, got res=%+v err=%v", inFlightRes, inFlightErr)
+	}
+
+	// Non-replay duplicate delivery still returns duplicate with nil error.
+	normDupRes, normDupErr := eng.HandleEvent(ctx, ev)
+	if normDupErr != nil || normDupRes.Status != metricStatusDuplicate {
+		close(execStub.release)
+		t.Fatalf("expected normal concurrent duplicate to return status=duplicate nil, got res=%+v err=%v", normDupRes, normDupErr)
+	}
+
+	// Release failing attempt 1 -> inbound_dedup must be deleted so subsequent retry succeeds.
+	close(execStub.release)
+	out1 := <-firstDone
+	if out1.err == nil {
+		t.Fatalf("expected failing attempt 1 error, got nil")
+	}
+	if seen, sErr := st.HasInboundDedup(ctx, "cli", ev.ID); sErr != nil || seen {
+		t.Fatalf("expected inbound_dedup released after failing attempt 1, seen=%v err=%v", seen, sErr)
+	}
+
+	// Retry via deferred replay executes once and promotes dedup to accepted.
+	retryRes, retryErr := eng.HandleEvent(WithDeferredReplay(ctx), ev)
+	if retryErr != nil || retryRes.Status != "ok" || retryRes.Reply != "ok:hello world" {
+		t.Fatalf("expected retry to succeed, got res=%+v err=%v", retryRes, retryErr)
+	}
+	if seen, sErr := st.HasInboundDedup(ctx, "cli", ev.ID); sErr != nil || !seen {
+		t.Fatalf("expected inbound_dedup accepted after retry success, seen=%v err=%v", seen, sErr)
+	}
+
+	// Subsequent deferred replay sees accepted dedup and returns duplicate nil.
+	dupAfterAccept, dupAfterErr := eng.HandleEvent(WithDeferredReplay(ctx), ev)
+	if dupAfterErr != nil || dupAfterAccept.Status != metricStatusDuplicate {
+		t.Fatalf("expected duplicate nil after accepted claim, got res=%+v err=%v", dupAfterAccept, dupAfterErr)
+	}
+	execStub.mu.Lock()
+	calls := execStub.calls
+	execStub.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("expected exactly 2 Execute calls (1 failed + 1 succeeded), got %d", calls)
+	}
+}
+
+func TestEnginePreservesDedupWhenAfterResultHookFailsAfterExecution(t *testing.T) {
+	cases := []struct {
+		name      string
+		hook      sdk.Hook
+		wantErrIs error
+	}{
+		{
+			name:      "after_result_denied",
+			hook:      afterResultTestHook{allow: false},
+			wantErrIs: errcode.ErrHookDenied,
+		},
+		{
+			name:      "after_result_error",
+			hook:      afterResultTestHook{err: errors.New("hook transport error")},
+			wantErrIs: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.Open(ctx, t.TempDir(), "T", config.GateAuto, "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			cfg := &config.Config{
+				Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+				Gate:     config.GateConfig{Mode: config.GateAuto},
+				Roles:    config.RolesConfig{Default: "assistant"},
+				Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+				Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+				Outbox:   config.OutboxConfig{DedupTTL: "24h"},
+			}
+			execStub := &gatedBlockingExec{}
+			eng := NewEngine(cfg, st, &fakeResolver{
+				executors: map[string]sdk.Executor{"echo": execStub},
+				hooks:     []sdk.Hook{tc.hook},
+			})
+
+			ev := sdk.Event{ID: "ev-after-" + tc.name, Channel: "cli", ActorID: "u1", Text: "bill once"}
+			_, err1 := eng.HandleEvent(ctx, ev)
+			if err1 == nil {
+				t.Fatalf("expected after_result failure, got nil")
+			}
+			if tc.wantErrIs != nil && !errors.Is(err1, tc.wantErrIs) {
+				t.Fatalf("expected %v, got %v", tc.wantErrIs, err1)
+			}
+
+			// Dedup must be preserved as accepted so retries do NOT re-execute or double-bill.
+			if seen, sErr := st.HasInboundDedup(ctx, "cli", ev.ID); sErr != nil || !seen {
+				t.Fatalf("expected inbound_dedup preserved after execution + usage billing, seen=%v err=%v", seen, sErr)
+			}
+
+			dupRes, err2 := eng.HandleEvent(WithDeferredReplay(ctx), ev)
+			if err2 != nil || dupRes.Status != metricStatusDuplicate {
+				t.Fatalf("expected duplicate nil on retry after post-execution after_result failure, got res=%+v err=%v", dupRes, err2)
+			}
+
+			execStub.mu.Lock()
+			calls := execStub.calls
+			execStub.mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 executor call (no duplicate billing/execution), got %d", calls)
+			}
+
+			summary, uErr := st.MonthlyUsageSummary(ctx, "", 25, 80)
+			if uErr != nil {
+				t.Fatal(uErr)
+			}
+			if summary.Calls != 1 || summary.TotalTokens != 150 {
+				t.Fatalf("expected exactly 1 usage_log with 150 tokens, got calls=%d tokens=%d", summary.Calls, summary.TotalTokens)
+			}
+		})
+	}
 }
