@@ -17,6 +17,7 @@
 - `internal/scheduler/` — Unified 0-Token background job runner (overlap guard, `sync_cursors` freshness, `alert_cooldowns`, built-in reconciler/watcher/watchdog jobs)
 - `internal/service/` — Cross-platform per-workspace OS daemon supervisor (`launchd` / `systemd`: `io.xtwin.<workspace>`)
 - `internal/security/` — Clean-room 3-stage plugin/skill/PR security audit pipeline (confined static scan, file-role contextual denoiser, optional budget-capped LLM intent review)
+- `internal/web/` — Single-binary embedded Web Console (`embed.FS` SPA + authenticated JSON control-plane API for `xtwin serve --web`)
 - `internal/mcp/` — Pure-Go MCP Client runtime (`stdio` & Streamable HTTP / SSE) wired into `OpenAIExecutor` multi-turn tool calling
 - `internal/store/` — Pure-Go SQLite state store (`tasks`, `slots`, `gate`, `approvals`, `alert_cooldowns`, `audit_logs`, `sync_cursors`, `usage_logs`)
 - `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
@@ -43,7 +44,7 @@ make check      # lint + test + build + smoke check
 
 类型：`feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf`（CI 变更统一使用 `chore(ci):`）
 
-推荐 Scope：`kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+推荐 Scope：`kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
 
 示例：
 - `feat(telegram): 新增纯 Go Telegram Bot 通道与内联审批卡片`

@@ -176,6 +176,13 @@ type ModelPricing struct {
 	CacheWritePer1M float64 `json:"cache_write_per_1m,omitempty" yaml:"cache_write_per_1m,omitempty"`
 }
 
+// WebConfig configures the optional embedded single-binary Web Console (`xtwin serve --web`).
+type WebConfig struct {
+	Enabled      bool   `json:"enabled" yaml:"enabled"`
+	Addr         string `json:"addr,omitempty" yaml:"addr,omitempty"`
+	AuthTokenEnv string `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
+}
+
 // BudgetConfig controls monthly cost attribution, soft warnings, and optional hard-stop circuit breaking.
 type BudgetConfig struct {
 	MonthlyLimitUSD float64                 `json:"monthly_limit_usd,omitempty" yaml:"monthly_limit_usd,omitempty"`
@@ -299,6 +306,7 @@ type Config struct {
 	Channels      ChannelsConfig         `json:"channels,omitempty" yaml:"channels,omitempty"`
 	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
 	Scheduler     SchedulerConfig        `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
+	Web           WebConfig              `json:"web,omitempty" yaml:"web,omitempty"`
 	Budget        BudgetConfig           `json:"budget,omitempty" yaml:"budget,omitempty"`
 	Repos         map[string]RepoConfig  `json:"repos,omitempty" yaml:"repos,omitempty"`
 	Plugins       []sdk.PluginManifest   `json:"plugins,omitempty" yaml:"plugins,omitempty"`
@@ -455,6 +463,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Budget.MonthlyLimitUSD > 0 && cfg.Budget.WarnPercent <= 0 {
 		cfg.Budget.WarnPercent = 80
+	}
+	if cfg.Web.Enabled && strings.TrimSpace(cfg.Web.Addr) == "" {
+		cfg.Web.Addr = "127.0.0.1:8080"
+	}
+	if strings.TrimSpace(cfg.Web.AuthTokenEnv) == "" {
+		cfg.Web.AuthTokenEnv = "XTWIN_WEB_TOKEN"
 	}
 }
 

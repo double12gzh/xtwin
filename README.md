@@ -102,8 +102,8 @@ Choose `solo` (personal twin), `team` (general multi-agent team), or `rd-team` (
 # Inspect monthly token spend, cache savings, and projected month-end cost
 ./bin/xtwin usage summary --workspace ./my-twin
 
-# Run unified daemon (interactive IM channel + 0-Token background jobs)
-./bin/xtwin serve --workspace ./my-twin
+# Run unified daemon with the embedded single-binary Web Console (http://127.0.0.1:8080)
+./bin/xtwin serve --workspace ./my-twin --web
 ```
 
 To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), set `executor.type: openai`, configure `executor.model` and `executor.base_url` in `my-twin/config.yaml`, and add your key in `my-twin/.env`.

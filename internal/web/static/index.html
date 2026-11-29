@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XTwin Console</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">X</div>
+        <div>
+          <div class="brand-title">XTwin</div>
+          <div class="brand-sub" id="ws-name">loading...</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-tab="chat">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_chat">对话与总览</span>
+        </button>
+        <button class="nav-item" data-tab="approvals">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_approvals">审批队列</span>
+          <span class="badge badge-warn hidden" id="nav-pending-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="usage">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_usage">Token 预算</span>
+        </button>
+        <button class="nav-item" data-tab="security">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_security">安全审计</span>
+        </button>
+        <button class="nav-item" data-tab="doctor">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_doctor">健康与巡检</span>
+        </button>
+        <button class="nav-item" data-tab="audit">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_audit">审计日志</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-row">
+          <span class="pill" id="meta-preset">-</span>
+          <span class="pill" id="meta-version">-</span>
+        </div>
+        <div class="footer-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-lang">EN / 中文</button>
+          <button class="btn btn-ghost btn-sm" id="btn-token" data-i18n="btn_token">令牌</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title" data-i18n="nav_chat">对话与总览</h1>
+          <span class="pill pill-accent" id="top-executor">-</span>
+          <span class="pill" id="top-channels">-</span>
+        </div>
+        <div class="topbar-right">
+          <label class="gate-control">
+            <span class="muted" data-i18n="label_gate">闸门</span>
+            <select id="gate-select" class="select">
+              <option value="AUTO">AUTO</option>
+              <option value="AUTO_LOW_RISK">AUTO_LOW_RISK</option>
+              <option value="ALL_MANUAL">ALL_MANUAL</option>
+            </select>
+          </label>
+          <button class="btn btn-secondary btn-sm" id="btn-pause">Pause</button>
+          <button class="btn btn-ghost btn-sm" id="btn-refresh" data-i18n="btn_refresh">刷新</button>
+        </div>
+      </header>
+
+      <div id="banner-error" class="banner banner-danger hidden"></div>
+
+      <!-- Tab: Chat & Overview -->
+      <section class="panel active" id="tab-chat">
+        <div class="kpi-grid">
+          <div class="card kpi">
+            <div class="kpi-label" data-i18n="kpi_agents">智能体角色</div>
+            <div class="kpi-value" id="kpi-agents">0</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label" data-i18n="kpi_pending">待处理审批</div>
+            <div class="kpi-value" id="kpi-pending">0</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label" data-i18n="kpi_plugins">插件 / MCP</div>
+            <div class="kpi-value" id="kpi-plugins">0 / 0</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label" data-i18n="kpi_budget">本月已用 / 上限</div>
+            <div class="kpi-value" id="kpi-budget">$0.00</div>
+          </div>
+        </div>
+
+        <div class="card chat-card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="chat_title">实时微内核对话</span>
+            <div class="chip-row" id="route-chips"></div>
+          </div>
+          <div class="chat-feed" id="chat-feed">
+            <div class="chat-empty muted" data-i18n="chat_empty">输入消息或点击上方斜杠命令（如 /status、/help）测试完整微内核链路。</div>
+          </div>
+          <form class="chat-form" id="chat-form">
+            <input type="text" id="chat-input" class="input" autocomplete="off" placeholder="/status 或输入问题..." />
+            <button type="submit" class="btn btn-primary" id="chat-send" data-i18n="btn_send">发送</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab: Approvals -->
+      <section class="panel" id="tab-approvals">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="nav_approvals">审批队列</span>
+            <div class="row-gap">
+              <select id="approval-filter" class="select">
+                <option value="">ALL</option>
+                <option value="pending" selected>pending</option>
+                <option value="approved">approved</option>
+                <option value="deferred">deferred</option>
+                <option value="rejected">rejected</option>
+              </select>
+            </div>
+          </div>
+          <div id="approvals-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Usage & Budget -->
+      <section class="panel" id="tab-usage">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="nav_usage">Token 预算</span>
+            <div class="row-gap">
+              <input type="month" id="usage-month" class="input input-sm" />
+              <span class="pill" id="usage-risk">safe</span>
+            </div>
+          </div>
+          <div class="kpi-grid">
+            <div class="subcard">
+              <div class="kpi-label" data-i18n="usage_spend">本月花费 (USD)</div>
+              <div class="kpi-value" id="usage-spend">$0.0000</div>
+            </div>
+            <div class="subcard">
+              <div class="kpi-label" data-i18n="usage_projected">月底线性预测</div>
+              <div class="kpi-value" id="usage-projected">$0.0000</div>
+            </div>
+            <div class="subcard">
+              <div class="kpi-label" data-i18n="usage_tokens">总 Token (缓存命中)</div>
+              <div class="kpi-value" id="usage-tokens">0</div>
+            </div>
+            <div class="subcard">
+              <div class="kpi-label" data-i18n="usage_hardstop">预算硬熔断</div>
+              <div class="kpi-value" id="usage-hardstop">OFF</div>
+            </div>
+          </div>
+          <div class="progress-wrap">
+            <div class="progress-meta">
+              <span class="muted" id="usage-bar-label">0%</span>
+              <span class="muted" id="usage-limit-label">No monthly limit</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="usage-bar-fill"></div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Calls</th>
+                  <th>Prompt</th>
+                  <th>Cache Read</th>
+                  <th>Completion</th>
+                  <th>Cost (USD)</th>
+                </tr>
+              </thead>
+              <tbody id="usage-agent-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Security Audit -->
+      <section class="panel" id="tab-security">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="sec_title">三阶段插件 / Skill 安全审计</span>
+          </div>
+          <form class="sec-form" id="sec-form">
+            <input type="text" id="sec-path" class="input" placeholder="插件或 Skill 目录路径（留空默认扫描 plugins/）" />
+            <label class="checkbox-label">
+              <input type="checkbox" id="sec-llm" />
+              <span>--with-llm</span>
+            </label>
+            <button type="submit" class="btn btn-primary" id="sec-run" data-i18n="sec_run">开始扫描</button>
+          </form>
+          <div id="sec-result" class="hidden">
+            <div class="sec-summary" id="sec-summary"></div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>Severity</th>
+                    <th>File</th>
+                    <th>Role</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody id="sec-findings-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Doctor & Jobs -->
+      <section class="panel" id="tab-doctor">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="doctor_title">系统健康体检 (Doctor)</span>
+            <span class="pill" id="doctor-overall">-</span>
+          </div>
+          <div class="health-grid" id="doctor-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="jobs_title">0-Token 后台巡检任务</span>
+          </div>
+          <div id="jobs-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Audit Trail -->
+      <section class="panel" id="tab-audit">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="nav_audit">审计日志</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Actor</th>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Status</th>
+                  <th>Summary</th>
+                  <th>ms</th>
+                </tr>
+              </thead>
+              <tbody id="audit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Optional Bearer Token Modal -->
+  <div class="modal-backdrop hidden" id="token-modal">
+    <div class="modal card">
+      <h3 data-i18n="token_modal_title">Web 控制台访问令牌</h3>
+      <p class="muted" data-i18n="token_modal_desc">当服务端配置了 XTWIN_WEB_TOKEN 时，请输入 Bearer Token（仅保存在当前标签页 sessionStorage）。</p>
+      <input type="password" id="token-input" class="input" placeholder="Bearer token..." />
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="token-cancel" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary" id="token-save" data-i18n="btn_save">保存并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
