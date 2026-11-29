@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1046,5 +1048,174 @@ func TestV1KBEndpointsAuthCSRFAndWorkflow(t *testing.T) {
 		if strings.Contains(metricsBody, forbidden) {
 			t.Fatalf("forbidden PII/secret %q leaked into /metrics:\n%s", forbidden, metricsBody)
 		}
+	}
+}
+
+func TestWebKBModeBGitConcurrentSyncLintAndJobRun(t *testing.T) {
+	t.Setenv("TEST_WEB_KB_GIT_TOKEN", "kb-git-secret")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		cmd.Stdin = nil
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	gitRoot := t.TempDir()
+	bareDir := filepath.Join(gitRoot, "origin.git")
+	seedDir := filepath.Join(gitRoot, "seed")
+	runGit("", "init", "--bare", "--initial-branch=main", bareDir)
+	runGit("", "clone", bareDir, seedDir)
+
+	writeSeedNote := func(rel, content, msg string) {
+		t.Helper()
+		dst := filepath.Join(seedDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(seedDir, "add", "-A")
+		runGit(seedDir, "-c", "commit.gpgsign=false", "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "commit", "-m", msg)
+		runGit(seedDir, "push", "origin", "HEAD:refs/heads/main")
+	}
+	writeSeedNote("01-Notes/handbook.md", "---\ntitle: Team Handbook\nstatus: published\n---\nInitialModeBMarker.\n", "seed handbook")
+
+	srv, st, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_WEB_KB_GIT_TOKEN")
+	srv.opts.Config.Knowledge = config.KnowledgeConfig{
+		Enabled: true,
+		Vaults: []config.VaultConfig{{
+			ID:               "team",
+			Mode:             config.VaultModeGit,
+			GitRemoteURL:     "file://" + bareDir,
+			GitDefaultBranch: "main",
+			GitWriteStrategy: config.GitWritePRBranch,
+		}},
+	}
+	runner := scheduler.NewRunner(st, nil, nil, time.Hour)
+	runner.Register(scheduler.NewKBVaultSyncJob(srv.opts.Config, st))
+	srv.opts.Scheduler = runner
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	callEndpoint := func(method, path, body string) (int, []byte, error) {
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer kb-git-secret")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes(), nil
+	}
+
+	type workerResult struct {
+		op   string
+		code int
+		body []byte
+		err  error
+	}
+
+	runConcurrent := func(specs []struct {
+		op     string
+		method string
+		path   string
+		body   string
+	}) []workerResult {
+		results := make([]workerResult, len(specs))
+		var wg sync.WaitGroup
+		gate := make(chan struct{})
+		for i, sp := range specs {
+			wg.Add(1)
+			go func(idx int, method, path, body, op string) {
+				defer wg.Done()
+				<-gate
+				code, raw, err := callEndpoint(method, path, body)
+				results[idx] = workerResult{op: op, code: code, body: raw, err: err}
+			}(i, sp.method, sp.path, sp.body, sp.op)
+		}
+		close(gate)
+		wg.Wait()
+		return results
+	}
+
+	// 1. Cold start burst: concurrent sync, lint, job run, and doctor must all succeed without git lock 500s.
+	coldSpecs := []struct {
+		op     string
+		method string
+		path   string
+		body   string
+	}{
+		{"sync-1", http.MethodPost, "/api/v1/kb/sync", `{}`},
+		{"sync-2", http.MethodPost, "/api/v1/kb/sync", `{}`},
+		{"lint-1", http.MethodGet, "/api/v1/kb/lint", ""},
+		{"job-1", http.MethodPost, "/api/jobs/kb_vault_sync/run", `{}`},
+		{"doctor-1", http.MethodGet, "/api/doctor", ""},
+		{"sync-3", http.MethodPost, "/api/v1/kb/sync", `{}`},
+	}
+	for _, r := range runConcurrent(coldSpecs) {
+		if r.err != nil || r.code != http.StatusOK {
+			t.Fatalf("cold %s failed: code=%d err=%v body=%s", r.op, r.code, r.err, string(r.body))
+		}
+	}
+
+	// 2. Warm clone + new remote commit: concurrent sync + lint + job run must produce zero 500s and consistent lint scans.
+	writeSeedNote("01-Notes/update.md", "---\ntitle: Update Note\nstatus: published\n---\nWarmModeBUpdateMarker.\n", "upstream update")
+
+	warmSpecs := []struct {
+		op     string
+		method string
+		path   string
+		body   string
+	}{
+		{"sync-1", http.MethodPost, "/api/v1/kb/sync", `{}`},
+		{"sync-2", http.MethodPost, "/api/v1/kb/sync", `{}`},
+		{"lint-1", http.MethodGet, "/api/v1/kb/lint", ""},
+		{"lint-2", http.MethodGet, "/api/v1/kb/lint", ""},
+		{"job-1", http.MethodPost, "/api/jobs/kb_vault_sync/run", `{}`},
+		{"sync-3", http.MethodPost, "/api/v1/kb/sync", `{}`},
+		{"lint-3", http.MethodGet, "/api/v1/kb/lint", ""},
+		{"sync-4", http.MethodPost, "/api/v1/kb/sync", `{}`},
+	}
+	for _, r := range runConcurrent(warmSpecs) {
+		if r.err != nil || r.code != http.StatusOK {
+			t.Fatalf("warm %s failed: code=%d err=%v body=%s", r.op, r.code, r.err, string(r.body))
+		}
+		if strings.HasPrefix(r.op, "lint-") {
+			var lintBody struct {
+				OK      bool `json:"ok"`
+				Scanned int  `json:"scanned"`
+				Summary struct {
+					ReadErrors int `json:"read_errors"`
+				} `json:"summary"`
+			}
+			if uErr := json.Unmarshal(r.body, &lintBody); uErr != nil || !lintBody.OK || lintBody.Summary.ReadErrors != 0 || (lintBody.Scanned != 1 && lintBody.Scanned != 2) {
+				t.Fatalf("inconsistent %s response: %s (err=%v)", r.op, string(r.body), uErr)
+			}
+		}
+	}
+
+	// Final search must find the newly pushed upstream note.
+	searchCode, searchRaw, searchErr := callEndpoint(http.MethodPost, "/api/v1/kb/search", `{"query":"WarmModeBUpdateMarker"}`)
+	if searchErr != nil || searchCode != http.StatusOK || !strings.Contains(string(searchRaw), "01-Notes/update.md") {
+		t.Fatalf("expected WarmModeBUpdateMarker searchable after concurrent syncs, code=%d err=%v body=%s", searchCode, searchErr, string(searchRaw))
 	}
 }
