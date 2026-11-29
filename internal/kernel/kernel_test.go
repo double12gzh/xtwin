@@ -315,3 +315,105 @@ func TestEngineAllManualAutoQueuesPendingApproval(t *testing.T) {
 		t.Fatalf("expected 1 persisted pending approval, got %#v err=%v", pending, err)
 	}
 }
+
+type captureExec struct {
+	name     string
+	lastMeta map[string]string
+}
+
+func (c *captureExec) Name() string { return c.name }
+func (c *captureExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	c.lastMeta = req.Metadata
+	return sdk.DispatchResult{Executor: c.name, AgentName: req.AgentName, Output: c.name + ":" + req.UntrustedContent}, nil
+}
+func (c *captureExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: c.name, Kind: "executor", State: sdk.HealthHealthy}
+}
+
+func TestEngineControlAliasesEngineSwitchAndDynamicHelp(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "C", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage", Coordinator: "pm"},
+		Agents: map[string]config.AgentConfig{
+			"pm":     {RoutePrefix: "/pm", RouteLabel: "PM"},
+			"ops":    {RoutePrefix: "/ops", RouteLabel: "Ops"},
+			"triage": {RoutePrefix: "/triage", RouteLabel: "Triage"},
+		},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Trackers: config.TrackersConfig{
+			FeishuBase: &config.FeishuBaseTrackerConfig{
+				Enabled:   true,
+				BaseToken: "app_demo",
+				TableID:   "tbl_demo",
+			},
+		},
+	}
+	alt := &captureExec{name: "alt"}
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{
+			"echo": mockExec{},
+			"alt":  alt,
+		},
+	})
+
+	// Coordinator-prefixed control aliases must stay 0-Token control commands, while normal tasks route to PM.
+	if r := eng.ParseRoute("/pm status"); r.Mode != RouteModeControl || r.Action != ActionStatus {
+		t.Fatalf("expected /pm status to route as control status, got %#v", r)
+	}
+	if r := eng.ParseRoute("/pm gate on"); r.Mode != RouteModeControl || r.Action != ActionGateSet || r.GateMode != config.GateAllManual {
+		t.Fatalf("expected /pm gate on to route as control gate_set, got %#v", r)
+	}
+	if r := eng.ParseRoute("/pm draft Q4 roadmap"); r.Mode != RouteModeDirect || r.AgentName != "pm" {
+		t.Fatalf("expected normal /pm message to route directly to pm, got %#v", r)
+	}
+
+	statusRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-1", Channel: "cli", ActorID: "stranger", Text: "/pm status"})
+	if err != nil || statusRes.Status != "control" || !strings.Contains(statusRes.Reply, "executor=echo") {
+		t.Fatalf("unexpected /pm status reply: %#v err=%v", statusRes, err)
+	}
+	if !eng.HasSeenEvent("ctrl-1") || eng.HasSeenEvent("never-seen") {
+		t.Fatalf("unexpected HasSeenEvent state")
+	}
+
+	helpRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-2", Channel: "cli", ActorID: "stranger", Text: "/help"})
+	if err != nil || !strings.Contains(helpRes.Reply, "/engine <name>") || !strings.Contains(helpRes.Reply, "/ops") || !strings.Contains(helpRes.Reply, "/pm") {
+		t.Fatalf("unexpected /help reply: %#v err=%v", helpRes, err)
+	}
+
+	// Non-owner cannot switch executors.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-3", Channel: "cli", ActorID: "stranger", Text: "/engine alt"}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner /engine, got %v", err)
+	}
+
+	// Unregistered executor returns ErrParamInvalid.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-4", Channel: "cli", ActorID: "owner-1", Text: "/engine missing"}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for unknown executor, got %v", err)
+	}
+
+	// Owner hot-switches executor at 0-Token cost via /pm engine alt.
+	swRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ctrl-5", Channel: "cli", ActorID: "owner-1", Text: "/pm engine alt"})
+	if err != nil || swRes.Status != "control" || !strings.Contains(swRes.Reply, "switched to alt") {
+		t.Fatalf("expected executor switch success, got %#v err=%v", swRes, err)
+	}
+	gs, err := st.GetGateState(ctx)
+	if err != nil || gs.ExecutorType != "alt" {
+		t.Fatalf("expected persisted executor_type=alt, got %#v err=%v", gs, err)
+	}
+
+	// Next dispatch uses hot-switched executor and receives enriched metadata.
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ev-alt", Channel: "feishu", ActorID: "owner-1", Text: "/ops check"})
+	if err != nil || dispRes.Reply != "alt:check" {
+		t.Fatalf("expected dispatch on alt executor, got %#v err=%v", dispRes, err)
+	}
+	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" {
+		t.Fatalf("expected enriched metadata on dispatch, got %#v", alt.lastMeta)
+	}
+}
