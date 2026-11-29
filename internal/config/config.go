@@ -139,6 +139,62 @@ type SchedulerConfig struct {
 	CleanupWorktree      bool   `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
 }
 
+// ModelPricing defines USD pricing per 1,000,000 tokens for accurate cache-aware cost accounting.
+type ModelPricing struct {
+	InputPer1M      float64 `json:"input_per_1m" yaml:"input_per_1m"`
+	OutputPer1M     float64 `json:"output_per_1m" yaml:"output_per_1m"`
+	CacheReadPer1M  float64 `json:"cache_read_per_1m,omitempty" yaml:"cache_read_per_1m,omitempty"`
+	CacheWritePer1M float64 `json:"cache_write_per_1m,omitempty" yaml:"cache_write_per_1m,omitempty"`
+}
+
+// BudgetConfig controls monthly cost attribution, soft warnings, and optional hard-stop circuit breaking.
+type BudgetConfig struct {
+	MonthlyLimitUSD float64                 `json:"monthly_limit_usd,omitempty" yaml:"monthly_limit_usd,omitempty"`
+	WarnPercent     float64                 `json:"warn_percent,omitempty" yaml:"warn_percent,omitempty"`
+	HardStop        bool                    `json:"hard_stop,omitempty" yaml:"hard_stop,omitempty"`
+	Pricing         map[string]ModelPricing `json:"pricing,omitempty" yaml:"pricing,omitempty"`
+}
+
+// CalculateCost computes USD cost for a single model invocation with cache-token separation.
+func (b BudgetConfig) CalculateCost(model string, u *sdk.UsageMetrics) float64 {
+	if u == nil {
+		return 0
+	}
+	pricing, ok := b.lookupPricing(model)
+	if !ok {
+		return 0
+	}
+	billablePrompt := u.PromptTokens - u.CacheReadTokens - u.CacheCreationTokens
+	if billablePrompt < 0 {
+		billablePrompt = 0
+	}
+	const million = 1_000_000.0
+	cost := (float64(billablePrompt)*pricing.InputPer1M +
+		float64(u.CompletionTokens)*pricing.OutputPer1M +
+		float64(u.CacheReadTokens)*pricing.CacheReadPer1M +
+		float64(u.CacheCreationTokens)*pricing.CacheWritePer1M) / million
+	return cost
+}
+
+func (b BudgetConfig) lookupPricing(model string) (ModelPricing, bool) {
+	if len(b.Pricing) == 0 {
+		return ModelPricing{}, false
+	}
+	needle := strings.TrimSpace(model)
+	if p, ok := b.Pricing[needle]; ok {
+		return p, true
+	}
+	for k, p := range b.Pricing {
+		if strings.EqualFold(k, needle) {
+			return p, true
+		}
+	}
+	if p, ok := b.Pricing["default"]; ok {
+		return p, true
+	}
+	return ModelPricing{}, false
+}
+
 // ParseDurationOr parses raw or returns fallback when empty/invalid.
 func ParseDurationOr(raw string, fallback time.Duration) time.Duration {
 	if s := strings.TrimSpace(raw); s != "" {
@@ -214,6 +270,7 @@ type Config struct {
 	Channels      ChannelsConfig         `json:"channels,omitempty" yaml:"channels,omitempty"`
 	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
 	Scheduler     SchedulerConfig        `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
+	Budget        BudgetConfig           `json:"budget,omitempty" yaml:"budget,omitempty"`
 	Repos         map[string]RepoConfig  `json:"repos,omitempty" yaml:"repos,omitempty"`
 	Plugins       []sdk.PluginManifest   `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 	MCPServers    []MCPServerConfig      `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
@@ -366,6 +423,9 @@ func applyDefaults(cfg *Config) {
 			cfg.Roles.Default = name
 			break
 		}
+	}
+	if cfg.Budget.MonthlyLimitUSD > 0 && cfg.Budget.WarnPercent <= 0 {
+		cfg.Budget.WarnPercent = 80
 	}
 }
 

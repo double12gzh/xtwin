@@ -94,6 +94,9 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host
 			})
 		}
 		checks = append(checks, checkCursorFreshness(ctx, st))
+		if cfg.Budget.MonthlyLimitUSD > 0 {
+			checks = append(checks, checkBudgetHealth(ctx, cfg, st))
+		}
 	}
 
 	// 4. Active executor & external hook plugins check.
@@ -194,6 +197,46 @@ func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport
 		Kind:   "sync",
 		State:  sdk.HealthHealthy,
 		Detail: fmt.Sprintf("all %d sync cursor(s) fresh (<60m)", len(cursors)),
+	}
+}
+
+func checkBudgetHealth(ctx context.Context, cfg *config.Config, st *store.Store) sdk.HealthReport {
+	summary, err := st.MonthlyUsageSummary(ctx, "", cfg.Budget.MonthlyLimitUSD, cfg.Budget.WarnPercent)
+	if err != nil {
+		return sdk.HealthReport{
+			Name:       "budget",
+			Kind:       "budget",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed reading monthly usage summary: %v", err),
+			ActionHint: "inspect SQLite usage_logs table via 'xtwin usage summary'",
+		}
+	}
+	detail := fmt.Sprintf("month=%s spend=$%.4f / $%.2f (%.1f%%, projected=$%.4f, hard_stop=%v)",
+		summary.Month, summary.TotalCostUSD, summary.MonthlyLimitUSD, summary.UsedPercent, summary.ProjectedMonthUSD, cfg.Budget.HardStop)
+	switch summary.RiskLevel {
+	case store.BudgetRiskDanger:
+		return sdk.HealthReport{
+			Name:       "budget",
+			Kind:       "budget",
+			State:      sdk.HealthDanger,
+			Detail:     detail,
+			ActionHint: "inspect spend via 'xtwin usage summary' or adjust budget.monthly_limit_usd in config.yaml",
+		}
+	case store.BudgetRiskWarning:
+		return sdk.HealthReport{
+			Name:       "budget",
+			Kind:       "budget",
+			State:      sdk.HealthWarning,
+			Detail:     detail,
+			ActionHint: "monitor spend via 'xtwin usage summary' before monthly limit is hit",
+		}
+	default:
+		return sdk.HealthReport{
+			Name:   "budget",
+			Kind:   "budget",
+			State:  sdk.HealthHealthy,
+			Detail: detail,
+		}
 	}
 }
 

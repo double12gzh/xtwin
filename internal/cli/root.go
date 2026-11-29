@@ -144,6 +144,8 @@ func NewRootCmd() *cobra.Command {
 		a.newJobCmd(),
 		a.newServiceCmd(),
 		a.newAuditCmd(),
+		a.newUsageCmd(),
+		a.newSecurityCmd(),
 		a.newTaskCmd(),
 		a.newForgeCmd(),
 	)

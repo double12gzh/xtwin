@@ -187,7 +187,18 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		mergeMap(meta, dec.ExtraMeta)
 	}
 
-	// Stage 6: secure prompt composition & executor resolution.
+	// Stage 6: budget hard-stop guardrail, secure prompt composition & executor resolution.
+	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
+		return HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     "gate_blocked",
+			Route:      route,
+			Reply:      fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, err.Error()),
+			GateState:  &gate,
+			DurationMS: time.Since(start).Milliseconds(),
+		}, err
+	}
+
 	execName := nonEmpty(e.cfg.Executor.Type, "echo")
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
@@ -236,6 +247,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)
 	}
+	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
 
 	output := dispRes.Output
 
@@ -332,6 +344,60 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		GateState:  &gate,
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func (e *Engine) checkBudget(ctx context.Context, actor, target string, start time.Time) error {
+	if e.store == nil || e.cfg.Budget.MonthlyLimitUSD <= 0 || !e.cfg.Budget.HardStop {
+		return nil
+	}
+	summary, err := e.store.MonthlyUsageSummary(ctx, "", e.cfg.Budget.MonthlyLimitUSD, e.cfg.Budget.WarnPercent)
+	if err != nil {
+		return err
+	}
+	if summary.TotalCostUSD >= e.cfg.Budget.MonthlyLimitUSD {
+		msg := fmt.Sprintf("monthly token budget limit exceeded ($%.4f / $%.2f USD)", summary.TotalCostUSD, e.cfg.Budget.MonthlyLimitUSD)
+		e.recordAudit(ctx, actor, "budget.hard_stop", target, "blocked", msg, time.Since(start).Milliseconds())
+		return errcode.ErrBudgetExceeded.WithMsg(msg)
+	}
+	return nil
+}
+
+func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispRes sdk.DispatchResult) {
+	if e.store == nil || dispRes.Usage == nil {
+		return
+	}
+	model := e.cfg.Executor.Model
+	if dispRes.Metadata != nil && strings.TrimSpace(dispRes.Metadata["model"]) != "" {
+		model = strings.TrimSpace(dispRes.Metadata["model"])
+	}
+	costUSD := e.cfg.Budget.CalculateCost(model, dispRes.Usage)
+	entry := store.UsageEntry{
+		RequestID:           logger.RequestIDFromContext(ctx),
+		Actor:               actor,
+		AgentName:           agentName,
+		Executor:            dispRes.Executor,
+		Model:               model,
+		PromptTokens:        dispRes.Usage.PromptTokens,
+		CompletionTokens:    dispRes.Usage.CompletionTokens,
+		CacheReadTokens:     dispRes.Usage.CacheReadTokens,
+		CacheCreationTokens: dispRes.Usage.CacheCreationTokens,
+		TotalTokens:         dispRes.Usage.TotalTokens,
+		CostUSD:             costUSD,
+	}
+	if err := e.store.RecordUsage(ctx, entry); err != nil {
+		logger.Warn(ctx, "failed to record usage entry", zap.Error(err))
+		return
+	}
+	if e.cfg.Budget.MonthlyLimitUSD > 0 {
+		if sum, err := e.store.MonthlyUsageSummary(ctx, "", e.cfg.Budget.MonthlyLimitUSD, e.cfg.Budget.WarnPercent); err == nil && sum.RiskLevel != store.BudgetRiskSafe {
+			logger.Warn(ctx, "monthly budget threshold reached",
+				zap.String("risk_level", sum.RiskLevel),
+				zap.Float64("total_cost_usd", sum.TotalCostUSD),
+				zap.Float64("projected_month_usd", sum.ProjectedMonthUSD),
+				zap.Float64("monthly_limit_usd", sum.MonthlyLimitUSD),
+			)
+		}
+	}
 }
 
 func (e *Engine) recordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {
