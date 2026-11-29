@@ -15,6 +15,7 @@ type Registry struct {
 	channels  map[string]Channel
 	trackers  map[string]Tracker
 	forges    map[string]Forge
+	jobs      map[string]Job
 }
 
 // NewRegistry creates an isolated Registry instance.
@@ -25,6 +26,7 @@ func NewRegistry() *Registry {
 		channels:  make(map[string]Channel),
 		trackers:  make(map[string]Tracker),
 		forges:    make(map[string]Forge),
+		jobs:      make(map[string]Job),
 	}
 }
 
@@ -123,6 +125,40 @@ func (r *Registry) RegisterForge(fg Forge) error {
 	}
 	r.forges[name] = fg
 	return nil
+}
+
+// RegisterJob registers a background Job in r.
+func (r *Registry) RegisterJob(j Job) error {
+	if j == nil {
+		return fmt.Errorf("job must not be nil")
+	}
+	name := strings.ToLower(strings.TrimSpace(j.Name()))
+	if name == "" {
+		return fmt.Errorf("job name must not be empty")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.jobs[name]; exists {
+		return fmt.Errorf("job %q already registered", name)
+	}
+	r.jobs[name] = j
+	return nil
+}
+
+// Jobs returns all registered Jobs sorted by name.
+func (r *Registry) Jobs() []Job {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.jobs))
+	for name := range r.jobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]Job, 0, len(names))
+	for _, name := range names {
+		out = append(out, r.jobs[name])
+	}
+	return out
 }
 
 // Forge retrieves a registered Forge by name.
@@ -252,6 +288,13 @@ func MustRegisterTracker(tr Tracker) {
 // MustRegisterForge registers a Forge on DefaultRegistry and panics on error.
 func MustRegisterForge(fg Forge) {
 	if err := defaultRegistry.RegisterForge(fg); err != nil {
+		panic(err)
+	}
+}
+
+// MustRegisterJob registers a background Job on DefaultRegistry and panics on error.
+func MustRegisterJob(j Job) {
+	if err := defaultRegistry.RegisterJob(j); err != nil {
 		panic(err)
 	}
 }

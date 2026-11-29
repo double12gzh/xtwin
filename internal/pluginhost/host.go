@@ -318,6 +318,20 @@ func (h *Host) Channels() []sdk.Channel {
 	return out
 }
 
+// Trackers returns all mounted Trackers sorted by name.
+func (h *Host) Trackers() []sdk.Tracker {
+	names := make([]string, 0, len(h.trackers))
+	for name := range h.trackers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]sdk.Tracker, 0, len(names))
+	for _, name := range names {
+		out = append(out, h.trackers[name])
+	}
+	return out
+}
+
 // ResolveExecutor finds an Executor across built-ins, L2 protocol plugins, and L3 SDK plugins.
 func (h *Host) ResolveExecutor(name string) (sdk.Executor, bool) {
 	ex, ok := h.executors[strings.ToLower(strings.TrimSpace(name))]

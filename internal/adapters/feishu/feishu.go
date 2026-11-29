@@ -206,8 +206,29 @@ func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string
 	return sawReady
 }
 
-// ParseInboundEvent converts a raw lark-cli JSON event line into a canonical sdk.Event.
+// ParseInboundEvent converts a raw lark-cli JSON event line into a canonical sdk.Event
+// (handling both IM messages and card.action.trigger interactive button callbacks).
 func ParseInboundEvent(eventKey, rawLine string) (sdk.Event, bool) {
+	if eventKey == "card.action.trigger" {
+		if act, ok := ParseCardActionEvent(rawLine); ok {
+			return sdk.Event{
+				ID:       fmt.Sprintf("card:%s:%s", act.ApprovalID, act.CallbackToken),
+				Channel:  "feishu",
+				ActorID:  act.ActorID,
+				ThreadID: act.ThreadID,
+				Kind:     "action",
+				Text:     act.Action,
+				Metadata: map[string]string{
+					"approval_id":    act.ApprovalID,
+					"action":         act.Action,
+					"callback_token": act.CallbackToken,
+					"event_key":      eventKey,
+				},
+				Timestamp: time.Now().UTC(),
+			}, true
+		}
+		return sdk.Event{}, false
+	}
 	var envelope map[string]any
 	if err := json.Unmarshal([]byte(rawLine), &envelope); err != nil {
 		return sdk.Event{}, false
@@ -288,11 +309,13 @@ func (c *Channel) Health(ctx context.Context) sdk.HealthReport {
 	if c.isNative {
 		mode = "native-go"
 	}
+	state, oauthDetail, hint := EvaluateOAuthHealth(authRes, c.cfg.WarnHours, time.Now().UTC())
 	return sdk.HealthReport{
-		Name:   c.Name(),
-		Kind:   string(sdk.PluginKindChannel),
-		State:  sdk.HealthHealthy,
-		Detail: fmt.Sprintf("lark-cli ready (%s, app=%s, auth_keys=%d)", mode, c.cfg.AppID, len(authRes)),
+		Name:       c.Name(),
+		Kind:       string(sdk.PluginKindChannel),
+		State:      state,
+		Detail:     fmt.Sprintf("lark-cli ready (%s, app=%s); %s", mode, c.cfg.AppID, oauthDetail),
+		ActionHint: hint,
 	}
 }
 
@@ -355,7 +378,7 @@ func (b *BaseTracker) SyncTask(ctx context.Context, taskID, status string, field
 		payload[k] = v
 	}
 	payload["task_id"] = taskID
-	payload["status"] = status
+	payload["status"] = b.mapStatus(status)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)

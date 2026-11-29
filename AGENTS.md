@@ -13,14 +13,16 @@
 - `pkg/app/` — Public CLI launcher (`app.Run()`) for external L3 Go SDK custom distributions
 - `pkg/{errcode,logger,response,version}/` — Shared error codes, structured `X-Request-Id` logging, JSON response contract, build metadata
 - `internal/config/` — Layered `config.yaml` + `.env` loader (zero company/personal hardcoding)
-- `internal/kernel/` — Microkernel: dynamic router, policy gate, secure `PromptPayload` fencing, execution pipeline
+- `internal/kernel/` — Microkernel: dynamic router, policy gate, atomic approval state machine, secure `PromptPayload` fencing, execution pipeline
+- `internal/scheduler/` — Unified 0-Token background job runner (overlap guard, `sync_cursors` freshness, `alert_cooldowns`, built-in reconciler/watcher/watchdog jobs)
+- `internal/service/` — Cross-platform per-workspace OS daemon supervisor (`launchd` / `systemd`: `io.xtwin.<workspace>`)
 - `internal/mcp/` — Pure-Go MCP Client runtime (`stdio` & Streamable HTTP / SSE) wired into `OpenAIExecutor` multi-turn tool calling
-- `internal/store/` — Pure-Go SQLite state store (tasks, slots, gate, `audit_logs`, `sync_cursors`)
+- `internal/store/` — Pure-Go SQLite state store (tasks, slots, gate, `approvals`, `alert_cooldowns`, `audit_logs`, `sync_cursors`)
 - `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
 - `internal/doctor/` — Actionable health, live MCP probe, and sync freshness diagnostics with secret redaction
 - `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai` with multi-turn MCP tool calling, `cli`)
-- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu`, `multica`, `orca`, `forge` for GitHub & GitCode)
-- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `plugin`, `mcp`, `gate`, `audit`, `task`, `forge`, `version`)
+- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `multica`, `orca`, `forge` for GitHub & GitCode)
+- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `approval`, `job`, `service`, `plugin`, `mcp`, `gate`, `audit`, `task`, `forge`, `version`)
 - `presets/` — Out-of-the-box workspace templates (`solo`, `team`, `rd-team`)
 - `examples/plugins/` — Runnable L1 (`daily-brief-pack`), L2 (`webhook-guard`, `mcp-notes-server`), and L3 (`sdk-custom-build`) plugin examples
 

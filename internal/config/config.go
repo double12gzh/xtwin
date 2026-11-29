@@ -30,6 +30,7 @@ const (
 // WorkspaceConfig defines paths and naming for a single XTwin workspace.
 type WorkspaceConfig struct {
 	Name         string `json:"name" yaml:"name"`
+	ServiceLabel string `json:"service_label,omitempty" yaml:"service_label,omitempty"`
 	TaskIDPrefix string `json:"task_id_prefix" yaml:"task_id_prefix"`
 	DataDir      string `json:"data_dir" yaml:"data_dir"`
 	LogDir       string `json:"log_dir" yaml:"log_dir"`
@@ -104,6 +105,7 @@ type FeishuChannelConfig struct {
 	AppID         string   `json:"app_id,omitempty" yaml:"app_id,omitempty"`
 	BotOpenID     string   `json:"bot_open_id,omitempty" yaml:"bot_open_id,omitempty"`
 	DefaultChatID string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	WarnHours     float64  `json:"warn_hours,omitempty" yaml:"warn_hours,omitempty"`
 	Events        []string `json:"events,omitempty" yaml:"events,omitempty"`
 }
 
@@ -114,15 +116,37 @@ type ChannelsConfig struct {
 
 // FeishuBaseTrackerConfig configures optional Feishu Bitable / Smart Table task synchronization.
 type FeishuBaseTrackerConfig struct {
-	Enabled   bool   `json:"enabled" yaml:"enabled"`
-	BaseToken string `json:"base_token,omitempty" yaml:"base_token,omitempty"`
-	TableID   string `json:"table_id,omitempty" yaml:"table_id,omitempty"`
-	CLIBin    string `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Enabled         bool              `json:"enabled" yaml:"enabled"`
+	BaseToken       string            `json:"base_token,omitempty" yaml:"base_token,omitempty"`
+	TableID         string            `json:"table_id,omitempty" yaml:"table_id,omitempty"`
+	CLIBin          string            `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	StatusMapping   map[string]string `json:"status_mapping,omitempty" yaml:"status_mapping,omitempty"`
+	TriggerStatuses []string          `json:"trigger_statuses,omitempty" yaml:"trigger_statuses,omitempty"`
 }
 
 // TrackersConfig holds optional external task ledger configurations.
 type TrackersConfig struct {
 	FeishuBase *FeishuBaseTrackerConfig `json:"feishu_base,omitempty" yaml:"feishu_base,omitempty"`
+}
+
+// SchedulerConfig configures the unified 0-Token background job runner in `xtwin serve`.
+type SchedulerConfig struct {
+	Enabled              bool   `json:"enabled" yaml:"enabled"`
+	PRReconcileInterval  string `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
+	TrackerWatchInterval string `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
+	WatchdogInterval     string `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
+	AlertCooldown        string `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
+	CleanupWorktree      bool   `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
+}
+
+// ParseDurationOr parses raw or returns fallback when empty/invalid.
+func ParseDurationOr(raw string, fallback time.Duration) time.Duration {
+	if s := strings.TrimSpace(raw); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
 }
 
 // MulticaExecutorConfig configures the optional Multica CLI execution backend.
@@ -189,6 +213,7 @@ type Config struct {
 	Executors     ExecutorsConfig        `json:"executors,omitempty" yaml:"executors,omitempty"`
 	Channels      ChannelsConfig         `json:"channels,omitempty" yaml:"channels,omitempty"`
 	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
+	Scheduler     SchedulerConfig        `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
 	Repos         map[string]RepoConfig  `json:"repos,omitempty" yaml:"repos,omitempty"`
 	Plugins       []sdk.PluginManifest   `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 	MCPServers    []MCPServerConfig      `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
@@ -278,6 +303,13 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Workspace.Name == "" {
 		cfg.Workspace.Name = filepath.Base(cfg.WorkspaceRoot)
+	}
+	if cfg.Workspace.ServiceLabel == "" {
+		safeName := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(cfg.Workspace.Name), " ", "-"))
+		if safeName == "" {
+			safeName = "default"
+		}
+		cfg.Workspace.ServiceLabel = "io.xtwin." + safeName
 	}
 	if cfg.Workspace.TaskIDPrefix == "" {
 		cfg.Workspace.TaskIDPrefix = "T"

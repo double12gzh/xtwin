@@ -124,6 +124,7 @@ See [`examples/plugins/sdk-custom-build/`](examples/plugins/sdk-custom-build/) â
 ## Documentation
 
 - [RFC-001: Microkernel & Non-Invasive Plugin Architecture](docs/architecture/RFC-001-microkernel-and-plugins.md)
+- [RFC-002: Runtime Control Loop, Channel-Agnostic Approvals & OS Supervision](docs/architecture/RFC-002-runtime-control-loop.md)
 - [AGENTS.md](AGENTS.md)
 
 ## License
