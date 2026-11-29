@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -71,4 +72,51 @@ func TestFeishuChannelSendParseAndDynamicCommands(t *testing.T) {
 	if rep := tr.Health(context.Background()); rep.State != sdk.HealthHealthy {
 		t.Fatalf("expected healthy tracker, got %#v", rep)
 	}
+
+	// Verify InteractiveChannel card parsing, WatchableTracker polling, status_mapping, and OAuth expiry.
+	cardEvent := `{"event":{"token":"tok-1","operator":{"open_id":"ou_owner"},"context":{"open_chat_id":"oc_1"},"action":{"value":{"action":"approve","approval_id":"APR-001"}}}}`
+	act, ok := ParseCardActionEvent(cardEvent)
+	if !ok || act.ApprovalID != "APR-001" || act.Action != "approve" || act.ActorID != "ou_owner" {
+		t.Fatalf("unexpected parsed card action: ok=%v act=%#v", ok, act)
+	}
+
+	trMapped := NewBaseTracker(config.FeishuBaseTrackerConfig{
+		Enabled:       true,
+		BaseToken:     "b_1",
+		TableID:       "tbl_1",
+		StatusMapping: map[string]string{"merged": "已合并"},
+	})
+	trMapped.execFn = func(_ context.Context, _ string, _ []string, _ string) (string, string, error) {
+		return `{"ok":true,"data":{"record_id_list":["rec1"],"fields":["title","status"],"data":[["Demo","pending"]]}}`, "", nil
+	}
+	if trMapped.mapStatus("merged") != "已合并" {
+		t.Fatalf("expected status_mapping applied, got %q", trMapped.mapStatus("merged"))
+	}
+	recs, err := trMapped.PollRecords(context.Background(), 10)
+	if err != nil || len(recs) != 1 || recs[0].RecordID != "rec1" || recs[0].Title != "Demo" || recs[0].Hash == "" {
+		t.Fatalf("unexpected polled records: %#v err=%v", recs, err)
+	}
+
+	oauthPayload := map[string]any{
+		"identities": map[string]any{
+			"user": map[string]any{
+				"available":        true,
+				"tokenStatus":      "valid",
+				"refreshExpiresAt": "2026-11-30T10:00:00Z",
+			},
+		},
+	}
+	state, detail, _ := EvaluateOAuthHealth(oauthPayload, 48, parseMustTime(t, "2026-11-29T12:00:00Z"))
+	if state != sdk.HealthWarning || !strings.Contains(detail, "expiring") {
+		t.Fatalf("expected OAuth warning within 48h, got state=%s detail=%q", state, detail)
+	}
+}
+
+func parseMustTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
 }

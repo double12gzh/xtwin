@@ -69,4 +69,35 @@ func TestStoreTasksSlotsAuditAndCursors(t *testing.T) {
 	if err != nil || !advanced {
 		t.Fatalf("expected tie-break cursor_id advance, got advanced=%v err=%v", advanced, err)
 	}
+
+	// Verify atomic approval transitions and alert cooldowns.
+	apr, err := st.CreateApproval(ctx, Approval{
+		Kind:        "task_dispatch",
+		TargetAgent: "worker",
+		Subject:     "Ship feature",
+		PayloadJSON: `{"task_id":"MY-001"}`,
+	})
+	if err != nil || apr.ID != "APR-001" || apr.Status != ApprovalPending {
+		t.Fatalf("unexpected approval: %#v err=%v", apr, err)
+	}
+	dec1, changed, err := st.TransitionApproval(ctx, apr.ID, ApprovalApproved, "owner-1")
+	if err != nil || !changed || dec1.Status != ApprovalApproved {
+		t.Fatalf("first transition should succeed: %#v changed=%v err=%v", dec1, changed, err)
+	}
+	_, changed2, err := st.TransitionApproval(ctx, apr.ID, ApprovalApproved, "owner-1")
+	if err != nil || changed2 {
+		t.Fatalf("second transition must be idempotent no-op: changed=%v err=%v", changed2, err)
+	}
+
+	should, err := st.ShouldSendAlert(ctx, "oauth:feishu", 3600*1e9)
+	if err != nil || !should {
+		t.Fatalf("expected initial alert allowed, got should=%v err=%v", should, err)
+	}
+	if err := st.MarkAlertSent(ctx, "oauth:feishu", "expiring soon"); err != nil {
+		t.Fatalf("MarkAlertSent failed: %v", err)
+	}
+	should2, err := st.ShouldSendAlert(ctx, "oauth:feishu", 3600*1e9)
+	if err != nil || should2 {
+		t.Fatalf("expected cooldown to suppress duplicate alert, got should=%v err=%v", should2, err)
+	}
 }

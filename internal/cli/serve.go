@@ -18,7 +18,7 @@ import (
 func (a *app) newServeCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "serve",
-		Short: "Run XTwin long-lived daemon listening on all enabled ServeableChannels",
+		Short: "Run XTwin long-lived daemon (ServeableChannels + Interactive callbacks + 0-Token Scheduler)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
@@ -35,26 +35,41 @@ func (a *app) newServeCmd() *cobra.Command {
 					serveables = append(serveables, sc)
 				}
 			}
-			if len(serveables) == 0 {
+			if len(serveables) == 0 && !deps.cfg.Scheduler.Enabled {
 				return errcode.ErrConfigInvalid.
-					WithMsg("no serveable inbound channels enabled in workspace config").
-					WithHint("enable a channel such as channels.feishu.enabled: true in config.yaml, or use 'xtwin chat' for CLI mode")
+					WithMsg("neither serveable channels nor scheduler are enabled in workspace config").
+					WithHint("enable channels.feishu.enabled: true or scheduler.enabled: true in config.yaml, or use 'xtwin chat'")
 			}
 
 			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
 			logger.Info(ctx, "starting xtwin daemon",
 				zap.String("workspace", deps.cfg.Workspace.Name),
 				zap.Int("channels", len(serveables)),
+				zap.Bool("scheduler_enabled", deps.cfg.Scheduler.Enabled),
 				zap.String("executor", deps.cfg.Executor.Type),
 			)
 
 			var wg sync.WaitGroup
+			if deps.cfg.Scheduler.Enabled {
+				runner := buildScheduler(deps, eng)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					logger.Info(ctx, "starting 0-token background scheduler", zap.Int("jobs", len(runner.List())))
+					runner.Start(ctx)
+				}()
+			}
+
 			for _, sc := range serveables {
 				wg.Add(1)
 				go func(channel sdk.ServeableChannel) {
 					defer wg.Done()
 					logger.Info(ctx, "channel listener starting", zap.String("channel", channel.Name()))
 					listenErr := channel.Listen(ctx, func(evCtx context.Context, ev sdk.Event) {
+						if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
+							handleInboundAction(evCtx, eng, channel, ev)
+							return
+						}
 						res, handleErr := eng.HandleEvent(evCtx, ev)
 						if handleErr != nil {
 							logger.Warn(evCtx, "event handling failed",
@@ -88,5 +103,34 @@ func (a *app) newServeCmd() *cobra.Command {
 			logger.Info(ctx, "xtwin daemon stopped gracefully")
 			return nil
 		},
+	}
+}
+
+func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {
+	act := sdk.ActionEvent{
+		ApprovalID:    ev.Metadata["approval_id"],
+		Action:        ev.Metadata["action"],
+		ActorID:       ev.ActorID,
+		CallbackToken: ev.Metadata["callback_token"],
+		Channel:       ch.Name(),
+		ThreadID:      ev.ThreadID,
+		Metadata:      ev.Metadata,
+	}
+	outcome, err := eng.HandleAction(ctx, act)
+	if err != nil {
+		logger.Warn(ctx, "approval action handling failed",
+			zap.String("approval_id", act.ApprovalID),
+			zap.String("action", act.Action),
+			zap.Error(err),
+		)
+		return
+	}
+	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+		if updErr := ic.UpdateCallbackCard(ctx, act.CallbackToken, outcome, act.ActorID); updErr != nil {
+			logger.Warn(ctx, "failed updating interactive callback card",
+				zap.String("approval_id", act.ApprovalID),
+				zap.Error(updErr),
+			)
+		}
 	}
 }

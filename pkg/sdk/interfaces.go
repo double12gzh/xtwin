@@ -1,6 +1,9 @@
 package sdk
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Executor runs a dispatched prompt against an AI model, CLI agent, or orchestration backend.
 type Executor interface {
@@ -30,11 +33,31 @@ type ServeableChannel interface {
 	Listen(ctx context.Context, onEvent func(context.Context, Event)) error
 }
 
+// InteractiveChannel is an optional extension of Channel for rich approval cards and button callbacks.
+type InteractiveChannel interface {
+	Channel
+	SendApprovalCard(ctx context.Context, threadID string, card ApprovalCard) (string, error)
+	UpdateCallbackCard(ctx context.Context, callbackToken string, outcome ActionOutcome, operatorID string) error
+}
+
 // Tracker synchronizes XTwin tasks with an external ledger (Feishu Base, Linear, Jira, Notion).
 type Tracker interface {
 	Name() string
 	SyncTask(ctx context.Context, taskID, status string, fields map[string]any) error
 	Health(ctx context.Context) HealthReport
+}
+
+// WatchableTracker is an optional extension of Tracker that supports 0-Token incremental polling.
+type WatchableTracker interface {
+	Tracker
+	PollRecords(ctx context.Context, limit int) ([]TrackerRecord, error)
+}
+
+// Job is a periodic 0-Token background reconciler, watcher, or watchdog managed by XTwin's Scheduler.
+type Job interface {
+	Name() string
+	Interval() time.Duration
+	Run(ctx context.Context, dryRun bool) (JobResult, error)
 }
 
 // Forge abstracts Git hosting platforms (GitHub, GitCode, GitLab, Gitee) for PR lifecycle operations.

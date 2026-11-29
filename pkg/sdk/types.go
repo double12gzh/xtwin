@@ -131,8 +131,73 @@ const (
 	PluginKindChannel  PluginKind = "channel"
 	PluginKindTracker  PluginKind = "tracker"
 	PluginKindForge    PluginKind = "forge"
+	PluginKindJob      PluginKind = "job"
 	PluginKindPack     PluginKind = "pack" // L1 declarative persona / skill pack
 )
+
+// ActionEvent represents a channel-agnostic human decision (card click, button press, or CLI approval).
+type ActionEvent struct {
+	ApprovalID    string            `json:"approval_id"`
+	Action        string            `json:"action"` // approve | defer | reject
+	ActorID       string            `json:"actor_id"`
+	CallbackToken string            `json:"callback_token,omitempty"`
+	Channel       string            `json:"channel,omitempty"`
+	ThreadID      string            `json:"thread_id,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+}
+
+// ApprovalCard describes a pending human-in-the-loop approval rendered by an InteractiveChannel.
+type ApprovalCard struct {
+	ApprovalID string            `json:"approval_id"`
+	Kind       string            `json:"kind"`
+	Title      string            `json:"title"`
+	Subject    string            `json:"subject"`
+	AgentName  string            `json:"agent_name,omitempty"`
+	Summary    string            `json:"summary,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+}
+
+// ActionOutcome is the normalized visual update returned after processing an ActionEvent.
+type ActionOutcome struct {
+	ApprovalID string `json:"approval_id"`
+	Status     string `json:"status"` // approved | deferred | rejected | already_decided
+	Title      string `json:"title"`
+	Theme      string `json:"theme"` // green | orange | grey | red
+	Body       string `json:"body"`
+}
+
+// TrackerRecord is a normalized row/issue snapshot returned by a WatchableTracker.
+type TrackerRecord struct {
+	RecordID string         `json:"record_id"`
+	Title    string         `json:"title"`
+	Status   string         `json:"status"`
+	URL      string         `json:"url,omitempty"`
+	Fields   map[string]any `json:"fields,omitempty"`
+	Hash     string         `json:"hash"`
+}
+
+// AlertNotice represents a cooldown-guarded operational alert emitted by a background Job.
+type AlertNotice struct {
+	Key        string      `json:"key"`
+	Severity   HealthState `json:"severity"` // warning | danger
+	Title      string      `json:"title"`
+	Body       string      `json:"body"`
+	ActionHint string      `json:"action_hint,omitempty"`
+}
+
+// JobResult summarizes one execution tick of a 0-Token background Job.
+type JobResult struct {
+	JobName        string            `json:"job_name"`
+	DryRun         bool              `json:"dry_run,omitempty"`
+	Checked        int               `json:"checked"`
+	Changed        int               `json:"changed"`
+	Summary        string            `json:"summary"`
+	NextCursorTime string            `json:"next_cursor_time,omitempty"`
+	NextCursorID   string            `json:"next_cursor_id,omitempty"`
+	Alerts         []AlertNotice     `json:"alerts,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	DurationMS     int64             `json:"duration_ms"`
+}
 
 // PRSummary is the normalized Pull Request / Merge Request view returned by any Forge adapter.
 type PRSummary struct {

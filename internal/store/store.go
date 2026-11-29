@@ -46,6 +46,11 @@ type Task struct {
 	Channel    string `json:"channel,omitempty"`
 	ExternalID string `json:"external_id,omitempty"`
 	RequestID  string `json:"request_id,omitempty"`
+	Repo       string `json:"repo,omitempty"`
+	PRNumber   int    `json:"pr_number,omitempty"`
+	PRURL      string `json:"pr_url,omitempty"`
+	Worktree   string `json:"worktree,omitempty"`
+	SourceRef  string `json:"source_ref,omitempty"`
 	CreatedAt  string `json:"created_at"`
 	UpdatedAt  string `json:"updated_at"`
 }
@@ -186,7 +191,7 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	return nil
+	return s.migrateControlLoop(ctx)
 }
 
 // GetGateState reads the current gate configuration from SQLite.
@@ -283,7 +288,7 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	}
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, title, agent_name, status, channel, external_id, request_id, created_at, updated_at
+		`SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
 		 FROM tasks ORDER BY created_at DESC, id DESC LIMIT ?`,
 		limit,
 	)
@@ -295,7 +300,10 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	out := make([]Task, 0, limit)
 	for rows.Next() {
 		var t Task
-		if scanErr := rows.Scan(&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID, &t.CreatedAt, &t.UpdatedAt); scanErr != nil {
+		if scanErr := rows.Scan(
+			&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID,
+			&t.Repo, &t.PRNumber, &t.PRURL, &t.Worktree, &t.SourceRef, &t.CreatedAt, &t.UpdatedAt,
+		); scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}
 		out = append(out, t)

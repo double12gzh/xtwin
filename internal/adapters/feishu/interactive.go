@@ -1,0 +1,245 @@
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// BuildApprovalCard constructs a Feishu interactive approval card bound to a canonical ApprovalID.
+func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
+	title := strings.TrimSpace(card.Title)
+	if title == "" {
+		title = fmt.Sprintf("Approval Required | %s", card.ApprovalID)
+	}
+	mdLines := []string{
+		fmt.Sprintf("**Approval ID**: `%s`", card.ApprovalID),
+		fmt.Sprintf("**Subject**: %s", card.Subject),
+	}
+	if card.AgentName != "" {
+		mdLines = append(mdLines, fmt.Sprintf("**Target Agent**: `%s`", card.AgentName))
+	}
+	if strings.TrimSpace(card.Summary) != "" {
+		mdLines = append(mdLines, "", card.Summary)
+	}
+	return map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": "orange",
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+		},
+		"elements": []any{
+			map[string]any{"tag": "markdown", "content": strings.Join(mdLines, "\n")},
+			map[string]any{"tag": "hr"},
+			map[string]any{
+				"tag": "action",
+				"actions": []any{
+					map[string]any{
+						"tag":  "button",
+						"type": "primary",
+						"text": map[string]any{"tag": "plain_text", "content": "Approve"},
+						"value": map[string]any{
+							"action":      "approve",
+							"approval_id": card.ApprovalID,
+						},
+					},
+					map[string]any{
+						"tag":  "button",
+						"type": "default",
+						"text": map[string]any{"tag": "plain_text", "content": "Defer"},
+						"value": map[string]any{
+							"action":      "defer",
+							"approval_id": card.ApprovalID,
+						},
+					},
+					map[string]any{
+						"tag":  "button",
+						"type": "danger",
+						"text": map[string]any{"tag": "plain_text", "content": "Reject"},
+						"value": map[string]any{
+							"action":      "reject",
+							"approval_id": card.ApprovalID,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// SendApprovalCard implements sdk.InteractiveChannel by delivering an interactive approval card.
+func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	target := strings.TrimSpace(threadID)
+	if target == "" {
+		target = c.cfg.DefaultChatID
+	}
+	if target == "" {
+		return "", errcode.ErrParamMissing.WithMsg("SendApprovalCard requires threadID or channels.feishu.default_chat_id")
+	}
+	receiveType := "chat_id"
+	if strings.HasPrefix(target, "ou_") {
+		receiveType = "open_id"
+	}
+	cardJSON, err := json.Marshal(BuildApprovalCard(card))
+	if err != nil {
+		return "", errcode.ErrInternal.Wrap(err)
+	}
+	paramsJSON, _ := json.Marshal(map[string]string{"receive_id_type": receiveType})
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"receive_id": target,
+		"msg_type":   "interactive",
+		"content":    string(cardJSON),
+	})
+	res, err := c.runJSON(ctx, []string{
+		"api", "POST", "/open-apis/im/v1/messages",
+		"--as", "bot", "--params", string(paramsJSON), "--data", "-", "--json",
+	}, string(bodyBytes))
+	if err != nil {
+		return "", err
+	}
+	if data, ok := res["data"].(map[string]any); ok {
+		if mid, ok2 := data["message_id"].(string); ok2 {
+			return mid, nil
+		}
+	}
+	return "", nil
+}
+
+// UpdateCallbackCard implements sdk.InteractiveChannel via Feishu delayed card update by callback token.
+func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, outcome sdk.ActionOutcome, operatorID string) error {
+	if strings.TrimSpace(callbackToken) == "" {
+		return nil
+	}
+	card := BuildProgressCard(ProgressCardOpts{
+		Title:       outcome.Title,
+		Agent:       outcome.ApprovalID,
+		StatusLabel: outcome.Status,
+		Template:    outcome.Theme,
+		Body:        outcome.Body,
+	})
+	payload := map[string]any{
+		"token": callbackToken,
+		"card":  card,
+	}
+	if strings.TrimSpace(operatorID) != "" {
+		payload["open_ids"] = []string{operatorID}
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	_, err = c.runJSON(ctx, []string{
+		"api", "POST", "/open-apis/interactive/v1/card/update",
+		"--as", "bot", "--data", "-", "--json",
+	}, string(bodyBytes))
+	return err
+}
+
+// ParseCardActionEvent extracts a canonical sdk.ActionEvent from a Feishu `card.action.trigger` JSON event.
+func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
+	var envelope map[string]any
+	if err := json.Unmarshal([]byte(rawLine), &envelope); err != nil {
+		return sdk.ActionEvent{}, false
+	}
+	evMap, ok := envelope["event"].(map[string]any)
+	if !ok {
+		return sdk.ActionEvent{}, false
+	}
+	actionMap, _ := evMap["action"].(map[string]any)
+	valMap, _ := actionMap["value"].(map[string]any)
+	action, _ := valMap["action"].(string)
+	approvalID, _ := valMap["approval_id"].(string)
+	if strings.TrimSpace(action) == "" || strings.TrimSpace(approvalID) == "" {
+		return sdk.ActionEvent{}, false
+	}
+	operatorMap, _ := evMap["operator"].(map[string]any)
+	actorID, _ := operatorMap["open_id"].(string)
+	token, _ := evMap["token"].(string)
+	ctxMap, _ := evMap["context"].(map[string]any)
+	chatID, _ := ctxMap["open_chat_id"].(string)
+
+	return sdk.ActionEvent{
+		ApprovalID:    strings.TrimSpace(approvalID),
+		Action:        strings.TrimSpace(action),
+		ActorID:       strings.TrimSpace(actorID),
+		CallbackToken: strings.TrimSpace(token),
+		Channel:       "feishu",
+		ThreadID:      strings.TrimSpace(chatID),
+	}, true
+}
+
+// SyncSlashCommands idempotently registers all dynamically derived slash commands on the Feishu app.
+func (c *Channel) SyncSlashCommands(ctx context.Context, cfg *config.Config, dryRun bool) ([]SlashCommand, error) {
+	cmds := DynamicSlashCommands(cfg)
+	for _, spec := range cmds {
+		args := []string{
+			"application", "+slash-command-create", "--as", "bot",
+			"--command", spec.Command,
+			"--description", spec.Description,
+			"--force", "--json",
+		}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
+		if _, err := c.runJSON(ctx, args, ""); err != nil {
+			return nil, err
+		}
+	}
+	return cmds, nil
+}
+
+// EvaluateOAuthHealth evaluates `lark-cli auth status --json` into a HealthState and human summary.
+func EvaluateOAuthHealth(payload map[string]any, warnHours float64, now time.Time) (sdk.HealthState, string, string) {
+	if warnHours <= 0 {
+		warnHours = 48.0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	identities, _ := payload["identities"].(map[string]any)
+	user, _ := identities["user"].(map[string]any)
+	if len(user) == 0 {
+		// Bot-only workspace or older CLI output: treat as healthy if payload parsed cleanly.
+		return sdk.HealthHealthy, "bot identity ready (no user OAuth configured)", ""
+	}
+	avail, _ := user["available"].(bool)
+	status, _ := user["tokenStatus"].(string)
+	if status == "" {
+		status, _ = user["status"].(string)
+	}
+	statusLower := strings.ToLower(strings.TrimSpace(status))
+	if !avail || statusLower == "expired" || statusLower == "invalid" || statusLower == "revoked" {
+		return sdk.HealthDanger, fmt.Sprintf("Feishu User OAuth %s", statusLower), "run 'lark-cli auth login --recommend' to re-authorize"
+	}
+
+	if refreshRaw, _ := user["refreshExpiresAt"].(string); strings.TrimSpace(refreshRaw) != "" {
+		if ts, ok := parseTimestamp(refreshRaw); ok {
+			hoursLeft := math.Round(ts.Sub(now).Hours()*10) / 10
+			if hoursLeft <= 0 {
+				return sdk.HealthDanger, "Feishu User refresh_token expired", "run 'lark-cli auth login --recommend' to re-authorize"
+			}
+			if hoursLeft <= warnHours {
+				return sdk.HealthWarning, fmt.Sprintf("Feishu User OAuth expiring in %.1fh (threshold %.0fh)", hoursLeft, warnHours), "run 'lark-cli auth login --recommend' before expiry"
+			}
+			return sdk.HealthHealthy, fmt.Sprintf("Feishu User OAuth valid (%.1f days left)", hoursLeft/24.0), ""
+		}
+	}
+	return sdk.HealthHealthy, fmt.Sprintf("Feishu User OAuth status=%s", statusLower), ""
+}
+
+func parseTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}

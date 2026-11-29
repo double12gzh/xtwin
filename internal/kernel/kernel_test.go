@@ -153,3 +153,47 @@ func TestEngineEndToEndWithHookAndAudit(t *testing.T) {
 		t.Fatalf("expected at least 2 audit entries, got %d err=%v", len(audits), err)
 	}
 }
+
+func TestEngineApprovalLifecycleAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant", Coordinator: "pm"},
+		Agents:   map[string]config.AgentConfig{"assistant": {}, "pm": {}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	res := &fakeResolver{executors: map[string]sdk.Executor{"echo": mockExec{}}}
+	eng := NewEngine(cfg, st, res)
+
+	task, err := st.CreateTask(ctx, "Deploy API", "pm", store.TaskStatusPending, "feishu", "", "req-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr, err := eng.RequestApproval(ctx, "task_dispatch", "pm", "Deploy API", ApprovalPayload{
+		TaskID: task.ID,
+		Prompt: "Implement /healthz",
+	}, "feishu", "oc_1")
+	if err != nil || apr.ID != "APR-001" {
+		t.Fatalf("RequestApproval failed: %#v err=%v", apr, err)
+	}
+
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "stranger"}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner, got %v", err)
+	}
+
+	out1, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"})
+	if err != nil || out1.Status != store.ApprovalApproved || out1.Theme != "green" {
+		t.Fatalf("expected approved outcome, got %#v err=%v", out1, err)
+	}
+	out2, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"})
+	if err != nil || out2.Status != "already_decided" {
+		t.Fatalf("expected idempotent already_decided on replay, got %#v err=%v", out2, err)
+	}
+}

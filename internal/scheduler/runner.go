@@ -1,0 +1,225 @@
+// Package scheduler implements XTwin's unified 0-Token background job runner with
+// single-flight overlap protection, automatic sync_cursors freshness tracking, and cooldown-guarded alerting.
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// JobInfo summarizes a registered background job.
+type JobInfo struct {
+	Name     string `json:"name"`
+	Interval string `json:"interval"`
+}
+
+// Runner executes registered sdk.Jobs periodically or on-demand via CLI.
+type Runner struct {
+	store         *store.Store
+	channels      []sdk.Channel
+	ownerIDs      []string
+	alertCooldown time.Duration
+	mu            sync.RWMutex
+	jobs          map[string]sdk.Job
+	running       sync.Map // map[string]*sync.Mutex for single-flight overlap protection
+}
+
+// NewRunner constructs a Scheduler Runner.
+func NewRunner(st *store.Store, channels []sdk.Channel, ownerIDs []string, alertCooldown time.Duration) *Runner {
+	if alertCooldown <= 0 {
+		alertCooldown = 12 * time.Hour
+	}
+	return &Runner{
+		store:         st,
+		channels:      channels,
+		ownerIDs:      ownerIDs,
+		alertCooldown: alertCooldown,
+		jobs:          make(map[string]sdk.Job),
+	}
+}
+
+// Register adds a Job to the Runner.
+func (r *Runner) Register(j sdk.Job) {
+	if j == nil {
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(j.Name()))
+	if name == "" {
+		return
+	}
+	r.mu.Lock()
+	r.jobs[name] = j
+	r.mu.Unlock()
+}
+
+// List returns metadata for all registered jobs sorted by name.
+func (r *Runner) List() []JobInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.jobs))
+	for name := range r.jobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]JobInfo, 0, len(names))
+	for _, name := range names {
+		j := r.jobs[name]
+		out = append(out, JobInfo{
+			Name:     name,
+			Interval: j.Interval().String(),
+		})
+	}
+	return out
+}
+
+// RunOnce executes a single named job with overlap guard, cursor advance, audit, and cooldown alerts.
+func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.JobResult, error) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	r.mu.RLock()
+	job, ok := r.jobs[key]
+	r.mu.RUnlock()
+	if !ok {
+		return sdk.JobResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown background job %q", name))
+	}
+
+	lockVal, _ := r.running.LoadOrStore(key, &sync.Mutex{})
+	jobMu, _ := lockVal.(*sync.Mutex)
+	if !jobMu.TryLock() {
+		return sdk.JobResult{
+			JobName: key,
+			DryRun:  dryRun,
+			Summary: "skipped: previous run still in progress",
+		}, nil
+	}
+	defer jobMu.Unlock()
+
+	start := time.Now()
+	jobCtx, reqID := logger.EnsureRequestID(ctx, "job-"+key)
+	res, err := job.Run(jobCtx, dryRun)
+	res.JobName = key
+	res.DryRun = dryRun
+	res.DurationMS = time.Since(start).Milliseconds()
+
+	if err != nil {
+		logger.Warn(jobCtx, "background job failed", zap.String("job", key), zap.Error(err))
+		if r.store != nil && !dryRun {
+			_ = r.store.RecordAudit(jobCtx, store.AuditEntry{
+				RequestID:  reqID,
+				Actor:      "scheduler",
+				Action:     "job." + key,
+				Target:     key,
+				Status:     "error",
+				Summary:    err.Error(),
+				DurationMS: res.DurationMS,
+			})
+		}
+		return res, err
+	}
+
+	if r.store != nil && !dryRun {
+		cursorTime := res.NextCursorTime
+		if cursorTime == "" {
+			cursorTime = time.Now().UTC().Format(time.RFC3339)
+		}
+		cursorID := res.NextCursorID
+		if cursorID == "" {
+			cursorID = reqID
+		}
+		_, _ = r.store.AdvanceCursor(jobCtx, "job:"+key, cursorTime, cursorID)
+
+		if res.Changed > 0 {
+			_ = r.store.RecordAudit(jobCtx, store.AuditEntry{
+				RequestID:  reqID,
+				Actor:      "scheduler",
+				Action:     "job." + key,
+				Target:     key,
+				Status:     "ok",
+				Summary:    res.Summary,
+				DurationMS: res.DurationMS,
+			})
+		}
+		r.dispatchAlerts(jobCtx, res.Alerts)
+	}
+	return res, nil
+}
+
+// Start launches periodic ticker goroutines for all registered jobs until ctx is canceled.
+func (r *Runner) Start(ctx context.Context) {
+	r.mu.RLock()
+	jobs := make([]sdk.Job, 0, len(r.jobs))
+	for _, j := range r.jobs {
+		if j.Interval() > 0 {
+			jobs = append(jobs, j)
+		}
+	}
+	r.mu.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(job sdk.Job) {
+			defer wg.Done()
+			ticker := time.NewTicker(job.Interval())
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					res, err := r.RunOnce(ctx, job.Name(), false)
+					if err == nil && res.Changed > 0 {
+						logger.Info(ctx, "background job completed with changes",
+							zap.String("job", job.Name()),
+							zap.Int("checked", res.Checked),
+							zap.Int("changed", res.Changed),
+							zap.String("summary", res.Summary),
+						)
+					}
+				}
+			}
+		}(j)
+	}
+	wg.Wait()
+}
+
+func (r *Runner) dispatchAlerts(ctx context.Context, alerts []sdk.AlertNotice) {
+	if len(alerts) == 0 || len(r.channels) == 0 || len(r.ownerIDs) == 0 {
+		return
+	}
+	for _, alert := range alerts {
+		key := strings.TrimSpace(alert.Key)
+		if key == "" {
+			continue
+		}
+		should, err := r.store.ShouldSendAlert(ctx, key, r.alertCooldown)
+		if err != nil || !should {
+			continue
+		}
+		msg := fmt.Sprintf("[%s] %s\n%s", strings.ToUpper(string(alert.Severity)), alert.Title, alert.Body)
+		if alert.ActionHint != "" {
+			msg += "\nAction: " + alert.ActionHint
+		}
+		sent := false
+		for _, ch := range r.channels {
+			for _, owner := range r.ownerIDs {
+				if sendErr := ch.Send(ctx, owner, msg, nil); sendErr == nil {
+					sent = true
+				}
+			}
+		}
+		if sent {
+			_ = r.store.MarkAlertSent(ctx, key, alert.Title)
+		}
+	}
+}
