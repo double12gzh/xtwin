@@ -90,7 +90,30 @@ const (
 	metricStatusError           = "error"
 	metricStatusPendingApproval = "pending_approval"
 	metricStatusGateBlocked     = "gate_blocked"
+	metricStatusInFlight        = "in_flight"
 )
+
+type deferredReplayContextKey struct{}
+
+// ErrEventInFlight indicates an inbound event is currently being processed by another active worker.
+var ErrEventInFlight = errcode.ErrSlotLocked.WithMsg("inbound event is currently in flight")
+
+// WithDeferredReplay marks ctx as originating from DeferredReplayerJob so in-flight
+// dedup collisions return ErrEventInFlight instead of a silent "duplicate" status.
+func WithDeferredReplay(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, deferredReplayContextKey{}, true)
+}
+
+func isDeferredReplayContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(deferredReplayContextKey{}).(bool)
+	return v
+}
 
 // EventMetricKey identifies a low-cardinality (channel, status) runtime counter bucket.
 type EventMetricKey struct {
@@ -405,18 +428,31 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		claimedDedupID    string
 		claimedStoreDedup bool
 		claimedMemDedup   bool
+		executed          bool
+		dedupTTL          time.Duration
 	)
 	defer func() {
-		if retErr != nil && res.Approval == nil && claimedDedupID != "" {
-			if claimedStoreDedup && e.store != nil {
-				delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
-				if delErr := e.store.DeleteInboundDedup(delCtx, ev.Channel, claimedDedupID); delErr != nil {
-					logger.Warn(ctx, "failed releasing inbound dedup claim after error", zap.Error(delErr))
+		if claimedDedupID != "" {
+			shouldCommitDedup := executed || res.Approval != nil || retErr == nil
+			if shouldCommitDedup {
+				if claimedStoreDedup && e.store != nil {
+					promCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+					if promErr := e.store.PromoteInboundDedup(promCtx, ev.Channel, claimedDedupID, store.InboundDedupAccepted, dedupTTL); promErr != nil {
+						logger.Warn(ctx, "failed promoting inbound dedup claim to accepted", zap.Error(promErr))
+					}
+					cancel()
 				}
-				cancel()
-			}
-			if claimedMemDedup && e.dedup != nil {
-				e.dedup.Delete(dedupFallbackKey(ev.Channel, claimedDedupID))
+			} else {
+				if claimedStoreDedup && e.store != nil {
+					delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+					if delErr := e.store.DeleteInboundDedup(delCtx, ev.Channel, claimedDedupID); delErr != nil {
+						logger.Warn(ctx, "failed releasing inbound dedup claim after error", zap.Error(delErr))
+					}
+					cancel()
+				}
+				if claimedMemDedup && e.dedup != nil {
+					e.dedup.Delete(dedupFallbackKey(ev.Channel, claimedDedupID))
+				}
 			}
 		}
 		status := res.Status
@@ -442,13 +478,15 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	if evID := strings.TrimSpace(ev.ID); evID != "" {
-		isDup := false
+		var (
+			isDup            bool
+			existingDecision string
+		)
 		if e.store != nil {
-			var ttl time.Duration
 			if e.cfg != nil {
-				ttl = e.cfg.Outbox.DedupTTLDuration()
+				dedupTTL = e.cfg.Outbox.DedupTTLDuration()
 			}
-			dup, dupErr := e.store.RecordInboundDedup(ctx, ev.Channel, evID, "accepted", ttl)
+			dup, prevDec, dupErr := e.store.ClaimInboundDedup(ctx, ev.Channel, evID, store.InboundDedupInFlight, dedupTTL)
 			if dupErr != nil {
 				logger.Warn(ctx, "persistent inbound dedup failed; falling back to memory cache", zap.Error(dupErr))
 				isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
@@ -458,6 +496,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 				}
 			} else {
 				isDup = dup
+				existingDecision = prevDec
 				if !isDup {
 					claimedDedupID = evID
 					claimedStoreDedup = true
@@ -471,9 +510,16 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 		if isDup {
+			if isDeferredReplayContext(ctx) && existingDecision == store.InboundDedupInFlight {
+				return HandleResult{
+					RequestID:  ev.RequestID,
+					Status:     metricStatusInFlight,
+					DurationMS: time.Since(start).Milliseconds(),
+				}, ErrEventInFlight
+			}
 			return HandleResult{
 				RequestID:  ev.RequestID,
-				Status:     "duplicate",
+				Status:     metricStatusDuplicate,
 				DurationMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
@@ -811,6 +857,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)
 	}
+	executed = true
 	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
 
 	output := dispRes.Output
