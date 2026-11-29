@@ -101,7 +101,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&subject, "subject", "", "Human-readable approval subject")
 	createCmd.Flags().StringVar(&taskID, "task-id", "", "Optional linked task ID")
 	createCmd.Flags().StringVar(&prompt, "prompt", "", "Work prompt or draft body executed upon approval")
-	createCmd.Flags().StringVar(&channel, "channel", "", "Optional interactive channel name to push an approval card (e.g. feishu)")
+	createCmd.Flags().StringVar(&channel, "channel", "", "Optional interactive channel name to push an approval card (e.g. feishu, telegram)")
 	createCmd.Flags().StringVar(&threadID, "thread", "", "Target chat_id or open_id when pushing an approval card")
 	_ = createCmd.MarkFlagRequired("subject")
 

@@ -8,10 +8,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/adapters/dingtalk"
 	"github.com/double12gzh/xtwin/internal/adapters/feishu"
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/adapters/multica"
 	"github.com/double12gzh/xtwin/internal/adapters/orca"
+	"github.com/double12gzh/xtwin/internal/adapters/telegram"
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/mcp"
@@ -193,6 +195,12 @@ func mountConfiguredAdapters(cfg *config.Config, host *pluginhost.Host) {
 	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
 		host.MountChannel(feishu.NewChannel(*cfg.Channels.Feishu), "adapter")
+	}
+	if cfg.Channels.Telegram != nil && cfg.Channels.Telegram.Enabled {
+		host.MountChannel(telegram.NewChannel(*cfg.Channels.Telegram), "adapter")
+	}
+	if cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled {
+		host.MountChannel(dingtalk.NewChannel(*cfg.Channels.DingTalk), "adapter")
 	}
 	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
 		host.MountTracker(feishu.NewBaseTracker(*cfg.Trackers.FeishuBase), "adapter")

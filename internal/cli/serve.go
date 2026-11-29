@@ -39,7 +39,7 @@ func (a *app) newServeCmd() *cobra.Command {
 			if len(serveables) == 0 && !deps.cfg.Scheduler.Enabled {
 				return errcode.ErrConfigInvalid.
 					WithMsg("neither serveable channels nor scheduler are enabled in workspace config").
-					WithHint("enable channels.feishu.enabled: true or scheduler.enabled: true in config.yaml, or use 'xtwin chat'")
+					WithHint("enable channels.feishu, channels.telegram, channels.dingtalk, or scheduler.enabled in config.yaml, or use 'xtwin chat'")
 			}
 
 			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
@@ -89,12 +89,12 @@ func (a *app) newServeCmd() *cobra.Command {
 									zap.Error(handleErr),
 								)
 								if res.Reply != "" {
-									_ = channel.Send(hCtx, ev.ThreadID, res.Reply, map[string]string{"reply_to": ev.Metadata["message_id"]})
+									_ = channel.Send(hCtx, ev.ThreadID, res.Reply, replyMeta(ev))
 								}
 								return
 							}
 							if res.Reply != "" {
-								if sendErr := channel.Send(hCtx, ev.ThreadID, res.Reply, map[string]string{"reply_to": ev.Metadata["message_id"]}); sendErr != nil {
+								if sendErr := channel.Send(hCtx, ev.ThreadID, res.Reply, replyMeta(ev)); sendErr != nil {
 									logger.Warn(hCtx, "failed sending channel reply",
 										zap.String("channel", channel.Name()),
 										zap.Error(sendErr),
@@ -117,6 +117,22 @@ func (a *app) newServeCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func replyMeta(ev sdk.Event) map[string]string {
+	m := make(map[string]string, 5)
+	if ev.Metadata == nil {
+		return m
+	}
+	if v := ev.Metadata["message_id"]; v != "" {
+		m["reply_to"] = v
+	}
+	for _, key := range []string{"sender_open_dingtalk_id", "conversation_id", "event_type", "chat_type"} {
+		if v := ev.Metadata[key]; v != "" {
+			m[key] = v
+		}
+	}
+	return m
 }
 
 func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {

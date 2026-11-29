@@ -22,7 +22,7 @@
 - `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
 - `internal/doctor/` — Actionable health, budget status, live MCP probe, and sync freshness diagnostics with secret redaction
 - `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai` with multi-turn MCP tool calling + cache-token tracking, `cli`)
-- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `multica`, `orca`, `forge` for GitHub & GitCode)
+- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `telegram` pure-Go Bot API InteractiveChannel, `dingtalk` `dws`-backed ServeableChannel, `multica`, `orca`, `forge` for GitHub & GitCode)
 - `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `approval`, `job`, `service`, `plugin`, `mcp`, `gate`, `audit`, `usage`, `security`, `task`, `forge`, `version`)
 - `presets/` — Out-of-the-box workspace templates (`solo`, `team`, `rd-team`)
 - `examples/plugins/` — Runnable L1 (`daily-brief-pack`), L2 (`webhook-guard`, `mcp-notes-server`), and L3 (`sdk-custom-build`) plugin examples

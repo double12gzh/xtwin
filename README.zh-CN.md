@@ -16,8 +16,8 @@
 ## 为什么选择 XTwin？
 
 - **一套微内核，两类场景零负担**：
-  - **个人浅度用户（`solo` 预设）**：一份 `config.yaml` + `.env`，5 分钟启动 24/7 个人 AI 分身；单文件纯 Go 二进制（`CGO_ENABLED=0`），内置 SQLite，无需部署 Postgres/Redis/消息队列。
-  - **企业 AI 员工团队（`team` / `rd-team` 预设）**：开箱启用多角色路由、确定性人工审批闸门（`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`）、原子幂等审批流、仓库并发槽位锁、0-Token 后台巡检器与跨平台系统守护进程（`launchd` / `systemd`）。
+  - **个人浅度用户（`solo` 预设）**：一份 `config.yaml` + `.env`，5 分钟启动 24/7 个人 AI 分身；单文件纯 Go 二进制（`CGO_ENABLED=0`），内置 SQLite 与零依赖 **Telegram Bot**（长轮询 + Inline 审批按钮），无需部署 Postgres/Redis/消息队列。
+  - **企业 AI 员工团队（`team` / `rd-team` 预设）**：开箱启用多角色路由、内置**飞书（`lark-cli`）**与**钉钉（`dws`）**长连接通道、确定性人工审批闸门（`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`）、原子幂等审批流、仓库并发槽位锁、0-Token 后台巡检器与跨平台系统守护进程（`launchd` / `systemd`）。
 - **内建安全、成本与治理护栏**：
   - **防 Prompt 注入隔离**：所有外部不可信文本均经由 `PromptPayload` 动态反引号 / 紧凑围栏隔离。
   - **三阶段插件/Skill 安全审计（`xtwin security scan`）**：受限路径静态规则扫描（`SC01`/`PE01`/`EX01`/`PI01`/`CM01`）+ 按文件角色上下文降噪（红线永不降级）+ 可选限额 LLM 意图一致性复核（`--with-llm`）。
