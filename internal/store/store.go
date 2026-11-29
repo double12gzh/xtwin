@@ -276,6 +276,33 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 	return t, nil
 }
 
+// ListTasks returns up to limit recent tasks from SQLite.
+func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, title, agent_name, status, channel, external_id, request_id, created_at, updated_at
+		 FROM tasks ORDER BY created_at DESC, id DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]Task, 0, limit)
+	for rows.Next() {
+		var t Task
+		if scanErr := rows.Scan(&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID, &t.CreatedAt, &t.UpdatedAt); scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) nextTaskID(ctx context.Context) (string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tasks`)
 	if err != nil {

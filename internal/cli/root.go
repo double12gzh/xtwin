@@ -8,6 +8,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/adapters/feishu"
+	"github.com/double12gzh/xtwin/internal/adapters/forge"
+	"github.com/double12gzh/xtwin/internal/adapters/multica"
+	"github.com/double12gzh/xtwin/internal/adapters/orca"
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
@@ -124,19 +128,30 @@ func NewRootCmd() *cobra.Command {
 		a.newInitCmd(),
 		a.newDoctorCmd(),
 		a.newChatCmd(),
+		a.newServeCmd(),
 		a.newPluginCmd(),
 		a.newGateCmd(),
 		a.newAuditCmd(),
+		a.newTaskCmd(),
+		a.newForgeCmd(),
 	)
 	return root
 }
 
 func (a *app) loadRuntime(ctx context.Context) (*runtimeDeps, error) {
+	return a.loadRuntimeWithConsole(ctx, false)
+}
+
+func (a *app) loadRuntimeForDaemon(ctx context.Context) (*runtimeDeps, error) {
+	return a.loadRuntimeWithConsole(ctx, true)
+}
+
+func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*runtimeDeps, error) {
 	cfg, err := config.Load(a.workspaceDir, a.configPath)
 	if err != nil {
 		return nil, err
 	}
-	_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
+	_ = logger.InitForRuntime(cfg.Workspace.LogDir, consoleLogs, logger.LogLevel(strings.ToLower(a.logLevel)))
 
 	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
 	if err != nil {
@@ -148,8 +163,38 @@ func (a *app) loadRuntime(ctx context.Context) (*runtimeDeps, error) {
 		_ = st.Close()
 		return nil, err
 	}
+	mountConfiguredAdapters(cfg, host)
 
 	return &runtimeDeps{cfg: cfg, store: st, host: host}, nil
+}
+
+func mountConfiguredAdapters(cfg *config.Config, host *pluginhost.Host) {
+	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica") {
+		host.MountExecutor(multica.New(*cfg.Executors.Multica), "adapter")
+	}
+	if cfg.Executors.Orca != nil && (cfg.Executors.Orca.Enabled || cfg.Executor.Type == "orca") {
+		host.MountExecutor(orca.New(*cfg.Executors.Orca), "adapter")
+	}
+	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
+		host.MountChannel(feishu.NewChannel(*cfg.Channels.Feishu), "adapter")
+	}
+	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
+		host.MountTracker(feishu.NewBaseTracker(*cfg.Trackers.FeishuBase), "adapter")
+	}
+	seenForges := make(map[string]struct{})
+	for _, repo := range cfg.Repos {
+		key := strings.ToLower(strings.TrimSpace(repo.Forge))
+		if key == "" {
+			key = forge.KindGitHub
+		}
+		if _, ok := seenForges[key]; ok {
+			continue
+		}
+		if fg, err := forge.ForRepo(repo); err == nil {
+			host.MountForge(fg, "adapter")
+			seenForges[key] = struct{}{}
+		}
+	}
 }
 
 func (a *app) newVersionCmd() *cobra.Command {

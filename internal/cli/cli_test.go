@@ -81,4 +81,28 @@ func TestInitDoctorChatAuditFlow(t *testing.T) {
 	if auditObj["count"] != float64(1) {
 		t.Fatalf("expected 1 audit record, got %#v", auditObj)
 	}
+
+	taskOut, err := runCLIForTest(t, "task", "create", "--workspace", ws, "--title", "Verify Phase 2")
+	if err != nil {
+		t.Fatalf("task create failed: %v\nout=%s", err, taskOut)
+	}
+	var taskObj map[string]any
+	if err := json.Unmarshal([]byte(taskOut), &taskObj); err != nil {
+		t.Fatalf("invalid task create JSON: %v", err)
+	}
+	if taskObj["ok"] != true {
+		t.Fatalf("unexpected task create output: %#v", taskObj)
+	}
+
+	listOut, err := runCLIForTest(t, "task", "list", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("task list failed: %v\nout=%s", err, listOut)
+	}
+	var listObj map[string]any
+	if err := json.Unmarshal([]byte(listOut), &listObj); err != nil {
+		t.Fatalf("invalid task list JSON: %v", err)
+	}
+	if listObj["count"] != float64(1) {
+		t.Fatalf("expected 1 task, got %#v", listObj)
+	}
 }

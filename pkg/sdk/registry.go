@@ -14,6 +14,7 @@ type Registry struct {
 	hooks     map[string]Hook
 	channels  map[string]Channel
 	trackers  map[string]Tracker
+	forges    map[string]Forge
 }
 
 // NewRegistry creates an isolated Registry instance.
@@ -23,6 +24,7 @@ func NewRegistry() *Registry {
 		hooks:     make(map[string]Hook),
 		channels:  make(map[string]Channel),
 		trackers:  make(map[string]Tracker),
+		forges:    make(map[string]Forge),
 	}
 }
 
@@ -103,6 +105,48 @@ func (r *Registry) RegisterTracker(tr Tracker) error {
 	}
 	r.trackers[name] = tr
 	return nil
+}
+
+// RegisterForge registers a Forge in r.
+func (r *Registry) RegisterForge(fg Forge) error {
+	if fg == nil {
+		return fmt.Errorf("forge must not be nil")
+	}
+	name := strings.ToLower(strings.TrimSpace(fg.Name()))
+	if name == "" {
+		return fmt.Errorf("forge name must not be empty")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.forges[name]; exists {
+		return fmt.Errorf("forge %q already registered", name)
+	}
+	r.forges[name] = fg
+	return nil
+}
+
+// Forge retrieves a registered Forge by name.
+func (r *Registry) Forge(name string) (Forge, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	f, ok := r.forges[strings.ToLower(strings.TrimSpace(name))]
+	return f, ok
+}
+
+// Forges returns all registered Forges sorted by name.
+func (r *Registry) Forges() []Forge {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.forges))
+	for name := range r.forges {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]Forge, 0, len(names))
+	for _, name := range names {
+		out = append(out, r.forges[name])
+	}
+	return out
 }
 
 // Executor retrieves a registered Executor by name.
@@ -201,6 +245,13 @@ func MustRegisterChannel(ch Channel) {
 // MustRegisterTracker registers a Tracker on DefaultRegistry and panics on error.
 func MustRegisterTracker(tr Tracker) {
 	if err := defaultRegistry.RegisterTracker(tr); err != nil {
+		panic(err)
+	}
+}
+
+// MustRegisterForge registers a Forge on DefaultRegistry and panics on error.
+func MustRegisterForge(fg Forge) {
+	if err := defaultRegistry.RegisterForge(fg); err != nil {
 		panic(err)
 	}
 }

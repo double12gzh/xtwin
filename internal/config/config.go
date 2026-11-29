@@ -96,6 +96,86 @@ type MCPServerConfig struct {
 	Env       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
+// FeishuChannelConfig configures the optional built-in Feishu (`lark-cli`) Channel adapter.
+type FeishuChannelConfig struct {
+	Enabled       bool     `json:"enabled" yaml:"enabled"`
+	CLIBin        string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	TenantDomain  string   `json:"tenant_domain,omitempty" yaml:"tenant_domain,omitempty"`
+	AppID         string   `json:"app_id,omitempty" yaml:"app_id,omitempty"`
+	BotOpenID     string   `json:"bot_open_id,omitempty" yaml:"bot_open_id,omitempty"`
+	DefaultChatID string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	Events        []string `json:"events,omitempty" yaml:"events,omitempty"`
+}
+
+// ChannelsConfig holds optional inbound/outbound IM channel adapter configurations.
+type ChannelsConfig struct {
+	Feishu *FeishuChannelConfig `json:"feishu,omitempty" yaml:"feishu,omitempty"`
+}
+
+// FeishuBaseTrackerConfig configures optional Feishu Bitable / Smart Table task synchronization.
+type FeishuBaseTrackerConfig struct {
+	Enabled   bool   `json:"enabled" yaml:"enabled"`
+	BaseToken string `json:"base_token,omitempty" yaml:"base_token,omitempty"`
+	TableID   string `json:"table_id,omitempty" yaml:"table_id,omitempty"`
+	CLIBin    string `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+}
+
+// TrackersConfig holds optional external task ledger configurations.
+type TrackersConfig struct {
+	FeishuBase *FeishuBaseTrackerConfig `json:"feishu_base,omitempty" yaml:"feishu_base,omitempty"`
+}
+
+// MulticaExecutorConfig configures the optional Multica CLI execution backend.
+type MulticaExecutorConfig struct {
+	Enabled       bool   `json:"enabled" yaml:"enabled"`
+	CLIBin        string `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Profile       string `json:"profile,omitempty" yaml:"profile,omitempty"`
+	WorkspaceID   string `json:"workspace_id,omitempty" yaml:"workspace_id,omitempty"`
+	WorkspaceSlug string `json:"workspace_slug,omitempty" yaml:"workspace_slug,omitempty"`
+	RuntimeID     string `json:"runtime_id,omitempty" yaml:"runtime_id,omitempty"`
+	ProjectID     string `json:"project_id,omitempty" yaml:"project_id,omitempty"`
+	DefaultStatus string `json:"default_status,omitempty" yaml:"default_status,omitempty"`
+}
+
+// OrcaExecutorConfig configures the optional Orca CLI execution backend.
+type OrcaExecutorConfig struct {
+	Enabled bool   `json:"enabled" yaml:"enabled"`
+	CLIBin  string `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Sender  string `json:"sender,omitempty" yaml:"sender,omitempty"`
+}
+
+// HybridExecutorConfig maps event kinds to specific executor names.
+type HybridExecutorConfig struct {
+	Enabled     bool              `json:"enabled" yaml:"enabled"`
+	Default     string            `json:"default,omitempty" yaml:"default,omitempty"`
+	KindRouting map[string]string `json:"kind_routing,omitempty" yaml:"kind_routing,omitempty"`
+}
+
+// ExecutorsConfig holds optional specialized execution engine settings.
+type ExecutorsConfig struct {
+	Multica *MulticaExecutorConfig `json:"multica,omitempty" yaml:"multica,omitempty"`
+	Orca    *OrcaExecutorConfig    `json:"orca,omitempty" yaml:"orca,omitempty"`
+	Hybrid  *HybridExecutorConfig  `json:"hybrid,omitempty" yaml:"hybrid,omitempty"`
+}
+
+// RepoConfig describes one managed Git repository and its Forge/convention settings.
+type RepoConfig struct {
+	Short          string            `json:"short,omitempty" yaml:"short,omitempty"`
+	Path           string            `json:"path,omitempty" yaml:"path,omitempty"`
+	Forge          string            `json:"forge,omitempty" yaml:"forge,omitempty"` // github | gitcode
+	APIBase        string            `json:"api_base,omitempty" yaml:"api_base,omitempty"`
+	Owner          string            `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Repo           string            `json:"repo,omitempty" yaml:"repo,omitempty"`
+	TokenEnv       string            `json:"token_env,omitempty" yaml:"token_env,omitempty"`
+	DefaultBranch  string            `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
+	DevAgent       string            `json:"dev_agent,omitempty" yaml:"dev_agent,omitempty"`
+	BranchPrefix   string            `json:"branch_prefix,omitempty" yaml:"branch_prefix,omitempty"`
+	IssuePrefix    string            `json:"issue_prefix,omitempty" yaml:"issue_prefix,omitempty"`
+	Stack          string            `json:"stack,omitempty" yaml:"stack,omitempty"`
+	VerifyCommands []string          `json:"verify_commands,omitempty" yaml:"verify_commands,omitempty"`
+	Env            map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
 // Config is the resolved runtime configuration for an XTwin workspace.
 type Config struct {
 	Version       string                 `json:"version" yaml:"version"`
@@ -106,6 +186,10 @@ type Config struct {
 	Roles         RolesConfig            `json:"roles" yaml:"roles"`
 	Agents        map[string]AgentConfig `json:"agents" yaml:"agents"`
 	Executor      ExecutorConfig         `json:"executor" yaml:"executor"`
+	Executors     ExecutorsConfig        `json:"executors,omitempty" yaml:"executors,omitempty"`
+	Channels      ChannelsConfig         `json:"channels,omitempty" yaml:"channels,omitempty"`
+	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
+	Repos         map[string]RepoConfig  `json:"repos,omitempty" yaml:"repos,omitempty"`
 	Plugins       []sdk.PluginManifest   `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 	MCPServers    []MCPServerConfig      `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
 	WorkspaceRoot string                 `json:"workspace_root" yaml:"-"`
@@ -263,6 +347,68 @@ func applyEnvOverrides(cfg *Config) {
 	if execType := strings.TrimSpace(os.Getenv("XTWIN_EXECUTOR_TYPE")); execType != "" {
 		cfg.Executor.Type = strings.ToLower(execType)
 	}
+	if cfg.Channels.Feishu != nil {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" && cfg.Channels.Feishu.AppID == "" {
+			cfg.Channels.Feishu.AppID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_BOT_OPEN_ID")); v != "" && cfg.Channels.Feishu.BotOpenID == "" {
+			cfg.Channels.Feishu.BotOpenID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_TENANT_DOMAIN")); v != "" && cfg.Channels.Feishu.TenantDomain == "" {
+			cfg.Channels.Feishu.TenantDomain = v
+		}
+		if v := strings.TrimSpace(os.Getenv("LARK_CLI_COMMAND")); v != "" {
+			cfg.Channels.Feishu.CLIBin = v
+		}
+	}
+	if cfg.Trackers.FeishuBase != nil {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" && cfg.Trackers.FeishuBase.BaseToken == "" {
+			cfg.Trackers.FeishuBase.BaseToken = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_TABLE_ID")); v != "" && cfg.Trackers.FeishuBase.TableID == "" {
+			cfg.Trackers.FeishuBase.TableID = v
+		}
+	}
+	if cfg.Executors.Multica != nil {
+		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_ID")); v != "" && cfg.Executors.Multica.WorkspaceID == "" {
+			cfg.Executors.Multica.WorkspaceID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_SLUG")); v != "" && cfg.Executors.Multica.WorkspaceSlug == "" {
+			cfg.Executors.Multica.WorkspaceSlug = v
+		}
+		if v := strings.TrimSpace(os.Getenv("MULTICA_CLI_COMMAND")); v != "" {
+			cfg.Executors.Multica.CLIBin = v
+		}
+	}
+	for name, repo := range cfg.Repos {
+		if repo.Path != "" {
+			repo.Path = resolveRelPath(cfg.WorkspaceRoot, repo.Path, "")
+		}
+		if repo.Repo == "" {
+			repo.Repo = name
+		}
+		if repo.DefaultBranch == "" {
+			repo.DefaultBranch = "main"
+		}
+		if repo.Forge == "" {
+			repo.Forge = "github"
+		}
+		cfg.Repos[name] = repo
+	}
+}
+
+// ResolveRepo looks up a repository by exact key or short alias (case-insensitive).
+func (c *Config) ResolveRepo(keyOrShort string) (string, RepoConfig, bool) {
+	needle := strings.TrimSpace(keyOrShort)
+	if needle == "" {
+		return "", RepoConfig{}, false
+	}
+	for name, repo := range c.Repos {
+		if strings.EqualFold(name, needle) || strings.EqualFold(repo.Short, needle) || strings.EqualFold(repo.Repo, needle) {
+			return name, repo, true
+		}
+	}
+	return "", RepoConfig{}, false
 }
 
 // Validate checks critical configuration invariants.
