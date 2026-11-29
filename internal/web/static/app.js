@@ -304,11 +304,19 @@
 
       if (apr.status === "pending") {
         const actions = el("div", "row-gap");
-        [
-          { act: "approve", label: "Approve", cls: "btn btn-ok btn-sm" },
-          { act: "defer", label: "Defer", cls: "btn btn-secondary btn-sm" },
-          { act: "reject", label: "Reject", cls: "btn btn-danger btn-sm" },
-        ].forEach((spec) => {
+        const specs =
+          apr.kind === "draft_reply"
+            ? [
+                { act: "send_draft_reply", label: "Send Reply", cls: "btn btn-ok btn-sm" },
+                { act: "convert_draft_to_task", label: "Convert to Task", cls: "btn btn-secondary btn-sm" },
+                { act: "ignore_draft", label: "Ignore", cls: "btn btn-danger btn-sm" },
+              ]
+            : [
+                { act: "approve", label: "Approve", cls: "btn btn-ok btn-sm" },
+                { act: "defer", label: "Defer", cls: "btn btn-secondary btn-sm" },
+                { act: "reject", label: "Reject", cls: "btn btn-danger btn-sm" },
+              ];
+        specs.forEach((spec) => {
           const btn = el("button", spec.cls, spec.label);
           btn.onclick = async () => {
             btn.disabled = true;
