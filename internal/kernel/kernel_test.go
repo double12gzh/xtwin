@@ -1712,3 +1712,400 @@ func TestEngine_PreDispatchKBInjection_IsolationAndFailOpen(t *testing.T) {
 		t.Fatalf("expected no Knowledge Context block on retriever failure:\n%s", exec.lastReq.RenderedPrompt)
 	}
 }
+
+type stubKBPromoter struct {
+	verifyCalls  int
+	promoteCalls int
+	lastReq      KBPromoteRequest
+	verifyErr    error
+	promoteErr   error
+	promoteRes   KBPromoteResult
+}
+
+func (s *stubKBPromoter) VerifyDraft(_ context.Context, req KBPromoteRequest) error {
+	s.verifyCalls++
+	s.lastReq = req
+	return s.verifyErr
+}
+
+func (s *stubKBPromoter) Promote(_ context.Context, req KBPromoteRequest) (KBPromoteResult, error) {
+	s.promoteCalls++
+	s.lastReq = req
+	if s.promoteErr != nil {
+		return KBPromoteResult{}, s.promoteErr
+	}
+	res := s.promoteRes
+	if res.DraftID == "" {
+		res.DraftID = req.DraftID
+	}
+	if res.VaultID == "" {
+		res.VaultID = req.VaultID
+	}
+	if res.DraftRelPath == "" {
+		res.DraftRelPath = req.DraftRelPath
+	}
+	if res.TargetRelPath == "" {
+		res.TargetRelPath = req.TargetRelPath
+	}
+	if res.Status == "" {
+		res.Status = store.KBDraftStatusPromoted
+	}
+	return res, nil
+}
+
+func TestKBPromote_ApprovalVerifyOutboxIdempotencyAndRejection(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "K", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": &countingExec{}}})
+
+	// Seed kb_drafts row + kb_promote approval.
+	draft1, err := st.InsertKBDraft(ctx, store.KBDraft{
+		VaultID:       "default",
+		DraftRelPath:  "00-Drafts/note-1.md",
+		TargetRelPath: "01-Notes/note-1.md",
+		Status:        store.KBDraftStatusPendingReview,
+		CreatedBy:     "agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr1, err := eng.RequestApproval(ctx, ApprovalKindKBPromote, "default", "Promote "+draft1.ID, ApprovalPayload{
+		TaskID: draft1.ID,
+		Repo:   "default",
+		Prompt: "# Note 1\nBody",
+		Metadata: map[string]string{
+			"draft_id":        draft1.ID,
+			"vault_id":        "default",
+			"draft_rel_path":  draft1.DraftRelPath,
+			"target_rel_path": draft1.TargetRelPath,
+			"draft_sha256":    "abc123",
+		},
+	}, "cli", "th-kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateKBDraft(ctx, draft1.ID, "", "", apr1.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing KBPromoter returns ErrConfigInvalid and leaves approval pending.
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr1.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+	}); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid without KBPromoter, got %v", err)
+	}
+
+	promoter := &stubKBPromoter{
+		promoteRes: KBPromoteResult{RewrittenFiles: 2},
+	}
+	eng.SetKBPromoter(promoter)
+
+	// 2. Unauthorized actor rejected without invoking VerifyDraft or Promote.
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr1.ID,
+		Action:     "approve",
+		ActorID:    "intruder",
+		Channel:    "cli",
+	}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	if promoter.verifyCalls != 0 || promoter.promoteCalls != 0 {
+		t.Fatalf("expected 0 promoter calls for unauthorized actor, got verify=%d promote=%d", promoter.verifyCalls, promoter.promoteCalls)
+	}
+
+	// 3. VerifyDraft returning ErrFingerprintMismatch leaves approval pending and records audit without Outbox side effects.
+	promoter.verifyErr = errcode.ErrFingerprintMismatch.WithMsg("disk sha mismatch")
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr1.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+	}); !errors.Is(err, errcode.ErrFingerprintMismatch) {
+		t.Fatalf("expected ErrFingerprintMismatch, got %v", err)
+	}
+	if promoter.promoteCalls != 0 {
+		t.Fatalf("expected 0 promoteCalls after VerifyDraft failure, got %d", promoter.promoteCalls)
+	}
+	if gotApr, err := st.GetApproval(ctx, apr1.ID); err != nil || gotApr.Status != store.ApprovalPending {
+		t.Fatalf("expected approval still pending after 4006, got %#v err=%v", gotApr, err)
+	}
+	if effs, err := st.ListEffects(ctx, store.EffectFilterAll, 10); err != nil || len(effs) != 0 {
+		t.Fatalf("expected 0 outbox effects after pre-transition 4006, got %#v err=%v", effs, err)
+	}
+	promoter.verifyErr = nil
+
+	// 4. Deterministic ErrEffectRejected marks Outbox dropped, reopens approval, and allows retry when resolved.
+	promoter.promoteErr = errcode.ErrEffectRejected.WithMsg("target already exists")
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr1.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+	}); !errors.Is(err, errcode.ErrEffectRejected) {
+		t.Fatalf("expected ErrEffectRejected, got %v", err)
+	}
+	if gotApr, err := st.GetApproval(ctx, apr1.ID); err != nil || gotApr.Status != store.ApprovalPending {
+		t.Fatalf("expected approval reopened to pending after ErrEffectRejected, got %#v err=%v", gotApr, err)
+	}
+	effs, err := st.ListEffects(ctx, store.EffectFilterAll, 10)
+	if err != nil || len(effs) != 1 || effs[0].Status != store.EffectStatusDropped {
+		t.Fatalf("expected 1 dropped outbox effect, got %#v err=%v", effs, err)
+	}
+
+	// 5. Retry succeeds, binds Outbox idempotency key approval:<id>:<fp>, and duplicate click is already_decided.
+	promoter.promoteErr = nil
+	out, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr1.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+		Metadata:   map[string]string{metaAllowOverwrite: "true"},
+	})
+	if err != nil || out.Status != store.ApprovalApproved || out.Theme != "green" {
+		t.Fatalf("expected approved green outcome, got %#v err=%v", out, err)
+	}
+	if !promoter.lastReq.AllowOverwrite || promoter.promoteCalls != 2 {
+		t.Fatalf("expected AllowOverwrite=true and promoteCalls=2, got %#v calls=%d", promoter.lastReq, promoter.promoteCalls)
+	}
+	effs, err = st.ListEffects(ctx, store.EffectFilterAll, 10)
+	if err != nil || len(effs) != 1 || effs[0].Status != store.EffectStatusSucceeded {
+		t.Fatalf("expected succeeded outbox effect, got %#v err=%v", effs, err)
+	}
+	wantKey := "approval:" + apr1.ID + ":" + apr1.TargetFingerprint
+	if effs[0].IdempotencyKey != wantKey {
+		t.Fatalf("expected outbox key %q, got %q", wantKey, effs[0].IdempotencyKey)
+	}
+	outDup, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr1.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+	})
+	if err != nil || outDup.Status != "already_decided" || promoter.promoteCalls != 2 {
+		t.Fatalf("expected already_decided without re-promoting, got %#v calls=%d err=%v", outDup, promoter.promoteCalls, err)
+	}
+
+	// 6. Rejecting kb_promote approval marks kb_drafts.status = 'rejected'.
+	draft2, err := st.InsertKBDraft(ctx, store.KBDraft{
+		VaultID:       "default",
+		DraftRelPath:  "00-Drafts/note-2.md",
+		TargetRelPath: "01-Notes/note-2.md",
+		Status:        store.KBDraftStatusPendingReview,
+		CreatedBy:     "agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr2, err := eng.RequestApproval(ctx, ApprovalKindKBPromote, "default", "Promote "+draft2.ID, ApprovalPayload{
+		TaskID: draft2.ID,
+		Repo:   "default",
+		Prompt: "# Note 2",
+		Metadata: map[string]string{
+			"draft_id":        draft2.ID,
+			"vault_id":        "default",
+			"draft_rel_path":  draft2.DraftRelPath,
+			"target_rel_path": draft2.TargetRelPath,
+		},
+	}, "cli", "th-kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejOut, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr2.ID,
+		Action:     "reject",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+	})
+	if err != nil || rejOut.Status != store.ApprovalRejected {
+		t.Fatalf("expected rejected outcome, got %#v err=%v", rejOut, err)
+	}
+	gotDraft2, err := st.GetKBDraft(ctx, draft2.ID)
+	if err != nil || gotDraft2.Status != store.KBDraftStatusRejected || gotDraft2.ReviewedBy != "owner-1" {
+		t.Fatalf("expected kb_drafts status rejected by owner-1, got %#v err=%v", gotDraft2, err)
+	}
+}
+
+func TestKBPromote_DraftSHA256FingerprintBindingAndTamperDefense(t *testing.T) {
+	ctx := context.Background()
+
+	basePayload := ApprovalPayload{
+		TaskID: "KBD-100",
+		Repo:   "default",
+		Prompt: "---\ntitle: Note\n---\nBody\n",
+		Metadata: map[string]string{
+			"draft_id":        "KBD-100",
+			"vault_id":        "default",
+			"draft_rel_path":  "00-Drafts/note.md",
+			"target_rel_path": "01-Notes/note.md",
+			"draft_sha256":    "1111111111111111111111111111111111111111111111111111111111111111",
+		},
+	}
+	baseFP := ComputeTargetFingerprint(ApprovalKindKBPromote, "default", basePayload)
+
+	strippedPayload := basePayload
+	strippedPayload.Metadata = map[string]string{
+		"draft_id":        "KBD-100",
+		"vault_id":        "default",
+		"draft_rel_path":  "00-Drafts/note.md",
+		"target_rel_path": "01-Notes/note.md",
+	}
+	if got := ComputeTargetFingerprint(ApprovalKindKBPromote, "default", strippedPayload); got == baseFP {
+		t.Fatalf("expected fingerprint to change when metadata.draft_sha256 is stripped, both %q", baseFP)
+	}
+
+	replacedPayload := basePayload
+	replacedPayload.Metadata = map[string]string{
+		"draft_id":        "KBD-100",
+		"vault_id":        "default",
+		"draft_rel_path":  "00-Drafts/note.md",
+		"target_rel_path": "01-Notes/note.md",
+		"draft_sha256":    "2222222222222222222222222222222222222222222222222222222222222222",
+	}
+	if got := ComputeTargetFingerprint(ApprovalKindKBPromote, "default", replacedPayload); got == baseFP {
+		t.Fatalf("expected fingerprint to change when metadata.draft_sha256 is replaced, both %q", baseFP)
+	}
+
+	diffDraftIDPayload := basePayload
+	diffDraftIDPayload.Metadata = map[string]string{
+		"draft_id":        "KBD-999",
+		"vault_id":        "default",
+		"draft_rel_path":  "00-Drafts/note.md",
+		"target_rel_path": "01-Notes/note.md",
+		"draft_sha256":    "1111111111111111111111111111111111111111111111111111111111111111",
+	}
+	if got := ComputeTargetFingerprint(ApprovalKindKBPromote, "default", diffDraftIDPayload); got == baseFP {
+		t.Fatalf("expected fingerprint to change when metadata.draft_id is changed, both %q", baseFP)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		tamperMetadata map[string]string
+	}{
+		{
+			name: "strip_draft_sha256",
+			tamperMetadata: map[string]string{
+				"draft_id":        "KBD-100",
+				"vault_id":        "default",
+				"draft_rel_path":  "00-Drafts/note.md",
+				"target_rel_path": "01-Notes/note.md",
+			},
+		},
+		{
+			name: "replace_draft_sha256",
+			tamperMetadata: map[string]string{
+				"draft_id":        "KBD-100",
+				"vault_id":        "default",
+				"draft_rel_path":  "00-Drafts/note.md",
+				"target_rel_path": "01-Notes/note.md",
+				"draft_sha256":    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			st, err := store.Open(ctx, dataDir, "K", config.GateAllManual, "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			cfg := &config.Config{
+				Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+				Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+				Roles:    config.RolesConfig{Default: "assistant"},
+				Agents:   map[string]config.AgentConfig{"assistant": {}},
+				Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+			}
+			eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": &countingExec{}}})
+			promoter := &stubKBPromoter{}
+			eng.SetKBPromoter(promoter)
+
+			apr, err := eng.RequestApproval(ctx, ApprovalKindKBPromote, "default", "Promote KBD-100", basePayload, "cli", "th-kb")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tampered := basePayload
+			tampered.Metadata = tc.tamperMetadata
+			rawTampered, err := json.Marshal(tampered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", filepath.Join(dataDir, "xtwin.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, execErr := db.ExecContext(ctx, `UPDATE approvals SET payload_json = ? WHERE id = ?`, string(rawTampered), apr.ID)
+			_ = db.Close()
+			if execErr != nil {
+				t.Fatal(execErr)
+			}
+
+			// Fails with ErrFingerprintMismatch both with and without expected_fingerprint.
+			for _, meta := range []map[string]string{
+				nil,
+				{metaExpectedFingerprint: apr.TargetFingerprint},
+			} {
+				_, actErr := eng.HandleAction(ctx, sdk.ActionEvent{
+					ApprovalID: apr.ID,
+					Action:     "approve",
+					ActorID:    "owner-1",
+					Channel:    "cli",
+					Metadata:   meta,
+				})
+				assertErrCodeMatches(t, actErr, errcode.ErrFingerprintMismatch.Code)
+			}
+			if promoter.verifyCalls != 0 || promoter.promoteCalls != 0 {
+				t.Fatalf("expected VerifyDraft and Promote not called on fingerprint mismatch, got verify=%d promote=%d", promoter.verifyCalls, promoter.promoteCalls)
+			}
+		})
+	}
+
+	// Verify Prompt is forwarded into KBPromoteRequest for both VerifyDraft and Promote.
+	st, err := store.Open(ctx, t.TempDir(), "K", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": &countingExec{}}})
+	promoter := &stubKBPromoter{}
+	eng.SetKBPromoter(promoter)
+	apr, err := eng.RequestApproval(ctx, ApprovalKindKBPromote, "default", "Promote KBD-100", basePayload, "cli", "th-kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "cli",
+		Metadata:   map[string]string{metaExpectedFingerprint: apr.TargetFingerprint},
+	}); err != nil {
+		t.Fatalf("expected approval to succeed, got %v", err)
+	}
+	if promoter.lastReq.Prompt != basePayload.Prompt {
+		t.Fatalf("expected KBPromoteRequest.Prompt=%q, got %q", basePayload.Prompt, promoter.lastReq.Prompt)
+	}
+}

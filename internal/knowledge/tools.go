@@ -56,12 +56,13 @@ type DraftProposeRequest struct {
 
 // DraftProposeResult captures the draft metadata returned by kb__propose_draft.
 type DraftProposeResult struct {
-	DraftID       string `json:"draft_id"`
-	VaultID       string `json:"vault_id"`
-	DraftRelPath  string `json:"draft_rel_path"`
-	TargetRelPath string `json:"target_rel_path,omitempty"`
-	ApprovalID    string `json:"approval_id,omitempty"`
-	Status        string `json:"status"`
+	DraftID       string             `json:"draft_id"`
+	VaultID       string             `json:"vault_id"`
+	DraftRelPath  string             `json:"draft_rel_path"`
+	TargetRelPath string             `json:"target_rel_path,omitempty"`
+	ApprovalID    string             `json:"approval_id,omitempty"`
+	Status        string             `json:"status"`
+	Overlap       []OverlapCandidate `json:"overlap,omitempty"`
 }
 
 // DraftProposer overrides or extends draft creation (used by governed kb_promote workflows).

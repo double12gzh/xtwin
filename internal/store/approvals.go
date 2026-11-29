@@ -95,7 +95,7 @@ func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload Approval
 	bodySum := sha256.Sum256([]byte(bodyMaterial))
 	bodyHex := hex.EncodeToString(bodySum[:])
 
-	canonical := strings.Join([]string{
+	parts := []string{
 		normKind,
 		normAgent,
 		strings.TrimSpace(payload.TaskID),
@@ -111,7 +111,14 @@ func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload Approval
 		normDraftPath,
 		normTargetPath,
 		bodyHex,
-	}, "\x00")
+	}
+	if draftSHA := strings.TrimSpace(payload.Metadata["draft_sha256"]); draftSHA != "" {
+		parts = append(parts, "draft_sha256:"+draftSHA)
+	}
+	if draftID := strings.TrimSpace(payload.Metadata["draft_id"]); draftID != "" {
+		parts = append(parts, "draft_id:"+draftID)
+	}
+	canonical := strings.Join(parts, "\x00")
 
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:16])

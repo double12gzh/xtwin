@@ -66,12 +66,16 @@ type runtimeDeps struct {
 	mcp         *mcp.Manager
 	tools       sdk.ToolProvider
 	kbRetriever kernel.KnowledgeRetriever
+	kbPromoter  kernel.KBPromoter
 }
 
 func (r *runtimeDeps) newEngine() *kernel.Engine {
 	eng := kernel.NewEngine(r.cfg, r.store, r.host)
 	if r.kbRetriever != nil {
 		eng.SetKnowledgeRetriever(r.kbRetriever)
+	}
+	if r.kbPromoter != nil {
+		eng.SetKBPromoter(r.kbPromoter)
 	}
 	return eng
 }
@@ -199,6 +203,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	var (
 		tools       sdk.ToolProvider = mcpMgr
 		kbRetriever kernel.KnowledgeRetriever
+		kbPromoter  kernel.KBPromoter
 	)
 	if cfg.Knowledge.Enabled {
 		vaults, _, kbErr := knowledge.BuildLocalVaults(cfg.Knowledge)
@@ -207,10 +212,14 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 			_ = st.Close()
 			return nil, kbErr
 		}
+		syncer := knowledge.NewConfiguredSyncer(st, cfg.Knowledge)
 		searcher := knowledge.NewConfiguredSearcher(st, cfg.Knowledge, vaults...)
 		kbTools := knowledge.NewToolProvider(cfg.Knowledge, st, searcher, vaults...)
+		gov := knowledge.NewGovernor(cfg.Knowledge, st, searcher, syncer, vaults...)
+		kbTools.SetDraftProposer(gov.ProposeDraft)
 		tools = mcp.NewCompositeToolProvider(mcpMgr, kbTools)
 		kbRetriever = knowledge.NewPreDispatchRetriever(searcher, st)
+		kbPromoter = &promptAwareKBPromoterAdapter{inner: &kernelKBPromoterAdapter{gov: gov}}
 	}
 
 	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, tools)...)
@@ -228,6 +237,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		mcp:         mcpMgr,
 		tools:       tools,
 		kbRetriever: kbRetriever,
+		kbPromoter:  kbPromoter,
 	}, nil
 }
 
@@ -301,4 +311,58 @@ func (a *app) newVersionCmd() *cobra.Command {
 			})
 		},
 	}
+}
+
+type promptAwareKBPromoterAdapter struct {
+	inner *kernelKBPromoterAdapter
+}
+
+func (a *promptAwareKBPromoterAdapter) VerifyDraft(ctx context.Context, req kernel.KBPromoteRequest) error {
+	if req.Prompt == "" {
+		return a.inner.VerifyDraft(ctx, req)
+	}
+	return a.inner.gov.VerifyDraft(ctx, knowledge.PromoteRequest{
+		ApprovalID:        req.ApprovalID,
+		TargetFingerprint: req.TargetFingerprint,
+		ActorID:           req.ActorID,
+		VaultID:           req.VaultID,
+		DraftID:           req.DraftID,
+		DraftRelPath:      req.DraftRelPath,
+		TargetRelPath:     req.TargetRelPath,
+		DraftSHA256:       req.DraftSHA256,
+		Prompt:            req.Prompt,
+		AllowOverwrite:    req.AllowOverwrite,
+	})
+}
+
+func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBPromoteRequest) (kernel.KBPromoteResult, error) {
+	if req.Prompt == "" {
+		return a.inner.Promote(ctx, req)
+	}
+	res, err := a.inner.gov.PromoteDraft(ctx, knowledge.PromoteRequest{
+		ApprovalID:        req.ApprovalID,
+		TargetFingerprint: req.TargetFingerprint,
+		ActorID:           req.ActorID,
+		VaultID:           req.VaultID,
+		DraftID:           req.DraftID,
+		DraftRelPath:      req.DraftRelPath,
+		TargetRelPath:     req.TargetRelPath,
+		DraftSHA256:       req.DraftSHA256,
+		Prompt:            req.Prompt,
+		AllowOverwrite:    req.AllowOverwrite,
+	})
+	if err != nil {
+		return kernel.KBPromoteResult{}, err
+	}
+	return kernel.KBPromoteResult{
+		DraftID:        res.DraftID,
+		VaultID:        res.VaultID,
+		DraftRelPath:   res.DraftRelPath,
+		TargetRelPath:  res.TargetRelPath,
+		Status:         res.Status,
+		RewrittenFiles: res.RewrittenFiles,
+		Ref:            res.Ref,
+		Mode:           res.Mode,
+		DeepLink:       res.DeepLink,
+	}, nil
 }

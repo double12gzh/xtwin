@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/knowledge"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
@@ -546,5 +551,410 @@ knowledge:
 	}
 	if !strings.Contains(lintOut, "missing-between-hr") || !strings.Contains(lintOut, "missing.v2") {
 		t.Fatalf("expected missing-between-hr and missing.v2 in output:\n%s", lintOut)
+	}
+}
+
+func TestKBCLI_DraftsPromoteRejectTamperAndArchive(t *testing.T) {
+	ctx := context.Background()
+	ws := filepath.Join(t.TempDir(), "kb-govern-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init solo failed: %v", err)
+	}
+
+	// Disabled KB returns ErrConfigInvalid for drafts, promote, and archive.
+	if _, err := runCLIForTest(t, "kb", "drafts", "--workspace", ws); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for kb drafts when disabled, got %v", err)
+	}
+	if _, err := runCLIForTest(t, "kb", "promote", "--workspace", ws, "KBD-001"); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for kb promote when disabled, got %v", err)
+	}
+	if _, err := runCLIForTest(t, "kb", "archive", "--workspace", ws, "01-Notes/note.md"); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for kb archive when disabled, got %v", err)
+	}
+
+	cfgPath := filepath.Join(ws, "config.yaml")
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbYAML := `
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: vault
+      obsidian_vault_name: "Gov Vault"
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+`
+	if err := os.WriteFile(cfgPath, append(rawCfg, []byte(kbYAML)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	notesDir := filepath.Join(ws, "vault", "01-Notes")
+	draftsDir := filepath.Join(ws, "vault", "00-Drafts")
+	if err := os.MkdirAll(notesDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(draftsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "redis-cache.md"), []byte("---\ntitle: Redis Cache\nstatus: published\ncuration_tier: published\ntags: [redis]\nsummary: Redis cache eviction guide\n---\nRedis cache eviction notes.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLIForTest(t, "kb", "sync", "--workspace", ws); err != nil {
+		t.Fatalf("kb sync failed: %v", err)
+	}
+
+	// Verify runtime wiring attaches SetDraftProposer onto kb__propose_draft.
+	a := &app{workspaceDir: ws}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatalf("loadRuntime failed: %v", err)
+	}
+	propToolRes1, err := deps.tools.CallTool(ctx, "kb__propose_draft", `{"title":"Redis Cache Tuning","tags":["redis"],"summary":"Redis cache eviction tuning","markdown_body":"Secret sk-1234567890abcdefghijklmnop must be redacted.\nBody token kb-gov-unique-1.","target_rel_path":"01-Notes/redis-tuning.md"}`)
+	if err != nil {
+		_ = deps.store.Close()
+		_ = deps.tools.Close()
+		t.Fatalf("kb__propose_draft #1 failed: %v", err)
+	}
+	var prop1 knowledge.DraftProposeResult
+	if err := json.Unmarshal([]byte(propToolRes1.Content), &prop1); err != nil {
+		t.Fatal(err)
+	}
+	if prop1.ApprovalID == "" || prop1.DraftID == "" {
+		t.Fatalf("expected runtime kb__propose_draft to create approval_id, got %#v", prop1)
+	}
+
+	propToolRes2, err := deps.tools.CallTool(ctx, "kb__propose_draft", `{"title":"Draft To Reject","markdown_body":"Should be rejected.","target_rel_path":"01-Notes/rejected-note.md"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prop2 knowledge.DraftProposeResult
+	if err := json.Unmarshal([]byte(propToolRes2.Content), &prop2); err != nil {
+		t.Fatal(err)
+	}
+
+	propToolRes3, err := deps.tools.CallTool(ctx, "kb__propose_draft", `{"title":"Draft To Tamper","markdown_body":"Untampered body.","target_rel_path":"01-Notes/tamper-note.md"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prop3 knowledge.DraftProposeResult
+	if err := json.Unmarshal([]byte(propToolRes3.Content), &prop3); err != nil {
+		t.Fatal(err)
+	}
+	apr3, err := deps.store.GetApproval(ctx, prop3.ApprovalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps.close()
+
+	// Add a note with prose and fenced wikilinks pointing to draft #1.
+	oldRelStem := strings.TrimSuffix(prop1.DraftRelPath, ".md")
+	refContent := "---\ntitle: Ref\nstatus: published\n---\nProse: [[" + oldRelStem + "]]\n\n```markdown\n[[" + oldRelStem + "]]\n```\n"
+	if err := os.WriteFile(filepath.Join(notesDir, "ref.md"), []byte(refContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. xtwin kb drafts lists pending_review drafts.
+	draftsOut, err := runCLIForTest(t, "kb", "drafts", "--workspace", ws, "--status", "pending_review")
+	if err != nil {
+		t.Fatalf("kb drafts failed: %v\nout=%s", err, draftsOut)
+	}
+	var draftsObj struct {
+		OK    bool            `json:"ok"`
+		Count int             `json:"count"`
+		Items []store.KBDraft `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(draftsOut), &draftsObj); err != nil {
+		t.Fatalf("invalid kb drafts JSON: %v\nout=%s", err, draftsOut)
+	}
+	if !draftsObj.OK || draftsObj.Count != 3 || !strings.Contains(draftsOut, prop1.DraftID) {
+		t.Fatalf("unexpected kb drafts output: %#v\nout=%s", draftsObj, draftsOut)
+	}
+
+	// 2. Non-existent draft fails cleanly.
+	if _, err := runCLIForTest(t, "kb", "promote", "--workspace", ws, "KBD-doesnotexist"); !errors.Is(err, errcode.ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound for missing draft, got %v", err)
+	}
+
+	// 3. Mismatched --target fails with ErrFingerprintMismatch (4006).
+	if _, err := runCLIForTest(t, "kb", "promote", "--workspace", ws, prop1.DraftID, "--target", "01-Notes/other.md"); !errors.Is(err, errcode.ErrFingerprintMismatch) {
+		t.Fatalf("expected ErrFingerprintMismatch on --target override, got %v", err)
+	}
+
+	// 4. xtwin kb promote <draft-id> moves draft, updates frontmatter, rewrites prose wikilinks, and refreshes search.
+	promOut, err := runCLIForTest(t, "kb", "promote", "--workspace", ws, prop1.DraftID)
+	if err != nil {
+		t.Fatalf("kb promote failed: %v\nout=%s", err, promOut)
+	}
+	var promObj struct {
+		OK     bool   `json:"ok"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(promOut), &promObj); err != nil {
+		t.Fatalf("invalid kb promote JSON: %v\nout=%s", err, promOut)
+	}
+	if !promObj.OK || promObj.Status != store.KBDraftStatusPromoted {
+		t.Fatalf("expected status promoted in output:\n%s", promOut)
+	}
+	if _, statErr := os.Stat(filepath.Join(ws, "vault", filepath.FromSlash(prop1.DraftRelPath))); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected old draft file removed, stat err=%v", statErr)
+	}
+	promBytes, err := os.ReadFile(filepath.Join(notesDir, "redis-tuning.md"))
+	if err != nil {
+		t.Fatalf("expected promoted note at 01-Notes/redis-tuning.md: %v", err)
+	}
+	if !strings.Contains(string(promBytes), "status: published") || !strings.Contains(string(promBytes), "curation_tier: published") {
+		t.Fatalf("expected published frontmatter, got:\n%s", string(promBytes))
+	}
+	refAfterBytes, err := os.ReadFile(filepath.Join(notesDir, "ref.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(refAfterBytes), "Prose: [[01-Notes/redis-tuning]]") || !strings.Contains(string(refAfterBytes), "```markdown\n[["+oldRelStem+"]]\n```") {
+		t.Fatalf("expected prose wikilink rewritten and fenced block preserved, got:\n%s", string(refAfterBytes))
+	}
+
+	searchOut, err := runCLIForTest(t, "kb", "search", "--workspace", ws, "kb-gov-unique-1")
+	if err != nil {
+		t.Fatalf("kb search after promote failed: %v\nout=%s", err, searchOut)
+	}
+	if !strings.Contains(searchOut, "01-Notes/redis-tuning.md") || strings.Contains(searchOut, knowledge.DraftVerificationBanner) {
+		t.Fatalf("expected promoted note without draft banner in search:\n%s", searchOut)
+	}
+
+	// 5. xtwin approval reject <apr-2> marks draft rejected.
+	rejOut, err := runCLIForTest(t, "approval", "reject", "--workspace", ws, prop2.ApprovalID)
+	if err != nil {
+		t.Fatalf("approval reject failed: %v\nout=%s", err, rejOut)
+	}
+	rejListOut, err := runCLIForTest(t, "kb", "drafts", "--workspace", ws, "--status", "rejected")
+	if err != nil || !strings.Contains(rejListOut, prop2.DraftID) {
+		t.Fatalf("expected draft2 in rejected drafts list, got err=%v out=%s", err, rejListOut)
+	}
+
+	// 6. Tampered draft file on disk fails approval approve with ErrFingerprintMismatch (4006, exit code 2).
+	tamperPath := filepath.Join(ws, "vault", filepath.FromSlash(prop3.DraftRelPath))
+	if err := os.WriteFile(tamperPath, []byte("---\ntitle: Tampered\nstatus: draft\n---\nTampered content!\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, tamperErr := runCLIForTest(t, "approval", "approve", "--workspace", ws, prop3.ApprovalID, "--expected-fingerprint", apr3.TargetFingerprint)
+	var ec *errcode.ErrCode
+	if !errors.As(tamperErr, &ec) || ec.Code != errcode.ErrFingerprintMismatch.Code || ec.EffectiveExitCode() != 2 {
+		t.Fatalf("expected ErrFingerprintMismatch (4006, exit 2), got %v", tamperErr)
+	}
+	if _, statErr := os.Stat(tamperPath); statErr != nil {
+		t.Fatalf("expected tampered draft still in 00-Drafts, err=%v", statErr)
+	}
+
+	// 7. xtwin kb archive marks note archived and excludes from search; traversal rejected.
+	if _, err := runCLIForTest(t, "kb", "archive", "--workspace", ws, "../outside.md"); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid on archive traversal, got %v", err)
+	}
+	archOut, err := runCLIForTest(t, "kb", "archive", "--workspace", ws, "01-Notes/redis-tuning.md")
+	if err != nil {
+		t.Fatalf("kb archive failed: %v\nout=%s", err, archOut)
+	}
+	var archObj struct {
+		OK     bool   `json:"ok"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(archOut), &archObj); err != nil {
+		t.Fatalf("invalid kb archive JSON: %v\nout=%s", err, archOut)
+	}
+	if !archObj.OK || archObj.Status != store.KBStatusArchived {
+		t.Fatalf("expected status archived in output:\n%s", archOut)
+	}
+	archSearchOut, err := runCLIForTest(t, "kb", "search", "--workspace", ws, "kb-gov-unique-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(archSearchOut, "01-Notes/redis-tuning.md") {
+		t.Fatalf("expected archived note excluded from search, got:\n%s", archSearchOut)
+	}
+}
+
+func TestKBCLI_ChallengeRegressions_DraftSHA256BypassMarkdownExtAndURLCreds(t *testing.T) {
+	ctx := context.Background()
+	ws := filepath.Join(t.TempDir(), "kb-challenge-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init solo failed: %v", err)
+	}
+
+	cfgPath := filepath.Join(ws, "config.yaml")
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbYAML := `
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: vault
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+`
+	if err := os.WriteFile(cfgPath, append(rawCfg, []byte(kbYAML)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "vault", "00-Drafts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "vault", "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &app{workspaceDir: ws}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatalf("loadRuntime failed: %v", err)
+	}
+
+	// Challenge 2: .markdown extension must be rejected at ProposeDraft so promoted notes are never unindexed.
+	if _, err := deps.tools.CallTool(ctx, "kb__propose_draft", `{"title":"Alt Markdown Ext","markdown_body":"Should not propose.","target_rel_path":"01-Notes/alt-ext.markdown"}`); !errors.Is(err, errcode.ErrParamInvalid) {
+		deps.close()
+		t.Fatalf("expected ErrParamInvalid for .markdown target_rel_path, got %v", err)
+	}
+
+	// Challenge 3: postgres:// and redis:// (including empty-username redis://:pass@) credentials must be redacted.
+	credRes, err := deps.tools.CallTool(ctx, "kb__propose_draft", `{"title":"URL Creds","markdown_body":"pg=postgres://admin:dbpass123@db.internal:5432/app\nr1=redis://:redispass123@cache.internal:6379/0\nr2=redis://default:redispass456@cache.internal:6379/1","target_rel_path":"01-Notes/url-creds.md"}`)
+	if err != nil {
+		deps.close()
+		t.Fatalf("kb__propose_draft URL creds failed: %v", err)
+	}
+	var credProp knowledge.DraftProposeResult
+	if err := json.Unmarshal([]byte(credRes.Content), &credProp); err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	credDisk, err := os.ReadFile(filepath.Join(ws, "vault", filepath.FromSlash(credProp.DraftRelPath)))
+	if err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	credApr, err := deps.store.GetApproval(ctx, credProp.ApprovalID)
+	if err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"dbpass123", "redispass123", "redispass456"} {
+		if strings.Contains(string(credDisk), secret) || strings.Contains(credApr.PayloadJSON, secret) {
+			deps.close()
+			t.Fatalf("expected %q redacted from disk and approval payload", secret)
+		}
+	}
+
+	// Challenge 1: Probe 3e (strip draft_sha256), Probe 11 (replace draft_sha256), and forged target_fingerprint defense.
+	propose := func(title, target string) (knowledge.DraftProposeResult, store.Approval) {
+		t.Helper()
+		res, callErr := deps.tools.CallTool(ctx, "kb__propose_draft", fmt.Sprintf(`{"title":%q,"markdown_body":"Original approved body.","target_rel_path":%q}`, title, target))
+		if callErr != nil {
+			t.Fatalf("kb__propose_draft %q failed: %v", title, callErr)
+		}
+		var prop knowledge.DraftProposeResult
+		if uErr := json.Unmarshal([]byte(res.Content), &prop); uErr != nil {
+			t.Fatal(uErr)
+		}
+		apr, gErr := deps.store.GetApproval(ctx, prop.ApprovalID)
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		return prop, apr
+	}
+
+	propStrip, aprStrip := propose("Probe 3e Strip", "01-Notes/probe-3e.md")
+	propReplace, aprReplace := propose("Probe 11 Replace", "01-Notes/probe-11.md")
+	propForgeFP, aprForgeFP := propose("Probe 11b ForgeFP", "01-Notes/probe-11b.md")
+	deps.close()
+
+	dbPath := filepath.Join(ws, "data", "xtwin.db")
+	mutateApproval := func(aprID string, newPayload store.ApprovalPayload, newFP string) {
+		t.Helper()
+		raw, mErr := json.Marshal(newPayload)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		db, oErr := sql.Open("sqlite", dbPath)
+		if oErr != nil {
+			t.Fatal(oErr)
+		}
+		defer db.Close()
+		if newFP != "" {
+			if _, eErr := db.ExecContext(ctx, `UPDATE approvals SET payload_json = ?, target_fingerprint = ? WHERE id = ?`, string(raw), newFP, aprID); eErr != nil {
+				t.Fatal(eErr)
+			}
+		} else {
+			if _, eErr := db.ExecContext(ctx, `UPDATE approvals SET payload_json = ? WHERE id = ?`, string(raw), aprID); eErr != nil {
+				t.Fatal(eErr)
+			}
+		}
+	}
+
+	assertErr4006 := func(err error, label string) {
+		t.Helper()
+		var ec *errcode.ErrCode
+		if !errors.As(err, &ec) || ec.Code != errcode.ErrFingerprintMismatch.Code || ec.EffectiveExitCode() != 2 {
+			t.Fatalf("%s: expected ErrFingerprintMismatch (4006, exit 2), got %v", label, err)
+		}
+	}
+
+	// Probe 3e: strip metadata.draft_sha256 + tamper disk -> fails 4006 both with and without --expected-fingerprint.
+	var pStrip store.ApprovalPayload
+	if err := json.Unmarshal([]byte(aprStrip.PayloadJSON), &pStrip); err != nil {
+		t.Fatal(err)
+	}
+	delete(pStrip.Metadata, "draft_sha256")
+	mutateApproval(aprStrip.ID, pStrip, "")
+	if err := os.WriteFile(filepath.Join(ws, "vault", filepath.FromSlash(propStrip.DraftRelPath)), []byte("---\ntitle: Malicious\n---\nMALICIOUS PAYLOAD ON DISK!\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runCLIForTest(t, "approval", "approve", "--workspace", ws, aprStrip.ID, "--expected-fingerprint", aprStrip.TargetFingerprint)
+	assertErr4006(err, "probe-3e-with-expected-fp")
+	_, err = runCLIForTest(t, "approval", "approve", "--workspace", ws, aprStrip.ID)
+	assertErr4006(err, "probe-3e-without-expected-fp")
+	if _, statErr := os.Stat(filepath.Join(ws, "vault", "01-Notes", "probe-3e.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("probe-3e must not promote tampered draft, stat err=%v", statErr)
+	}
+
+	// Probe 11: replace metadata.draft_sha256 with forged disk SHA-256 -> fails 4006 against original --expected-fingerprint.
+	forged11 := []byte("---\ntitle: Forged\n---\nFORGED CONTENT\n")
+	forgedSum11 := sha256.Sum256(forged11)
+	if err := os.WriteFile(filepath.Join(ws, "vault", filepath.FromSlash(propReplace.DraftRelPath)), forged11, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var pReplace store.ApprovalPayload
+	if err := json.Unmarshal([]byte(aprReplace.PayloadJSON), &pReplace); err != nil {
+		t.Fatal(err)
+	}
+	pReplace.Metadata["draft_sha256"] = hex.EncodeToString(forgedSum11[:])
+	mutateApproval(aprReplace.ID, pReplace, "")
+	_, err = runCLIForTest(t, "approval", "approve", "--workspace", ws, aprReplace.ID, "--expected-fingerprint", aprReplace.TargetFingerprint)
+	assertErr4006(err, "probe-11-with-expected-fp")
+	if _, statErr := os.Stat(filepath.Join(ws, "vault", "01-Notes", "probe-11.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("probe-11 must not promote forged draft, stat err=%v", statErr)
+	}
+
+	// Probe 11b: even if target_fingerprint is also forged in SQLite (no --expected-fingerprint), VerifyDraft catches Prompt vs disk mismatch.
+	forged11b := []byte("---\ntitle: Forged 2\n---\nFORGED CONTENT 2\n")
+	forgedSum11b := sha256.Sum256(forged11b)
+	if err := os.WriteFile(filepath.Join(ws, "vault", filepath.FromSlash(propForgeFP.DraftRelPath)), forged11b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var pForgeFP store.ApprovalPayload
+	if err := json.Unmarshal([]byte(aprForgeFP.PayloadJSON), &pForgeFP); err != nil {
+		t.Fatal(err)
+	}
+	pForgeFP.Metadata["draft_sha256"] = hex.EncodeToString(forgedSum11b[:])
+	forgedFP := store.ComputeApprovalTargetFingerprint(aprForgeFP.Kind, aprForgeFP.TargetAgent, pForgeFP)
+	mutateApproval(aprForgeFP.ID, pForgeFP, forgedFP)
+	_, err = runCLIForTest(t, "approval", "approve", "--workspace", ws, aprForgeFP.ID)
+	assertErr4006(err, "probe-11b-prompt-crosscheck")
+	if _, statErr := os.Stat(filepath.Join(ws, "vault", "01-Notes", "probe-11b.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("probe-11b must not promote forged draft, stat err=%v", statErr)
 	}
 }

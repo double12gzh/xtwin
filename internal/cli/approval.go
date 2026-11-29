@@ -140,7 +140,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			})
 		},
 	}
-	createCmd.Flags().StringVar(&kind, "kind", "task_dispatch", "Approval kind: task_dispatch | draft_reply | tool_approval")
+	createCmd.Flags().StringVar(&kind, "kind", "task_dispatch", "Approval kind: task_dispatch | draft_reply | tool_approval | kb_promote")
 	createCmd.Flags().StringVar(&targetAgent, "agent", "", "Target agent or coordinator (defaults to roles.coordinator)")
 	createCmd.Flags().StringVar(&subject, "subject", "", "Human-readable approval subject")
 	createCmd.Flags().StringVar(&taskID, "task-id", "", "Optional linked task ID")

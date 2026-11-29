@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const (
@@ -17,12 +20,13 @@ const (
 	errHintKnowledgeDisabled = "set knowledge.enabled: true and configure knowledge.vaults in config.yaml"
 	flagVault                = "vault"
 	jsonKeyVaultID           = "vault_id"
+	defaultCLIKBActor        = "cli-operator"
 )
 
 func (a *app) newKBCmd() *cobra.Command {
 	kbCmd := &cobra.Command{
 		Use:   "kb",
-		Short: "Synchronize, search, and lint workspace Markdown/Obsidian knowledge vaults",
+		Short: "Synchronize, search, lint, and govern workspace Markdown/Obsidian knowledge vaults",
 	}
 
 	var (
@@ -41,9 +45,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			defer deps.close()
 
 			if !deps.cfg.Knowledge.Enabled {
-				return errcode.ErrConfigInvalid.
-					WithMsg(errMsgKnowledgeDisabled).
-					WithHint(errHintKnowledgeDisabled)
+				return knowledgeDisabledError()
 			}
 
 			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
@@ -123,9 +125,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			defer deps.close()
 
 			if !deps.cfg.Knowledge.Enabled {
-				return errcode.ErrConfigInvalid.
-					WithMsg(errMsgKnowledgeDisabled).
-					WithHint(errHintKnowledgeDisabled)
+				return knowledgeDisabledError()
 			}
 
 			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
@@ -185,9 +185,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			defer deps.close()
 
 			if !deps.cfg.Knowledge.Enabled {
-				return errcode.ErrConfigInvalid.
-					WithMsg(errMsgKnowledgeDisabled).
-					WithHint(errHintKnowledgeDisabled)
+				return knowledgeDisabledError()
 			}
 
 			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
@@ -228,8 +226,264 @@ func (a *app) newKBCmd() *cobra.Command {
 	lintCmd.Flags().StringVar(&lintVaultID, flagVault, "", "Optional vault ID to lint (defaults to all configured vaults)")
 	lintCmd.Flags().IntVar(&staleDays, "stale-days", knowledge.DefaultLintStaleDays, "Age threshold in days with zero retrieval hits before flagging zombie notes")
 
-	kbCmd.AddCommand(syncCmd, searchCmd, lintCmd)
+	var (
+		draftsVaultID string
+		draftsStatus  string
+		draftsLimit   int
+	)
+	draftsCmd := &cobra.Command{
+		Use:   "drafts",
+		Short: "List governed knowledge draft proposals and their approval status",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+
+			if strings.TrimSpace(draftsVaultID) != "" {
+				vaults, _, buildErr := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+				if buildErr != nil {
+					return buildErr
+				}
+				if _, filterErr := filterVaultProviders(vaults, draftsVaultID); filterErr != nil {
+					return filterErr
+				}
+			}
+
+			items, err := deps.store.ListKBDrafts(ctx, strings.TrimSpace(draftsVaultID), strings.TrimSpace(draftsStatus), draftsLimit)
+			if err != nil {
+				return err
+			}
+			if items == nil {
+				items = []store.KBDraft{}
+			}
+			return response.OK(ctx, map[string]any{
+				"count": len(items),
+				"items": items,
+			})
+		},
+	}
+	draftsCmd.Flags().StringVar(&draftsVaultID, flagVault, "", "Optional vault ID filter")
+	draftsCmd.Flags().StringVar(&draftsStatus, "status", "", "Optional draft status filter: pending_review | promoted | rejected | superseded")
+	draftsCmd.Flags().IntVar(&draftsLimit, "limit", 50, "Maximum draft rows to return")
+
+	var (
+		promoteTarget     string
+		promoteActor      string
+		promoteExpectedFP string
+		promoteOverwrite  bool
+	)
+	promoteCmd := &cobra.Command{
+		Use:   "promote <draft-id>",
+		Short: "Approve and atomically promote a pending knowledge draft to published_dir",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+
+			draft, err := deps.store.GetKBDraft(ctx, args[0])
+			if err != nil {
+				return err
+			}
+
+			if trimmedTarget := strings.TrimSpace(promoteTarget); trimmedTarget != "" {
+				normTarget, normErr := knowledge.NormalizeRelPath(trimmedTarget)
+				if normErr != nil {
+					return normErr
+				}
+				if draft.ApprovalID != "" && draft.TargetRelPath != "" && normTarget != draft.TargetRelPath {
+					return errcode.ErrFingerprintMismatch.WithMsg(fmt.Sprintf("requested target %q does not match approved draft target %q", normTarget, draft.TargetRelPath))
+				}
+				promoteTarget = normTarget
+			}
+
+			if draft.ApprovalID != "" {
+				var meta map[string]string
+				if fp := strings.TrimSpace(promoteExpectedFP); fp != "" {
+					meta = map[string]string{expectedFingerprintMeta: fp}
+				}
+				if promoteOverwrite {
+					if meta == nil {
+						meta = make(map[string]string, 1)
+					}
+					meta["allow_overwrite"] = "true"
+				}
+				eng := deps.newEngine()
+				out, actErr := eng.HandleAction(ctx, sdk.ActionEvent{
+					ApprovalID: draft.ApprovalID,
+					Action:     "approve",
+					ActorID:    promoteActor,
+					Channel:    "cli",
+					Metadata:   meta,
+				})
+				if actErr != nil {
+					return actErr
+				}
+				if refreshed, getErr := deps.store.GetKBDraft(ctx, draft.ID); getErr == nil {
+					draft = refreshed
+				}
+				return response.OK(ctx, map[string]any{
+					"draft_id":        draft.ID,
+					"approval_id":     draft.ApprovalID,
+					jsonKeyVaultID:    draft.VaultID,
+					"draft_rel_path":  draft.DraftRelPath,
+					"target_rel_path": draft.TargetRelPath,
+					"status":          draft.Status,
+					"draft":           draft,
+					"outcome":         out,
+				})
+			}
+
+			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			if err != nil {
+				return err
+			}
+			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, nil, syncer, vaults...)
+			res, err := gov.PromoteDraft(ctx, knowledge.PromoteRequest{
+				DraftID:        draft.ID,
+				VaultID:        draft.VaultID,
+				TargetRelPath:  promoteTarget,
+				ActorID:        promoteActor,
+				AllowOverwrite: promoteOverwrite,
+			})
+			if err != nil {
+				return err
+			}
+			if refreshed, getErr := deps.store.GetKBDraft(ctx, draft.ID); getErr == nil {
+				draft = refreshed
+			}
+			return response.OK(ctx, map[string]any{
+				"draft_id":        draft.ID,
+				"approval_id":     draft.ApprovalID,
+				jsonKeyVaultID:    res.VaultID,
+				"draft_rel_path":  res.DraftRelPath,
+				"target_rel_path": res.TargetRelPath,
+				"status":          draft.Status,
+				"rewritten_files": res.RewrittenFiles,
+				"deep_link":       res.DeepLink,
+				"draft":           draft,
+				"result":          res,
+			})
+		},
+	}
+	promoteCmd.Flags().StringVar(&promoteTarget, "target", "", "Optional published target relative path (must match approval target when governed)")
+	promoteCmd.Flags().StringVar(&promoteActor, "actor", defaultCLIKBActor, "Operator ID checked against owner_ids whitelist")
+	promoteCmd.Flags().StringVar(&promoteExpectedFP, expectedFingerprintFlag, "", "Optional expected target_fingerprint to guard against target drift")
+	promoteCmd.Flags().BoolVar(&promoteOverwrite, "overwrite", false, "Allow overwriting an existing file at target_rel_path")
+
+	var (
+		archiveVaultID string
+		archiveActor   string
+	)
+	archiveCmd := &cobra.Command{
+		Use:   "archive <rel-path>",
+		Short: "Mark a knowledge note archived in frontmatter and refresh the search index",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+
+			vaults, _, err := knowledge.BuildLocalVaults(deps.cfg.Knowledge)
+			if err != nil {
+				return err
+			}
+			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, nil, syncer, vaults...)
+			res, err := gov.ArchiveNote(ctx, archiveVaultID, args[0], archiveActor)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				jsonKeyVaultID: res.VaultID,
+				"rel_path":     res.RelPath,
+				"status":       res.Status,
+				"ref":          res.Ref,
+				"mode":         res.Mode,
+				"deep_link":    res.DeepLink,
+				"writeback":    res.Writeback,
+			})
+		},
+	}
+	archiveCmd.Flags().StringVar(&archiveVaultID, flagVault, "", "Optional vault ID (defaults when a single vault is configured)")
+	archiveCmd.Flags().StringVar(&archiveActor, "actor", defaultCLIKBActor, "Operator ID recorded in vault mutation metadata")
+
+	kbCmd.AddCommand(syncCmd, searchCmd, lintCmd, draftsCmd, promoteCmd, archiveCmd)
 	return kbCmd
+}
+
+func knowledgeDisabledError() error {
+	return errcode.ErrConfigInvalid.
+		WithMsg(errMsgKnowledgeDisabled).
+		WithHint(errHintKnowledgeDisabled)
+}
+
+type kernelKBPromoterAdapter struct {
+	gov *knowledge.Governor
+}
+
+func (a *kernelKBPromoterAdapter) VerifyDraft(ctx context.Context, req kernel.KBPromoteRequest) error {
+	return a.gov.VerifyDraft(ctx, knowledge.PromoteRequest{
+		ApprovalID:        req.ApprovalID,
+		TargetFingerprint: req.TargetFingerprint,
+		ActorID:           req.ActorID,
+		VaultID:           req.VaultID,
+		DraftID:           req.DraftID,
+		DraftRelPath:      req.DraftRelPath,
+		TargetRelPath:     req.TargetRelPath,
+		DraftSHA256:       req.DraftSHA256,
+		AllowOverwrite:    req.AllowOverwrite,
+	})
+}
+
+func (a *kernelKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBPromoteRequest) (kernel.KBPromoteResult, error) {
+	res, err := a.gov.PromoteDraft(ctx, knowledge.PromoteRequest{
+		ApprovalID:        req.ApprovalID,
+		TargetFingerprint: req.TargetFingerprint,
+		ActorID:           req.ActorID,
+		VaultID:           req.VaultID,
+		DraftID:           req.DraftID,
+		DraftRelPath:      req.DraftRelPath,
+		TargetRelPath:     req.TargetRelPath,
+		DraftSHA256:       req.DraftSHA256,
+		AllowOverwrite:    req.AllowOverwrite,
+	})
+	if err != nil {
+		return kernel.KBPromoteResult{}, err
+	}
+	return kernel.KBPromoteResult{
+		DraftID:        res.DraftID,
+		VaultID:        res.VaultID,
+		DraftRelPath:   res.DraftRelPath,
+		TargetRelPath:  res.TargetRelPath,
+		Status:         res.Status,
+		RewrittenFiles: res.RewrittenFiles,
+		Ref:            res.Ref,
+		Mode:           res.Mode,
+		DeepLink:       res.DeepLink,
+	}, nil
 }
 
 func filterVaultProviders(vaults []knowledge.VaultProvider, rawVaultID string) ([]knowledge.VaultProvider, error) {

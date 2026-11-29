@@ -45,6 +45,39 @@ type KnowledgeRetriever interface {
 	RetrieveForDispatch(ctx context.Context, query string, topK, maxChars int, includeCuratedDrafts bool) (string, error)
 }
 
+// KBPromoteRequest captures the verified approval target parameters for promoting a knowledge draft.
+type KBPromoteRequest struct {
+	ApprovalID        string
+	TargetFingerprint string
+	ActorID           string
+	VaultID           string
+	DraftID           string
+	DraftRelPath      string
+	TargetRelPath     string
+	DraftSHA256       string
+	Prompt            string
+	AllowOverwrite    bool
+}
+
+// KBPromoteResult summarizes the outcome of promoting a governed knowledge draft.
+type KBPromoteResult struct {
+	DraftID        string `json:"draft_id"`
+	VaultID        string `json:"vault_id"`
+	DraftRelPath   string `json:"draft_rel_path"`
+	TargetRelPath  string `json:"target_rel_path"`
+	Status         string `json:"status"`
+	RewrittenFiles int    `json:"rewritten_files"`
+	Ref            string `json:"ref,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	DeepLink       string `json:"deep_link,omitempty"`
+}
+
+// KBPromoter verifies and executes kb_promote approvals without importing internal/knowledge.
+type KBPromoter interface {
+	VerifyDraft(ctx context.Context, req KBPromoteRequest) error
+	Promote(ctx context.Context, req KBPromoteRequest) (KBPromoteResult, error)
+}
+
 const (
 	defaultShortCircuitStatus   = "fast_reply"
 	auditActionBeforeRoute      = "event.before_route"
@@ -95,6 +128,8 @@ type Engine struct {
 	outbox              *EffectRunner
 	knowledgeMu         sync.RWMutex
 	knowledge           KnowledgeRetriever
+	kbPromoterMu        sync.RWMutex
+	kbPromoter          KBPromoter
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -151,6 +186,26 @@ func (e *Engine) knowledgeRetriever() KnowledgeRetriever {
 	kr := e.knowledge
 	e.knowledgeMu.RUnlock()
 	return kr
+}
+
+// SetKBPromoter attaches an optional governed knowledge draft promoter to Engine.
+func (e *Engine) SetKBPromoter(p KBPromoter) {
+	if e == nil {
+		return
+	}
+	e.kbPromoterMu.Lock()
+	e.kbPromoter = p
+	e.kbPromoterMu.Unlock()
+}
+
+func (e *Engine) getKBPromoter() KBPromoter {
+	if e == nil {
+		return nil
+	}
+	e.kbPromoterMu.RLock()
+	p := e.kbPromoter
+	e.kbPromoterMu.RUnlock()
+	return p
 }
 
 // MetricsSnapshot returns a zero-PII defensive copy of Engine runtime counters.
