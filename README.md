@@ -5,6 +5,8 @@
 > **A lightweight, pure-Go, pluggable AI Twin & Digital Workforce Hub.**
 > One microkernel for both 5-minute personal AI twins (`solo`) and governed enterprise AI employee teams (`team` / `rd-team`).
 
+[![CI](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg)](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/double12gzh/xtwin)](https://github.com/double12gzh/xtwin/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
 [![Pure Go](https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg)](Makefile)

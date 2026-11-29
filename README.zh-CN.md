@@ -5,6 +5,8 @@
 > **轻量级、纯 Go、可插拔的 AI 数字分身与 AI 员工中枢。**
 > 一套微内核同时支撑个人 5 分钟开箱即用的 AI 分身（`solo`）与企业级可治理 AI 员工团队（`team` / `rd-team`）。
 
+[![CI](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg)](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/double12gzh/xtwin)](https://github.com/double12gzh/xtwin/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
 [![Pure Go](https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg)](Makefile)
