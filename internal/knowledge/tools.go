@@ -743,7 +743,12 @@ func formatInjectHit(rank int, h SearchHit) string {
 		fmt.Fprintf(&b, ", link: %s", h.DeepLink)
 	}
 	b.WriteString(")")
-	if snip := strings.TrimSpace(h.Snippet); snip != "" {
+	snip := strings.TrimSpace(h.Snippet)
+	if summary := strings.Join(strings.Fields(h.Summary), " "); summary != "" && summary != snip && !strings.Contains(snip, summary) && !(snip != "" && strings.HasPrefix(summary, snip)) {
+		b.WriteByte('\n')
+		b.WriteString(summary)
+	}
+	if snip != "" {
 		b.WriteByte('\n')
 		b.WriteString(snip)
 	}

@@ -767,9 +767,9 @@ func normalizeDashLower(s string) string {
 }
 
 func buildSearchSnippet(note store.KBNote) string {
-	src := strings.TrimSpace(note.Summary)
+	src := strings.TrimSpace(note.BodyPreview)
 	if src == "" {
-		src = strings.TrimSpace(note.BodyPreview)
+		src = strings.TrimSpace(note.Summary)
 	}
 	if src == "" {
 		src = path.Base(note.RelPath)
