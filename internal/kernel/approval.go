@@ -126,6 +126,9 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 
 	execName := nonEmpty(e.cfg.Executor.Type, "echo")
+	if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil && strings.TrimSpace(gs.ExecutorType) != "" {
+		execName = gs.ExecutorType
+	}
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.
