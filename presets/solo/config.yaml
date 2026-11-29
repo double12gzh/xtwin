@@ -1,0 +1,42 @@
+# XTwin Solo Preset — Personal AI Twin (5-Minute Setup)
+version: "1"
+preset: solo
+
+workspace:
+  name: my-twin
+  task_id_prefix: T
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+
+identity:
+  display_name: My XTwin
+  reply_prefix: "[XTwin]"
+
+gate:
+  mode: AUTO # AUTO | AUTO_LOW_RISK | ALL_MANUAL
+  paused: false
+
+roles:
+  default: assistant
+
+agents:
+  assistant:
+    description: Personal all-around AI twin for daily research, writing, and planning.
+    soul_file: ./agents/assistant/SOUL.md
+    memory_file: ./agents/assistant/MEMORY.md
+    route_prefix: /ask
+    route_label: Personal Q&A
+
+# Switch type to "openai" (OpenAI/DeepSeek/Ollama/vLLM/LiteLLM)
+# or "cli" (local claude / codex / custom CLI agent) when ready.
+executor:
+  type: echo # echo | openai | cli | webhook | stdio
+  model: gpt-4o-mini
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+  timeout: 60s
+  render_mode: markdown # markdown | compact
+
+plugins: []
+mcp_servers: []

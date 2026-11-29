@@ -1,0 +1,11 @@
+api_version: xtwin.io/v1alpha1
+name: webhook-guard
+version: 0.1.0
+kind: hook
+transport: webhook
+description: Example non-invasive HTTP Webhook guard blocking forbidden keywords before dispatch.
+endpoint: http://127.0.0.1:8787/hook
+hooks:
+  - before_dispatch
+timeout: 3s
+fail_open: false

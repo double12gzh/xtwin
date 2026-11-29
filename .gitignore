@@ -1,0 +1,29 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.out
+coverage.out
+
+# Runtime data, logs, and local workspaces
+data/
+logs/
+.xtwin/
+workspaces/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets & local overrides
+.env
+.env.local
+config.local.yaml
+*.local.yaml
+
+# OS & editor artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp
+__pycache__/
+*.pyc

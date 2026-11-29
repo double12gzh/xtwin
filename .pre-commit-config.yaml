@@ -1,0 +1,53 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: ['--maxkb=2048']
+
+  - repo: local
+    hooks:
+      - id: go-fmt
+        name: gofmt
+        entry: gofmt -w -s
+        language: system
+        files: \.go$
+        types: [file]
+
+      - id: go-imports
+        name: goimports
+        entry: goimports -w
+        language: system
+        files: \.go$
+        types: [file]
+
+      - id: golangci-lint
+        name: golangci-lint
+        entry: go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.5 run --fix
+        language: system
+        files: \.go$
+        types: [file]
+        pass_filenames: false
+
+      - id: go-mod-tidy
+        name: go-mod-tidy
+        entry: go mod tidy
+        language: system
+        files: (go\.mod|go\.sum)$
+        pass_filenames: false
+
+      - id: go-test
+        name: go-test
+        entry: go test -race -v ./... -timeout 60s
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: check-log-lowercase
+        name: check-log-lowercase
+        entry: '(?:logger\.(Debugf|Debug|Infof|Info|Warnf|Warn|Errorf|Error|Fatalf|Fatal)\(\s*(?:[^,]+,\s*)?"[A-Z]|log\.(Printf|Print|Println|Fatalf|Fatal|Fatalln)\(\s*"(?:\[xtwin\](?:\[[^\]]+\])?\s+)?[A-Z])'
+        language: pygrep
+        files: \.go$

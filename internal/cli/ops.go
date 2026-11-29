@@ -1,0 +1,246 @@
+package cli
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/doctor"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/response"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+func (a *app) newDoctorCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "Run actionable health and freshness diagnostics across the workspace",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			summary := doctor.Run(ctx, deps.cfg, deps.store, deps.host)
+			if err := response.JSON(ctx, summary); err != nil {
+				return err
+			}
+			if !summary.OK {
+				return &ExitError{Code: errcode.ErrDoctorFailed.EffectiveExitCode(), Printed: true, Err: errcode.ErrDoctorFailed}
+			}
+			return nil
+		},
+	}
+}
+
+func (a *app) newPluginCmd() *cobra.Command {
+	pluginCmd := &cobra.Command{
+		Use:   "plugin",
+		Short: "Inspect and health-check L1/L2/L3 plugins",
+	}
+
+	pluginCmd.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List all built-in, SDK, declarative, and protocol plugins",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			items := deps.host.List()
+			return response.OK(ctx, map[string]any{
+				"plugins_dir": deps.cfg.Workspace.PluginsDir,
+				"count":       len(items),
+				"plugins":     items,
+			})
+		},
+	})
+
+	pluginCmd.AddCommand(&cobra.Command{
+		Use:   "check",
+		Short: "Run health probes against mounted plugins",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			reports := deps.host.HealthReports(ctx)
+			allOK := true
+			for _, rep := range reports {
+				if rep.State == sdk.HealthDanger {
+					allOK = false
+				}
+			}
+			return response.OK(ctx, map[string]any{
+				"ok":      allOK,
+				"count":   len(reports),
+				"reports": reports,
+			})
+		},
+	})
+
+	return pluginCmd
+}
+
+func (a *app) newGateCmd() *cobra.Command {
+	var actor string
+	gateCmd := &cobra.Command{
+		Use:   "gate",
+		Short: "Inspect or control approval gate and emergency pause switches",
+	}
+	gateCmd.PersistentFlags().StringVar(&actor, "actor", "cli-operator", "Operator ID recorded in audit logs")
+
+	gateCmd.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "Show persisted gate mode and pause state",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			gs, err := deps.store.GetGateState(ctx)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{"gate": gs})
+		},
+	})
+
+	gateCmd.AddCommand(&cobra.Command{
+		Use:   "set <AUTO|AUTO_LOW_RISK|ALL_MANUAL>",
+		Short: "Update the workspace approval gate mode",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			mode := strings.ToUpper(strings.TrimSpace(args[0]))
+			switch mode {
+			case config.GateAuto, config.GateAutoLowRisk, config.GateAllManual:
+			default:
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid gate mode %q (expected AUTO, AUTO_LOW_RISK, or ALL_MANUAL)", args[0]))
+			}
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			gs, err := deps.store.SetGateMode(ctx, mode, actor)
+			if err != nil {
+				return err
+			}
+			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     actor,
+				Action:    "gate.set_mode",
+				Target:    mode,
+				Status:    "ok",
+				Summary:   "updated gate mode via CLI",
+			})
+			return response.OK(ctx, map[string]any{"gate": gs})
+		},
+	})
+
+	gateCmd.AddCommand(&cobra.Command{
+		Use:   "pause",
+		Short: "Pause all dispatches in this workspace",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			gs, err := deps.store.SetPaused(ctx, true, actor)
+			if err != nil {
+				return err
+			}
+			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     actor,
+				Action:    "gate.pause",
+				Target:    "workspace",
+				Status:    "ok",
+				Summary:   "workspace paused via CLI",
+			})
+			return response.OK(ctx, map[string]any{"gate": gs})
+		},
+	})
+
+	gateCmd.AddCommand(&cobra.Command{
+		Use:   "resume",
+		Short: "Resume dispatches in this workspace",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			gs, err := deps.store.SetPaused(ctx, false, actor)
+			if err != nil {
+				return err
+			}
+			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     actor,
+				Action:    "gate.resume",
+				Target:    "workspace",
+				Status:    "ok",
+				Summary:   "workspace resumed via CLI",
+			})
+			return response.OK(ctx, map[string]any{"gate": gs})
+		},
+	})
+
+	return gateCmd
+}
+
+func (a *app) newAuditCmd() *cobra.Command {
+	var limit int
+	auditCmd := &cobra.Command{
+		Use:   "audit",
+		Short: "Query immutable local write & execution audit records",
+	}
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List recent audit entries",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			items, err := deps.store.ListAudits(ctx, limit)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"count": len(items),
+				"items": items,
+			})
+		},
+	}
+	listCmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of audit records to return")
+	auditCmd.AddCommand(listCmd)
+	return auditCmd
+}
