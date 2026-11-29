@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -16,9 +19,13 @@ import (
 )
 
 const (
+	// ApprovalKindKBPromote identifies human-in-the-loop approvals for promoting a knowledge draft.
+	ApprovalKindKBPromote = "kb_promote"
+
 	defaultApprovalKind     = "task_dispatch"
 	approvalKeyPrefix       = "approval:"
 	metaExpectedFingerprint = "expected_fingerprint"
+	metaAllowOverwrite      = "allow_overwrite"
 	approvalAuditDenied     = "denied"
 	approvalAuditError      = "error"
 )
@@ -102,6 +109,22 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		if err := e.verifyPendingApprovalFingerprint(ctx, current, act, start); err != nil {
 			return sdk.ActionOutcome{}, err
 		}
+		if strings.EqualFold(current.Kind, ApprovalKindKBPromote) && targetStatus == store.ApprovalApproved {
+			promoter := e.getKBPromoter()
+			if promoter == nil {
+				return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("knowledge engine is disabled or kb_promote handler is not configured")
+			}
+			var pendingPayload ApprovalPayload
+			_ = json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload)
+			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
+			promoteReq := buildKBPromoteRequest(current, pendingPayload, act.ActorID, allowOverwrite)
+			if verifyErr := promoter.VerifyDraft(ctx, promoteReq); verifyErr != nil {
+				if errors.Is(verifyErr, errcode.ErrFingerprintMismatch) {
+					e.recordAudit(ctx, act.ActorID, "approval.fingerprint_mismatch", current.ID, approvalAuditDenied, logger.RedactSecrets(verifyErr.Error()), time.Since(start).Milliseconds())
+				}
+				return sdk.ActionOutcome{}, verifyErr
+			}
+		}
 	}
 
 	apr, transitioned, err := e.store.TransitionApproval(ctx, act.ApprovalID, targetStatus, act.ActorID)
@@ -149,7 +172,18 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}, nil
 
 	case store.ApprovalRejected:
-		if payload.TaskID != "" {
+		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
+			draftID := nonEmpty(payload.Metadata["draft_id"], payload.TaskID)
+			if draftID != "" {
+				if _, updErr := e.store.UpdateKBDraft(ctx, draftID, store.KBDraftStatusRejected, "", apr.ID, act.ActorID); updErr != nil {
+					logger.Warn(ctx, "failed updating rejected kb draft status",
+						zap.String("approval_id", apr.ID),
+						zap.String("draft_id", draftID),
+						zap.String("error", logger.RedactSecrets(updErr.Error())),
+					)
+				}
+			}
+		} else if payload.TaskID != "" {
 			_ = e.store.UpdateTaskStatus(ctx, payload.TaskID, store.TaskStatusClosed, "", 0, "", "")
 		}
 		e.recordAudit(ctx, act.ActorID, "approval.reject", apr.ID, "ok", apr.Subject, time.Since(start).Milliseconds())
@@ -162,6 +196,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}, nil
 
 	default:
+		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
+			return e.executeKBPromote(ctx, apr, payload, act, start)
+		}
 		return e.executeApprovedAction(ctx, apr, payload, act, start)
 	}
 }
@@ -539,4 +576,104 @@ func (e *Engine) verifyPendingApprovalFingerprint(ctx context.Context, current s
 		}
 	}
 	return nil
+}
+
+func buildKBPromoteRequest(apr store.Approval, payload ApprovalPayload, actorID string, allowOverwrite bool) KBPromoteRequest {
+	return KBPromoteRequest{
+		ApprovalID:        apr.ID,
+		TargetFingerprint: apr.TargetFingerprint,
+		ActorID:           strings.TrimSpace(actorID),
+		VaultID:           nonEmpty(payload.Metadata["vault_id"], nonEmpty(payload.Repo, apr.TargetAgent)),
+		DraftID:           nonEmpty(payload.Metadata["draft_id"], payload.TaskID),
+		DraftRelPath:      strings.TrimSpace(payload.Metadata["draft_rel_path"]),
+		TargetRelPath:     strings.TrimSpace(payload.Metadata["target_rel_path"]),
+		DraftSHA256:       strings.TrimSpace(payload.Metadata["draft_sha256"]),
+		Prompt:            payload.Prompt,
+		AllowOverwrite:    allowOverwrite,
+	}
+}
+
+func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	promoter := e.getKBPromoter()
+	if promoter == nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("knowledge engine is disabled or kb_promote handler is not configured")
+	}
+
+	allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
+	req := buildKBPromoteRequest(apr, payload, act.ActorID, allowOverwrite)
+
+	var promoteRes KBPromoteResult
+	if e.outbox != nil {
+		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
+		effPayload := map[string]string{
+			"approval_id":        apr.ID,
+			"kind":               apr.Kind,
+			"vault_id":           req.VaultID,
+			"draft_id":           req.DraftID,
+			"draft_rel_path":     req.DraftRelPath,
+			"target_rel_path":    req.TargetRelPath,
+			"target_fingerprint": apr.TargetFingerprint,
+		}
+		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_promote", idemKey, effPayload, EffectRunOptions{
+			MaxAttempts:       3,
+			AllowRetryDropped: true,
+		}, func(runCtx context.Context) (string, error) {
+			res, callErr := promoter.Promote(runCtx, req)
+			if callErr != nil {
+				return "", callErr
+			}
+			promoteRes = res
+			raw, mErr := json.Marshal(res)
+			if mErr == nil {
+				return string(raw), nil
+			}
+			fallback, _ := json.Marshal(map[string]string{
+				"draft_id":        res.DraftID,
+				"target_rel_path": res.TargetRelPath,
+			})
+			return string(fallback), nil
+		})
+		if execErr != nil {
+			_ = e.store.ReopenApproval(ctx, apr.ID)
+			e.recordAudit(ctx, act.ActorID, "approval.kb_promote", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, execErr
+		}
+		if out.Cached && out.ResultJSON != "" {
+			_ = json.Unmarshal([]byte(out.ResultJSON), &promoteRes)
+		}
+	} else {
+		var execErr error
+		promoteRes, execErr = promoter.Promote(ctx, req)
+		if execErr != nil {
+			_ = e.store.ReopenApproval(ctx, apr.ID)
+			e.recordAudit(ctx, act.ActorID, "approval.kb_promote", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, execErr
+		}
+	}
+
+	e.recordAudit(
+		ctx,
+		act.ActorID,
+		"approval.approve",
+		apr.ID,
+		"ok",
+		fmt.Sprintf("promoted draft %s to %s (%d links rewritten)", nonEmpty(promoteRes.DraftID, req.DraftID), nonEmpty(promoteRes.TargetRelPath, req.TargetRelPath), promoteRes.RewrittenFiles),
+		time.Since(start).Milliseconds(),
+	)
+	return sdk.ActionOutcome{
+		ApprovalID: apr.ID,
+		Status:     store.ApprovalApproved,
+		Title:      fmt.Sprintf("KB Draft Promoted | %s", apr.ID),
+		Theme:      "green",
+		Body: fmt.Sprintf(
+			"KB draft **%s** (`%s`) promoted to `%s` in vault `%s` by `%s` (%d file(s) wikilinks updated).",
+			nonEmpty(promoteRes.DraftID, req.DraftID),
+			nonEmpty(promoteRes.DraftRelPath, req.DraftRelPath),
+			nonEmpty(promoteRes.TargetRelPath, req.TargetRelPath),
+			nonEmpty(promoteRes.VaultID, req.VaultID),
+			act.ActorID,
+			promoteRes.RewrittenFiles,
+		),
+	}, nil
 }
