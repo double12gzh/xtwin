@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1289,6 +1291,170 @@ func TestTier2_F4_ApprovalFingerprint_Boundaries(t *testing.T) {
 		}
 		if gotFP, _ := item["target_fingerprint"].(string); gotFP != fp || gotFP == "" {
 			t.Fatalf("expected target_fingerprint=%q in list item, got %#v", fp, item["target_fingerprint"])
+		}
+	})
+}
+
+func TestTier2_F3_ConcurrentDeferredReplayAndAfterResultDedup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("OverlappingDeferredReplayWhileInFlightFailingDoesNotRetire", func(t *testing.T) {
+		t.Parallel()
+		env := newInitializedSoloEnv(t)
+
+		ai := newMockOpenAIServer(t, nil)
+		ai.setStatus(http.StatusInternalServerError)
+		ai.setDelay(600 * time.Millisecond)
+
+		env.env["E2E_WEB_RACE_TOKEN"] = "e2e-race-secret"
+		setupOpenAISoloConfig(t, env, ai.URL, `web:
+  enabled: true
+  auth_token_env: E2E_WEB_RACE_TOKEN
+`)
+		assertJSONOK(t, env.runCLI(t, "doctor"))
+
+		evJSON, _ := json.Marshal(map[string]any{
+			"id":       "ev-e2e-race-1",
+			"channel":  "cli",
+			"actor_id": "cli-user",
+			"kind":     "message",
+			"text":     "concurrent deferred replay test",
+		})
+		exp := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+		env.execSQL(t, `INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at)
+			VALUES ('DEF-e2e-race', 'cli', 'ev-e2e-race-1', ?, 'upstream down', 0, ?, '', '2026-01-01T00:00:00Z')`,
+			string(evJSON), exp,
+		)
+
+		baseURL, stop := env.startServe(t)
+		defer stop()
+
+		type httpReplayOut struct {
+			code int
+			body string
+			err  error
+		}
+		httpDone := make(chan httpReplayOut, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/deferred/replay", strings.NewReader(`{}`))
+			if err != nil {
+				httpDone <- httpReplayOut{err: err}
+				return
+			}
+			req.Header.Set("Authorization", "Bearer e2e-race-secret")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if err != nil {
+				httpDone <- httpReplayOut{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			httpDone <- httpReplayOut{code: resp.StatusCode, body: string(raw)}
+		}()
+
+		// Wait until serve's OpenAI request is in flight before launching overlapping CLI replay.
+		deadline := time.Now().Add(5 * time.Second)
+		for len(ai.Requests()) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for first OpenAI request to become in-flight")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		cliRes, cliErr := runCLISafe(env, nil, "deferred", "replay")
+		if cliErr != nil {
+			t.Fatalf("overlapping CLI deferred replay failed: %v", cliErr)
+		}
+		assertJSONOK(t, cliRes)
+		if replayed, _ := cliRes.RawJSON["replayed"].(float64); replayed != 0 {
+			t.Fatalf("expected overlapping CLI replay not to retire in-flight event (replayed=0), got %v (%s)", replayed, cliRes.Stdout)
+		}
+
+		hOut := <-httpDone
+		if hOut.err != nil || hOut.code != http.StatusOK {
+			t.Fatalf("expected HTTP /api/v1/deferred/replay to return 200 after upstream 500, got code=%d err=%v body=%s", hOut.code, hOut.err, hOut.body)
+		}
+
+		if rAt := env.queryScalarString(t, `SELECT replayed_at FROM deferred_events WHERE id = 'DEF-e2e-race'`); rAt != "" {
+			t.Fatalf("expected DEF-e2e-race NOT retired after failing + overlapping attempt, got replayed_at=%q", rAt)
+		}
+		if dedupCnt := env.queryScalarInt(t, `SELECT COUNT(*) FROM inbound_dedup WHERE event_id = 'ev-e2e-race-1'`); dedupCnt != 0 {
+			t.Fatalf("expected inbound_dedup released after failing attempt, got %d row(s)", dedupCnt)
+		}
+
+		// Upstream recovers -> subsequent replay executes and retires DEF-e2e-race.
+		ai.setDelay(0)
+		ai.setStatus(http.StatusOK)
+
+		recoverRes := env.runCLI(t, "deferred", "replay")
+		assertJSONOK(t, recoverRes)
+		if replayed, _ := recoverRes.RawJSON["replayed"].(float64); replayed != 1 {
+			t.Fatalf("expected recovery replay to replay 1 event, got %v (%s)", replayed, recoverRes.Stdout)
+		}
+		if rAt := env.queryScalarString(t, `SELECT replayed_at FROM deferred_events WHERE id = 'DEF-e2e-race'`); rAt == "" {
+			t.Fatalf("expected DEF-e2e-race replayed_at populated after recovery")
+		}
+		if got := len(ai.Requests()); got != 2 {
+			t.Fatalf("expected exactly 2 OpenAI requests (1 failed + 1 recovered), got %d", got)
+		}
+	})
+
+	t.Run("AfterResultHookDenialPreservesDedupAndPreventsDoubleBilling", func(t *testing.T) {
+		t.Parallel()
+		env := newInitializedSoloEnv(t)
+		ai := newMockOpenAIServer(t, nil)
+		stdioBin := writeFakeStdioHookScript(t, `{"allow":false,"deny_reason":"blocked after_result"}`)
+
+		env.writeFile(t, filepath.Join("plugins", "after-deny", "plugin.yaml"), fmt.Sprintf(`api_version: v1
+name: after-deny
+version: 0.1.0
+kind: hook
+transport: stdio
+command:
+  - %s
+hooks:
+  - after_result
+timeout: 5s
+`, stdioBin))
+		setupOpenAISoloConfig(t, env, ai.URL, "")
+		assertJSONOK(t, env.runCLI(t, "doctor"))
+
+		evJSON, _ := json.Marshal(map[string]any{
+			"id":       "ev-e2e-after-1",
+			"channel":  "cli",
+			"actor_id": "cli-user",
+			"kind":     "message",
+			"text":     "execute and bill once",
+		})
+		exp := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+		env.execSQL(t, `INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at)
+			VALUES ('DEF-e2e-after', 'cli', 'ev-e2e-after-1', ?, 'initial defer', 0, ?, '', '2026-01-01T00:00:00Z')`,
+			string(evJSON), exp,
+		)
+
+		res1 := env.runCLI(t, "deferred", "replay")
+		assertJSONOK(t, res1)
+		if replayed, _ := res1.RawJSON["replayed"].(float64); replayed != 0 {
+			t.Fatalf("expected after_result denial not to count as replayed on pass 1, got %v", replayed)
+		}
+		if dedupCnt := env.queryScalarInt(t, `SELECT COUNT(*) FROM inbound_dedup WHERE event_id = 'ev-e2e-after-1' AND decision = 'accepted'`); dedupCnt != 1 {
+			t.Fatalf("expected inbound_dedup preserved with decision='accepted' after post-execution after_result denial, got %d", dedupCnt)
+		}
+
+		res2 := env.runCLI(t, "deferred", "replay")
+		assertJSONOK(t, res2)
+		if replayed, _ := res2.RawJSON["replayed"].(float64); replayed != 1 {
+			t.Fatalf("expected pass 2 to retire deferred event via accepted dedup without re-execution, got %v", replayed)
+		}
+
+		if got := len(ai.Requests()); got != 1 {
+			t.Fatalf("expected exactly 1 OpenAI call (zero double execution), got %d", got)
+		}
+		if usageCnt := env.queryScalarInt(t, `SELECT COUNT(*) FROM usage_logs`); usageCnt != 1 {
+			t.Fatalf("expected exactly 1 usage_logs row (zero double billing), got %d", usageCnt)
 		}
 	})
 }
