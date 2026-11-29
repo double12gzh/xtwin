@@ -40,6 +40,11 @@ type ChannelProvider interface {
 	Channels() []sdk.Channel
 }
 
+// KnowledgeRetriever retrieves bounded, formatted knowledge context for Pre-Dispatch prompt injection.
+type KnowledgeRetriever interface {
+	RetrieveForDispatch(ctx context.Context, query string, topK, maxChars int, includeCuratedDrafts bool) (string, error)
+}
+
 const (
 	defaultShortCircuitStatus   = "fast_reply"
 	auditActionBeforeRoute      = "event.before_route"
@@ -88,6 +93,8 @@ type Engine struct {
 	plugins             PluginResolver
 	dedup               *IdempotencyCache
 	outbox              *EffectRunner
+	knowledgeMu         sync.RWMutex
+	knowledge           KnowledgeRetriever
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -124,6 +131,26 @@ func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Eng
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
 	}
+}
+
+// SetKnowledgeRetriever attaches an optional Pre-Dispatch knowledge retriever to Engine.
+func (e *Engine) SetKnowledgeRetriever(kr KnowledgeRetriever) {
+	if e == nil {
+		return
+	}
+	e.knowledgeMu.Lock()
+	e.knowledge = kr
+	e.knowledgeMu.Unlock()
+}
+
+func (e *Engine) knowledgeRetriever() KnowledgeRetriever {
+	if e == nil {
+		return nil
+	}
+	e.knowledgeMu.RLock()
+	kr := e.knowledge
+	e.knowledgeMu.RUnlock()
+	return kr
 }
 
 // MetricsSnapshot returns a zero-PII defensive copy of Engine runtime counters.
@@ -635,10 +662,29 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			WithHint("configure executor.type to echo, openai, cli, pi, or a loaded plugin name")
 	}
 
+	var knowledgeCtx string
+	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
+		retrieved, kbErr := kr.RetrieveForDispatch(
+			ctx,
+			untrusted,
+			e.cfg.Knowledge.Inject.TopK,
+			e.cfg.Knowledge.Inject.MaxChars,
+			e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
+		)
+		if kbErr != nil {
+			logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
+				zap.String("error", logger.RedactSecrets(kbErr.Error())),
+			)
+		} else {
+			knowledgeCtx = retrieved
+		}
+	}
+
 	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
 	payload := PromptPayload{
 		SourceLabel:      nonEmpty(ev.Channel, "cli"),
 		UntrustedContent: untrusted,
+		KnowledgeContext: knowledgeCtx,
 		Instruction:      instruction,
 		Meta:             meta,
 	}

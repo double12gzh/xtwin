@@ -50,7 +50,7 @@ func (a *app) newServeCmd() *cobra.Command {
 					WithHint("pass --web to launch the embedded Web Console, or enable channels/scheduler in config.yaml")
 			}
 
-			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			eng := deps.newEngine()
 			runner := buildScheduler(deps, eng)
 
 			var webSrv *web.Server
@@ -61,7 +61,7 @@ func (a *app) newServeCmd() *cobra.Command {
 					Store:     deps.store,
 					Host:      deps.host,
 					Engine:    eng,
-					Tools:     deps.mcp,
+					Tools:     deps.tools,
 					Scheduler: runner,
 				})
 				if err != nil {

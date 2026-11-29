@@ -431,6 +431,30 @@ func TestRedactSecretsFormatsAndJSONSafety(t *testing.T) {
 			wantExact: `{"msg": "token: Bearer "}`,
 			checkJSON: true,
 		},
+		{
+			name:         "standalone_github_tokens_and_url",
+			raw:          "url=https://user:ghp_secret123@github.com/org/repo.git pat=github_pat_11ABCDEF0123456789_xyz123 other=gho_token123,ghu_token123,ghs_token123,ghr_token123",
+			wantExact:    "url=https://user:ghp_***@github.com/org/repo.git pat=github_pat_*** other=gho_***,ghu_***,ghs_***,ghr_***",
+			wantNoSubstr: []string{"ghp_secret123", "11ABCDEF0123456789_xyz123", "gho_token123", "ghu_token123", "ghs_token123", "ghr_token123"},
+		},
+		{
+			name:         "standalone_slack_and_aws_tokens",
+			raw:          "slack1=xoxb-1234567890-abcdef slack2=xoxp-9876543210-zyxwvu aws=AKIAIOSFODNN7EXAMPLE",
+			wantExact:    "slack1=xoxb-*** slack2=xoxp-*** aws=AKIA***",
+			wantNoSubstr: []string{"1234567890-abcdef", "9876543210-zyxwvu", "AKIAIOSFODNN7EXAMPLE"},
+		},
+		{
+			name:         "json_embedded_github_slack_aws_tokens",
+			raw:          `{"note":"ghp_1234567890abcdef xoxb-12345678-abcd AKIA1234567890ABCDEF"}`,
+			wantExact:    `{"note":"ghp_*** xoxb-*** AKIA***"}`,
+			wantNoSubstr: []string{"1234567890abcdef", "12345678-abcd", "AKIA1234567890ABCDEF"},
+			checkJSON:    true,
+		},
+		{
+			name:      "benign_short_or_word_embedded_prefixes_preserved",
+			raw:       "AKIA ghp_ github_pat_ xoxb- my_ghp_1234567890 AKIA12345678lower",
+			wantExact: "AKIA ghp_ github_pat_ xoxb- my_ghp_1234567890 AKIA12345678lower",
+		},
 	}
 
 	for _, tc := range cases {

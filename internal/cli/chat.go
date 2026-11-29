@@ -5,7 +5,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -36,7 +35,7 @@ func (a *app) newChatCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			eng := deps.newEngine()
 			res, err := eng.HandleEvent(ctx, sdk.Event{
 				ID:        eventID,
 				RequestID: logger.RequestIDFromContext(ctx),

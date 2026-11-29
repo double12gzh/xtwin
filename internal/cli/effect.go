@@ -6,7 +6,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -136,7 +135,7 @@ func (a *app) newDeferredCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			eng := deps.newEngine()
 			runner := buildScheduler(deps, eng)
 			res, err := runner.RunOnce(ctx, scheduler.JobDeferredReplayer, dryRun)
 			if err != nil {

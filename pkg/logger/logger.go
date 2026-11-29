@@ -191,6 +191,10 @@ func isWordChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+func isUpperAlnum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 func isOpenAIKeyChar(b byte) bool {
 	return isWordChar(b) || b == '-'
 }
@@ -433,14 +437,12 @@ func redactNonJSON(raw string, depth int) string {
 				}
 			}
 
-			if b == 's' && strings.HasPrefix(raw[i:], "sk-") {
-				if end, ok := scanOpenAIKey(raw, i); ok {
-					out.WriteString(raw[lastCopied:i])
-					out.WriteString("sk-***")
-					lastCopied = end
-					i = end
-					continue
-				}
+			if repl, end, ok := scanPrefixedSecretToken(raw, i); ok {
+				out.WriteString(raw[lastCopied:i])
+				out.WriteString(repl)
+				lastCopied = end
+				i = end
+				continue
 			}
 		}
 
@@ -636,18 +638,65 @@ func scanBearer(raw string, i int) (nextI, replStart, replEnd int, replacement s
 	return end, qPos, end, redactedMask, true
 }
 
-func scanOpenAIKey(raw string, i int) (int, bool) {
-	j := i + 3
-	for j < len(raw) && isOpenAIKeyChar(raw[j]) {
-		j++
+type prefixedTokenRule struct {
+	prefix          string
+	minSuffix       int
+	allowDash       bool
+	upperAlnumOnly  bool
+	requireEndBound bool
+}
+
+var prefixedTokenRules = []prefixedTokenRule{
+	{prefix: "sk-", minSuffix: 8, allowDash: true},
+	{prefix: "github_pat_", minSuffix: 6},
+	{prefix: "ghp_", minSuffix: 6},
+	{prefix: "gho_", minSuffix: 6},
+	{prefix: "ghu_", minSuffix: 6},
+	{prefix: "ghs_", minSuffix: 6},
+	{prefix: "ghr_", minSuffix: 6},
+	{prefix: "xoxb-", minSuffix: 6, allowDash: true},
+	{prefix: "xoxp-", minSuffix: 6, allowDash: true},
+	{prefix: "AKIA", minSuffix: 8, upperAlnumOnly: true, requireEndBound: true},
+}
+
+func scanPrefixedSecretToken(raw string, i int) (string, int, bool) {
+	rem := raw[i:]
+	for _, rule := range prefixedTokenRules {
+		if !strings.HasPrefix(rem, rule.prefix) {
+			continue
+		}
+		start := i + len(rule.prefix)
+		j := start
+		for j < len(raw) {
+			c := raw[j]
+			var valid bool
+			switch {
+			case rule.upperAlnumOnly:
+				valid = isUpperAlnum(c)
+			case rule.allowDash:
+				valid = isOpenAIKeyChar(c)
+			default:
+				valid = isWordChar(c)
+			}
+			if !valid {
+				break
+			}
+			j++
+		}
+		if rule.allowDash {
+			for j > start && !isWordChar(raw[j-1]) {
+				j--
+			}
+		}
+		if j-start < rule.minSuffix {
+			continue
+		}
+		if rule.requireEndBound && j < len(raw) && isWordChar(raw[j]) {
+			continue
+		}
+		return rule.prefix + redactedMask, j, true
 	}
-	for j > i+3 && !isWordChar(raw[j-1]) {
-		j--
-	}
-	if j-(i+3) < 8 {
-		return 0, false
-	}
-	return j, true
+	return "", 0, false
 }
 
 // BoolPtr returns a pointer to b for explicit Config boolean overrides.

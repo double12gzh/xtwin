@@ -38,6 +38,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.mcp))
 	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
 	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
+	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))
 
 	for _, customJob := range sdk.DefaultRegistry().Jobs() {
 		runner.Register(customJob)
@@ -85,7 +86,7 @@ func (a *app) newJobCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			eng := kernel.NewEngine(deps.cfg, deps.store, deps.host)
+			eng := deps.newEngine()
 			runner := buildScheduler(deps, eng)
 			res, err := runner.RunOnce(ctx, args[0], dryRun)
 			if err != nil {

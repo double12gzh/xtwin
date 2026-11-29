@@ -3,11 +3,13 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
@@ -104,5 +106,148 @@ for line in sys.stdin:
 	}
 	if !strings.Contains(reports[0].Detail, "1 tool(s)") {
 		t.Fatalf("unexpected health detail: %#v", reports[0])
+	}
+}
+
+type stubToolProvider struct {
+	name      string
+	tools     []sdk.ToolDefinition
+	listErr   error
+	callErr   error
+	health    []sdk.HealthReport
+	closeErr  error
+	closed    bool
+	callCount int
+	mu        sync.Mutex
+}
+
+func (s *stubToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinition, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.tools, nil
+}
+
+func (s *stubToolProvider) CallTool(_ context.Context, qualifiedName, argsJSON string) (sdk.ToolCallResult, error) {
+	s.mu.Lock()
+	s.callCount++
+	s.mu.Unlock()
+	if s.callErr != nil {
+		return sdk.ToolCallResult{}, s.callErr
+	}
+	return sdk.ToolCallResult{Content: s.name + ":" + qualifiedName + ":" + argsJSON}, nil
+}
+
+func (s *stubToolProvider) Health(_ context.Context) []sdk.HealthReport {
+	return s.health
+}
+
+func (s *stubToolProvider) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return s.closeErr
+}
+
+func TestCompositeToolProvider_SortDedupPartialFailureAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	p1 := &stubToolProvider{
+		name: "p1",
+		tools: []sdk.ToolDefinition{
+			{Server: "notes", Name: "zebra", QualifiedName: "notes__zebra"},
+			{Server: "shared", Name: "dup", QualifiedName: "shared__dup"},
+		},
+		health: []sdk.HealthReport{{Name: "p1", Kind: "mcp", State: sdk.HealthHealthy}},
+	}
+	p2 := &stubToolProvider{
+		name: "p2",
+		tools: []sdk.ToolDefinition{
+			{Server: "kb", Name: "alpha", QualifiedName: "kb__alpha"},
+			{Server: "shared", Name: "dup", QualifiedName: "shared__dup"},
+		},
+		health:   []sdk.HealthReport{{Name: "p2", Kind: "knowledge", State: sdk.HealthHealthy}},
+		closeErr: errors.New("close-err"),
+	}
+
+	comp := NewCompositeToolProvider(nil, p1, p2)
+
+	// Lazy CallTool before ListTools should discover and route to p1 (first wins for shared__dup).
+	resDup, err := comp.CallTool(ctx, "shared__dup", `{"k":1}`)
+	if err != nil {
+		t.Fatalf("lazy CallTool failed: %v", err)
+	}
+	if resDup.Content != `p1:shared__dup:{"k":1}` {
+		t.Fatalf("expected first provider to win dedup, got %q", resDup.Content)
+	}
+
+	tools, err := comp.ListTools(ctx)
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	if len(tools) != 3 {
+		t.Fatalf("expected 3 deduplicated tools, got %#v", tools)
+	}
+	wantOrder := []string{"kb__alpha", "notes__zebra", "shared__dup"}
+	for i, w := range wantOrder {
+		if tools[i].QualifiedName != w {
+			t.Fatalf("expected tools[%d] == %q, got %q", i, w, tools[i].QualifiedName)
+		}
+	}
+
+	// Unknown tool returns ErrParamInvalid.
+	if _, err := comp.CallTool(ctx, "missing__tool", `{}`); err == nil {
+		t.Fatalf("expected error for unknown tool")
+	}
+
+	// Health aggregates all reports.
+	reps := comp.Health(ctx)
+	if len(reps) != 2 {
+		t.Fatalf("expected 2 health reports, got %#v", reps)
+	}
+
+	// Concurrent ListTools and CallTool under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := comp.ListTools(ctx); err != nil {
+				t.Errorf("concurrent ListTools failed: %v", err)
+			}
+			if _, err := comp.CallTool(ctx, "kb__alpha", `{}`); err != nil {
+				t.Errorf("concurrent CallTool failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Partial failure tolerance: one provider fails ListTools, healthy provider still works.
+	failing := &stubToolProvider{name: "bad", listErr: errors.New("boom")}
+	partial := NewCompositeToolProvider(failing, p2)
+	partialTools, err := partial.ListTools(ctx)
+	if err != nil || len(partialTools) != 2 {
+		t.Fatalf("expected partial ListTools success with 2 tools, got tools=%#v err=%v", partialTools, err)
+	}
+	resKB, err := partial.CallTool(ctx, "kb__alpha", `{}`)
+	if err != nil || !strings.HasPrefix(resKB.Content, "p2:kb__alpha") {
+		t.Fatalf("expected partial CallTool to succeed, got %#v err=%v", resKB, err)
+	}
+
+	// All failing returns error.
+	allFail := NewCompositeToolProvider(failing)
+	if _, err := allFail.ListTools(ctx); err == nil {
+		t.Fatalf("expected error when all providers fail ListTools")
+	}
+	if _, err := allFail.CallTool(ctx, "kb__alpha", `{}`); err == nil {
+		t.Fatalf("expected error when all providers fail CallTool")
+	}
+
+	// Close closes every provider and returns first error.
+	if err := comp.Close(); err == nil || err.Error() != "close-err" {
+		t.Fatalf("expected close-err from Close(), got %v", err)
+	}
+	if !p1.closed || !p2.closed {
+		t.Fatalf("expected all sub-providers closed, p1=%v p2=%v", p1.closed, p2.closed)
 	}
 }
