@@ -28,6 +28,7 @@ agents:
     soul_file: ./agents/triage/SOUL.md
     route_prefix: /triage
     route_label: Request Triage
+    # admission_mode: observe # auto | observe (shadow dry-run before enforcing)
   worker:
     description: Specialist execution agent for scoped team tasks.
     soul_file: ./agents/worker/SOUL.md
@@ -41,6 +42,45 @@ executor:
   api_key_env: OPENAI_API_KEY
   timeout: 120s
   render_mode: markdown
+
+# Optional RFC-004 Stage-1 inbound noise filter (zero LLM tokens)
+# admission:
+#   enabled: true
+#   filter_pure_ack: true
+#   min_length: 2
+#   max_inline_chars: 16384
+#   ignore_patterns:
+#     - "(?i)^\\[通知\\]"
+#     - "(?i)^FYI:"
+
+# Optional RFC-004 persistent inbound dedup, deferred replay & retention
+# outbox:
+#   dedup_ttl: "24h"
+#   deferred_ttl: "24h"
+#   deferred_max_items: 200
+#   retention_days: 30 # Only prunes terminal effects (never running/unknown)
+
+# Optional RFC-004 zero-middleware Markdown/Obsidian knowledge engine
+# knowledge:
+#   enabled: true
+#   vaults:
+#     - id: default
+#       mode: local # local | git
+#       root_path: ./vault
+#       obsidian_vault_name: "" # Set non-empty to emit obsidian://open deep links
+#       drafts_dir: 00-Drafts
+#       published_dir: 01-Notes
+#   inject:
+#     enabled: true
+#     top_k: 3
+#     max_chars: 2400
+#     include_curated_drafts: false
+#   embedding: # Optional; Fail-Open to pure-Go CJK/ASCII FTS5 when disabled or unreachable
+#     enabled: false
+#     base_url: https://api.openai.com/v1
+#     api_key_env: OPENAI_API_KEY
+#     model: text-embedding-3-small
+#     timeout: 5s
 
 plugins: []
 mcp_servers: []

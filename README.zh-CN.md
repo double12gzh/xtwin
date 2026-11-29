@@ -17,11 +17,16 @@
 
 - **一套微内核，两类场景零负担**：
   - **个人浅度用户（`solo` 预设）**：一份 `config.yaml` + `.env`，5 分钟启动 24/7 个人 AI 分身；单文件纯 Go 二进制（`CGO_ENABLED=0`），内置 SQLite 与零依赖 **Telegram Bot**（长轮询 + Inline 审批按钮），无需部署 Postgres/Redis/消息队列。
-  - **企业 AI 员工团队（`team` / `rd-team` 预设）**：开箱启用多角色路由、内置**飞书（`lark-cli`）**与**钉钉（`dws`）**长连接通道、确定性人工审批闸门（`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`）、原子幂等审批流、仓库并发槽位锁、0-Token 后台巡检器与跨平台系统守护进程（`launchd` / `systemd`）。
-- **内建安全、成本与治理护栏**：
+  - **企业 AI 员工团队（`team` / `rd-team` 预设）**：开箱启用多角色路由、内置**飞书（`lark-cli`）**与**钉钉（`dws`）**长连接通道（默认 `max_command_age: 90s`）、**GitHub / GitCode / GitLab** Forge 集成（含 Quick Actions 斜杠指令防注入清洗）、推理模型 `<think>` 标签剥离（`strip_think_tags`）、确定性人工审批闸门（`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`）、原子幂等审批流、仓库并发槽位锁、0-Token 后台巡检器与跨平台系统守护进程（`launchd` / `systemd`）。
+- **内建可靠性、安全与成本治理护栏**：
+  - **生产级可靠性底座**：持久化入站去重（`inbound_dedup`）、三段式 SQLite Outbox 副作用账本（`effects` 与人工 `xtwin effect reconcile` 核销）、远端故障暂存重放队列（`deferred_events`）、审批目标指纹防漂移（`target_fingerprint`，严格仅采信 `ActorID`）、Stage-1 确定性噪声快筛与路由级 `observe` 影子模式（`xtwin admission test`）。
+  - **安全加固的嵌入式 Web 控制台**：单二进制 Web UI（`xtwin serve --web`），内建 CSP / Host 白名单 / CSRF 双提交校验、30 秒一次性登录票据（`xtwin web login-url`）以及零隐私 Prometheus `/metrics` 端点。
   - **防 Prompt 注入隔离**：所有外部不可信文本均经由 `PromptPayload` 动态反引号 / 紧凑围栏隔离。
   - **三阶段插件/Skill 安全审计（`xtwin security scan`）**：受限路径静态规则扫描（`SC01`/`PE01`/`EX01`/`PI01`/`CM01`）+ 按文件角色上下文降噪（红线永不降级）+ 可选限额 LLM 意图一致性复核（`--with-llm`）。
   - **Token 成本账本与预算硬熔断（`xtwin usage summary`）**：支持缓存命中折算计费（`cache_read_per_1m` / `cache_write_per_1m`）、按月进度线性预测月底账单、`doctor` 预算健康卡片以及超额硬熔断（`ErrBudgetExceeded`）。
+- **通用长期知识与记忆飞轮（`internal/knowledge`）**：
+  - 以纯 Markdown 文件为唯一权威真源，支持 Mode A 本地目录 / Obsidian Vault（`obsidian://` 深链）与 Mode B 团队 Git 仓库（隔离 `git worktree` + Outbox `kb.git_publish` 开 PR/MR，物理禁止 `--force`）。
+  - 零中间件内置 SQLite FTS5 + 纯 Go CJK 2/3-gram 与 ASCII 混合三路 RRF 检索（支持可选 Fail-Open 向量）、Pre-Dispatch 安全围栏注入、`kb__*` 内置工具（`kb__search`、`kb__read`、`kb__propose_draft`）、`xtwin kb lint` 巡检以及复用审批流的安全晋升（`xtwin kb promote` 自动重写全库 `[[wikilink]]`）。
 - **三层非侵入式插件体系（深度用户零侵入扩展）**：
   - **L1 · 声明式技能包**：向 `plugins/` 目录放入 `plugin.yaml`、`SOUL.md`、`SKILL.md` 即可热注入路由与指令，零代码。
   - **L2 · 跨语言协议插件与原生 MCP**：使用任意语言通过 HTTP Webhook 或 `stdio` JSON-RPC 2.0 编写 Hook/Executor/Channel/Tracker，并原生接入社区 **MCP** Server（`stdio` 与 Streamable HTTP/SSE）进行多轮 Tool Calling。
@@ -38,16 +43,16 @@ flowchart TD
     end
 
     subgraph Kernel["XTwin 微内核 (纯 Go, CGO_ENABLED=0)"]
-        K1["统一事件信封 + 去重 + RequestID"]
-        K2["动态路由 + 白名单 + 原子审批闸门"]
-        K3["预算硬熔断 + PromptPayload 安全围栏"]
-        K4["SQLite 状态库 + 0-Token 调度巡检"]
+        K1["持久化去重 + 快筛 + observe"]
+        K2["动态路由 + 门禁 + 指纹审批"]
+        K3["预算熔断 + 安全围栏 + Outbox"]
+        K4["SQLite + FTS5 知识库 + 调度"]
         K1 --> K2 --> K3 --> K4
     end
 
     subgraph Guard["安全审计与观测诊断"]
-        S1["三阶段 Skill/插件 安全扫描管线"]
-        S2["Token 成本账本 + Doctor 体检探针"]
+        S1["三阶段安全审计 + Web 安全加固"]
+        S2["成本账本 + Doctor + /metrics"]
         S1 ~~~ S2
     end
 
@@ -115,17 +120,22 @@ docker run --rm xtwin:local version
 | 命令 | 说明 |
 | :--- | :--- |
 | `xtwin init` | 按 `solo` / `team` / `rd-team` 预设生成工作区（`config.yaml`、`.env.example`、`SOUL.md`） |
-| `xtwin doctor` | 聚合诊断配置、SQLite、月度预算、执行器、插件、MCP 实时探活与同步新鲜度 |
+| `xtwin doctor` | 聚合诊断配置、SQLite、预算、Outbox、暂存队列、知识库健康度、插件与 MCP 探活 |
 | `xtwin chat` | 通过微内核全链路执行一次对话并输出结构化 JSON |
 | `xtwin serve` | 启动统一守护进程（飞书等交互式 IM 通道 + 0-Token 后台任务） |
 | `xtwin approval` | 发起、查询、批准、延后或拒绝人工审批记录 |
-| `xtwin job` | 列出、演练（`--dry-run`）或执行 0-Token 后台巡检任务 |
-| `xtwin service` | 生成、安装、启停或查看系统级守护进程（`launchd` / `systemd`：`io.xtwin.<workspace>`） |
+| `xtwin effect` | 查看 Outbox 副作用账本并带证据核销 `running`/`unknown` 记录（`list`、`reconcile`） |
+| `xtwin deferred` | 查看与演练/重放远端不可达时暂存的入站事件（`list`、`replay`） |
+| `xtwin admission` | 离线零 Token 预演 Stage-1 噪声门禁、路由与 `observe` 影子模式（`test`） |
+| `xtwin web` | 签发 30 秒一次性 Web 控制台登录票据链接（`login-url`） |
+| `xtwin kb` | 同步、混合检索、巡检、管理草稿、审批晋升与归档 Markdown/Obsidian/Git 知识库 |
+| `xtwin job` | 列出、演练（`--dry-run`）或执行 0-Token 后台巡检任务（含 `deferred_replayer`、`data_retention_pruner`、`kb_vault_sync`） |
+| `xtwin service` | 生成、安装（`--load`）、查看状态或卸载系统级守护进程（`launchd` / `systemd`：`io.xtwin.<workspace>`） |
 | `xtwin security scan` | 对插件、技能包或代码目录执行三阶段安全审计（支持 `--with-llm` 复核） |
 | `xtwin usage summary` | 查询月度 Token 用量、缓存折算费用、按 Agent 归因与月底账单预测 |
 | `xtwin plugin` / `xtwin mcp` | 查看已加载的 L1/L2/L3 插件，或列出/调用 MCP Server 工具 |
 | `xtwin gate` / `xtwin audit` | 切换审批模式、一键暂停/恢复工作区并检索审计日志 |
-| `xtwin task` / `xtwin forge` | 管理本地任务/并发槽位以及 GitHub / GitCode Pull Request |
+| `xtwin task` / `xtwin forge` | 管理本地任务/并发槽位以及 GitHub / GitCode / GitLab PR/MR |
 
 ## 非侵入式插件示例
 
@@ -142,6 +152,8 @@ docker run --rm xtwin:local version
 - [非侵入式插件开发指南（L1 / L2 / L3）](docs/PLUGIN_GUIDE.md)
 - [RFC-001：微内核与三层非侵入式插件架构](docs/architecture/RFC-001-microkernel-and-plugins.md)
 - [RFC-002：运行时控制闭环、渠道无关审批与 OS 守护](docs/architecture/RFC-002-runtime-control-loop.md)
+- [RFC-003：Pi / Oh-My-Pi（`omp`）直连执行器与逐 Agent 混合路由](docs/architecture/RFC-003-pi-executor.md)
+- [RFC-004：生产级可靠性内核与通用知识记忆飞轮](docs/architecture/RFC-004-reliability-and-knowledge-flywheel.md)
 - [贡献指南（CONTRIBUTING）](CONTRIBUTING.md)
 - [AGENTS.md](AGENTS.md)
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -511,5 +512,99 @@ web:
 		if _, err := Load(badWS, ""); !errors.Is(err, errcode.ErrConfigInvalid) {
 			t.Fatalf("expected ErrConfigInvalid for malformed expected_host %q, got %v", badHost, err)
 		}
+	}
+}
+
+func TestPresetsLoadAndUncommentedRFC004(t *testing.T) {
+	presetsRoot := filepath.Join("..", "..", "presets")
+
+	for _, tc := range []struct {
+		name     string
+		wantGate string
+	}{
+		{name: "solo", wantGate: GateAuto},
+		{name: "team", wantGate: GateAllManual},
+		{name: "rd-team", wantGate: GateAllManual},
+	} {
+		t.Run("preset_"+tc.name, func(t *testing.T) {
+			cfg, err := Load(filepath.Join(presetsRoot, tc.name), "")
+			if err != nil {
+				t.Fatalf("Load preset %s failed: %v", tc.name, err)
+			}
+			if cfg.Gate.Mode != tc.wantGate {
+				t.Fatalf("preset %s gate mode = %q, want %q", tc.name, cfg.Gate.Mode, tc.wantGate)
+			}
+			if cfg.Admission.Enabled {
+				t.Fatalf("preset %s expected admission.enabled=false by default", tc.name)
+			}
+			if cfg.Knowledge.Enabled {
+				t.Fatalf("preset %s expected knowledge.enabled=false by default", tc.name)
+			}
+		})
+	}
+
+	uncommentRFC004 := func(raw string) string {
+		lines := strings.Split(raw, "\n")
+		out := make([]string, 0, len(lines))
+		for _, line := range lines {
+			switch {
+			case strings.HasPrefix(line, "    # admission_mode:"):
+				out = append(out, "    "+strings.TrimPrefix(line, "    # "))
+			case strings.HasPrefix(line, "    # block_quick_actions:"):
+				out = append(out, "    "+strings.TrimPrefix(line, "    # "))
+			case strings.HasPrefix(line, "#   ") || line == "# admission:" || line == "# outbox:" || line == "# knowledge:":
+				trimmed := strings.TrimPrefix(line, "# ")
+				// Keep nested Mode B git comments commented so mode: local stays valid.
+				if strings.HasPrefix(trimmed, "      # ") {
+					out = append(out, line)
+				} else {
+					out = append(out, trimmed)
+				}
+			default:
+				out = append(out, line)
+			}
+		}
+		return strings.Join(out, "\n")
+	}
+
+	for _, name := range []string{"team", "rd-team"} {
+		t.Run("uncommented_"+name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(presetsRoot, name, "config.yaml"))
+			if err != nil {
+				t.Fatalf("read preset %s: %v", name, err)
+			}
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(uncommentRFC004(string(raw))), 0o600); err != nil {
+				t.Fatalf("write temp config for %s: %v", name, err)
+			}
+			cfg, err := Load(ws, "")
+			if err != nil {
+				t.Fatalf("Load uncommented preset %s failed: %v", name, err)
+			}
+			if !cfg.Admission.Enabled || !cfg.Admission.PureAckEnabled() || cfg.Admission.MinLengthValue() != 2 ||
+				cfg.Admission.MaxInlineChars != 16384 || len(cfg.Admission.IgnorePatterns) != 2 {
+				t.Fatalf("unexpected uncommented admission config in %s: %+v", name, cfg.Admission)
+			}
+			if cfg.Agents["triage"].AdmissionMode != AdmissionModeObserve {
+				t.Fatalf("expected triage admission_mode=observe in %s, got %q", name, cfg.Agents["triage"].AdmissionMode)
+			}
+			if cfg.Outbox.DedupTTLDuration() != 24*time.Hour || cfg.Outbox.DeferredTTLDuration() != 24*time.Hour ||
+				cfg.Outbox.DeferredMaxItems != 200 || cfg.Outbox.RetentionDays != 30 {
+				t.Fatalf("unexpected uncommented outbox config in %s: %+v", name, cfg.Outbox)
+			}
+			wantDraftsDir := "00-" + "Drafts"
+			wantPublishedDir := "01-" + "Notes"
+			if !cfg.Knowledge.Enabled || len(cfg.Knowledge.Vaults) != 1 || cfg.Knowledge.Vaults[0].Mode != VaultModeLocal ||
+				cfg.Knowledge.Vaults[0].DraftsDir != wantDraftsDir || cfg.Knowledge.Vaults[0].PublishedDir != wantPublishedDir ||
+				!cfg.Knowledge.Inject.IsEnabled() || cfg.Knowledge.Inject.TopK != 3 || cfg.Knowledge.Inject.MaxChars != 2400 {
+				t.Fatalf("unexpected uncommented knowledge config in %s: %+v", name, cfg.Knowledge)
+			}
+			if name == "rd-team" {
+				repoCfg, ok := cfg.Repos["backend-service"]
+				if !ok || !repoCfg.ShouldBlockQuickActions() {
+					t.Fatalf("expected backend-service with block_quick_actions=true in rd-team, got %+v (ok=%v)", repoCfg, ok)
+				}
+			}
+		})
 	}
 }
