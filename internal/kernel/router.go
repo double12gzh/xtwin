@@ -20,25 +20,27 @@ const (
 
 // Control actions handled deterministically at zero token cost.
 const (
-	ActionStatus  = "status"
-	ActionHelp    = "help"
-	ActionGateSet = "gate_set"
-	ActionPause   = "pause"
-	ActionResume  = "resume"
-	ActionInvalid = "invalid"
+	ActionStatus    = "status"
+	ActionHelp      = "help"
+	ActionGateSet   = "gate_set"
+	ActionEngineSet = "engine_set"
+	ActionPause     = "pause"
+	ActionResume    = "resume"
+	ActionInvalid   = "invalid"
 )
 
 // RouteResult is the deterministic output of Router.Parse.
 type RouteResult struct {
-	Mode      string `json:"mode"`
-	Action    string `json:"action,omitempty"`
-	Arg       string `json:"arg,omitempty"`
-	GateMode  string `json:"gate_mode,omitempty"`
-	Prefix    string `json:"prefix,omitempty"`
-	AgentName string `json:"agent_name,omitempty"`
-	Label     string `json:"label,omitempty"`
-	Body      string `json:"body,omitempty"`
-	Cleaned   string `json:"cleaned,omitempty"`
+	Mode         string `json:"mode"`
+	Action       string `json:"action,omitempty"`
+	Arg          string `json:"arg,omitempty"`
+	GateMode     string `json:"gate_mode,omitempty"`
+	ExecutorType string `json:"executor_type,omitempty"`
+	Prefix       string `json:"prefix,omitempty"`
+	AgentName    string `json:"agent_name,omitempty"`
+	Label        string `json:"label,omitempty"`
+	Body         string `json:"body,omitempty"`
+	Cleaned      string `json:"cleaned,omitempty"`
 }
 
 type prefixRoute struct {
@@ -48,15 +50,17 @@ type prefixRoute struct {
 
 // Router parses incoming event text deterministically using workspace-configured agent routes.
 type Router struct {
-	defaultAgent string
-	routes       map[string]prefixRoute
-	ownerSet     map[string]struct{}
+	defaultAgent      string
+	coordinatorPrefix string
+	routes            map[string]prefixRoute
+	ownerSet          map[string]struct{}
 }
 
 var (
 	reStatus = regexp.MustCompile(`(?i)^/status$`)
 	reHelp   = regexp.MustCompile(`(?i)^/help$`)
 	reGate   = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
 	rePause  = regexp.MustCompile(`(?i)^/pause$`)
 	reResume = regexp.MustCompile(`(?i)^/resume$`)
 	rePrefix = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
@@ -96,10 +100,23 @@ func NewRouter(cfg *config.Config) *Router {
 			owners[trimmed] = struct{}{}
 		}
 	}
+	coordPrefix := ""
+	if cfg.Roles.Coordinator != "" {
+		if coord, ok := cfg.Agents[cfg.Roles.Coordinator]; ok {
+			p := strings.ToLower(strings.TrimSpace(coord.RoutePrefix))
+			if p != "" {
+				if !strings.HasPrefix(p, "/") {
+					p = "/" + p
+				}
+				coordPrefix = p
+			}
+		}
+	}
 	return &Router{
-		defaultAgent: cfg.Roles.Default,
-		routes:       routes,
-		ownerSet:     owners,
+		defaultAgent:      cfg.Roles.Default,
+		coordinatorPrefix: coordPrefix,
+		routes:            routes,
+		ownerSet:          owners,
 	}
 }
 
@@ -140,32 +157,21 @@ func (r *Router) Parse(rawText string) RouteResult {
 	if cleaned == "" {
 		return RouteResult{Mode: RouteModeIgnore, Action: "empty_message"}
 	}
-	if reStatus.MatchString(cleaned) {
-		return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}
-	}
-	if reHelp.MatchString(cleaned) {
-		return RouteResult{Mode: RouteModeControl, Action: ActionHelp, Cleaned: cleaned}
-	}
-	if rePause.MatchString(cleaned) {
-		return RouteResult{Mode: RouteModeControl, Action: ActionPause, Cleaned: cleaned}
-	}
-	if reResume.MatchString(cleaned) {
-		return RouteResult{Mode: RouteModeControl, Action: ActionResume, Cleaned: cleaned}
-	}
-	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
-		sub := strings.ToLower(strings.TrimSpace(m[1]))
-		if sub == "" || sub == ActionStatus || sub == "get" {
-			return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}
-		}
-		if resolved, ok := gateAliases[sub]; ok {
-			return RouteResult{Mode: RouteModeControl, Action: ActionGateSet, GateMode: resolved, Cleaned: cleaned}
-		}
-		return RouteResult{Mode: RouteModeControl, Action: ActionInvalid, Arg: sub, Cleaned: cleaned}
+	if ctrl, ok := r.parseControl(cleaned); ok {
+		return ctrl
 	}
 	if m := rePrefix.FindStringSubmatch(cleaned); len(m) > 0 {
 		pfx := strings.ToLower(m[1])
+		body := strings.TrimSpace(m[2])
+		// Support coordinator-prefixed control aliases (e.g. "/pm status", "/pm gate on", "/pm engine multica")
+		// so operators never accidentally dispatch a control check as an agent task.
+		if body != "" && (pfx == r.coordinatorPrefix || pfx == "/pm") {
+			if ctrl, ok := r.parseControl("/" + body); ok {
+				ctrl.Cleaned = cleaned
+				return ctrl
+			}
+		}
 		if route, ok := r.routes[pfx]; ok {
-			body := strings.TrimSpace(m[2])
 			return RouteResult{
 				Mode:      RouteModeDirect,
 				Prefix:    pfx,
@@ -183,6 +189,39 @@ func (r *Router) Parse(rawText string) RouteResult {
 		Body:      cleaned,
 		Cleaned:   cleaned,
 	}
+}
+
+func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
+	if reStatus.MatchString(cleaned) {
+		return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
+	}
+	if reHelp.MatchString(cleaned) {
+		return RouteResult{Mode: RouteModeControl, Action: ActionHelp, Cleaned: cleaned}, true
+	}
+	if rePause.MatchString(cleaned) {
+		return RouteResult{Mode: RouteModeControl, Action: ActionPause, Cleaned: cleaned}, true
+	}
+	if reResume.MatchString(cleaned) {
+		return RouteResult{Mode: RouteModeControl, Action: ActionResume, Cleaned: cleaned}, true
+	}
+	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
+		sub := strings.ToLower(strings.TrimSpace(m[1]))
+		if sub == "" || sub == ActionStatus || sub == "get" {
+			return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
+		}
+		if resolved, ok := gateAliases[sub]; ok {
+			return RouteResult{Mode: RouteModeControl, Action: ActionGateSet, GateMode: resolved, Cleaned: cleaned}, true
+		}
+		return RouteResult{Mode: RouteModeControl, Action: ActionInvalid, Arg: sub, Cleaned: cleaned}, true
+	}
+	if m := reEngine.FindStringSubmatch(cleaned); len(m) > 0 {
+		sub := strings.ToLower(strings.TrimSpace(m[1]))
+		if sub == "" || sub == ActionStatus || sub == "get" {
+			return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
+		}
+		return RouteResult{Mode: RouteModeControl, Action: ActionEngineSet, ExecutorType: sub, Cleaned: cleaned}, true
+	}
+	return RouteResult{}, false
 }
 
 // IdempotencyCache is a concurrency-safe bounded FIFO deduplication cache.
@@ -203,6 +242,17 @@ func NewIdempotencyCache(maxSize int) *IdempotencyCache {
 		order:   make([]string, 0, maxSize),
 		seen:    make(map[string]struct{}, maxSize),
 	}
+}
+
+// Has returns true if key was already recorded without mutating the cache.
+func (c *IdempotencyCache) Has(key string) bool {
+	if key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.seen[key]
+	return ok
 }
 
 // HasOrAdd returns true if key was already seen; otherwise records key and returns false.

@@ -40,6 +40,20 @@ type InteractiveChannel interface {
 	UpdateCallbackCard(ctx context.Context, callbackToken string, outcome ActionOutcome, operatorID string) error
 }
 
+// EventEnricher is an optional Channel extension that fetches external context
+// (such as linked cloud documents or comment threads) before microkernel dispatch.
+// Returning ok=false drops self-reply loops or ignored notices safely.
+type EventEnricher interface {
+	EnrichEvent(ctx context.Context, ev Event) (Event, bool)
+}
+
+// ProgressChannel is an optional Channel extension for live in-place progress cards
+// during long-running agent dispatches.
+type ProgressChannel interface {
+	StartProgress(ctx context.Context, ev Event, agentName, summary string) (string, error)
+	FinishProgress(ctx context.Context, ev Event, cardRef, agentName string, res DispatchResult, dispatchErr error) error
+}
+
 // Tracker synchronizes XTwin tasks with an external ledger (Feishu Base, Linear, Jira, Notion).
 type Tracker interface {
 	Name() string

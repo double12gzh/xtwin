@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -70,6 +71,16 @@ func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Eng
 	}
 }
 
+// ParseRoute exposes deterministic zero-token routing preview for channel progress hooks.
+func (e *Engine) ParseRoute(text string) RouteResult {
+	return e.router.Parse(text)
+}
+
+// HasSeenEvent returns true if an event ID has already been processed by the idempotency cache.
+func (e *Engine) HasSeenEvent(id string) bool {
+	return e.dedup.Has(id)
+}
+
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
 // before_dispatch hooks -> fenced prompt -> executor -> after_result hooks -> audit log -> on_audit hooks.
 func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, error) {
@@ -98,6 +109,17 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, e
 	}
 	if ev.ActorID != "" {
 		meta["actor_id"] = ev.ActorID
+	}
+	if e.cfg.Identity.ReplyPrefix != "" && meta["reply_prefix"] == "" {
+		meta["reply_prefix"] = e.cfg.Identity.ReplyPrefix
+	}
+	if e.cfg.Trackers.FeishuBase != nil && e.cfg.Trackers.FeishuBase.Enabled {
+		if e.cfg.Trackers.FeishuBase.BaseToken != "" && meta["default_base_token"] == "" {
+			meta["default_base_token"] = e.cfg.Trackers.FeishuBase.BaseToken
+		}
+		if e.cfg.Trackers.FeishuBase.TableID != "" && meta["default_table_id"] == "" {
+			meta["default_table_id"] = e.cfg.Trackers.FeishuBase.TableID
+		}
 	}
 
 	// Stage 1: before_route governance hooks.
@@ -337,7 +359,9 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		activeExec := nonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec)
 	case ActionHelp:
-		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /pause, /resume", e.cfg.Identity.ReplyPrefix)
+		routes := e.formattedAgentRoutes()
+		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /pause, /resume%s",
+			e.cfg.Identity.ReplyPrefix, routes)
 	case ActionGateSet:
 		gate, err = e.store.SetGateMode(ctx, route.GateMode, ev.ActorID)
 		if err != nil {
@@ -345,6 +369,18 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		}
 		reply = fmt.Sprintf("%s gate mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.Mode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_mode", gate.Mode, "ok", reply, time.Since(start).Milliseconds())
+	case ActionEngineSet:
+		if e.plugins != nil {
+			if _, ok := e.plugins.ResolveExecutor(route.ExecutorType); !ok {
+				return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("executor %q is not registered", route.ExecutorType))
+			}
+		}
+		gate, err = e.store.SetExecutorType(ctx, route.ExecutorType, ev.ActorID)
+		if err != nil {
+			return HandleResult{}, err
+		}
+		reply = fmt.Sprintf("%s active executor switched to %s", e.cfg.Identity.ReplyPrefix, gate.ExecutorType)
+		e.recordAudit(ctx, ev.ActorID, "gate.set_executor", gate.ExecutorType, "ok", reply, time.Since(start).Milliseconds())
 	case ActionPause:
 		gate, err = e.store.SetPaused(ctx, true, ev.ActorID)
 		if err != nil {
@@ -455,6 +491,20 @@ func (e *Engine) recordAudit(ctx context.Context, actor, action, target, status,
 			DurationMS: durationMS,
 		})
 	}
+}
+
+func (e *Engine) formattedAgentRoutes() string {
+	prefixes := make([]string, 0, len(e.cfg.Agents))
+	for _, agent := range e.cfg.Agents {
+		if p := strings.TrimSpace(agent.RoutePrefix); p != "" {
+			prefixes = append(prefixes, p)
+		}
+	}
+	if len(prefixes) == 0 {
+		return ""
+	}
+	sort.Strings(prefixes)
+	return " | agents: " + strings.Join(prefixes, ", ")
 }
 
 func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev sdk.Event, summary string) {
