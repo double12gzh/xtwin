@@ -78,6 +78,30 @@ type KBPromoter interface {
 	Promote(ctx context.Context, req KBPromoteRequest) (KBPromoteResult, error)
 }
 
+// KBDraftProposeRequest carries parameters for deterministic zero-token knowledge draft capture (e.g. /remember).
+type KBDraftProposeRequest struct {
+	Title        string
+	MarkdownBody string
+	CreatedBy    string
+	Tags         []string
+}
+
+// KBDraftProposeResult summarizes a newly proposed knowledge draft awaiting kb_promote approval.
+type KBDraftProposeResult struct {
+	DraftID       string `json:"draft_id"`
+	VaultID       string `json:"vault_id"`
+	DraftRelPath  string `json:"draft_rel_path"`
+	TargetRelPath string `json:"target_rel_path,omitempty"`
+	ApprovalID    string `json:"approval_id,omitempty"`
+	Status        string `json:"status"`
+	OverlapCount  int    `json:"overlap_count,omitempty"`
+}
+
+// KBDraftProposer creates governed knowledge drafts without importing internal/knowledge.
+type KBDraftProposer interface {
+	ProposeDraft(ctx context.Context, req KBDraftProposeRequest) (KBDraftProposeResult, error)
+}
+
 const (
 	defaultShortCircuitStatus   = "fast_reply"
 	auditActionBeforeRoute      = "event.before_route"
@@ -167,6 +191,7 @@ type Engine struct {
 	knowledge           KnowledgeRetriever
 	kbPromoterMu        sync.RWMutex
 	kbPromoter          KBPromoter
+	kbDraftProposer     KBDraftProposer
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -244,6 +269,26 @@ func (e *Engine) getKBPromoter() KBPromoter {
 	}
 	e.kbPromoterMu.RLock()
 	p := e.kbPromoter
+	e.kbPromoterMu.RUnlock()
+	return p
+}
+
+// SetKBDraftProposer attaches an optional governed knowledge draft proposer to Engine (for /remember).
+func (e *Engine) SetKBDraftProposer(p KBDraftProposer) {
+	if e == nil {
+		return
+	}
+	e.kbPromoterMu.Lock()
+	e.kbDraftProposer = p
+	e.kbPromoterMu.Unlock()
+}
+
+func (e *Engine) getKBDraftProposer() KBDraftProposer {
+	if e == nil {
+		return nil
+	}
+	e.kbPromoterMu.RLock()
+	p := e.kbDraftProposer
 	e.kbPromoterMu.RUnlock()
 	return p
 }
@@ -944,7 +989,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
 			e.cfg.Identity.ReplyPrefix, routes)
 	case ActionGateSet:
 		gate, err = e.store.SetGateMode(ctx, route.GateMode, ev.ActorID)
@@ -998,6 +1043,34 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			reply = fmt.Sprintf("%s no active session found for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix)
 		}
 		e.recordAudit(ctx, ev.ActorID, "session.reset", nonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
+	case ActionRemember:
+		gate, _ = e.store.GetGateState(ctx)
+		note := strings.TrimSpace(route.Body)
+		if note == "" {
+			reply = fmt.Sprintf("%s usage: /remember <note> or /remember <title> | <body...>", e.cfg.Identity.ReplyPrefix)
+			break
+		}
+		proposer := e.getKBDraftProposer()
+		if proposer == nil {
+			reply = fmt.Sprintf("%s knowledge base is not enabled; set knowledge.enabled: true in config.yaml to use /remember", e.cfg.Identity.ReplyPrefix)
+			break
+		}
+		title, body := parseRememberNote(note)
+		draftRes, propErr := proposer.ProposeDraft(ctx, KBDraftProposeRequest{
+			Title:        title,
+			MarkdownBody: body,
+			CreatedBy:    nonEmpty(ev.ActorID, "remember"),
+		})
+		if propErr != nil {
+			return HandleResult{}, propErr
+		}
+		overlapNote := ""
+		if draftRes.OverlapCount > 0 {
+			overlapNote = fmt.Sprintf(" (overlap_candidates=%d)", draftRes.OverlapCount)
+		}
+		reply = fmt.Sprintf("%s captured knowledge draft %s (%s -> %s); approval=%s%s",
+			e.cfg.Identity.ReplyPrefix, draftRes.DraftID, draftRes.DraftRelPath, draftRes.TargetRelPath, nonEmpty(draftRes.ApprovalID, "-"), overlapNote)
+		e.recordAudit(ctx, ev.ActorID, "kb.remember", draftRes.DraftID, "ok", reply, time.Since(start).Milliseconds())
 	default:
 		return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown control argument %q", route.Arg))
 	}
@@ -1268,6 +1341,42 @@ func truncateRunes(s string, maxLen int) string {
 		return string(r)
 	}
 	return string(r[:maxLen]) + "..."
+}
+
+func parseRememberNote(raw string) (title, body string) {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	firstLine, rest, hasRest := strings.Cut(trimmed, "\n")
+	firstLine = strings.TrimSpace(firstLine)
+	if left, right, hasPipe := strings.Cut(firstLine, "|"); hasPipe {
+		title = strings.TrimSpace(strings.TrimLeft(left, "#-* "))
+		restBody := strings.TrimSpace(right)
+		if hasRest && strings.TrimSpace(rest) != "" {
+			if restBody != "" {
+				restBody += "\n" + strings.TrimSpace(rest)
+			} else {
+				restBody = strings.TrimSpace(rest)
+			}
+		}
+		if title == "" {
+			title = truncateRunes(restBody, 64)
+		}
+		if restBody == "" {
+			restBody = title
+		}
+		return truncateRunes(title, 80), restBody
+	}
+	if hasRest && strings.TrimSpace(rest) != "" {
+		title = strings.TrimSpace(strings.TrimLeft(firstLine, "#-* "))
+		if title == "" {
+			title = truncateRunes(strings.TrimSpace(rest), 64)
+		}
+		return truncateRunes(title, 80), strings.TrimSpace(rest)
+	}
+	clean := strings.TrimSpace(strings.TrimLeft(trimmed, "#-* "))
+	if clean == "" {
+		clean = trimmed
+	}
+	return truncateRunes(clean, 64), trimmed
 }
 
 func cloneMap(src map[string]string) map[string]string {

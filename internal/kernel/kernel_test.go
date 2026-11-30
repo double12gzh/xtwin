@@ -2624,3 +2624,129 @@ func TestEnginePreservesDedupWhenAfterResultHookFailsAfterExecution(t *testing.T
 		})
 	}
 }
+
+type fakeKBDraftProposer struct {
+	calls []KBDraftProposeRequest
+	res   KBDraftProposeResult
+	err   error
+}
+
+func (f *fakeKBDraftProposer) ProposeDraft(_ context.Context, req KBDraftProposeRequest) (KBDraftProposeResult, error) {
+	f.calls = append(f.calls, req)
+	if f.err != nil {
+		return KBDraftProposeResult{}, f.err
+	}
+	return f.res, nil
+}
+
+func TestRememberSlashCommand(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	exec := &countingExec{}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+
+	// 1. Router parses single-line, pipe, multiline, empty, and coordinator-prefixed forms.
+	rPipe := eng.router.Parse("/remember Deploy Guard | Always run make check before release")
+	if rPipe.Mode != RouteModeControl || rPipe.Action != ActionRemember || rPipe.Body != "Deploy Guard | Always run make check before release" {
+		t.Fatalf("unexpected route for /remember: %+v", rPipe)
+	}
+	rCoord := eng.router.Parse("/pm remember Note from coordinator")
+	if rCoord.Mode != RouteModeControl || rCoord.Action != ActionRemember || rCoord.Body != "Note from coordinator" {
+		t.Fatalf("unexpected route for /pm remember: %+v", rCoord)
+	}
+
+	// 2. Unauthorized actor is rejected before touching proposer.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "rem-unauth", Channel: "cli", ActorID: "stranger", Text: "/remember secret",
+	}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner /remember, got %v", err)
+	}
+
+	// 3. Empty /remember returns usage hint cleanly.
+	emptyRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "rem-empty", Channel: "cli", ActorID: "owner-1", Text: "/remember",
+	})
+	if err != nil || emptyRes.Status != "control" || !strings.Contains(emptyRes.Reply, "usage: /remember") {
+		t.Fatalf("unexpected empty /remember response: %+v err=%v", emptyRes, err)
+	}
+
+	// 4. Knowledge disabled returns helpful control reply without error.
+	disRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "rem-disabled", Channel: "cli", ActorID: "owner-1", Text: "/remember something useful",
+	})
+	if err != nil || disRes.Status != "control" || !strings.Contains(disRes.Reply, "knowledge.enabled: true") {
+		t.Fatalf("unexpected disabled /remember response: %+v err=%v", disRes, err)
+	}
+
+	// 5. Wired proposer captures draft deterministically at 0 LLM tokens and writes audit entry.
+	proposer := &fakeKBDraftProposer{
+		res: KBDraftProposeResult{
+			DraftID:       "KBD-101",
+			VaultID:       "main",
+			DraftRelPath:  "00-Drafts/deploy-guard.md",
+			TargetRelPath: "01-Notes/deploy-guard.md",
+			ApprovalID:    "APR-202",
+			Status:        store.KBDraftStatusPendingReview,
+			OverlapCount:  2,
+		},
+	}
+	eng.SetKBDraftProposer(proposer)
+
+	okRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "rem-ok-pipe", Channel: "cli", ActorID: "owner-1", Text: "/remember Deploy Guard | Always run make check before release",
+	})
+	if err != nil || okRes.Status != "control" {
+		t.Fatalf("expected control status for /remember, got %+v err=%v", okRes, err)
+	}
+	if !strings.Contains(okRes.Reply, "KBD-101") || !strings.Contains(okRes.Reply, "APR-202") || !strings.Contains(okRes.Reply, "overlap_candidates=2") {
+		t.Fatalf("unexpected /remember reply: %q", okRes.Reply)
+	}
+	if len(proposer.calls) != 1 {
+		t.Fatalf("expected 1 proposer call, got %d", len(proposer.calls))
+	}
+	if proposer.calls[0].Title != "Deploy Guard" || proposer.calls[0].MarkdownBody != "Always run make check before release" || proposer.calls[0].CreatedBy != "owner-1" {
+		t.Fatalf("unexpected proposer request: %+v", proposer.calls[0])
+	}
+
+	// Multiline note splits first line as title and remaining lines as body.
+	_, err = eng.HandleEvent(ctx, sdk.Event{
+		ID: "rem-ok-multi", Channel: "cli", ActorID: "owner-1", Text: "/remember # SQLite WAL Tuning\nAlways keep busy_timeout >= 5000ms.\nNever commit .db-wal files.",
+	})
+	if err != nil {
+		t.Fatalf("multiline /remember failed: %v", err)
+	}
+	if len(proposer.calls) != 2 || proposer.calls[1].Title != "SQLite WAL Tuning" || !strings.Contains(proposer.calls[1].MarkdownBody, "busy_timeout") {
+		t.Fatalf("unexpected multiline proposer request: %+v", proposer.calls[1])
+	}
+
+	if exec.calls != 0 {
+		t.Fatalf("expected 0 executor calls for deterministic /remember, got %d", exec.calls)
+	}
+
+	audits, err := st.ListAudits(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRememberAudit := false
+	for _, a := range audits {
+		if a.Action == "kb.remember" && a.Target == "KBD-101" && a.Status == "ok" {
+			foundRememberAudit = true
+			break
+		}
+	}
+	if !foundRememberAudit {
+		t.Fatalf("expected kb.remember audit entry for KBD-101, got %+v", audits)
+	}
+}

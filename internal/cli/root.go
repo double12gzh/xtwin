@@ -64,14 +64,15 @@ type app struct {
 }
 
 type runtimeDeps struct {
-	cfg         *config.Config
-	store       store.Repository
-	host        *pluginhost.Host
-	mcp         *mcp.Manager
-	tools       sdk.ToolProvider
-	kbVaults    []knowledge.VaultProvider
-	kbRetriever kernel.KnowledgeRetriever
-	kbPromoter  kernel.KBPromoter
+	cfg             *config.Config
+	store           store.Repository
+	host            *pluginhost.Host
+	mcp             *mcp.Manager
+	tools           sdk.ToolProvider
+	kbVaults        []knowledge.VaultProvider
+	kbRetriever     kernel.KnowledgeRetriever
+	kbPromoter      kernel.KBPromoter
+	kbDraftProposer kernel.KBDraftProposer
 }
 
 func (r *runtimeDeps) newEngine() *kernel.Engine {
@@ -81,6 +82,9 @@ func (r *runtimeDeps) newEngine() *kernel.Engine {
 	}
 	if r.kbPromoter != nil {
 		eng.SetKBPromoter(r.kbPromoter)
+	}
+	if r.kbDraftProposer != nil {
+		eng.SetKBDraftProposer(r.kbDraftProposer)
 	}
 	return eng
 }
@@ -206,10 +210,11 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 
 	mcpMgr := mcp.NewManager(cfg.MCPServers)
 	var (
-		tools       sdk.ToolProvider = mcpMgr
-		kbVaults    []knowledge.VaultProvider
-		kbRetriever kernel.KnowledgeRetriever
-		kbPromoter  kernel.KBPromoter
+		tools           sdk.ToolProvider = mcpMgr
+		kbVaults        []knowledge.VaultProvider
+		kbRetriever     kernel.KnowledgeRetriever
+		kbPromoter      kernel.KBPromoter
+		kbDraftProposer kernel.KBDraftProposer
 	)
 	if cfg.Knowledge.Enabled {
 		vaults, _, kbErr := knowledge.BuildVaults(cfg.Knowledge, buildGitVaultOptions(cfg, st)...)
@@ -227,6 +232,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		tools = mcp.NewCompositeToolProvider(mcpMgr, kbTools)
 		kbRetriever = knowledge.NewPreDispatchRetriever(searcher, st)
 		kbPromoter = &promptAwareKBPromoterAdapter{inner: &kernelKBPromoterAdapter{gov: gov}}
+		kbDraftProposer = &kernelKBDraftProposerAdapter{gov: gov}
 	}
 
 	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, tools)...)
@@ -238,14 +244,15 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	mountConfiguredAdapters(cfg, st, host)
 
 	return &runtimeDeps{
-		cfg:         cfg,
-		store:       st,
-		host:        host,
-		mcp:         mcpMgr,
-		tools:       tools,
-		kbVaults:    kbVaults,
-		kbRetriever: kbRetriever,
-		kbPromoter:  kbPromoter,
+		cfg:             cfg,
+		store:           st,
+		host:            host,
+		mcp:             mcpMgr,
+		tools:           tools,
+		kbVaults:        kbVaults,
+		kbRetriever:     kbRetriever,
+		kbPromoter:      kbPromoter,
+		kbDraftProposer: kbDraftProposer,
 	}, nil
 }
 
@@ -401,6 +408,34 @@ func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.K
 		Ref:            res.Ref,
 		Mode:           res.Mode,
 		DeepLink:       res.DeepLink,
+	}, nil
+}
+
+type kernelKBDraftProposerAdapter struct {
+	gov *knowledge.Governor
+}
+
+func (a *kernelKBDraftProposerAdapter) ProposeDraft(ctx context.Context, req kernel.KBDraftProposeRequest) (kernel.KBDraftProposeResult, error) {
+	if a == nil || a.gov == nil {
+		return kernel.KBDraftProposeResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor is not configured")
+	}
+	res, err := a.gov.ProposeDraft(ctx, knowledge.DraftProposeRequest{
+		Title:        req.Title,
+		MarkdownBody: req.MarkdownBody,
+		Tags:         req.Tags,
+		CreatedBy:    req.CreatedBy,
+	})
+	if err != nil {
+		return kernel.KBDraftProposeResult{}, err
+	}
+	return kernel.KBDraftProposeResult{
+		DraftID:       res.DraftID,
+		VaultID:       res.VaultID,
+		DraftRelPath:  res.DraftRelPath,
+		TargetRelPath: res.TargetRelPath,
+		ApprovalID:    res.ApprovalID,
+		Status:        res.Status,
+		OverlapCount:  len(res.Overlap),
 	}, nil
 }
 
