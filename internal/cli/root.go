@@ -4,7 +4,9 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -23,6 +25,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/mcp"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	pgstore "github.com/double12gzh/xtwin/internal/store/postgres"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -196,7 +199,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	}
 	_ = logger.InitForRuntime(cfg.Workspace.LogDir, consoleLogs, logger.LogLevel(strings.ToLower(a.logLevel)))
 
-	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	st, err := openWorkspaceStore(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -244,6 +247,35 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbRetriever: kbRetriever,
 		kbPromoter:  kbPromoter,
 	}, nil
+}
+
+func openWorkspaceStore(ctx context.Context, cfg *config.Config) (store.Repository, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Store.Driver)) {
+	case "", config.StoreDriverSQLite:
+		return store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	case config.StoreDriverPostgres:
+		dsnEnv := strings.TrimSpace(cfg.Store.DSNEnv)
+		if dsnEnv == "" {
+			dsnEnv = config.DefaultPostgresDSNEnv
+		}
+		dsn := strings.TrimSpace(os.Getenv(dsnEnv))
+		if dsn == "" {
+			return nil, errcode.ErrConfigInvalid.
+				WithMsg(fmt.Sprintf("store.driver=postgres requires %s to be set", dsnEnv)).
+				WithHint(fmt.Sprintf("export %s=postgres://user:pass@host:5432/xtwin?sslmode=require in workspace .env", dsnEnv))
+		}
+		return pgstore.Open(ctx, pgstore.Options{
+			DSN:             dsn,
+			TaskIDPrefix:    cfg.Workspace.TaskIDPrefix,
+			DefaultGateMode: cfg.Gate.Mode,
+			DefaultExecutor: cfg.Executor.Type,
+			MaxOpenConns:    cfg.Store.MaxOpenConns,
+			MaxIdleConns:    cfg.Store.MaxIdleConns,
+			NotifyChannel:   cfg.Store.NotifyChannel,
+		})
+	default:
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported store.driver %q", cfg.Store.Driver))
+	}
 }
 
 func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *pluginhost.Host) {

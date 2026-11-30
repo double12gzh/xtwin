@@ -216,7 +216,7 @@ func checkCursorFreshness(ctx context.Context, st Store) sdk.HealthReport {
 			Kind:       "sync",
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("failed reading sync cursors: %v", err),
-			ActionHint: "inspect SQLite sync_cursors table",
+			ActionHint: "inspect sync_cursors table in the workspace store",
 		}
 	}
 	return evaluateCursorFreshness(cursors, time.Now().UTC())
@@ -278,7 +278,7 @@ func checkBudgetHealth(ctx context.Context, cfg *config.Config, st Store) sdk.He
 			Kind:       "budget",
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("failed reading monthly usage summary: %v", err),
-			ActionHint: "inspect SQLite usage_logs table via 'xtwin usage summary'",
+			ActionHint: "inspect usage_logs table via 'xtwin usage summary'",
 		}
 	}
 	detail := fmt.Sprintf("month=%s spend=$%.4f / $%.2f (%.1f%%, projected=$%.4f, hard_stop=%v)",
@@ -449,7 +449,7 @@ func checkKBIndexFreshness(ctx context.Context, cfg *config.Config, st Store) sd
 			Name:       doctorCheckKBIndexFreshness,
 			Kind:       doctorKindKnowledge,
 			State:      sdk.HealthWarning,
-			Detail:     "SQLite store is not initialized",
+			Detail:     "workspace store is not initialized",
 			ActionHint: kbIndexSyncHint,
 		}
 	}
@@ -640,7 +640,7 @@ func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.Health
 			Name:       doctorCheckKBHealth,
 			Kind:       doctorKindKnowledge,
 			State:      sdk.HealthWarning,
-			Detail:     "SQLite store is not initialized",
+			Detail:     "workspace store is not initialized",
 			ActionHint: kbLintHint,
 		}
 	}

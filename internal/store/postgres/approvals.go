@@ -1,0 +1,265 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/internal/store/postgres/sqlcgen"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+)
+
+const defaultApprovalKind = "task_dispatch"
+
+func approvalFromSQLC(row sqlcgen.Approval) store.Approval {
+	return store.Approval{
+		ID:                row.ID,
+		Kind:              row.Kind,
+		Status:            row.Status,
+		TargetAgent:       row.TargetAgent,
+		Subject:           row.Subject,
+		PayloadJSON:       row.PayloadJson,
+		TargetFingerprint: row.TargetFingerprint,
+		Channel:           row.Channel,
+		ThreadID:          row.ThreadID,
+		ExternalRef:       row.ExternalRef,
+		DecidedBy:         row.DecidedBy,
+		DecidedAt:         row.DecidedAt,
+		RequestID:         row.RequestID,
+		CreatedAt:         row.CreatedAt,
+		UpdatedAt:         row.UpdatedAt,
+	}
+}
+
+// UpdateTaskStatus transitions a task's canonical status and optionally updates PR metadata.
+func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error {
+	n, err := s.queries.UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
+		Status:    status,
+		Repo:      repo,
+		PrNumber:  int32(prNumber),
+		PrUrl:     prURL,
+		Worktree:  worktree,
+		UpdatedAt: nowRFC3339(),
+		ID:        taskID,
+	})
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if n == 0 {
+		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
+	}
+	return nil
+}
+
+// ListTasksByStatus returns tasks matching canonical status (e.g. "pr_open").
+func (s *Store) ListTasksByStatus(ctx context.Context, status string, limit int) ([]store.Task, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.queries.ListTasksByStatus(ctx, sqlcgen.ListTasksByStatusParams{
+		Status: status,
+		Limit:  int32(limit),
+	})
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	out := make([]store.Task, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, taskFromSQLC(row))
+	}
+	return out, nil
+}
+
+// CreateApproval inserts a new pending Approval with a cluster-safe monotonic APR-NNN ID.
+func (s *Store) CreateApproval(ctx context.Context, req store.Approval) (store.Approval, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('xtwin_approvals_id_seq'))`); lockErr != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(lockErr)
+	}
+
+	qtx := s.queries.WithTx(tx)
+	ids, err := qtx.ListApprovalIDs(ctx)
+	if err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	maxNum := 0
+	for _, id := range ids {
+		if m := reApprovalNum.FindStringSubmatch(id); len(m) == 2 {
+			if n, convErr := strconv.Atoi(m[1]); convErr == nil && n > maxNum {
+				maxNum = n
+			}
+		}
+	}
+
+	now := nowRFC3339()
+	if req.Kind == "" {
+		req.Kind = defaultApprovalKind
+	}
+	if req.PayloadJSON == "" {
+		req.PayloadJSON = "{}"
+	}
+	if strings.TrimSpace(req.TargetFingerprint) == "" {
+		if fp, fpErr := store.ComputeApprovalTargetFingerprintFromJSON(req.Kind, req.TargetAgent, req.PayloadJSON); fpErr == nil {
+			req.TargetFingerprint = fp
+		}
+	}
+	if req.RequestID == "" {
+		req.RequestID = logger.RequestIDFromContext(ctx)
+	}
+	req.ID = fmt.Sprintf("APR-%03d", maxNum+1)
+	req.Status = store.ApprovalPending
+	req.CreatedAt = now
+	req.UpdatedAt = now
+
+	if err := qtx.CreateApproval(ctx, sqlcgen.CreateApprovalParams{
+		ID:                req.ID,
+		Kind:              req.Kind,
+		Status:            req.Status,
+		TargetAgent:       req.TargetAgent,
+		Subject:           req.Subject,
+		PayloadJson:       req.PayloadJSON,
+		TargetFingerprint: req.TargetFingerprint,
+		Channel:           req.Channel,
+		ThreadID:          req.ThreadID,
+		ExternalRef:       req.ExternalRef,
+		RequestID:         req.RequestID,
+		CreatedAt:         req.CreatedAt,
+		UpdatedAt:         req.UpdatedAt,
+	}); err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	_ = s.NotifyChange(ctx, "approval.created", req.ID, req.TargetAgent)
+	return req, nil
+}
+
+// GetApproval fetches one Approval by ID.
+func (s *Store) GetApproval(ctx context.Context, id string) (store.Approval, error) {
+	row, err := s.queries.GetApproval(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.Approval{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("approval %q not found", id))
+	}
+	if err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	return approvalFromSQLC(row), nil
+}
+
+// ListApprovals lists approvals optionally filtered by status.
+func (s *Store) ListApprovals(ctx context.Context, status string, limit int) ([]store.Approval, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var (
+		rows []sqlcgen.Approval
+		err  error
+	)
+	if strings.TrimSpace(status) != "" {
+		rows, err = s.queries.ListApprovalsByStatus(ctx, sqlcgen.ListApprovalsByStatusParams{
+			Status: status,
+			Limit:  int32(limit),
+		})
+	} else {
+		rows, err = s.queries.ListApprovals(ctx, int32(limit))
+	}
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	out := make([]store.Approval, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, approvalFromSQLC(row))
+	}
+	return out, nil
+}
+
+// TransitionApproval atomically transitions a pending approval and emits a real-time notification.
+func (s *Store) TransitionApproval(ctx context.Context, id, newStatus, actor string) (store.Approval, bool, error) {
+	now := nowRFC3339()
+	if actor == "" {
+		actor = "operator"
+	}
+	n, err := s.queries.TransitionApproval(ctx, sqlcgen.TransitionApprovalParams{
+		NewStatus:      newStatus,
+		DecidedBy:      actor,
+		DecidedAt:      now,
+		UpdatedAt:      now,
+		ID:             id,
+		ExpectedStatus: store.ApprovalPending,
+	})
+	if err != nil {
+		return store.Approval{}, false, errcode.ErrInternal.Wrap(err)
+	}
+	updated, getErr := s.GetApproval(ctx, id)
+	if getErr != nil {
+		return store.Approval{}, false, getErr
+	}
+	if n > 0 {
+		_ = s.NotifyChange(ctx, "approval.transitioned", id, actor)
+	}
+	return updated, n > 0, nil
+}
+
+// SetApprovalExternalRef binds an external card/message ID to an approval record.
+func (s *Store) SetApprovalExternalRef(ctx context.Context, id, externalRef string) error {
+	return s.queries.SetApprovalExternalRef(ctx, sqlcgen.SetApprovalExternalRefParams{
+		ExternalRef: externalRef,
+		UpdatedAt:   nowRFC3339(),
+		ID:          id,
+	})
+}
+
+// ReopenApproval reverts an approval back to pending if external delivery fails transiently.
+func (s *Store) ReopenApproval(ctx context.Context, id string) error {
+	if err := s.queries.ReopenApproval(ctx, sqlcgen.ReopenApprovalParams{
+		Status:    store.ApprovalPending,
+		UpdatedAt: nowRFC3339(),
+		ID:        id,
+	}); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	_ = s.NotifyChange(ctx, "approval.reopened", id, defaultSystemActor)
+	return nil
+}
+
+// ShouldSendAlert returns true if alertKey has not fired within cooldown.
+func (s *Store) ShouldSendAlert(ctx context.Context, alertKey string, cooldown time.Duration) (bool, error) {
+	if cooldown <= 0 {
+		cooldown = 12 * time.Hour
+	}
+	lastSent, err := s.queries.GetAlertCooldownLastSent(ctx, alertKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	if ts, parseErr := time.Parse(time.RFC3339, lastSent); parseErr == nil {
+		return time.Since(ts) >= cooldown, nil
+	}
+	return true, nil
+}
+
+// MarkAlertSent records alertKey as sent right now.
+func (s *Store) MarkAlertSent(ctx context.Context, alertKey, summary string) error {
+	if err := s.queries.UpsertAlertCooldown(ctx, sqlcgen.UpsertAlertCooldownParams{
+		AlertKey:    alertKey,
+		LastSentAt:  nowRFC3339(),
+		LastSummary: logger.RedactSecrets(summary),
+	}); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}

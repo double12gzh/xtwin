@@ -143,6 +143,30 @@ type KnowledgeStore interface {
 	KBDraftStore
 }
 
+// ChangeNotification represents a lightweight real-time state change broadcast emitted
+// by multi-node storage backends (e.g., PostgreSQL LISTEN/NOTIFY) without requiring Redis or a message broker.
+type ChangeNotification struct {
+	Channel   string `json:"channel"`
+	Event     string `json:"event"`
+	Target    string `json:"target,omitempty"`
+	Actor     string `json:"actor,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
+// ChangeNotifier is an optional capability implemented by multi-node backends (such as PostgreSQL)
+// to push real-time control-plane updates across horizontally scaled instances.
+type ChangeNotifier interface {
+	NotifyChange(ctx context.Context, event, target, actor string) error
+	ListenChanges(ctx context.Context, handler func(ChangeNotification)) error
+}
+
+// DistributedDeferredClaimer is an optional capability implemented by multi-node backends
+// that claim batches of pending deferred events using row-level locking (FOR UPDATE SKIP LOCKED)
+// so concurrent workers never replay the same deferred event simultaneously.
+type DistributedDeferredClaimer interface {
+	ClaimPendingDeferredEvents(ctx context.Context, limit int) ([]DeferredEvent, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {

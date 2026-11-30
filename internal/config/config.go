@@ -28,6 +28,25 @@ const (
 	PresetTeam = "team"
 )
 
+// Store backend driver constants.
+const (
+	StoreDriverSQLite   = "sqlite"
+	StoreDriverPostgres = "postgres"
+
+	DefaultPostgresDSNEnv        = "XTWIN_POSTGRES_DSN"
+	DefaultPostgresNotifyChannel = "xtwin_events"
+)
+
+// StoreConfig selects and tunes the persistence backend.
+// Solo mode defaults to embedded SQLite with zero middleware; multi-node team deployments may opt into PostgreSQL.
+type StoreConfig struct {
+	Driver        string `json:"driver,omitempty" yaml:"driver,omitempty"` // sqlite (default) | postgres
+	DSNEnv        string `json:"dsn_env,omitempty" yaml:"dsn_env,omitempty"`
+	MaxOpenConns  int    `json:"max_open_conns,omitempty" yaml:"max_open_conns,omitempty"`
+	MaxIdleConns  int    `json:"max_idle_conns,omitempty" yaml:"max_idle_conns,omitempty"`
+	NotifyChannel string `json:"notify_channel,omitempty" yaml:"notify_channel,omitempty"`
+}
+
 // Agent admission mode constants.
 const (
 	AdmissionModeAuto    = "auto"
@@ -469,6 +488,7 @@ type Config struct {
 	Version       string                 `json:"version" yaml:"version"`
 	Preset        string                 `json:"preset" yaml:"preset"`
 	Workspace     WorkspaceConfig        `json:"workspace" yaml:"workspace"`
+	Store         StoreConfig            `json:"store,omitempty" yaml:"store,omitempty"`
 	Identity      IdentityConfig         `json:"identity" yaml:"identity"`
 	Gate          GateConfig             `json:"gate" yaml:"gate"`
 	Roles         RolesConfig            `json:"roles" yaml:"roles"`
@@ -777,6 +797,23 @@ func applyReliabilityAndKnowledgeDefaults(cfg *Config) {
 	if cfg.Channels.DingTalk != nil && strings.TrimSpace(cfg.Channels.DingTalk.MaxCommandAge) == "" {
 		cfg.Channels.DingTalk.MaxCommandAge = "90s"
 	}
+
+	cfg.Store.Driver = strings.ToLower(strings.TrimSpace(cfg.Store.Driver))
+	if cfg.Store.Driver == "" {
+		cfg.Store.Driver = StoreDriverSQLite
+	}
+	if strings.TrimSpace(cfg.Store.DSNEnv) == "" {
+		cfg.Store.DSNEnv = DefaultPostgresDSNEnv
+	}
+	if cfg.Store.MaxOpenConns == 0 {
+		cfg.Store.MaxOpenConns = 25
+	}
+	if cfg.Store.MaxIdleConns == 0 {
+		cfg.Store.MaxIdleConns = 5
+	}
+	if strings.TrimSpace(cfg.Store.NotifyChannel) == "" {
+		cfg.Store.NotifyChannel = DefaultPostgresNotifyChannel
+	}
 }
 
 func applyEnvOverrides(cfg *Config) {
@@ -788,6 +825,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if execType := strings.TrimSpace(os.Getenv("XTWIN_EXECUTOR_TYPE")); execType != "" {
 		cfg.Executor.Type = strings.ToLower(execType)
+	}
+	if storeDriver := strings.TrimSpace(os.Getenv("XTWIN_STORE_DRIVER")); storeDriver != "" {
+		cfg.Store.Driver = strings.ToLower(storeDriver)
 	}
 	if cfg.Channels.Feishu != nil {
 		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" && cfg.Channels.Feishu.AppID == "" {
@@ -952,7 +992,30 @@ func (c *Config) Validate() error {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.expected_hosts[%d] %q must be a host or host:port without URL scheme or path", i, h))
 		}
 	}
+	if err := c.validateStore(); err != nil {
+		return err
+	}
 	return c.validateKnowledge()
+}
+
+var reSQLIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+func (c *Config) validateStore() error {
+	switch strings.ToLower(strings.TrimSpace(c.Store.Driver)) {
+	case "", StoreDriverSQLite, StoreDriverPostgres:
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported store.driver %q (expected sqlite or postgres)", c.Store.Driver))
+	}
+	if c.Store.MaxOpenConns < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("store.max_open_conns must be >= 0")
+	}
+	if c.Store.MaxIdleConns < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("store.max_idle_conns must be >= 0")
+	}
+	if ch := strings.TrimSpace(c.Store.NotifyChannel); ch != "" && !reSQLIdent.MatchString(ch) {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("store.notify_channel %q must be a valid SQL identifier", ch))
+	}
+	return nil
 }
 
 func (c *Config) validateAdmission() error {
