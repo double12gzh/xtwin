@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/store/sqlcgen"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
@@ -55,8 +56,6 @@ type Approval struct {
 	CreatedAt         string `json:"created_at"`
 	UpdatedAt         string `json:"updated_at"`
 }
-
-const approvalSelectColumns = `id, kind, status, target_agent, subject, payload_json, target_fingerprint, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at`
 
 const (
 	controlLoopMigrationErrMsg = "control-loop migration failed"
@@ -152,35 +151,10 @@ func (s *Store) migrateControlLoop(ctx context.Context) error {
 }
 
 func migrateControlLoopTx(ctx context.Context, tx *sql.Tx) error {
-	const ddl = `
-CREATE TABLE IF NOT EXISTS approvals (
-	id TEXT PRIMARY KEY,
-	kind TEXT NOT NULL,
-	status TEXT NOT NULL,
-	target_agent TEXT NOT NULL,
-	subject TEXT NOT NULL,
-	payload_json TEXT NOT NULL DEFAULT '{}',
-	channel TEXT NOT NULL DEFAULT '',
-	thread_id TEXT NOT NULL DEFAULT '',
-	external_ref TEXT NOT NULL DEFAULT '',
-	decided_by TEXT NOT NULL DEFAULT '',
-	decided_at TEXT NOT NULL DEFAULT '',
-	request_id TEXT NOT NULL DEFAULT '',
-	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS alert_cooldowns (
-	alert_key TEXT PRIMARY KEY,
-	last_sent_at TEXT NOT NULL,
-	last_summary TEXT NOT NULL DEFAULT ''
-);
-`
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationControlLoop, controlLoopMigrationErrMsg); err != nil {
+		return err
 	}
-	// Additive task columns for 0-Token Forge PR reconciliation & worktree tracking.
+	// Additive task columns for 0-Token Forge PR reconciliation & worktree tracking (legacy DB upgrades).
 	for _, col := range []struct {
 		name string
 		def  string
@@ -214,46 +188,20 @@ CREATE TABLE IF NOT EXISTS alert_cooldowns (
 }
 
 func backfillApprovalTargetFingerprintsTx(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT id, kind, target_agent, payload_json FROM approvals WHERE TRIM(target_fingerprint) = ''`,
-	)
+	qtx := sqlcgen.New(tx)
+	rows, err := qtx.ListLegacyApprovalsWithoutFingerprint(ctx)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
 	}
-	type legacyRow struct {
-		id          string
-		kind        string
-		targetAgent string
-		payloadJSON string
-	}
-	var toUpdate []legacyRow
-	for rows.Next() {
-		var r legacyRow
-		if scanErr := rows.Scan(&r.id, &r.kind, &r.targetAgent, &r.payloadJSON); scanErr != nil {
-			_ = rows.Close()
-			return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(scanErr)
-		}
-		toUpdate = append(toUpdate, r)
-	}
-	rowsErr := rows.Err()
-	if closeErr := rows.Close(); closeErr != nil && rowsErr == nil {
-		rowsErr = closeErr
-	}
-	if rowsErr != nil {
-		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(rowsErr)
-	}
-	for _, r := range toUpdate {
-		fp, fpErr := ComputeApprovalTargetFingerprintFromJSON(r.kind, r.targetAgent, r.payloadJSON)
+	for _, r := range rows {
+		fp, fpErr := ComputeApprovalTargetFingerprintFromJSON(r.Kind, r.TargetAgent, r.PayloadJson)
 		if fpErr != nil {
 			continue
 		}
-		if _, updErr := tx.ExecContext(
-			ctx,
-			`UPDATE approvals SET target_fingerprint = ? WHERE id = ? AND TRIM(target_fingerprint) = ''`,
-			fp,
-			r.id,
-		); updErr != nil {
+		if updErr := qtx.BackfillApprovalTargetFingerprint(ctx, sqlcgen.BackfillApprovalTargetFingerprintParams{
+			TargetFingerprint: fp,
+			ID:                r.ID,
+		}); updErr != nil {
 			return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(updErr)
 		}
 	}
@@ -328,30 +276,40 @@ func ensureColumnTx(ctx context.Context, tx *sql.Tx, table, column, definition s
 	return nil
 }
 
+func approvalFromSQLC(row sqlcgen.Approval) Approval {
+	return Approval{
+		ID:                row.ID,
+		Kind:              row.Kind,
+		Status:            row.Status,
+		TargetAgent:       row.TargetAgent,
+		Subject:           row.Subject,
+		PayloadJSON:       row.PayloadJson,
+		TargetFingerprint: row.TargetFingerprint,
+		Channel:           row.Channel,
+		ThreadID:          row.ThreadID,
+		ExternalRef:       row.ExternalRef,
+		DecidedBy:         row.DecidedBy,
+		DecidedAt:         row.DecidedAt,
+		RequestID:         row.RequestID,
+		CreatedAt:         row.CreatedAt,
+		UpdatedAt:         row.UpdatedAt,
+	}
+}
+
 // UpdateTaskStatus transitions a task's canonical status and optionally updates PR metadata.
 func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error {
-	now := nowRFC3339()
-	res, err := s.db.ExecContext(
-		ctx,
-		`UPDATE tasks
-		 SET status = CASE WHEN ? != '' THEN ? ELSE status END,
-		     repo = CASE WHEN ? != '' THEN ? ELSE repo END,
-		     pr_number = CASE WHEN ? > 0 THEN ? ELSE pr_number END,
-		     pr_url = CASE WHEN ? != '' THEN ? ELSE pr_url END,
-		     worktree = CASE WHEN ? != '' THEN ? ELSE worktree END,
-		     updated_at = ?
-		 WHERE id = ?`,
-		status, status,
-		repo, repo,
-		prNumber, prNumber,
-		prURL, prURL,
-		worktree, worktree,
-		now, taskID,
-	)
+	n, err := s.q().UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
+		Status:    status,
+		Repo:      repo,
+		PrNumber:  int64(prNumber),
+		PrUrl:     prURL,
+		Worktree:  worktree,
+		UpdatedAt: nowRFC3339(),
+		ID:        taskID,
+	})
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	n, _ := res.RowsAffected()
 	if n == 0 {
 		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
 	}
@@ -363,29 +321,18 @@ func (s *Store) ListTasksByStatus(ctx context.Context, status string, limit int)
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
-		 FROM tasks WHERE status = ? ORDER BY updated_at ASC LIMIT ?`,
-		status, limit,
-	)
+	rows, err := s.q().ListTasksByStatus(ctx, sqlcgen.ListTasksByStatusParams{
+		Status: status,
+		Limit:  int64(limit),
+	})
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
-	out := make([]Task, 0, limit)
-	for rows.Next() {
-		var t Task
-		if scanErr := rows.Scan(
-			&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID,
-			&t.Repo, &t.PRNumber, &t.PRURL, &t.Worktree, &t.SourceRef, &t.CreatedAt, &t.UpdatedAt,
-		); scanErr != nil {
-			return nil, errcode.ErrInternal.Wrap(scanErr)
-		}
-		out = append(out, t)
+	out := make([]Task, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, taskFromSQLC(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // CreateApproval inserts a new pending ApprovalRequest with a monotonic APR-NNN ID.
@@ -414,57 +361,52 @@ func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, err
 	req.CreatedAt = now
 	req.UpdatedAt = now
 
-	_, err = s.db.ExecContext(
-		ctx,
-		`INSERT INTO approvals (id, kind, status, target_agent, subject, payload_json, target_fingerprint, channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`,
-		req.ID, req.Kind, req.Status, req.TargetAgent, req.Subject, req.PayloadJSON, req.TargetFingerprint,
-		req.Channel, req.ThreadID, req.ExternalRef, req.RequestID, req.CreatedAt, req.UpdatedAt,
-	)
-	if err != nil {
+	if err := s.q().CreateApproval(ctx, sqlcgen.CreateApprovalParams{
+		ID:                req.ID,
+		Kind:              req.Kind,
+		Status:            req.Status,
+		TargetAgent:       req.TargetAgent,
+		Subject:           req.Subject,
+		PayloadJson:       req.PayloadJSON,
+		TargetFingerprint: req.TargetFingerprint,
+		Channel:           req.Channel,
+		ThreadID:          req.ThreadID,
+		ExternalRef:       req.ExternalRef,
+		RequestID:         req.RequestID,
+		CreatedAt:         req.CreatedAt,
+		UpdatedAt:         req.UpdatedAt,
+	}); err != nil {
 		return Approval{}, errcode.ErrInternal.Wrap(err)
 	}
 	return req, nil
 }
 
 func (s *Store) nextApprovalID(ctx context.Context) (string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM approvals`)
+	ids, err := s.q().ListApprovalIDs(ctx)
 	if err != nil {
 		return "", errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
 	maxNum := 0
-	for rows.Next() {
-		var id string
-		if scanErr := rows.Scan(&id); scanErr != nil {
-			return "", errcode.ErrInternal.Wrap(scanErr)
-		}
+	for _, id := range ids {
 		if m := reApprovalNum.FindStringSubmatch(id); len(m) == 2 {
 			if n, convErr := strconv.Atoi(m[1]); convErr == nil && n > maxNum {
 				maxNum = n
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return "", errcode.ErrInternal.Wrap(err)
-	}
 	return fmt.Sprintf("APR-%03d", maxNum+1), nil
 }
 
 // GetApproval fetches one Approval by ID.
 func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
-	a, err := scanApprovalRow(s.db.QueryRowContext(
-		ctx,
-		`SELECT `+approvalSelectColumns+` FROM approvals WHERE id = ?`,
-		id,
-	))
+	row, err := s.q().GetApproval(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("approval %q not found", id))
 	}
 	if err != nil {
 		return Approval{}, errcode.ErrInternal.Wrap(err)
 	}
-	return a, nil
+	return approvalFromSQLC(row), nil
 }
 
 // ListApprovals lists approvals optionally filtered by status ("" returns all).
@@ -473,50 +415,25 @@ func (s *Store) ListApprovals(ctx context.Context, status string, limit int) ([]
 		limit = 50
 	}
 	var (
-		rows *sql.Rows
+		rows []sqlcgen.Approval
 		err  error
 	)
 	if strings.TrimSpace(status) != "" {
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT `+approvalSelectColumns+` FROM approvals WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
-			status, limit,
-		)
+		rows, err = s.q().ListApprovalsByStatus(ctx, sqlcgen.ListApprovalsByStatusParams{
+			Status: status,
+			Limit:  int64(limit),
+		})
 	} else {
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT `+approvalSelectColumns+` FROM approvals ORDER BY created_at DESC, id DESC LIMIT ?`,
-			limit,
-		)
+		rows, err = s.q().ListApprovals(ctx, int64(limit))
 	}
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
-	out := make([]Approval, 0, limit)
-	for rows.Next() {
-		a, scanErr := scanApprovalRow(rows)
-		if scanErr != nil {
-			return nil, errcode.ErrInternal.Wrap(scanErr)
-		}
-		out = append(out, a)
+	out := make([]Approval, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, approvalFromSQLC(row))
 	}
-	return out, rows.Err()
-}
-
-type approvalRowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanApprovalRow(s approvalRowScanner) (Approval, error) {
-	var a Approval
-	err := s.Scan(
-		&a.ID, &a.Kind, &a.Status, &a.TargetAgent, &a.Subject, &a.PayloadJSON, &a.TargetFingerprint,
-		&a.Channel, &a.ThreadID, &a.ExternalRef, &a.DecidedBy, &a.DecidedAt,
-		&a.RequestID, &a.CreatedAt, &a.UpdatedAt,
-	)
-	return a, err
+	return out, nil
 }
 
 // TransitionApproval atomically moves an approval from pending to newStatus.
@@ -526,16 +443,17 @@ func (s *Store) TransitionApproval(ctx context.Context, id, newStatus, actor str
 	if actor == "" {
 		actor = "operator"
 	}
-	res, err := s.db.ExecContext(
-		ctx,
-		`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?, updated_at = ?
-		 WHERE id = ? AND status = ?`,
-		newStatus, actor, now, now, id, ApprovalPending,
-	)
+	n, err := s.q().TransitionApproval(ctx, sqlcgen.TransitionApprovalParams{
+		NewStatus:      newStatus,
+		DecidedBy:      actor,
+		DecidedAt:      now,
+		UpdatedAt:      now,
+		ID:             id,
+		ExpectedStatus: ApprovalPending,
+	})
 	if err != nil {
 		return Approval{}, false, errcode.ErrInternal.Wrap(err)
 	}
-	n, _ := res.RowsAffected()
 	updated, getErr := s.GetApproval(ctx, id)
 	if getErr != nil {
 		return Approval{}, false, getErr
@@ -545,23 +463,21 @@ func (s *Store) TransitionApproval(ctx context.Context, id, newStatus, actor str
 
 // SetApprovalExternalRef binds an external card/message ID to an approval record.
 func (s *Store) SetApprovalExternalRef(ctx context.Context, id, externalRef string) error {
-	_, err := s.db.ExecContext(
-		ctx,
-		`UPDATE approvals SET external_ref = ?, updated_at = ? WHERE id = ?`,
-		externalRef, nowRFC3339(), id,
-	)
-	return err
+	return s.q().SetApprovalExternalRef(ctx, sqlcgen.SetApprovalExternalRefParams{
+		ExternalRef: externalRef,
+		UpdatedAt:   nowRFC3339(),
+		ID:          id,
+	})
 }
 
 // ReopenApproval reverts an approval back to pending if external delivery fails transiently,
 // allowing the operator to safely retry the action.
 func (s *Store) ReopenApproval(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(
-		ctx,
-		`UPDATE approvals SET status = ?, decided_by = '', decided_at = '', updated_at = ? WHERE id = ?`,
-		ApprovalPending, nowRFC3339(), id,
-	)
-	if err != nil {
+	if err := s.q().ReopenApproval(ctx, sqlcgen.ReopenApprovalParams{
+		Status:    ApprovalPending,
+		UpdatedAt: nowRFC3339(),
+		ID:        id,
+	}); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil
@@ -572,8 +488,7 @@ func (s *Store) ShouldSendAlert(ctx context.Context, alertKey string, cooldown t
 	if cooldown <= 0 {
 		cooldown = 12 * time.Hour
 	}
-	var lastSent string
-	err := s.db.QueryRowContext(ctx, `SELECT last_sent_at FROM alert_cooldowns WHERE alert_key = ?`, alertKey).Scan(&lastSent)
+	lastSent, err := s.q().GetAlertCooldownLastSent(ctx, alertKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -588,14 +503,11 @@ func (s *Store) ShouldSendAlert(ctx context.Context, alertKey string, cooldown t
 
 // MarkAlertSent records alertKey as sent right now.
 func (s *Store) MarkAlertSent(ctx context.Context, alertKey, summary string) error {
-	_, err := s.db.ExecContext(
-		ctx,
-		`INSERT INTO alert_cooldowns (alert_key, last_sent_at, last_summary)
-		 VALUES (?, ?, ?)
-		 ON CONFLICT(alert_key) DO UPDATE SET last_sent_at = excluded.last_sent_at, last_summary = excluded.last_summary`,
-		alertKey, nowRFC3339(), logger.RedactSecrets(summary),
-	)
-	if err != nil {
+	if err := s.q().UpsertAlertCooldown(ctx, sqlcgen.UpsertAlertCooldownParams{
+		AlertKey:    alertKey,
+		LastSentAt:  nowRFC3339(),
+		LastSummary: logger.RedactSecrets(summary),
+	}); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil

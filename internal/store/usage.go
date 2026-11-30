@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/store/sqlcgen"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
@@ -84,26 +85,8 @@ func (s *Store) migrateUsage(ctx context.Context) error {
 }
 
 func migrateUsageTx(ctx context.Context, tx *sql.Tx) error {
-	const ddl = `
-CREATE TABLE IF NOT EXISTS usage_logs (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	request_id TEXT NOT NULL DEFAULT '',
-	actor TEXT NOT NULL DEFAULT '',
-	agent_name TEXT NOT NULL DEFAULT '',
-	executor TEXT NOT NULL DEFAULT '',
-	model TEXT NOT NULL DEFAULT '',
-	prompt_tokens INTEGER NOT NULL DEFAULT 0,
-	completion_tokens INTEGER NOT NULL DEFAULT 0,
-	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-	cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-	total_tokens INTEGER NOT NULL DEFAULT 0,
-	cost_usd REAL NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_usage_logs_created ON usage_logs(created_at DESC);
-`
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg(usageMigrationErrMsg).Wrap(err)
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationUsage, usageMigrationErrMsg); err != nil {
+		return err
 	}
 	return migrateSessionsTx(ctx, tx)
 }
@@ -122,17 +105,20 @@ func (s *Store) RecordUsage(ctx context.Context, entry UsageEntry) error {
 	if strings.TrimSpace(entry.CreatedAt) == "" {
 		entry.CreatedAt = nowRFC3339()
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		`INSERT INTO usage_logs (
-			request_id, actor, agent_name, executor, model,
-			prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,
-			cost_usd, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.RequestID, entry.Actor, entry.AgentName, entry.Executor, entry.Model,
-		entry.PromptTokens, entry.CompletionTokens, entry.CacheReadTokens, entry.CacheCreationTokens, entry.TotalTokens,
-		entry.CostUSD, entry.CreatedAt,
-	)
+	err := s.q().InsertUsageLog(ctx, sqlcgen.InsertUsageLogParams{
+		RequestID:           entry.RequestID,
+		Actor:               entry.Actor,
+		AgentName:           entry.AgentName,
+		Executor:            entry.Executor,
+		Model:               entry.Model,
+		PromptTokens:        int64(entry.PromptTokens),
+		CompletionTokens:    int64(entry.CompletionTokens),
+		CacheReadTokens:     int64(entry.CacheReadTokens),
+		CacheCreationTokens: int64(entry.CacheCreationTokens),
+		TotalTokens:         int64(entry.TotalTokens),
+		CostUsd:             entry.CostUSD,
+		CreatedAt:           entry.CreatedAt,
+	})
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -156,45 +142,31 @@ func (s *Store) monthlyUsageSummaryAt(ctx context.Context, yearMonth string, lim
 	monthStart = monthStart.UTC()
 	monthEnd := monthStart.AddDate(0, 1, 0)
 
-	startStr := monthStart.Format(time.RFC3339)
-	endStr := monthEnd.Format(time.RFC3339)
-
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT agent_name, COUNT(*),
-		        COALESCE(SUM(prompt_tokens), 0),
-		        COALESCE(SUM(completion_tokens), 0),
-		        COALESCE(SUM(cache_read_tokens), 0),
-		        COALESCE(SUM(cache_creation_tokens), 0),
-		        COALESCE(SUM(total_tokens), 0),
-		        COALESCE(SUM(cost_usd), 0)
-		 FROM usage_logs
-		 WHERE created_at >= ? AND created_at < ?
-		 GROUP BY agent_name
-		 ORDER BY SUM(cost_usd) DESC, SUM(total_tokens) DESC, agent_name ASC`,
-		startStr, endStr,
-	)
+	rows, err := s.q().AggregateMonthlyUsageByAgent(ctx, sqlcgen.AggregateMonthlyUsageByAgentParams{
+		StartTime: monthStart.Format(time.RFC3339),
+		EndTime:   monthEnd.Format(time.RFC3339),
+	})
 	if err != nil {
 		return UsageSummary{}, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
 
 	summary := UsageSummary{
 		Month:           ym,
 		MonthlyLimitUSD: limitUSD,
 		RiskLevel:       BudgetRiskSafe,
-		ByAgent:         make([]AgentUsage, 0),
+		ByAgent:         make([]AgentUsage, 0, len(rows)),
 	}
-	for rows.Next() {
-		var a AgentUsage
-		if scanErr := rows.Scan(
-			&a.AgentName, &a.Calls,
-			&a.PromptTokens, &a.CompletionTokens, &a.CacheReadTokens, &a.CacheCreationTokens, &a.TotalTokens,
-			&a.CostUSD,
-		); scanErr != nil {
-			return UsageSummary{}, errcode.ErrInternal.Wrap(scanErr)
+	for _, row := range rows {
+		a := AgentUsage{
+			AgentName:           row.AgentName,
+			Calls:               int(row.Calls),
+			PromptTokens:        int(row.PromptTokens),
+			CompletionTokens:    int(row.CompletionTokens),
+			CacheReadTokens:     int(row.CacheReadTokens),
+			CacheCreationTokens: int(row.CacheCreationTokens),
+			TotalTokens:         int(row.TotalTokens),
+			CostUSD:             round6(row.CostUsd),
 		}
-		a.CostUSD = round6(a.CostUSD)
 		summary.ByAgent = append(summary.ByAgent, a)
 		summary.Calls += a.Calls
 		summary.PromptTokens += a.PromptTokens
@@ -203,9 +175,6 @@ func (s *Store) monthlyUsageSummaryAt(ctx context.Context, yearMonth string, lim
 		summary.CacheCreationTokens += a.CacheCreationTokens
 		summary.TotalTokens += a.TotalTokens
 		summary.TotalCostUSD += a.CostUSD
-	}
-	if err := rows.Err(); err != nil {
-		return UsageSummary{}, errcode.ErrInternal.Wrap(err)
 	}
 	summary.TotalCostUSD = round6(summary.TotalCostUSD)
 

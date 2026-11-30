@@ -1,0 +1,129 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestEmbeddedMigrationsTrackedAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	embedded, err := EmbeddedMigrationFiles()
+	if err != nil {
+		t.Fatalf("EmbeddedMigrationFiles failed: %v", err)
+	}
+	wantFiles := []string{
+		migrationCore,
+		migrationControlLoop,
+		migrationUsage,
+		migrationSessions,
+		migrationReliability,
+		migrationKnowledge,
+	}
+	if !reflect.DeepEqual(embedded, wantFiles) {
+		t.Fatalf("embedded migration files mismatch: got %v, want %v", embedded, wantFiles)
+	}
+
+	st, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	applied, err := st.AppliedMigrations(ctx)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("AppliedMigrations failed: %v", err)
+	}
+	if !reflect.DeepEqual(applied, wantFiles) {
+		_ = st.Close()
+		t.Fatalf("applied migrations mismatch: got %v, want %v", applied, wantFiles)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Re-opening the same database must be completely idempotent.
+	st2, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("re-Open failed: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	applied2, err := st2.AppliedMigrations(ctx)
+	if err != nil {
+		t.Fatalf("AppliedMigrations after re-Open failed: %v", err)
+	}
+	if !reflect.DeepEqual(applied2, wantFiles) {
+		t.Fatalf("applied migrations after re-Open mismatch: got %v, want %v", applied2, wantFiles)
+	}
+}
+
+func TestLegacyCoreSchemaUpgradesAdditiveColumns(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "xtwin.db")
+
+	// Seed an older v1 core database missing gate_state.radar_mode and tasks.{repo,pr_number,pr_url,worktree,source_ref}.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+CREATE TABLE gate_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	mode TEXT NOT NULL,
+	paused INTEGER NOT NULL DEFAULT 0,
+	executor_type TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	updated_by TEXT NOT NULL DEFAULT 'system'
+);
+INSERT INTO gate_state (id, mode, paused, executor_type, updated_at, updated_by)
+VALUES (1, 'MANUAL', 0, 'openai', '2026-11-01T00:00:00Z', 'legacy');
+
+CREATE TABLE tasks (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	agent_name TEXT NOT NULL,
+	status TEXT NOT NULL,
+	channel TEXT NOT NULL DEFAULT '',
+	external_id TEXT NOT NULL DEFAULT '',
+	request_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO tasks (id, title, agent_name, status, created_at, updated_at)
+VALUES ('T-001', 'Legacy task', 'assistant', 'open', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy core DB: %v", err)
+	}
+
+	st, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open legacy core DB failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gs, err := st.GetGateState(ctx)
+	if err != nil {
+		t.Fatalf("GetGateState failed: %v", err)
+	}
+	if gs.Mode != "MANUAL" || gs.ExecutorType != "openai" || gs.RadarMode != "DM_DRAFT" {
+		t.Fatalf("unexpected upgraded gate_state: %+v", gs)
+	}
+
+	if err := st.UpdateTaskStatus(ctx, "T-001", TaskStatusPROpen, "org/repo", 42, "https://example.com/pr/42", "/tmp/wt"); err != nil {
+		t.Fatalf("UpdateTaskStatus on upgraded legacy task failed: %v", err)
+	}
+	tasks, err := st.ListTasksByStatus(ctx, TaskStatusPROpen, 10)
+	if err != nil {
+		t.Fatalf("ListTasksByStatus failed: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].ID != "T-001" || tasks[0].Repo != "org/repo" || tasks[0].PRNumber != 42 {
+		t.Fatalf("unexpected upgraded tasks: %+v", tasks)
+	}
+}

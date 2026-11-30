@@ -1,0 +1,89 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"fmt"
+	"io/fs"
+	"sort"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+//go:embed sql/migrations/*.sql
+var embeddedMigrationsFS embed.FS
+
+const (
+	migrationCore        = "001_core.sql"
+	migrationControlLoop = "002_control_loop.sql"
+	migrationUsage       = "003_usage.sql"
+	migrationSessions    = "004_sessions.sql"
+	migrationReliability = "005_reliability.sql"
+	migrationKnowledge   = "006_knowledge.sql"
+)
+
+const schemaMigrationsDDL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version TEXT PRIMARY KEY,
+	applied_at TEXT NOT NULL
+);
+`
+
+// EmbeddedMigrationFiles returns the sorted filenames of all embedded SQL migration files.
+func EmbeddedMigrationFiles() ([]string, error) {
+	entries, err := fs.ReadDir(embeddedMigrationsFS, "sql/migrations")
+	if err != nil {
+		return nil, errcode.ErrInternal.WithMsg("read embedded migrations failed").Wrap(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// AppliedMigrations returns the sorted list of migration versions recorded in schema_migrations.
+func (s *Store) AppliedMigrations(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version ASC`)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	var versions []string
+	for rows.Next() {
+		var v string
+		if scanErr := rows.Scan(&v); scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		versions = append(versions, v)
+	}
+	return versions, rows.Err()
+}
+
+func execEmbeddedMigrationTx(ctx context.Context, tx *sql.Tx, filename, errMsg string) error {
+	if _, err := tx.ExecContext(ctx, schemaMigrationsDDL); err != nil {
+		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
+	}
+	raw, err := embeddedMigrationsFS.ReadFile("sql/migrations/" + filename)
+	if err != nil {
+		return errcode.ErrInternal.WithMsg(fmt.Sprintf("%s: read %s", errMsg, filename)).Wrap(err)
+	}
+	if _, err := tx.ExecContext(ctx, string(raw)); err != nil {
+		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+		filename,
+		nowRFC3339(),
+	); err != nil {
+		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
+	}
+	return nil
+}

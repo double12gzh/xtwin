@@ -1,0 +1,101 @@
+-- name: GetGateState :one
+SELECT mode, paused, executor_type, radar_mode, updated_at, updated_by
+FROM gate_state
+WHERE id = 1;
+
+-- name: SeedGateState :exec
+INSERT OR IGNORE INTO gate_state (id, mode, paused, executor_type, updated_at, updated_by)
+VALUES (1, ?, 0, ?, ?, 'init');
+
+-- name: UpdateGateMode :exec
+UPDATE gate_state
+SET mode = ?, updated_at = ?, updated_by = ?
+WHERE id = 1;
+
+-- name: UpdateGatePaused :exec
+UPDATE gate_state
+SET paused = ?, updated_at = ?, updated_by = ?
+WHERE id = 1;
+
+-- name: UpdateGateExecutorType :exec
+UPDATE gate_state
+SET executor_type = ?, updated_at = ?, updated_by = ?
+WHERE id = 1;
+
+-- name: UpdateGateRadarMode :exec
+UPDATE gate_state
+SET radar_mode = ?, updated_at = ?, updated_by = ?
+WHERE id = 1;
+
+-- name: CreateTask :exec
+INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_id, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListTasks :many
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+FROM tasks
+ORDER BY created_at DESC, id DESC
+LIMIT ?;
+
+-- name: ListTasksByStatus :many
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+FROM tasks
+WHERE status = ?
+ORDER BY updated_at ASC
+LIMIT ?;
+
+-- name: ListTaskIDs :many
+SELECT id FROM tasks;
+
+-- name: UpdateTaskStatus :execrows
+UPDATE tasks
+SET status = CASE WHEN CAST(sqlc.arg(status) AS TEXT) != '' THEN CAST(sqlc.arg(status) AS TEXT) ELSE status END,
+    repo = CASE WHEN CAST(sqlc.arg(repo) AS TEXT) != '' THEN CAST(sqlc.arg(repo) AS TEXT) ELSE repo END,
+    pr_number = CASE WHEN CAST(sqlc.arg(pr_number) AS INTEGER) > 0 THEN CAST(sqlc.arg(pr_number) AS INTEGER) ELSE pr_number END,
+    pr_url = CASE WHEN CAST(sqlc.arg(pr_url) AS TEXT) != '' THEN CAST(sqlc.arg(pr_url) AS TEXT) ELSE pr_url END,
+    worktree = CASE WHEN CAST(sqlc.arg(worktree) AS TEXT) != '' THEN CAST(sqlc.arg(worktree) AS TEXT) ELSE worktree END,
+    updated_at = CAST(sqlc.arg(updated_at) AS TEXT)
+WHERE id = CAST(sqlc.arg(id) AS TEXT);
+
+-- name: GetSlotHolder :one
+SELECT holder FROM slots WHERE resource = ?;
+
+-- name: UpdateSlot :exec
+UPDATE slots
+SET agent_name = ?, stage = ?, updated_at = ?
+WHERE resource = ?;
+
+-- name: InsertSlot :exec
+INSERT INTO slots (resource, holder, agent_name, stage, updated_at)
+VALUES (?, ?, ?, ?, ?);
+
+-- name: DeleteSlot :exec
+DELETE FROM slots WHERE resource = ?;
+
+-- name: InsertAuditLog :exec
+INSERT INTO audit_logs (request_id, actor, action, target, status, summary, duration_ms, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListAuditLogs :many
+SELECT id, request_id, actor, action, target, status, summary, duration_ms, created_at
+FROM audit_logs
+ORDER BY id DESC
+LIMIT ?;
+
+-- name: GetSyncCursor :one
+SELECT cursor_time, cursor_id
+FROM sync_cursors
+WHERE key = ?;
+
+-- name: UpsertSyncCursor :exec
+INSERT INTO sync_cursors (key, cursor_time, cursor_id, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+	cursor_time = excluded.cursor_time,
+	cursor_id = excluded.cursor_id,
+	updated_at = excluded.updated_at;
+
+-- name: ListSyncCursors :many
+SELECT key, cursor_time, cursor_id, updated_at
+FROM sync_cursors
+ORDER BY key ASC;
