@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib" // Pure-Go PostgreSQL database/sql driver (CGO_ENABLED=0).
@@ -72,6 +73,7 @@ var (
 	_ store.Repository                 = (*Store)(nil)
 	_ store.ChangeNotifier             = (*Store)(nil)
 	_ store.DistributedDeferredClaimer = (*Store)(nil)
+	_ store.DistributedJobLocker       = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL, configures the pool, applies embedded idempotent migrations,
@@ -619,6 +621,47 @@ func (s *Store) ListCursors(ctx context.Context) ([]store.SyncCursor, error) {
 		})
 	}
 	return out, nil
+}
+
+// TryAcquireJobLock attempts a non-blocking cluster-wide PostgreSQL session advisory lock
+// for jobName. If acquired, the lock stays held on a dedicated pooled connection until
+// release is called (or automatically released by PostgreSQL if the holding process terminates).
+func (s *Store) TryAcquireJobLock(ctx context.Context, jobName string) (func(context.Context) error, bool, error) {
+	name := strings.ToLower(strings.TrimSpace(jobName))
+	if name == "" {
+		return nil, false, errcode.ErrParamMissing.WithMsg("job name is required for distributed lock")
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, false, errcode.ErrInternal.Wrap(err)
+	}
+	lockKey := "xtwin_job:" + name
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, lockKey).Scan(&acquired); err != nil {
+		_ = conn.Close()
+		return nil, false, errcode.ErrInternal.Wrap(err)
+	}
+	if !acquired {
+		_ = conn.Close()
+		return nil, false, nil
+	}
+	var once sync.Once
+	release := func(relCtx context.Context) error {
+		var relErr error
+		once.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(relCtx), 3*time.Second)
+			defer cancel()
+			_, unlockErr := conn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock(hashtext($1))`, lockKey)
+			closeErr := conn.Close()
+			if unlockErr != nil {
+				relErr = unlockErr
+			} else {
+				relErr = closeErr
+			}
+		})
+		return relErr
+	}
+	return release, true, nil
 }
 
 func nowRFC3339() string {

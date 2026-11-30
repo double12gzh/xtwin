@@ -167,6 +167,13 @@ type DistributedDeferredClaimer interface {
 	ClaimPendingDeferredEvents(ctx context.Context, limit int) ([]DeferredEvent, error)
 }
 
+// DistributedJobLocker is an optional capability implemented by multi-node backends
+// (such as PostgreSQL via session-level pg_try_advisory_lock) so horizontally scaled
+// scheduler instances never execute the same named background job concurrently.
+type DistributedJobLocker interface {
+	TryAcquireJobLock(ctx context.Context, jobName string) (release func(context.Context) error, acquired bool, err error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {

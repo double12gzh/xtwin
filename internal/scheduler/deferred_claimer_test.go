@@ -90,3 +90,68 @@ func TestDeferredReplayerUsesDistributedSkipLockedClaimer(t *testing.T) {
 			fake.claimCalls, replayedCount, fake.replayed, res)
 	}
 }
+
+type fakeDistributedRunnerStore struct {
+	held     bool
+	acquired int
+	released int
+}
+
+func (f *fakeDistributedRunnerStore) RecordAudit(context.Context, store.AuditEntry) error { return nil }
+func (f *fakeDistributedRunnerStore) ListAudits(context.Context, int) ([]store.AuditEntry, error) {
+	return nil, nil
+}
+func (f *fakeDistributedRunnerStore) AdvanceCursor(context.Context, string, string, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeDistributedRunnerStore) ListCursors(context.Context) ([]store.SyncCursor, error) {
+	return nil, nil
+}
+func (f *fakeDistributedRunnerStore) ShouldSendAlert(context.Context, string, time.Duration) (bool, error) {
+	return false, nil
+}
+func (f *fakeDistributedRunnerStore) MarkAlertSent(context.Context, string, string) error { return nil }
+func (f *fakeDistributedRunnerStore) TryAcquireJobLock(_ context.Context, _ string) (func(context.Context) error, bool, error) {
+	if f.held {
+		return nil, false, nil
+	}
+	f.held = true
+	f.acquired++
+	return func(context.Context) error {
+		f.held = false
+		f.released++
+		return nil
+	}, true, nil
+}
+
+type countingJob struct {
+	name string
+	runs int
+}
+
+func (j *countingJob) Name() string            { return j.name }
+func (j *countingJob) Interval() time.Duration { return time.Minute }
+func (j *countingJob) Run(context.Context, bool) (sdk.JobResult, error) {
+	j.runs++
+	return sdk.JobResult{Summary: "ok"}, nil
+}
+
+func TestRunnerRespectsDistributedJobLocker(t *testing.T) {
+	st := &fakeDistributedRunnerStore{}
+	r := NewRunner(st, nil, nil, time.Hour)
+	job := &countingJob{name: "demo_job"}
+	r.Register(job)
+
+	// Normal run acquires and releases distributed lock.
+	res, err := r.RunOnce(context.Background(), "demo_job", false)
+	if err != nil || job.runs != 1 || st.acquired != 1 || st.released != 1 || res.Summary != "ok" {
+		t.Fatalf("unexpected normal run: res=%+v err=%v runs=%d acq=%d rel=%d", res, err, job.runs, st.acquired, st.released)
+	}
+
+	// Simulate lock held by another cluster node: RunOnce must skip cleanly without invoking job.Run.
+	st.held = true
+	res2, err := r.RunOnce(context.Background(), "demo_job", false)
+	if err != nil || job.runs != 1 || res2.Summary != "skipped: job already running on another cluster node" {
+		t.Fatalf("expected skip when locked by another node: res=%+v err=%v runs=%d", res2, err, job.runs)
+	}
+}

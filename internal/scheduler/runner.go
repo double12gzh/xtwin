@@ -115,6 +115,23 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 	}
 	defer jobMu.Unlock()
 
+	if !dryRun && r.store != nil {
+		if locker, ok := r.store.(store.DistributedJobLocker); ok {
+			release, acquired, lockErr := locker.TryAcquireJobLock(ctx, key)
+			if lockErr != nil {
+				return sdk.JobResult{JobName: key, DryRun: dryRun}, lockErr
+			}
+			if !acquired {
+				return sdk.JobResult{
+					JobName: key,
+					DryRun:  dryRun,
+					Summary: "skipped: job already running on another cluster node",
+				}, nil
+			}
+			defer func() { _ = release(ctx) }()
+		}
+	}
+
 	start := time.Now()
 	jobCtx, reqID := logger.EnsureRequestID(ctx, "job-"+key)
 	res, err := job.Run(jobCtx, dryRun)

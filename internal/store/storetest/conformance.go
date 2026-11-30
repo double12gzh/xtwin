@@ -60,6 +60,11 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 			testRealtimeListenNotify(ctx, t, repo, notifier)
 		})
 	}
+	if locker, ok := repo.(store.DistributedJobLocker); ok {
+		t.Run("distributed_job_lock", func(t *testing.T) {
+			testDistributedJobLock(ctx, t, locker)
+		})
+	}
 }
 
 func testGateTasksSlotsAuditCursors(ctx context.Context, t *testing.T, repo store.Repository) {
@@ -578,5 +583,29 @@ func testRealtimeListenNotify(ctx context.Context, t *testing.T, repo store.Repo
 		case <-deadline:
 			t.Fatal("timed out waiting for gate.mode_changed LISTEN/NOTIFY event")
 		}
+	}
+}
+
+func testDistributedJobLock(ctx context.Context, t *testing.T, locker store.DistributedJobLocker) {
+	t.Helper()
+	release1, acquired1, err := locker.TryAcquireJobLock(ctx, "health_watchdog")
+	if err != nil || !acquired1 || release1 == nil {
+		t.Fatalf("first TryAcquireJobLock failed: acquired=%v err=%v", acquired1, err)
+	}
+	// Second acquisition while first is still held must immediately return acquired=false.
+	release2, acquired2, err := locker.TryAcquireJobLock(ctx, "health_watchdog")
+	if err != nil || acquired2 || release2 != nil {
+		t.Fatalf("expected second TryAcquireJobLock to return acquired=false, got acquired=%v err=%v", acquired2, err)
+	}
+	if err := release1(ctx); err != nil {
+		t.Fatalf("release1 failed: %v", err)
+	}
+	// After release, another worker can acquire the lock cleanly.
+	release3, acquired3, err := locker.TryAcquireJobLock(ctx, "health_watchdog")
+	if err != nil || !acquired3 || release3 == nil {
+		t.Fatalf("expected TryAcquireJobLock after release to succeed, got acquired=%v err=%v", acquired3, err)
+	}
+	if err := release3(ctx); err != nil {
+		t.Fatalf("release3 failed: %v", err)
 	}
 }
