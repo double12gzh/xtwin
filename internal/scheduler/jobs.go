@@ -350,7 +350,19 @@ func (j *DeferredReplayerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 		limit = j.cfg.Outbox.DeferredMaxItems
 	}
 
-	pending, err := j.store.ListPendingDeferredEvents(ctx, limit)
+	var (
+		pending []store.DeferredEvent
+		err     error
+	)
+	if !dryRun {
+		if claimer, ok := j.store.(store.DistributedDeferredClaimer); ok {
+			pending, err = claimer.ClaimPendingDeferredEvents(ctx, limit)
+		} else {
+			pending, err = j.store.ListPendingDeferredEvents(ctx, limit)
+		}
+	} else {
+		pending, err = j.store.ListPendingDeferredEvents(ctx, limit)
+	}
 	if err != nil {
 		return sdk.JobResult{}, err
 	}

@@ -10,3 +10,13 @@ sql:
         emit_empty_slices: true
         emit_exact_table_names: false
         emit_json_tags: false
+  - engine: "postgresql"
+    schema: "internal/store/postgres/sql/migrations"
+    queries: "internal/store/postgres/sql/queries"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "internal/store/postgres/sqlcgen"
+        emit_empty_slices: true
+        emit_exact_table_names: false
+        emit_json_tags: false

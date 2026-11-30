@@ -1,0 +1,582 @@
+// Package storetest provides a shared behavioral conformance test suite for any store.Repository implementation
+// (SQLite, PostgreSQL, or future storage engines).
+package storetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+// RunRepositoryConformance executes end-to-end behavioral and concurrency assertions
+// covering every subdomain of store.Repository plus optional multi-node capabilities.
+func RunRepositoryConformance(t *testing.T, repo store.Repository) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("backend_descriptor", func(t *testing.T) {
+		if strings.TrimSpace(repo.BackendName()) == "" {
+			t.Fatal("BackendName must be non-empty")
+		}
+		if strings.TrimSpace(repo.BackendInfo()) == "" {
+			t.Fatal("BackendInfo must be non-empty")
+		}
+	})
+
+	t.Run("gate_tasks_slots_audit_cursors", func(t *testing.T) {
+		testGateTasksSlotsAuditCursors(ctx, t, repo)
+	})
+	t.Run("approvals_and_cooldowns", func(t *testing.T) {
+		testApprovalsAndCooldowns(ctx, t, repo)
+	})
+	t.Run("usage_and_sessions", func(t *testing.T) {
+		testUsageAndSessions(ctx, t, repo)
+	})
+	t.Run("inbound_dedup_concurrent_claim", func(t *testing.T) {
+		testInboundDedupConcurrentClaim(ctx, t, repo)
+	})
+	t.Run("outbox_effects_lifecycle", func(t *testing.T) {
+		testOutboxEffectsLifecycle(ctx, t, repo)
+	})
+	t.Run("deferred_events_and_distributed_lease", func(t *testing.T) {
+		testDeferredEventsAndLease(ctx, t, repo)
+	})
+	t.Run("web_tickets_and_metrics", func(t *testing.T) {
+		testWebTicketsAndMetrics(ctx, t, repo)
+	})
+	t.Run("knowledge_fts_tags_before_limit_and_drafts", func(t *testing.T) {
+		testKnowledgeConformance(ctx, t, repo)
+	})
+	if notifier, ok := repo.(store.ChangeNotifier); ok {
+		t.Run("realtime_listen_notify", func(t *testing.T) {
+			testRealtimeListenNotify(ctx, t, repo, notifier)
+		})
+	}
+}
+
+func testGateTasksSlotsAuditCursors(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	gs, err := repo.SetGateMode(ctx, "ALL_MANUAL", "tester")
+	if err != nil || gs.Mode != "ALL_MANUAL" {
+		t.Fatalf("SetGateMode failed: %+v err=%v", gs, err)
+	}
+	gs, err = repo.SetPaused(ctx, true, "tester")
+	if err != nil || !gs.Paused {
+		t.Fatalf("SetPaused(true) failed: %+v err=%v", gs, err)
+	}
+	gs, err = repo.SetPaused(ctx, false, "tester")
+	if err != nil || gs.Paused {
+		t.Fatalf("SetPaused(false) failed: %+v err=%v", gs, err)
+	}
+	gs, err = repo.SetExecutorType(ctx, "openai", "tester")
+	if err != nil || gs.ExecutorType != "openai" {
+		t.Fatalf("SetExecutorType failed: %+v err=%v", gs, err)
+	}
+	gs, err = repo.SetRadarMode(ctx, "OFF", "tester")
+	if err != nil || gs.RadarMode != "OFF" {
+		t.Fatalf("SetRadarMode failed: %+v err=%v", gs, err)
+	}
+
+	t1, err := repo.CreateTask(ctx, "Task One", "dev", "", "feishu", "ext-1", "req-1")
+	if err != nil {
+		t.Fatalf("CreateTask 1 failed: %v", err)
+	}
+	t2, err := repo.CreateTask(ctx, "Task Two", "dev", store.TaskStatusInProgress, "feishu", "ext-2", "req-2")
+	if err != nil || t2.ID == t1.ID {
+		t.Fatalf("CreateTask 2 failed: t1=%+v t2=%+v err=%v", t1, t2, err)
+	}
+	if err := repo.UpdateTaskStatus(ctx, t1.ID, store.TaskStatusPROpen, "org/repo", 17, "https://example.com/pr/17", "/tmp/wt1"); err != nil {
+		t.Fatalf("UpdateTaskStatus failed: %v", err)
+	}
+	if err := repo.UpdateTaskStatus(ctx, "NO-SUCH-TASK", store.TaskStatusClosed, "", 0, "", ""); !errors.Is(err, errcode.ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound for missing task, got %v", err)
+	}
+	prTasks, err := repo.ListTasksByStatus(ctx, store.TaskStatusPROpen, 10)
+	if err != nil || len(prTasks) != 1 || prTasks[0].ID != t1.ID || prTasks[0].PRNumber != 17 {
+		t.Fatalf("unexpected ListTasksByStatus: %+v err=%v", prTasks, err)
+	}
+	allTasks, err := repo.ListTasks(ctx, 10)
+	if err != nil || len(allTasks) < 2 {
+		t.Fatalf("unexpected ListTasks: %+v err=%v", allTasks, err)
+	}
+
+	if err := repo.AcquireSlot(ctx, "repo-a", "holder-1", "dev", "impl"); err != nil {
+		t.Fatalf("AcquireSlot failed: %v", err)
+	}
+	if err := repo.AcquireSlot(ctx, "repo-a", "holder-1", "dev", "qa"); err != nil {
+		t.Fatalf("AcquireSlot renew failed: %v", err)
+	}
+	if err := repo.AcquireSlot(ctx, "repo-a", "holder-2", "dev", "impl"); !errors.Is(err, errcode.ErrSlotLocked) {
+		t.Fatalf("expected ErrSlotLocked, got %v", err)
+	}
+	if err := repo.ReleaseSlot(ctx, "repo-a", "holder-2"); !errors.Is(err, errcode.ErrSlotMismatch) {
+		t.Fatalf("expected ErrSlotMismatch, got %v", err)
+	}
+	if err := repo.ReleaseSlot(ctx, "repo-a", "holder-1"); err != nil {
+		t.Fatalf("ReleaseSlot failed: %v", err)
+	}
+
+	if err := repo.RecordAudit(ctx, store.AuditEntry{
+		RequestID: "req-audit-1",
+		Actor:     "tester",
+		Action:    "test.action",
+		Target:    "repo-a",
+		Status:    "ok",
+		Summary:   "token=ghp_1234567890abcdef1234567890abcdef1234",
+	}); err != nil {
+		t.Fatalf("RecordAudit failed: %v", err)
+	}
+	audits, err := repo.ListAudits(ctx, 10)
+	if err != nil || len(audits) == 0 || strings.Contains(audits[0].Summary, "ghp_1234567890") {
+		t.Fatalf("expected redacted audit entry, got %+v err=%v", audits, err)
+	}
+
+	adv, err := repo.AdvanceCursor(ctx, "watcher:demo", "2026-11-30T00:00:00Z", "id-1")
+	if err != nil || !adv {
+		t.Fatalf("first AdvanceCursor failed: adv=%v err=%v", adv, err)
+	}
+	adv, err = repo.AdvanceCursor(ctx, "watcher:demo", "2026-11-30T00:00:00Z", "id-1")
+	if err != nil || adv {
+		t.Fatalf("duplicate AdvanceCursor should not advance: adv=%v err=%v", adv, err)
+	}
+	adv, err = repo.AdvanceCursor(ctx, "watcher:demo", "2026-11-30T00:00:01Z", "id-2")
+	if err != nil || !adv {
+		t.Fatalf("forward AdvanceCursor failed: adv=%v err=%v", adv, err)
+	}
+	cursors, err := repo.ListCursors(ctx)
+	if err != nil || len(cursors) == 0 {
+		t.Fatalf("ListCursors failed: %+v err=%v", cursors, err)
+	}
+}
+
+func testApprovalsAndCooldowns(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	apr, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:        "task_dispatch",
+		TargetAgent: "dev",
+		Subject:     "Ship feature",
+		PayloadJSON: `{"task_id":"T-001","prompt":"ship it"}`,
+	})
+	if err != nil || apr.ID == "" || len(apr.TargetFingerprint) != 32 {
+		t.Fatalf("CreateApproval failed: %+v err=%v", apr, err)
+	}
+	if err := repo.SetApprovalExternalRef(ctx, apr.ID, "card-123"); err != nil {
+		t.Fatalf("SetApprovalExternalRef failed: %v", err)
+	}
+
+	// Concurrent approval transitions: exactly 1 caller must win transitioned=true.
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, ok, trErr := repo.TransitionApproval(ctx, apr.ID, store.ApprovalApproved, fmt.Sprintf("owner-%d", idx))
+			if trErr == nil && ok {
+				winners.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if winners.Load() != 1 {
+		t.Fatalf("expected exactly 1 TransitionApproval winner, got %d", winners.Load())
+	}
+
+	if err := repo.ReopenApproval(ctx, apr.ID); err != nil {
+		t.Fatalf("ReopenApproval failed: %v", err)
+	}
+	reopened, err := repo.GetApproval(ctx, apr.ID)
+	if err != nil || reopened.Status != store.ApprovalPending {
+		t.Fatalf("expected pending after ReopenApproval, got %+v err=%v", reopened, err)
+	}
+	listed, err := repo.ListApprovals(ctx, store.ApprovalPending, 10)
+	if err != nil || len(listed) == 0 {
+		t.Fatalf("ListApprovals failed: %+v err=%v", listed, err)
+	}
+
+	should, err := repo.ShouldSendAlert(ctx, "alert:disk", time.Hour)
+	if err != nil || !should {
+		t.Fatalf("expected first ShouldSendAlert=true, got %v err=%v", should, err)
+	}
+	if err := repo.MarkAlertSent(ctx, "alert:disk", "disk warn"); err != nil {
+		t.Fatalf("MarkAlertSent failed: %v", err)
+	}
+	should, err = repo.ShouldSendAlert(ctx, "alert:disk", time.Hour)
+	if err != nil || should {
+		t.Fatalf("expected second ShouldSendAlert=false within cooldown, got %v err=%v", should, err)
+	}
+}
+
+func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	if err := repo.RecordUsage(ctx, store.UsageEntry{
+		Actor:            "tester",
+		AgentName:        "dev",
+		Executor:         "openai",
+		Model:            "gpt-5",
+		PromptTokens:     1000,
+		CompletionTokens: 500,
+		CostUSD:          1.25,
+		CreatedAt:        "2026-11-15T10:00:00Z",
+	}); err != nil {
+		t.Fatalf("RecordUsage failed: %v", err)
+	}
+	sum, err := repo.MonthlyUsageSummary(ctx, "2026-11", 10.0, 80)
+	if err != nil || sum.Calls != 1 || sum.TotalTokens != 1500 || sum.TotalCostUSD != 1.25 {
+		t.Fatalf("unexpected MonthlyUsageSummary: %+v err=%v", sum, err)
+	}
+
+	if err := repo.UpsertSession(ctx, store.AgentSession{
+		SessionKey: "feishu:thread-1:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "sess-1",
+		CWD:        "/tmp",
+	}); err != nil {
+		t.Fatalf("UpsertSession 1 failed: %v", err)
+	}
+	if err := repo.UpsertSession(ctx, store.AgentSession{
+		SessionKey: "feishu:thread-1:dev",
+		Executor:   "pi",
+		AgentName:  "dev",
+		SessionID:  "sess-2",
+		CWD:        "/tmp",
+	}); err != nil {
+		t.Fatalf("UpsertSession 2 failed: %v", err)
+	}
+	sess, found, err := repo.GetSession(ctx, "feishu:thread-1:dev")
+	if err != nil || !found || sess.TurnCount != 2 || sess.SessionID != "sess-2" {
+		t.Fatalf("unexpected session: %+v found=%v err=%v", sess, found, err)
+	}
+	if list, err := repo.ListSessions(ctx, 10); err != nil || len(list) == 0 {
+		t.Fatalf("ListSessions failed: %+v err=%v", list, err)
+	}
+	deleted, err := repo.DeleteSessionsByThread(ctx, "feishu", "thread-1")
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteSessionsByThread failed: deleted=%d err=%v", deleted, err)
+	}
+}
+
+func testInboundDedupConcurrentClaim(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	// 8 goroutines racing to claim the exact same fresh inbound event: ONLY 1 may win.
+	var winners atomic.Int32
+	var dups atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dup, _, err := repo.ClaimInboundDedup(ctx, "feishu", "ev-race-1", store.InboundDedupInFlight, time.Hour)
+			if err != nil {
+				t.Errorf("ClaimInboundDedup error: %v", err)
+				return
+			}
+			if dup {
+				dups.Add(1)
+			} else {
+				winners.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if winners.Load() != 1 || dups.Load() != 7 {
+		t.Fatalf("expected 1 winner and 7 duplicates in concurrent ClaimInboundDedup, got winners=%d dups=%d", winners.Load(), dups.Load())
+	}
+
+	if err := repo.PromoteInboundDedup(ctx, "feishu", "ev-race-1", store.InboundDedupAccepted, time.Hour); err != nil {
+		t.Fatalf("PromoteInboundDedup failed: %v", err)
+	}
+	dup, dec, err := repo.ClaimInboundDedup(ctx, "feishu", "ev-race-1", store.InboundDedupInFlight, time.Hour)
+	if err != nil || !dup || dec != store.InboundDedupAccepted {
+		t.Fatalf("expected promoted duplicate decision=accepted, got dup=%v dec=%q err=%v", dup, dec, err)
+	}
+	has, err := repo.HasInboundDedup(ctx, "feishu", "ev-race-1")
+	if err != nil || !has {
+		t.Fatalf("expected HasInboundDedup=true, got %v err=%v", has, err)
+	}
+	if err := repo.DeleteInboundDedup(ctx, "feishu", "ev-race-1"); err != nil {
+		t.Fatalf("DeleteInboundDedup failed: %v", err)
+	}
+}
+
+func testOutboxEffectsLifecycle(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	eff, cached, err := repo.ReserveEffect(ctx, "notify", "k-ok", `{"msg":"hi"}`, 2, true)
+	if err != nil || cached || eff.Status != store.EffectStatusRunning || !strings.HasPrefix(eff.ID, "EFF-") {
+		t.Fatalf("ReserveEffect failed: eff=%+v cached=%v err=%v", eff, cached, err)
+	}
+	if _, _, err := repo.ReserveEffect(ctx, "notify", "k-ok", `{"msg":"hi"}`, 2, true); !errors.Is(err, errcode.ErrEffectUncertain) {
+		t.Fatalf("expected ErrEffectUncertain while running, got %v", err)
+	}
+	fin, err := repo.FinalizeEffect(ctx, eff.ID, store.EffectStatusSucceeded, `{"id":"m1"}`)
+	if err != nil || fin.Status != store.EffectStatusSucceeded {
+		t.Fatalf("FinalizeEffect succeeded failed: %+v err=%v", fin, err)
+	}
+	eff2, cached2, err := repo.ReserveEffect(ctx, "notify", "k-ok", `{"msg":"hi"}`, 2, true)
+	if err != nil || !cached2 || eff2.ResultJSON != `{"id":"m1"}` {
+		t.Fatalf("expected cached replay, got eff=%+v cached=%v err=%v", eff2, cached2, err)
+	}
+
+	// Unknown -> Reconcile to dropped -> Retry allowed once with prior_dropped_audit.
+	unk, _, err := repo.ReserveEffect(ctx, "notify", "k-unk", `{}`, 2, true)
+	if err != nil {
+		t.Fatalf("ReserveEffect k-unk failed: %v", err)
+	}
+	if _, err := repo.FinalizeEffect(ctx, unk.ID, store.EffectStatusUnknown, "timeout"); err != nil {
+		t.Fatalf("FinalizeEffect unknown failed: %v", err)
+	}
+	uncertain, err := repo.ListEffects(ctx, store.EffectFilterUncertain, 20)
+	if err != nil || len(uncertain) == 0 {
+		t.Fatalf("ListEffects uncertain failed: %+v err=%v", uncertain, err)
+	}
+	rec, err := repo.ReconcileEffect(ctx, unk.ID, store.EffectStatusDropped, "verified not sent", "operator")
+	if err != nil || rec.Status != store.EffectStatusDropped {
+		t.Fatalf("ReconcileEffect failed: %+v err=%v", rec, err)
+	}
+	retried, cachedRetry, err := repo.ReserveEffect(ctx, "notify", "k-unk", `{}`, 2, true)
+	if err != nil || cachedRetry || retried.AttemptCount != 2 || !strings.Contains(retried.PriorDroppedAudit, "timeout") {
+		t.Fatalf("expected dropped retry with prior_dropped_audit, got %+v cached=%v err=%v", retried, cachedRetry, err)
+	}
+	if _, err := repo.FinalizeEffect(ctx, retried.ID, store.EffectStatusSucceeded, `{"ok":true}`); err != nil {
+		t.Fatalf("FinalizeEffect retried failed: %v", err)
+	}
+}
+
+func testDeferredEventsAndLease(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	for i := 1; i <= 3; i++ {
+		ev, inserted, err := repo.EnqueueDeferredEvent(ctx, "feishu", fmt.Sprintf("def-ev-%d", i), fmt.Sprintf(`{"n":%d}`, i), "timeout", time.Hour, 3)
+		if err != nil || !inserted || !strings.HasPrefix(ev.ID, "DEF-") {
+			t.Fatalf("EnqueueDeferredEvent %d failed: ev=%+v inserted=%v err=%v", i, ev, inserted, err)
+		}
+	}
+	// Queue capacity cap (maxItems=3) must reject a 4th distinct event with ErrGateBlocked.
+	if _, _, err := repo.EnqueueDeferredEvent(ctx, "feishu", "def-ev-4", `{"n":4}`, "timeout", time.Hour, 3); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when deferred queue full, got %v", err)
+	}
+
+	// If backend implements DistributedDeferredClaimer (PostgreSQL), verify lease isolation across workers!
+	if claimer, ok := repo.(store.DistributedDeferredClaimer); ok {
+		batchA, err := claimer.ClaimPendingDeferredEvents(ctx, 2)
+		if err != nil || len(batchA) != 2 {
+			t.Fatalf("worker A expected 2 claimed events, got %+v err=%v", batchA, err)
+		}
+		batchB, err := claimer.ClaimPendingDeferredEvents(ctx, 2)
+		if err != nil || len(batchB) != 1 {
+			t.Fatalf("worker B expected 1 remaining non-leased event, got %+v err=%v", batchB, err)
+		}
+		if batchB[0].ID == batchA[0].ID || batchB[0].ID == batchA[1].ID {
+			t.Fatalf("worker B claimed overlapping event %s already leased by worker A (%v)", batchB[0].ID, batchA)
+		}
+		batchC, err := claimer.ClaimPendingDeferredEvents(ctx, 2)
+		if err != nil || len(batchC) != 0 {
+			t.Fatalf("worker C expected 0 events while all 3 are leased, got %+v err=%v", batchC, err)
+		}
+		// IncrementDeferredAttempt must release lease so it can be retried.
+		if err := repo.IncrementDeferredAttempt(ctx, batchB[0].ID, "still down"); err != nil {
+			t.Fatalf("IncrementDeferredAttempt failed: %v", err)
+		}
+		batchD, err := claimer.ClaimPendingDeferredEvents(ctx, 2)
+		if err != nil || len(batchD) != 1 || batchD[0].ID != batchB[0].ID || batchD[0].Attempts != 1 {
+			t.Fatalf("expected released event %s to be re-claimable with attempts=1, got %+v err=%v", batchB[0].ID, batchD, err)
+		}
+		for _, id := range []string{batchA[0].ID, batchA[1].ID, batchB[0].ID} {
+			if err := repo.MarkDeferredReplayed(ctx, id); err != nil {
+				t.Fatalf("MarkDeferredReplayed %s failed: %v", id, err)
+			}
+		}
+	} else {
+		pending, err := repo.ListPendingDeferredEvents(ctx, 10)
+		if err != nil || len(pending) != 3 {
+			t.Fatalf("expected 3 pending deferred events, got %+v err=%v", pending, err)
+		}
+		if err := repo.IncrementDeferredAttempt(ctx, pending[0].ID, "retry"); err != nil {
+			t.Fatalf("IncrementDeferredAttempt failed: %v", err)
+		}
+		for _, p := range pending {
+			if err := repo.MarkDeferredReplayed(ctx, p.ID); err != nil {
+				t.Fatalf("MarkDeferredReplayed failed: %v", err)
+			}
+		}
+	}
+
+	remaining, err := repo.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 pending deferred events after replay, got %+v err=%v", remaining, err)
+	}
+}
+
+func testWebTicketsAndMetrics(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	rawTicket, _, err := repo.CreateWebLoginTicket(ctx, time.Minute)
+	if err != nil || rawTicket == "" {
+		t.Fatalf("CreateWebLoginTicket failed: %v", err)
+	}
+	var consumed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, cErr := repo.ConsumeWebLoginTicket(ctx, rawTicket)
+			if cErr == nil && ok {
+				consumed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if consumed.Load() != 1 {
+		t.Fatalf("expected single-use ticket to be consumed exactly once, got %d", consumed.Load())
+	}
+
+	if _, err := repo.ReadWebMetrics(ctx); err != nil {
+		t.Fatalf("ReadWebMetrics failed: %v", err)
+	}
+}
+
+func testKnowledgeConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	// Insert 3 high-relevance notes WITHOUT tag "target-tag", and 1 note WITH tag "target-tag"
+	// so Limit=1 proves tag filtering happens BEFORE LIMIT in SQL!
+	for i := 1; i <= 3; i++ {
+		_, err := repo.UpsertKBNote(ctx, store.KBNote{
+			VaultID:       "v1",
+			RelPath:       fmt.Sprintf("notes/untagged-%d.md", i),
+			ContentSHA256: fmt.Sprintf("sha-u-%d", i),
+			Title:         "Postgres Lock Tuning",
+			Status:        store.KBStatusPublished,
+			CurationTier:  store.KBTierPublished,
+			TagsJSON:      `["other"]`,
+			Summary:       "postgres lock tuning postgres lock tuning",
+		}, store.KBNoteFTSTokens{
+			TitleTok:   "postgres lock tuning",
+			TagsTok:    "other",
+			SummaryTok: "postgres lock tuning postgres lock tuning",
+			BodyTok:    "postgres lock tuning",
+		})
+		if err != nil {
+			t.Fatalf("UpsertKBNote untagged %d failed: %v", i, err)
+		}
+	}
+	tagged, err := repo.UpsertKBNote(ctx, store.KBNote{
+		VaultID:       "v1",
+		RelPath:       "notes/tagged.md",
+		ContentSHA256: "sha-tagged",
+		Title:         "SQLite Migration Guide",
+		Status:        store.KBStatusPublished,
+		CurationTier:  store.KBTierPublished,
+		TagsJSON:      `[" Target-Tag ", "ops"]`,
+		Summary:       "postgres and sqlite migration guide",
+	}, store.KBNoteFTSTokens{
+		TitleTok:   "sqlite migration guide",
+		TagsTok:    "target-tag ops",
+		SummaryTok: "postgres sqlite migration guide",
+		BodyTok:    "skip locked",
+	})
+	if err != nil {
+		t.Fatalf("UpsertKBNote tagged failed: %v", err)
+	}
+
+	// Multi-term FTS5 OR query ("postgres" OR "sqlite") with Tags filter + Limit=1 must return tagged note!
+	matches, err := repo.SearchKBNotesFTS(ctx, `"postgres" OR "nonexistentterm"`, store.KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"target-tag"},
+		Limit:   1,
+	})
+	if err != nil || len(matches) != 1 || matches[0].Note.ID != tagged.ID {
+		t.Fatalf("expected FTS OR query + tag filter before LIMIT to return %s, got %+v err=%v", tagged.ID, matches, err)
+	}
+
+	eligible, err := repo.ListEligibleKBNotes(ctx, store.KBSearchFilter{
+		VaultID: "v1",
+		Tags:    []string{"target-tag"},
+		Limit:   1,
+	})
+	if err != nil || len(eligible) != 1 || eligible[0].ID != tagged.ID {
+		t.Fatalf("expected ListEligibleKBNotes tag filter before LIMIT to return %s, got %+v err=%v", tagged.ID, eligible, err)
+	}
+
+	if err := repo.SaveKBEmbedding(ctx, store.KBEmbedding{
+		NoteID:        tagged.ID,
+		Model:         "text-embed-3",
+		ContentSHA256: "sha-tagged",
+		Dim:           2,
+		VectorBlob:    []byte{1, 2, 3, 4, 5, 6, 7, 8},
+	}); err != nil {
+		t.Fatalf("SaveKBEmbedding failed: %v", err)
+	}
+	if emb, found, err := repo.GetKBEmbeddingByHash(ctx, "sha-tagged", "text-embed-3"); err != nil || !found || emb.Dim != 2 {
+		t.Fatalf("GetKBEmbeddingByHash failed: %+v found=%v err=%v", emb, found, err)
+	}
+
+	if err := repo.RecordKBTelemetry(ctx, store.KBTelemetryEntry{
+		RequestID: "req-kb-1",
+		VaultID:   "v1",
+		RelPath:   "notes/tagged.md",
+		Score:     0.95,
+		Source:    store.KBTelemetrySourceSearch,
+	}); err != nil {
+		t.Fatalf("RecordKBTelemetry failed: %v", err)
+	}
+	counts, err := repo.ListKBTelemetryCounts(ctx, "v1", time.Now().UTC().Add(-time.Hour))
+	if err != nil || counts["notes/tagged.md"] != 1 {
+		t.Fatalf("ListKBTelemetryCounts failed: %+v err=%v", counts, err)
+	}
+
+	draft, err := repo.InsertKBDraft(ctx, store.KBDraft{
+		VaultID:      "v1",
+		DraftRelPath: "_drafts/d1.md",
+		CreatedBy:    "agent",
+	})
+	if err != nil {
+		t.Fatalf("InsertKBDraft failed: %v", err)
+	}
+	updDraft, err := repo.UpdateKBDraft(ctx, draft.ID, store.KBDraftStatusPromoted, "notes/d1.md", "APR-001", "owner")
+	if err != nil || updDraft.Status != store.KBDraftStatusPromoted || updDraft.TargetRelPath != "notes/d1.md" {
+		t.Fatalf("UpdateKBDraft failed: %+v err=%v", updDraft, err)
+	}
+	if deleted, err := repo.DeleteMissingKBNotes(ctx, "v1", []string{"notes/tagged.md"}); err != nil || deleted != 3 {
+		t.Fatalf("DeleteMissingKBNotes expected 3 deleted, got %d err=%v", deleted, err)
+	}
+}
+
+func testRealtimeListenNotify(ctx context.Context, t *testing.T, repo store.Repository, notifier store.ChangeNotifier) {
+	t.Helper()
+	listenCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan store.ChangeNotification, 8)
+	go func() {
+		_ = notifier.ListenChanges(listenCtx, func(n store.ChangeNotification) {
+			select {
+			case ch <- n:
+			default:
+			}
+		})
+	}()
+	time.Sleep(200 * time.Millisecond)
+
+	if _, err := repo.SetGateMode(ctx, "AUTO", "notify-tester"); err != nil {
+		t.Fatalf("SetGateMode failed: %v", err)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case got := <-ch:
+			if got.Event == "gate.mode_changed" && got.Target == "AUTO" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for gate.mode_changed LISTEN/NOTIFY event")
+		}
+	}
+}

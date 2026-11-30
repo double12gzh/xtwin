@@ -123,6 +123,7 @@ type Server struct {
 	expectedHosts []allowedHostRule
 	sessionKey    []byte
 	handler       http.Handler
+	eventsHub     *changeHub
 	metricsMu     sync.Mutex
 	httpRequests  map[httpMetricKey]int64
 }
@@ -160,6 +161,11 @@ func New(opts Options) (*Server, error) {
 		return nil, errcode.ErrInternal.WithMsg("failed to initialize web session key").Wrap(err)
 	}
 
+	var eventsHub *changeHub
+	if notifier, ok := opts.Store.(store.ChangeNotifier); ok {
+		eventsHub = newChangeHub(notifier)
+	}
+
 	s := &Server{
 		opts:          opts,
 		addr:          addr,
@@ -167,6 +173,7 @@ func New(opts Options) (*Server, error) {
 		isLoopback:    isLoopbackAddr(addr),
 		expectedHosts: parseAllowedHostRules(opts.Config.Web.ExpectedHosts),
 		sessionKey:    sessionKey,
+		eventsHub:     eventsHub,
 		httpRequests:  make(map[httpMetricKey]int64),
 	}
 	s.handler = s.buildRouter()
@@ -261,6 +268,7 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("POST "+routeV1KBSync, s.handleKBSync)
 	apiMux.HandleFunc("GET "+routeV1KBLint, s.handleKBLint)
 	apiMux.HandleFunc("GET "+routeV1KBDrafts, s.handleKBDrafts)
+	apiMux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 
@@ -1676,6 +1684,44 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, b.String())
+}
+
+func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
+	if s.eventsHub == nil {
+		writeFail(r.Context(), w, http.StatusNotImplemented, errcode.ErrConfigInvalid.WithMsg("realtime event stream requires a store backend supporting LISTEN/NOTIFY (such as postgres)"))
+		return
+	}
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, ": connected\n\n")
+	_ = rc.Flush()
+
+	ch, unsubscribe := s.eventsHub.subscribe(r.Context())
+	defer unsubscribe()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case n, ok := <-ch:
+			if !ok {
+				return
+			}
+			raw, err := json.Marshal(n)
+			if err != nil {
+				continue
+			}
+			evName := strings.TrimSpace(n.Event)
+			if evName == "" {
+				evName = "change"
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evName, raw)
+			_ = rc.Flush()
+		}
+	}
 }
 
 func sanitizePromLabel(raw string) string {
