@@ -24,6 +24,41 @@ jobs:
       - name: Build single binary
         run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/xtwin ./cmd/xtwin
 
+  postgres-conformance:
+    name: PostgreSQL Conformance & sqlc Drift
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: xtwin
+          POSTGRES_PASSWORD: xtwin_ci_password
+          POSTGRES_DB: xtwin_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U xtwin -d xtwin_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify sqlc generated code is up to date
+        run: |
+          go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.29.0 generate
+          git diff --exit-code internal/store/sqlcgen internal/store/postgres/sqlcgen
+
+      - name: Run live PostgreSQL 16 repository conformance suite
+        env:
+          XTWIN_TEST_POSTGRES_DSN: postgres://xtwin:xtwin_ci_password@127.0.0.1:5432/xtwin_test?sslmode=disable
+        run: go test -race -count=1 -v ./internal/store/postgres/...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
