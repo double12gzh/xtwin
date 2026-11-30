@@ -100,7 +100,7 @@ type InboundSyncer interface {
 }
 
 type gitVaultOptions struct {
-	store         *store.Store
+	store         store.CursorStore
 	outbox        EffectExecutor
 	forge         sdk.Forge
 	forgeOwner    string
@@ -112,10 +112,10 @@ type gitVaultOptions struct {
 // GitVaultOption configures optional dependencies on GitVault.
 type GitVaultOption func(*gitVaultOptions)
 
-// WithGitStore attaches the SQLite store used for kb_git:<vaultID> sync_cursors tracking.
-func WithGitStore(st *store.Store) GitVaultOption {
+// WithGitStore attaches the cursor store used for kb_git:<vaultID> sync_cursors tracking.
+func WithGitStore(st store.CursorStore) GitVaultOption {
 	return func(o *gitVaultOptions) {
-		if st != nil {
+		if !store.IsNil(st) {
 			o.store = st
 		}
 	}
@@ -171,7 +171,7 @@ type GitVault struct {
 	writeStrategy      string
 	draftsDir          string
 	local              *LocalVault
-	store              *store.Store
+	store              store.CursorStore
 	outbox             EffectExecutor
 	forge              sdk.Forge
 	forgeOwner         string

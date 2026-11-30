@@ -1,0 +1,181 @@
+package store
+
+import (
+	"context"
+	"io"
+	"reflect"
+	"time"
+)
+
+// BackendDescriber exposes backend-agnostic storage identity and diagnostic details
+// so upper layers (such as doctor) never depend on SQLite-specific methods like DBPath.
+type BackendDescriber interface {
+	BackendName() string
+	BackendInfo() string
+}
+
+// GateStore manages persisted approval gate, pause switch, active executor, and radar policy state.
+type GateStore interface {
+	GetGateState(ctx context.Context) (GateState, error)
+	SetGateMode(ctx context.Context, mode, actor string) (GateState, error)
+	SetPaused(ctx context.Context, paused bool, actor string) (GateState, error)
+	SetExecutorType(ctx context.Context, executorType, actor string) (GateState, error)
+	SetRadarMode(ctx context.Context, radarMode, actor string) (GateState, error)
+}
+
+// TaskStore manages canonical work items tracked by XTwin.
+type TaskStore interface {
+	CreateTask(ctx context.Context, title, agentName, status, channel, externalID, requestID string) (Task, error)
+	ListTasks(ctx context.Context, limit int) ([]Task, error)
+	ListTasksByStatus(ctx context.Context, status string, limit int) ([]Task, error)
+	UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error
+}
+
+// SlotStore manages exclusive concurrency locks over logical workspace resources.
+type SlotStore interface {
+	AcquireSlot(ctx context.Context, resource, holder, agentName, stage string) error
+	ReleaseSlot(ctx context.Context, resource, holder string) error
+}
+
+// AuditStore persists and queries immutable redacted audit log entries.
+type AuditStore interface {
+	RecordAudit(ctx context.Context, entry AuditEntry) error
+	ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
+}
+
+// CursorStore tracks monotonic composite watermarks for incremental polling and sync jobs.
+type CursorStore interface {
+	AdvanceCursor(ctx context.Context, key, cursorTime, cursorID string) (bool, error)
+	ListCursors(ctx context.Context) ([]SyncCursor, error)
+}
+
+// ApprovalStore manages human-in-the-loop approval records and atomic state transitions.
+type ApprovalStore interface {
+	CreateApproval(ctx context.Context, req Approval) (Approval, error)
+	GetApproval(ctx context.Context, id string) (Approval, error)
+	ListApprovals(ctx context.Context, status string, limit int) ([]Approval, error)
+	TransitionApproval(ctx context.Context, id, newStatus, actor string) (Approval, bool, error)
+	SetApprovalExternalRef(ctx context.Context, id, externalRef string) error
+	ReopenApproval(ctx context.Context, id string) error
+}
+
+// AlertCooldownStore tracks alert deduplication and cooldown windows for background jobs.
+type AlertCooldownStore interface {
+	ShouldSendAlert(ctx context.Context, alertKey string, cooldown time.Duration) (bool, error)
+	MarkAlertSent(ctx context.Context, alertKey, summary string) error
+}
+
+// UsageStore records and aggregates LLM/executor token consumption and USD budget spend.
+type UsageStore interface {
+	RecordUsage(ctx context.Context, entry UsageEntry) error
+	MonthlyUsageSummary(ctx context.Context, yearMonth string, limitUSD, warnPct float64) (UsageSummary, error)
+}
+
+// SessionStore persists conversation thread bindings for stateful CLI/executor sessions.
+type SessionStore interface {
+	GetSession(ctx context.Context, sessionKey string) (AgentSession, bool, error)
+	UpsertSession(ctx context.Context, sess AgentSession) error
+	DeleteSession(ctx context.Context, sessionKey string) error
+	DeleteSessionsByThread(ctx context.Context, channel, threadID string) (int64, error)
+	ListSessions(ctx context.Context, limit int) ([]AgentSession, error)
+}
+
+// InboundDedupStore manages idempotent inbound event deduplication claims and TTL expiry.
+type InboundDedupStore interface {
+	RecordInboundDedup(ctx context.Context, channel, eventID, decision string, ttl time.Duration) (bool, error)
+	ClaimInboundDedup(ctx context.Context, channel, eventID, decision string, ttl time.Duration) (bool, string, error)
+	PromoteInboundDedup(ctx context.Context, channel, eventID, decision string, ttl time.Duration) error
+	HasInboundDedup(ctx context.Context, channel, eventID string) (bool, error)
+	DeleteInboundDedup(ctx context.Context, channel, eventID string) error
+	PruneExpiredDedup(ctx context.Context) (int64, error)
+}
+
+// EffectStore manages the transactional Outbox ledger for external side effects.
+type EffectStore interface {
+	ReserveEffect(ctx context.Context, effectKind, idempotencyKey, payloadJSON string, maxAttempts int, allowRetryDropped bool) (Effect, bool, error)
+	FinalizeEffect(ctx context.Context, id, newStatus, resultJSON string) (Effect, error)
+	GetEffect(ctx context.Context, id string) (Effect, error)
+	ListEffects(ctx context.Context, statusFilter string, limit int) ([]Effect, error)
+	ReconcileEffect(ctx context.Context, id, targetStatus, evidence, reconciledBy string) (Effect, error)
+	PruneTerminalEffects(ctx context.Context, olderThan time.Duration) (int64, error)
+}
+
+// DeferredEventStore manages the persistent retry queue for transiently deferred inbound events.
+type DeferredEventStore interface {
+	EnqueueDeferredEvent(ctx context.Context, source, externalEventID, eventJSON, deferReason string, ttl time.Duration, maxItems int) (DeferredEvent, bool, error)
+	ListPendingDeferredEvents(ctx context.Context, limit int) ([]DeferredEvent, error)
+	MarkDeferredReplayed(ctx context.Context, id string) error
+	IncrementDeferredAttempt(ctx context.Context, id, reason string) error
+	PruneExpiredDeferredEvents(ctx context.Context) (int64, error)
+}
+
+// WebControlStore manages one-time Web Console login tickets and aggregated runtime metrics.
+type WebControlStore interface {
+	CreateWebLoginTicket(ctx context.Context, ttl time.Duration) (rawTicket, expiresAt string, err error)
+	ConsumeWebLoginTicket(ctx context.Context, rawTicket string) (bool, error)
+	ReadWebMetrics(ctx context.Context) (WebMetricsSnapshot, error)
+}
+
+// KBDraftStore manages knowledge curation draft lifecycle transitions.
+type KBDraftStore interface {
+	InsertKBDraft(ctx context.Context, draft KBDraft) (KBDraft, error)
+	GetKBDraft(ctx context.Context, id string) (KBDraft, error)
+	ListKBDrafts(ctx context.Context, vaultID, status string, limit int) ([]KBDraft, error)
+	UpdateKBDraft(ctx context.Context, id, status, targetRelPath, approvalID, reviewedBy string) (KBDraft, error)
+}
+
+// KnowledgeStore manages indexed knowledge notes, full-text search, embeddings, telemetry, and curation drafts.
+type KnowledgeStore interface {
+	UpsertKBNote(ctx context.Context, note KBNote, tokens KBNoteFTSTokens) (KBNote, error)
+	GetKBNote(ctx context.Context, vaultID, relPath string) (KBNote, bool, error)
+	GetKBNoteByID(ctx context.Context, noteID string) (KBNote, bool, error)
+	ListKBNotes(ctx context.Context, vaultID string) ([]KBNote, error)
+	SearchKBNotesFTS(ctx context.Context, ftsQuery string, filter KBSearchFilter) ([]KBNoteFTSMatch, error)
+	ListEligibleKBNotes(ctx context.Context, filter KBSearchFilter) ([]KBNote, error)
+	DeleteMissingKBNotes(ctx context.Context, vaultID string, activeRelPaths []string) (int64, error)
+	ClearKBNotesFTS(ctx context.Context, vaultID string) error
+	SaveKBEmbedding(ctx context.Context, emb KBEmbedding) error
+	GetKBEmbedding(ctx context.Context, noteID, model string) (KBEmbedding, bool, error)
+	GetKBEmbeddingByHash(ctx context.Context, contentSHA256, model string) (KBEmbedding, bool, error)
+	ListKBEmbeddings(ctx context.Context, vaultID, model string) ([]KBEmbedding, error)
+	RecordKBTelemetry(ctx context.Context, entries ...KBTelemetryEntry) error
+	ListKBTelemetryCounts(ctx context.Context, vaultID string, since time.Time) (map[string]int64, error)
+	KBDraftStore
+}
+
+// Repository is the full XTwin persistence contract composed of all subdomain interfaces.
+// Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
+type Repository interface {
+	io.Closer
+	BackendDescriber
+	GateStore
+	TaskStore
+	SlotStore
+	AuditStore
+	CursorStore
+	ApprovalStore
+	AlertCooldownStore
+	UsageStore
+	SessionStore
+	InboundDedupStore
+	EffectStore
+	DeferredEventStore
+	WebControlStore
+	KnowledgeStore
+}
+
+// IsNil reports whether a store interface value is nil or holds a typed nil pointer.
+func IsNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+var _ Repository = (*Store)(nil)

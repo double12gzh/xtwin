@@ -24,9 +24,17 @@ type JobInfo struct {
 	Interval string `json:"interval"`
 }
 
+// RunnerStore defines the persistence contract required by Runner for audit recording,
+// job freshness cursors, and alert cooldowns.
+type RunnerStore interface {
+	store.AuditStore
+	store.CursorStore
+	store.AlertCooldownStore
+}
+
 // Runner executes registered sdk.Jobs periodically or on-demand via CLI.
 type Runner struct {
-	store         *store.Store
+	store         RunnerStore
 	channels      []sdk.Channel
 	ownerIDs      []string
 	alertCooldown time.Duration
@@ -36,7 +44,10 @@ type Runner struct {
 }
 
 // NewRunner constructs a Scheduler Runner.
-func NewRunner(st *store.Store, channels []sdk.Channel, ownerIDs []string, alertCooldown time.Duration) *Runner {
+func NewRunner(st RunnerStore, channels []sdk.Channel, ownerIDs []string, alertCooldown time.Duration) *Runner {
+	if store.IsNil(st) {
+		st = nil
+	}
 	if alertCooldown <= 0 {
 		alertCooldown = 12 * time.Hour
 	}

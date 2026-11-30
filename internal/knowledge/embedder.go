@@ -46,13 +46,16 @@ func WithEmbedHTTPClient(client *http.Client) EmbedderOption {
 // isolation and content_sha256 caching in kb_embeddings.
 type Embedder struct {
 	cfg     config.EmbeddingConfig
-	store   *store.Store
+	store   store.KnowledgeStore
 	client  *http.Client
 	timeout time.Duration
 }
 
 // NewEmbedder constructs a Fail-Open Embedder backed by cfg and optional st cache.
-func NewEmbedder(cfg config.EmbeddingConfig, st *store.Store, opts ...EmbedderOption) *Embedder {
+func NewEmbedder(cfg config.EmbeddingConfig, st store.KnowledgeStore, opts ...EmbedderOption) *Embedder {
+	if store.IsNil(st) {
+		st = nil
+	}
 	timeout := cfg.TimeoutDuration()
 	if timeout <= 0 {
 		timeout = 5 * time.Second

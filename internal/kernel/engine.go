@@ -140,10 +140,24 @@ type HandleResult struct {
 	DurationMS int64               `json:"duration_ms"`
 }
 
+// EngineStore defines the minimal persistence contract required by the microkernel Engine.
+// It is composed from store subdomain interfaces and contains zero storage-engine specifics.
+type EngineStore interface {
+	store.GateStore
+	store.TaskStore
+	store.AuditStore
+	store.ApprovalStore
+	store.UsageStore
+	store.SessionStore
+	store.InboundDedupStore
+	store.EffectStore
+	store.KBDraftStore
+}
+
 // Engine executes the end-to-end XTwin microkernel pipeline.
 type Engine struct {
 	cfg                 *config.Config
-	store               *store.Store
+	store               EngineStore
 	router              *Router
 	admission           *AdmissionFilter
 	plugins             PluginResolver
@@ -159,8 +173,11 @@ type Engine struct {
 	observeShadowCount  int64
 }
 
-// NewEngine creates an Engine wired with workspace config, local store, and plugin host.
-func NewEngine(cfg *config.Config, st *store.Store, plugins PluginResolver) *Engine {
+// NewEngine creates an Engine wired with workspace config, persistence store, and plugin host.
+func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engine {
+	if store.IsNil(st) {
+		st = nil
+	}
 	r := NewRouter(cfg)
 	if dp, ok := plugins.(DeclarativeProvider); ok && dp != nil {
 		r.RegisterAgents(dp.DeclarativeAgents())

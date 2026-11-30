@@ -130,7 +130,7 @@ func BuildVaults(cfg config.KnowledgeConfig, opts ...GitVaultOption) ([]VaultPro
 }
 
 // NewConfiguredSearcher constructs a Searcher wired with vaults and an optional Fail-Open Embedder.
-func NewConfiguredSearcher(st *store.Store, cfg config.KnowledgeConfig, vaults ...VaultProvider) *Searcher {
+func NewConfiguredSearcher(st store.KnowledgeStore, cfg config.KnowledgeConfig, vaults ...VaultProvider) *Searcher {
 	opts := make([]SearchOption, 0, 2)
 	if len(vaults) > 0 {
 		opts = append(opts, WithVaults(vaults...))
@@ -145,7 +145,7 @@ func NewConfiguredSearcher(st *store.Store, cfg config.KnowledgeConfig, vaults .
 // It never exposes destructive direct-publish tools (kb__write, kb__overwrite, or kb__delete).
 type ToolProvider struct {
 	cfg           config.KnowledgeConfig
-	store         *store.Store
+	store         store.KnowledgeStore
 	searcher      *Searcher
 	vaults        map[string]VaultProvider
 	vaultConfigs  map[string]config.VaultConfig
@@ -155,7 +155,10 @@ type ToolProvider struct {
 }
 
 // NewToolProvider constructs a knowledge sdk.ToolProvider backed by cfg, st, searcher, and vaults.
-func NewToolProvider(cfg config.KnowledgeConfig, st *store.Store, searcher *Searcher, vaults ...VaultProvider) *ToolProvider {
+func NewToolProvider(cfg config.KnowledgeConfig, st store.KnowledgeStore, searcher *Searcher, vaults ...VaultProvider) *ToolProvider {
+	if store.IsNil(st) {
+		st = nil
+	}
 	vaultMap := make(map[string]VaultProvider, len(vaults))
 	order := make([]string, 0, len(vaults))
 	for _, v := range vaults {
@@ -634,11 +637,14 @@ func (p *ToolProvider) resolveVault(rawVaultID string) (VaultProvider, config.Va
 // It satisfies kernel.KnowledgeRetriever using pure standard-library types to avoid package cycles.
 type PreDispatchRetriever struct {
 	searcher *Searcher
-	store    *store.Store
+	store    store.KnowledgeStore
 }
 
 // NewPreDispatchRetriever constructs a PreDispatchRetriever backed by searcher and optional telemetry store.
-func NewPreDispatchRetriever(searcher *Searcher, st *store.Store) *PreDispatchRetriever {
+func NewPreDispatchRetriever(searcher *Searcher, st store.KnowledgeStore) *PreDispatchRetriever {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &PreDispatchRetriever{
 		searcher: searcher,
 		store:    st,

@@ -24,17 +24,27 @@ import (
 // PRFetcher overrides remote Forge PR lookup in tests.
 type PRFetcher func(ctx context.Context, repoCfg config.RepoConfig, prNumber int) (sdk.PRSummary, error)
 
+// ReconcilerStore defines the persistence contract required by ForgePRReconcilerJob.
+type ReconcilerStore interface {
+	store.TaskStore
+	store.SlotStore
+	store.AuditStore
+}
+
 // ForgePRReconcilerJob polls local `pr_open` tasks against GitHub/GitCode and archives merged/closed PRs.
 type ForgePRReconcilerJob struct {
 	cfg      *config.Config
-	store    *store.Store
+	store    ReconcilerStore
 	trackers []sdk.Tracker
 	interval time.Duration
 	fetcher  PRFetcher
 }
 
 // NewForgePRReconcilerJob builds the 0-Token Forge PR reconciliation job.
-func NewForgePRReconcilerJob(cfg *config.Config, st *store.Store, trackers []sdk.Tracker) *ForgePRReconcilerJob {
+func NewForgePRReconcilerJob(cfg *config.Config, st ReconcilerStore, trackers []sdk.Tracker) *ForgePRReconcilerJob {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &ForgePRReconcilerJob{
 		cfg:      cfg,
 		store:    st,
@@ -131,17 +141,26 @@ func cleanConfinedWorktree(ctx context.Context, wsRoot, repoPath, worktreePath s
 // TrackerEventSink handles canonical events emitted by TrackerWatcherJob.
 type TrackerEventSink func(ctx context.Context, ev sdk.Event) error
 
+// WatcherStore defines the persistence contract required by TrackerWatcherJob.
+type WatcherStore interface {
+	store.CursorStore
+	store.AuditStore
+}
+
 // TrackerWatcherJob polls WatchableTrackers (e.g. Feishu Base) and emits deduplicated events.
 type TrackerWatcherJob struct {
 	cfg      *config.Config
-	store    *store.Store
+	store    WatcherStore
 	trackers []sdk.WatchableTracker
 	sink     TrackerEventSink
 	interval time.Duration
 }
 
 // NewTrackerWatcherJob constructs a generic 0-Token tracker polling job.
-func NewTrackerWatcherJob(cfg *config.Config, st *store.Store, trackers []sdk.WatchableTracker, sink TrackerEventSink) *TrackerWatcherJob {
+func NewTrackerWatcherJob(cfg *config.Config, st WatcherStore, trackers []sdk.WatchableTracker, sink TrackerEventSink) *TrackerWatcherJob {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &TrackerWatcherJob{
 		cfg:      cfg,
 		store:    st,
@@ -217,14 +236,17 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 // HealthWatchdogJob periodically runs doctor diagnostics and raises cooldown-guarded alerts.
 type HealthWatchdogJob struct {
 	cfg      *config.Config
-	store    *store.Store
+	store    doctor.Store
 	host     *pluginhost.Host
 	tools    sdk.ToolProvider
 	interval time.Duration
 }
 
 // NewHealthWatchdogJob builds the periodic health watchdog job.
-func NewHealthWatchdogJob(cfg *config.Config, st *store.Store, host *pluginhost.Host, tools sdk.ToolProvider) *HealthWatchdogJob {
+func NewHealthWatchdogJob(cfg *config.Config, st doctor.Store, host *pluginhost.Host, tools sdk.ToolProvider) *HealthWatchdogJob {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &HealthWatchdogJob{
 		cfg:      cfg,
 		store:    st,
@@ -282,10 +304,16 @@ const (
 // SourceHealthFunc overrides dependency health probing for a deferred event source in tests.
 type SourceHealthFunc func(ctx context.Context, source string) (healthy bool, detail string)
 
+// DeferredReplayerStore defines the persistence contract required by DeferredReplayerJob.
+type DeferredReplayerStore interface {
+	store.DeferredEventStore
+	store.AuditStore
+}
+
 // DeferredReplayerJob replays queued deferred inbound events in FIFO order once dependencies recover.
 type DeferredReplayerJob struct {
 	cfg         *config.Config
-	store       *store.Store
+	store       DeferredReplayerStore
 	host        *pluginhost.Host
 	sink        TrackerEventSink
 	interval    time.Duration
@@ -293,7 +321,10 @@ type DeferredReplayerJob struct {
 }
 
 // NewDeferredReplayerJob builds the 0-Token deferred event replay job.
-func NewDeferredReplayerJob(cfg *config.Config, st *store.Store, host *pluginhost.Host, sink TrackerEventSink) *DeferredReplayerJob {
+func NewDeferredReplayerJob(cfg *config.Config, st DeferredReplayerStore, host *pluginhost.Host, sink TrackerEventSink) *DeferredReplayerJob {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &DeferredReplayerJob{
 		cfg:      cfg,
 		store:    st,
@@ -432,16 +463,26 @@ func (j *DeferredReplayerJob) probeSourceHealth(ctx context.Context, source stri
 	return true, ""
 }
 
+// PrunerStore defines the persistence contract required by DataRetentionPrunerJob.
+type PrunerStore interface {
+	store.InboundDedupStore
+	store.DeferredEventStore
+	store.EffectStore
+}
+
 // DataRetentionPrunerJob prunes expired inbound_dedup, expired deferred_events, and old terminal effects.
 // It permanently excludes active/uncertain ('running', 'unknown') effects.
 type DataRetentionPrunerJob struct {
 	cfg      *config.Config
-	store    *store.Store
+	store    PrunerStore
 	interval time.Duration
 }
 
 // NewDataRetentionPrunerJob builds the 0-Token data retention pruning job.
-func NewDataRetentionPrunerJob(cfg *config.Config, st *store.Store) *DataRetentionPrunerJob {
+func NewDataRetentionPrunerJob(cfg *config.Config, st PrunerStore) *DataRetentionPrunerJob {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &DataRetentionPrunerJob{
 		cfg:      cfg,
 		store:    st,
@@ -497,15 +538,24 @@ func (j *DataRetentionPrunerJob) Run(ctx context.Context, dryRun bool) (sdk.JobR
 	}, nil
 }
 
+// KBVaultSyncStore defines the persistence contract required by KBVaultSyncJob.
+type KBVaultSyncStore interface {
+	store.KnowledgeStore
+	store.CursorStore
+}
+
 // KBVaultSyncJob runs 0-Token incremental knowledge vault synchronization across configured vaults.
 type KBVaultSyncJob struct {
 	cfg      *config.Config
-	store    *store.Store
+	store    KBVaultSyncStore
 	interval time.Duration
 }
 
 // NewKBVaultSyncJob builds the 0-Token incremental knowledge vault sync job.
-func NewKBVaultSyncJob(cfg *config.Config, st *store.Store) *KBVaultSyncJob {
+func NewKBVaultSyncJob(cfg *config.Config, st KBVaultSyncStore) *KBVaultSyncJob {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &KBVaultSyncJob{
 		cfg:      cfg,
 		store:    st,

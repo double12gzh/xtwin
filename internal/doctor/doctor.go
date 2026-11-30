@@ -32,13 +32,28 @@ type Summary struct {
 	CheckedAt    string             `json:"checked_at"`
 }
 
+// Store defines the persistence contract inspected by workspace health diagnostics.
+// It avoids SQLite-specific methods such as DBPath so any storage backend can plug in cleanly.
+type Store interface {
+	store.BackendDescriber
+	store.CursorStore
+	store.KnowledgeStore
+	GetGateState(ctx context.Context) (store.GateState, error)
+	MonthlyUsageSummary(ctx context.Context, yearMonth string, limitUSD, warnPct float64) (store.UsageSummary, error)
+	ListEffects(ctx context.Context, statusFilter string, limit int) ([]store.Effect, error)
+	ListPendingDeferredEvents(ctx context.Context, limit int) ([]store.DeferredEvent, error)
+}
+
 // Run evaluates all workspace components and returns a structured, actionable Summary.
-func Run(ctx context.Context, cfg *config.Config, st *store.Store, host *pluginhost.Host) Summary {
+func Run(ctx context.Context, cfg *config.Config, st Store, host *pluginhost.Host) Summary {
 	return RunWithTools(ctx, cfg, st, host, nil)
 }
 
 // RunWithTools evaluates all workspace components plus live MCP server probes when tools is non-nil.
-func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host *pluginhost.Host, tools sdk.ToolProvider) Summary {
+func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *pluginhost.Host, tools sdk.ToolProvider) Summary {
+	if store.IsNil(st) {
+		st = nil
+	}
 	checks := make([]sdk.HealthReport, 0, 8)
 
 	// 1. Workspace config check.
@@ -75,26 +90,31 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host
 		})
 	}
 
-	// 3. SQLite store & gate check.
+	// 3. Primary store & gate check.
 	gateMode := cfg.Gate.Mode
 	paused := cfg.Gate.Paused
 	if st != nil {
+		backendName := strings.TrimSpace(st.BackendName())
+		if backendName == "" {
+			backendName = "primary"
+		}
+		storeCheckName := backendName + "_store"
 		if gs, err := st.GetGateState(ctx); err == nil {
 			gateMode = gs.Mode
 			paused = gs.Paused
 			checks = append(checks, sdk.HealthReport{
-				Name:   "sqlite_store",
+				Name:   storeCheckName,
 				Kind:   "store",
 				State:  sdk.HealthHealthy,
-				Detail: fmt.Sprintf("SQLite ready at %s (gate=%s, paused=%v)", st.DBPath(), gs.Mode, gs.Paused),
+				Detail: fmt.Sprintf("%s (gate=%s, paused=%v)", st.BackendInfo(), gs.Mode, gs.Paused),
 			})
 		} else {
 			checks = append(checks, sdk.HealthReport{
-				Name:       "sqlite_store",
+				Name:       storeCheckName,
 				Kind:       "store",
 				State:      sdk.HealthDanger,
 				Detail:     err.Error(),
-				ActionHint: "verify write permissions on workspace.data_dir",
+				ActionHint: "verify store connectivity and write permissions on workspace.data_dir",
 			})
 		}
 		checks = append(checks,
@@ -188,7 +208,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st *store.Store, host
 	}
 }
 
-func checkCursorFreshness(ctx context.Context, st *store.Store) sdk.HealthReport {
+func checkCursorFreshness(ctx context.Context, st Store) sdk.HealthReport {
 	cursors, err := st.ListCursors(ctx)
 	if err != nil {
 		return sdk.HealthReport{
@@ -250,7 +270,7 @@ func evaluateCursorFreshness(cursors []store.SyncCursor, now time.Time) sdk.Heal
 	}
 }
 
-func checkBudgetHealth(ctx context.Context, cfg *config.Config, st *store.Store) sdk.HealthReport {
+func checkBudgetHealth(ctx context.Context, cfg *config.Config, st Store) sdk.HealthReport {
 	summary, err := st.MonthlyUsageSummary(ctx, "", cfg.Budget.MonthlyLimitUSD, cfg.Budget.WarnPercent)
 	if err != nil {
 		return sdk.HealthReport{
@@ -312,7 +332,7 @@ const (
 	defaultDeferredCapacity    = 200
 )
 
-func checkOutboxUncertain(ctx context.Context, st *store.Store) sdk.HealthReport {
+func checkOutboxUncertain(ctx context.Context, st Store) sdk.HealthReport {
 	items, err := st.ListEffects(ctx, store.EffectFilterUncertain, 200)
 	if err != nil {
 		return sdk.HealthReport{
@@ -367,7 +387,7 @@ func checkOutboxUncertain(ctx context.Context, st *store.Store) sdk.HealthReport
 	}
 }
 
-func checkDeferredQueue(ctx context.Context, cfg *config.Config, st *store.Store) sdk.HealthReport {
+func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.HealthReport {
 	capacity := defaultDeferredCapacity
 	if cfg != nil && cfg.Outbox.DeferredMaxItems > 0 {
 		capacity = cfg.Outbox.DeferredMaxItems
@@ -423,7 +443,7 @@ const (
 	kbSyncStaleThreshold        = 60 * time.Minute
 )
 
-func checkKBIndexFreshness(ctx context.Context, cfg *config.Config, st *store.Store) sdk.HealthReport {
+func checkKBIndexFreshness(ctx context.Context, cfg *config.Config, st Store) sdk.HealthReport {
 	if st == nil {
 		return sdk.HealthReport{
 			Name:       doctorCheckKBIndexFreshness,
@@ -614,7 +634,7 @@ func checkKBIndexFreshness(ctx context.Context, cfg *config.Config, st *store.St
 	}
 }
 
-func checkKBHealth(ctx context.Context, cfg *config.Config, st *store.Store) sdk.HealthReport {
+func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.HealthReport {
 	if st == nil {
 		return sdk.HealthReport{
 			Name:       doctorCheckKBHealth,
