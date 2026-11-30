@@ -95,7 +95,7 @@ flowchart TD
 #### 3.1.2 人工核销与清理不可妥协规则
 
 - **人工核销**：通过 `xtwin effect reconcile <effect-id> --to succeeded|dropped --evidence "<非空证据>"` 或 Web Console 核销，写入 `reconcile_evidence`、`reconciled_by`（稳定操作人 ID）及审计日志。
-- **数据保留剪枝（`data_retention_pruner` 0-Token Job）**：按配置天数清理 `inbound_dedup`、终态 `effects`（`succeeded`/`dropped`）与过期 `audit_logs`，但 SQL `WHERE` 条件**硬编码永久排除 `status IN ('running', 'unknown')`**。
+- **数据保留剪枝（`data_retention_pruner` 0-Token Job）**：按配置天数清理 `inbound_dedup`、已重放/过期的 `deferred_events` 与终态 `effects`（`succeeded`/`dropped`），**不可变 `audit_logs` 默认永久保留**，且 `effects` 清理 SQL `WHERE` 条件**硬编码永久排除 `status IN ('running', 'unknown')`**。
 
 #### 3.1.3 故障暂存重放队列（`deferred_events`）
 
