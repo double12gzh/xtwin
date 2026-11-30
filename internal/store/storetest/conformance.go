@@ -85,8 +85,8 @@ func testGateTasksSlotsAuditCursors(ctx context.Context, t *testing.T, repo stor
 	if err != nil || gs.ExecutorType != "openai" {
 		t.Fatalf("SetExecutorType failed: %+v err=%v", gs, err)
 	}
-	gs, err = repo.SetRadarMode(ctx, "OFF", "tester")
-	if err != nil || gs.RadarMode != "OFF" {
+	gs, err = repo.SetRadarMode(ctx, store.RadarModeOff, "tester")
+	if err != nil || gs.RadarMode != store.RadarModeOff {
 		t.Fatalf("SetRadarMode failed: %+v err=%v", gs, err)
 	}
 
@@ -165,7 +165,7 @@ func testGateTasksSlotsAuditCursors(ctx context.Context, t *testing.T, repo stor
 func testApprovalsAndCooldowns(ctx context.Context, t *testing.T, repo store.Repository) {
 	t.Helper()
 	apr, err := repo.CreateApproval(ctx, store.Approval{
-		Kind:        "task_dispatch",
+		Kind:        store.ApprovalKindTaskDispatch,
 		TargetAgent: "dev",
 		Subject:     "Ship feature",
 		PayloadJSON: `{"task_id":"T-001","prompt":"ship it"}`,
@@ -577,7 +577,7 @@ func testRealtimeListenNotify(ctx context.Context, t *testing.T, repo store.Repo
 	for {
 		select {
 		case got := <-ch:
-			if got.Event == "gate.mode_changed" && got.Target == "AUTO" {
+			if got.Event == store.ChangeEventGateModeChanged && got.Target == "AUTO" {
 				return
 			}
 		case <-deadline:

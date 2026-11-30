@@ -143,6 +143,19 @@ type KnowledgeStore interface {
 	KBDraftStore
 }
 
+// Canonical real-time control-plane change event names emitted over ChangeNotifier (LISTEN/NOTIFY).
+const (
+	ChangeEventGateModeChanged      = "gate.mode_changed"
+	ChangeEventGatePausedChanged    = "gate.paused_changed"
+	ChangeEventGateExecutorChanged  = "gate.executor_changed"
+	ChangeEventGateRadarChanged     = "gate.radar_changed"
+	ChangeEventApprovalCreated      = "approval.created"
+	ChangeEventApprovalTransitioned = "approval.transitioned"
+	ChangeEventApprovalReopened     = "approval.reopened"
+	ChangeEventEffectReconciled     = "effect.reconciled"
+	ChangeEventDeferredEnqueued     = "deferred.enqueued"
+)
+
 // ChangeNotification represents a lightweight real-time state change broadcast emitted
 // by multi-node storage backends (e.g., PostgreSQL LISTEN/NOTIFY) without requiring Redis or a message broker.
 type ChangeNotification struct {

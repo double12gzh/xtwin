@@ -50,7 +50,7 @@ var staticFiles embed.FS
 // DefaultAddr is the loopback-only default bind address for `xtwin serve --web`.
 const (
 	DefaultAddr         = "127.0.0.1:8080"
-	defaultAuthTokenEnv = "XTWIN_WEB_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
+	defaultAuthTokenEnv = config.DefaultWebAuthTokenEnv
 	sessionCookieName   = "xtwin_session"
 	csrfCookieName      = "xtwin_csrf"
 	csrfHeaderName      = "X-XTwin-CSRF"
@@ -1716,11 +1716,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			evName := strings.TrimSpace(n.Event)
-			if evName == "" {
-				evName = "change"
-			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evName, raw)
+			_, _ = fmt.Fprintf(w, "event: xtwin_change\ndata: %s\n\n", raw)
 			_ = rc.Flush()
 		}
 	}

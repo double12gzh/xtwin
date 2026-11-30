@@ -35,6 +35,7 @@ const (
 
 	DefaultPostgresDSNEnv        = "XTWIN_POSTGRES_DSN"
 	DefaultPostgresNotifyChannel = "xtwin_events"
+	DefaultWebAuthTokenEnv       = "XTWIN_WEB_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
 )
 
 // StoreConfig selects and tunes the persistence backend.
@@ -699,7 +700,7 @@ func applyDefaults(cfg *Config) {
 		cfg.Web.Addr = "127.0.0.1:8080"
 	}
 	if strings.TrimSpace(cfg.Web.AuthTokenEnv) == "" {
-		cfg.Web.AuthTokenEnv = "XTWIN_WEB_TOKEN"
+		cfg.Web.AuthTokenEnv = DefaultWebAuthTokenEnv
 	}
 	if len(cfg.Web.ExpectedHosts) > 0 {
 		cleaned := make([]string, 0, len(cfg.Web.ExpectedHosts))

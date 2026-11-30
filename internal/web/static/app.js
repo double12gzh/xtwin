@@ -541,9 +541,7 @@
     }
     if (sseSource || typeof EventSource === "undefined") return;
     const es = new EventSource("/api/v1/events/stream");
-    ["gate.mode_changed", "gate.paused_changed", "gate.executor_changed", "gate.radar_changed", "approval.created", "approval.transitioned", "approval.reopened", "effect.reconciled", "deferred.enqueued", "change"].forEach((evName) => {
-      es.addEventListener(evName, () => scheduleRealtimeRefresh());
-    });
+    es.addEventListener("xtwin_change", () => scheduleRealtimeRefresh());
     es.onmessage = () => scheduleRealtimeRefresh();
     sseSource = es;
   }

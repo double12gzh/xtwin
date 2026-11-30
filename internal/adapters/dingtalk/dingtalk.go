@@ -211,7 +211,7 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 	eventType := ""
 	format := ""
 	if meta != nil {
-		replyTo = strings.TrimSpace(meta["reply_to"])
+		replyTo = strings.TrimSpace(meta[sdk.MetaKeyReplyTo])
 		senderOpenID = strings.TrimSpace(meta["sender_open_dingtalk_id"])
 		eventType = strings.TrimSpace(meta["event_type"])
 		format = strings.ToLower(strings.TrimSpace(meta["format"]))

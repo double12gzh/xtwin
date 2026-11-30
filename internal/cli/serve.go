@@ -214,7 +214,7 @@ func replyMeta(ev sdk.Event) map[string]string {
 		return m
 	}
 	if v := ev.Metadata["message_id"]; v != "" {
-		m["reply_to"] = v
+		m[sdk.MetaKeyReplyTo] = v
 	}
 	for _, key := range []string{"sender_open_dingtalk_id", "conversation_id", "event_type", "chat_type"} {
 		if v := ev.Metadata[key]; v != "" {

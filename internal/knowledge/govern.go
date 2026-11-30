@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	approvalKindKBPromote   = "kb_promote"
+	approvalKindKBPromote   = store.ApprovalKindKBPromote
 	overlapUpdateThreshold  = 0.45
 	overlapTopK             = 5
 	overlapBodySnippetRunes = 400
@@ -253,11 +253,11 @@ func (g *Governor) ProposeDraft(ctx context.Context, req DraftProposeRequest) (D
 		Repo:   vault.ID(),
 		Prompt: string(rawBytes),
 		Metadata: map[string]string{
-			"draft_id":        draft.ID,
-			"vault_id":        vault.ID(),
-			"draft_rel_path":  draftRelPath,
-			"target_rel_path": targetRelPath,
-			"draft_sha256":    draftSHA256,
+			store.ApprovalMetaDraftID:       draft.ID,
+			store.ApprovalMetaVaultID:       vault.ID(),
+			store.ApprovalMetaDraftRelPath:  draftRelPath,
+			store.ApprovalMetaTargetRelPath: targetRelPath,
+			store.ApprovalMetaDraftSHA256:   draftSHA256,
 		},
 	}
 	rawPayload, err := json.Marshal(payload)

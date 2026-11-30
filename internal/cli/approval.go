@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -79,7 +80,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			defer deps.close()
 
 			effectiveDraft := draftReply
-			if effectiveDraft == "" && kind == "draft_reply" {
+			if effectiveDraft == "" && kind == store.ApprovalKindDraftReply {
 				effectiveDraft = prompt
 			}
 			eng := deps.newEngine()
@@ -100,7 +101,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				return err
 			}
 			cardSummary := prompt
-			if kind == "draft_reply" && effectiveDraft != "" {
+			if kind == store.ApprovalKindDraftReply && effectiveDraft != "" {
 				cardSummary = effectiveDraft
 			}
 			cardMeta := map[string]string{}
@@ -108,7 +109,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				cardMeta["source_kind"] = sourceKind
 			}
 			if sourceURL != "" {
-				cardMeta["source_url"] = sourceURL
+				cardMeta[sdk.MetaKeySourceURL] = sourceURL
 			}
 			if originalText != "" {
 				cardMeta["original_text"] = originalText
@@ -140,7 +141,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			})
 		},
 	}
-	createCmd.Flags().StringVar(&kind, "kind", "task_dispatch", "Approval kind: task_dispatch | draft_reply | tool_approval | kb_promote")
+	createCmd.Flags().StringVar(&kind, "kind", store.ApprovalKindTaskDispatch, "Approval kind: task_dispatch | draft_reply | tool_approval | kb_promote")
 	createCmd.Flags().StringVar(&targetAgent, "agent", "", "Target agent or coordinator (defaults to roles.coordinator)")
 	createCmd.Flags().StringVar(&subject, "subject", "", "Human-readable approval subject")
 	createCmd.Flags().StringVar(&taskID, "task-id", "", "Optional linked task ID")

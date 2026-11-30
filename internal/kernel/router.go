@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
 )
 
 // RouteMode enumerates deterministic router classifications.
@@ -85,13 +86,13 @@ var (
 	}
 
 	radarAliases = map[string]string{
-		"off":           "OFF",
-		"on":            "DM_DRAFT",
-		"dm_draft":      "DM_DRAFT",
-		"draft":         "DM_DRAFT",
-		"auto_low":      "AUTO_LOW_RISK",
-		"auto_low_risk": "AUTO_LOW_RISK",
-		"auto_fix_pr":   "AUTO_LOW_RISK",
+		"off":           store.RadarModeOff,
+		"on":            store.RadarModeDMDraft,
+		"dm_draft":      store.RadarModeDMDraft,
+		"draft":         store.RadarModeDMDraft,
+		"auto_low":      store.RadarModeAutoLowRisk,
+		"auto_low_risk": store.RadarModeAutoLowRisk,
+		"auto_fix_pr":   store.RadarModeAutoLowRisk,
 	}
 )
 

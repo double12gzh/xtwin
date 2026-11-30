@@ -312,7 +312,7 @@ func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
 		UpdatedBy:    row.UpdatedBy,
 	}
 	if strings.TrimSpace(gs.RadarMode) == "" {
-		gs.RadarMode = "DM_DRAFT"
+		gs.RadarMode = RadarModeDMDraft
 	}
 	return gs, nil
 }

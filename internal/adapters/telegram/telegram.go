@@ -196,7 +196,7 @@ func (c *Channel) Send(ctx context.Context, threadID, text string, meta map[stri
 
 	replyToID := int64(0)
 	if meta != nil {
-		if raw := strings.TrimSpace(meta["reply_to"]); raw != "" {
+		if raw := strings.TrimSpace(meta[sdk.MetaKeyReplyTo]); raw != "" {
 			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
 				replyToID = parsed
 			}
