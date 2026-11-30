@@ -27,6 +27,14 @@
           <span data-i18n="nav_approvals">审批队列</span>
           <span class="badge badge-warn hidden" id="nav-pending-badge">0</span>
         </button>
+        <button class="nav-item" data-tab="reliability">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_reliability">可靠性 / Outbox</span>
+        </button>
+        <button class="nav-item" data-tab="knowledge">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_knowledge">知识库 / KB</span>
+        </button>
         <button class="nav-item" data-tab="usage">
           <span class="nav-dot"></span>
           <span data-i18n="nav_usage">Token 预算</span>
@@ -138,6 +146,134 @@
             </div>
           </div>
           <div id="approvals-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Reliability (Outbox & Deferred) -->
+      <section class="panel" id="tab-reliability">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="rel_effects_title">Outbox 外部副作用账本</span>
+            <div class="row-gap">
+              <select id="effect-filter" class="select select-sm">
+                <option value="uncertain" selected>uncertain (unknown/running)</option>
+                <option value="all">all</option>
+                <option value="unknown">unknown</option>
+                <option value="running">running</option>
+                <option value="pending">pending</option>
+                <option value="succeeded">succeeded</option>
+                <option value="dropped">dropped</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Kind</th>
+                  <th>Status</th>
+                  <th>Attempts</th>
+                  <th>Updated</th>
+                  <th>Action / Evidence</th>
+                </tr>
+              </thead>
+              <tbody id="effects-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="rel_deferred_title">降级延迟重放队列 (Deferred)</span>
+            <div class="row-gap">
+              <button class="btn btn-secondary btn-sm" id="deferred-dryrun" data-i18n="dry_run">演练 (Dry-Run)</button>
+              <button class="btn btn-primary btn-sm" id="deferred-replay" data-i18n="rel_replay_now">立即重放</button>
+            </div>
+          </div>
+          <div id="deferred-replay-summary" class="sec-summary hidden"></div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Source</th>
+                  <th>Event ID</th>
+                  <th>Reason</th>
+                  <th>Attempts</th>
+                  <th>Expires</th>
+                </tr>
+              </thead>
+              <tbody id="deferred-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Knowledge Base (Lightweight Read / Sync / Lint / Drafts) -->
+      <section class="panel" id="tab-knowledge">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="kb_search_title">知识库检索与巡检</span>
+            <div class="row-gap">
+              <button class="btn btn-secondary btn-sm" id="kb-sync-btn" data-i18n="kb_sync">同步索引</button>
+              <button class="btn btn-secondary btn-sm" id="kb-lint-btn" data-i18n="kb_lint">健康体检 (Lint)</button>
+            </div>
+          </div>
+          <div id="kb-disabled-notice" class="muted hidden" data-i18n="kb_disabled_notice">当前工作区未启用知识库（可在 config.yaml 设置 knowledge.enabled: true）。</div>
+          <form class="sec-form" id="kb-search-form">
+            <input type="text" id="kb-query" class="input" placeholder="输入关键词搜索知识库（BM25 / 路径 / 语义混合检索）..." />
+            <label class="checkbox-label">
+              <input type="checkbox" id="kb-include-drafts" />
+              <span>include_drafts</span>
+            </label>
+            <button type="submit" class="btn btn-primary" id="kb-search-btn" data-i18n="kb_search_btn">检索</button>
+          </form>
+          <div id="kb-op-summary" class="sec-summary hidden"></div>
+          <div id="kb-lint-wrap" class="table-wrap hidden">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Severity</th>
+                  <th>Kind</th>
+                  <th>Path</th>
+                  <th>Message</th>
+                </tr>
+              </thead>
+              <tbody id="kb-lint-body"></tbody>
+            </table>
+          </div>
+          <div id="kb-results" class="stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="kb_drafts_title">知识草稿队列 (Drafts)</span>
+            <div class="row-gap">
+              <select id="kb-draft-filter" class="select select-sm">
+                <option value="pending_review" selected>pending_review</option>
+                <option value="">ALL</option>
+                <option value="promoted">promoted</option>
+                <option value="rejected">rejected</option>
+                <option value="superseded">superseded</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Vault</th>
+                  <th>Draft -&gt; Target</th>
+                  <th>Status</th>
+                  <th>Approval</th>
+                  <th>Created By</th>
+                </tr>
+              </thead>
+              <tbody id="kb-drafts-body"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
@@ -273,6 +409,26 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Effect Reconcile Modal -->
+  <div class="modal-backdrop hidden" id="reconcile-modal">
+    <div class="modal card">
+      <h3 data-i18n="reconcile_modal_title">人工核销不确定副作用 (Reconcile)</h3>
+      <p class="muted mono" id="reconcile-target"></p>
+      <label class="gate-control">
+        <span class="muted" data-i18n="reconcile_to_label">目标状态</span>
+        <select id="reconcile-to" class="select select-sm">
+          <option value="succeeded">succeeded (已确认外部执行成功)</option>
+          <option value="dropped">dropped (确认放弃 / 允许重新执行)</option>
+        </select>
+      </label>
+      <input type="text" id="reconcile-evidence" class="input" placeholder="必填：核验依据（例如外部 PR 链接 / 日志 ID / 人工确认原因）..." />
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="reconcile-cancel" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary" id="reconcile-save" data-i18n="reconcile_confirm">确认核销</button>
+      </div>
+    </div>
   </div>
 
   <!-- Optional Bearer Token Modal -->

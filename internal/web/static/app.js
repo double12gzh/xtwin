@@ -3,6 +3,8 @@
     zh: {
       nav_chat: "对话与总览",
       nav_approvals: "审批队列",
+      nav_reliability: "可靠性 / Outbox",
+      nav_knowledge: "知识库 / KB",
       nav_usage: "Token 预算",
       nav_security: "安全审计",
       nav_doctor: "健康与巡检",
@@ -19,7 +21,7 @@
       kpi_plugins: "插件 / MCP",
       kpi_budget: "本月已用 / 上限",
       chat_title: "实时微内核对话",
-      chat_empty: "输入消息或点击上方斜杠命令（如 /status、/help）测试完整微内核链路。",
+      chat_empty: "输入消息或点击上方斜杠命令（如 /status、/help、/remember）测试完整微内核链路。",
       usage_spend: "本月花费 (USD)",
       usage_projected: "月底线性预测",
       usage_tokens: "总 Token (缓存命中)",
@@ -28,6 +30,20 @@
       sec_run: "开始扫描",
       doctor_title: "系统健康体检 (Doctor)",
       jobs_title: "0-Token 后台巡检任务",
+      rel_effects_title: "Outbox 外部副作用账本",
+      rel_deferred_title: "降级延迟重放队列 (Deferred)",
+      rel_replay_now: "立即重放",
+      reconcile_btn: "人工核销",
+      reconcile_modal_title: "人工核销不确定副作用 (Reconcile)",
+      reconcile_to_label: "目标状态",
+      reconcile_confirm: "确认核销",
+      reconcile_need_evidence: "请填写核验依据（evidence 不能为空）",
+      kb_search_title: "知识库检索与巡检",
+      kb_sync: "同步索引",
+      kb_lint: "健康体检 (Lint)",
+      kb_search_btn: "检索",
+      kb_drafts_title: "知识草稿队列 (Drafts)",
+      kb_disabled_notice: "当前工作区未启用知识库（可在 config.yaml 设置 knowledge.enabled: true）。",
       token_modal_title: "Web 控制台访问令牌",
       token_modal_desc: "当服务端配置了 XTWIN_WEB_TOKEN 时，请输入 Bearer Token（仅保存在当前标签页 sessionStorage）。",
       no_items: "暂无记录",
@@ -38,6 +54,8 @@
     en: {
       nav_chat: "Overview & Chat",
       nav_approvals: "Approvals",
+      nav_reliability: "Reliability / Outbox",
+      nav_knowledge: "Knowledge Base",
       nav_usage: "Token Budget",
       nav_security: "Security Audit",
       nav_doctor: "Doctor & Jobs",
@@ -54,7 +72,7 @@
       kpi_plugins: "Plugins / MCP",
       kpi_budget: "Monthly Spend / Cap",
       chat_title: "Live Microkernel Chat",
-      chat_empty: "Send a message or click a slash command chip (/status, /help) to run the full pipeline.",
+      chat_empty: "Send a message or click a slash command chip (/status, /help, /remember) to run the full pipeline.",
       usage_spend: "Monthly Spend (USD)",
       usage_projected: "Linear Month-End Forecast",
       usage_tokens: "Total Tokens (Cache Read)",
@@ -63,6 +81,20 @@
       sec_run: "Run Scan",
       doctor_title: "Workspace Diagnostics (Doctor)",
       jobs_title: "0-Token Background Jobs",
+      rel_effects_title: "Outbox Side-Effect Ledger",
+      rel_deferred_title: "Deferred Event Replay Queue",
+      rel_replay_now: "Replay Now",
+      reconcile_btn: "Reconcile",
+      reconcile_modal_title: "Reconcile Uncertain Effect",
+      reconcile_to_label: "Target Status",
+      reconcile_confirm: "Confirm Reconcile",
+      reconcile_need_evidence: "Reconcile evidence is required",
+      kb_search_title: "Knowledge Search & Hygiene",
+      kb_sync: "Sync Vaults",
+      kb_lint: "Run Lint",
+      kb_search_btn: "Search",
+      kb_drafts_title: "Knowledge Draft Queue",
+      kb_disabled_notice: "Knowledge engine is disabled in this workspace (set knowledge.enabled: true in config.yaml).",
       token_modal_title: "Web Console Access Token",
       token_modal_desc: "Enter the XTWIN_WEB_TOKEN Bearer secret when enabled (stored only in sessionStorage).",
       no_items: "No records found",
@@ -80,6 +112,7 @@
   let sseSource = null;
   let sseFetchAbort = null;
   let sseRefreshTimer = null;
+  let reconcilingEffectId = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -146,10 +179,15 @@
 
   function pillClass(state) {
     const s = String(state || "").toLowerCase();
-    if (["healthy", "safe", "passed", "ok", "approved"].includes(s)) return "pill pill-ok";
-    if (["warning", "attention_required", "pending", "pending_approval", "deferred"].includes(s)) return "pill pill-warn";
-    if (["danger", "high_risk", "critical", "high", "rejected", "denied", "blocked", "error"].includes(s)) return "pill pill-danger";
+    if (["healthy", "safe", "passed", "ok", "approved", "succeeded", "published", "promoted"].includes(s)) return "pill pill-ok";
+    if (["warning", "attention_required", "pending", "pending_approval", "pending_review", "deferred", "unknown", "running", "draft", "stale"].includes(s)) return "pill pill-warn";
+    if (["danger", "high_risk", "critical", "high", "rejected", "denied", "blocked", "error", "dropped", "expired_note", "broken_wikilink"].includes(s)) return "pill pill-danger";
     return "pill";
+  }
+
+  function isSafeDeepLink(raw) {
+    const s = String(raw || "").trim();
+    return s.startsWith("https://") || s.startsWith("http://") || s.startsWith("obsidian://");
   }
 
   function formatLocalTime(iso) {
@@ -242,8 +280,8 @@
 
     const chips = $("route-chips");
     clearEl(chips);
-    ["/status", "/help"].forEach((cmd) => {
-      const b = el("button", "chip", cmd);
+    ["/status", "/help", "/remember "].forEach((cmd) => {
+      const b = el("button", "chip", cmd.trim());
       b.type = "button";
       b.onclick = () => {
         $("chat-input").value = cmd;
@@ -428,6 +466,303 @@
     });
   }
 
+  function appendEmptyRow(tbody, colSpan, message) {
+    const tr = el("tr");
+    const td = el("td", "muted", message || t("no_items"));
+    td.colSpan = colSpan;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+
+  function openReconcileModal(eff) {
+    reconcilingEffectId = eff.id;
+    $("reconcile-target").textContent = `${eff.id} · ${eff.effect_kind} (${eff.status})`;
+    $("reconcile-to").value = "succeeded";
+    $("reconcile-evidence").value = "";
+    $("reconcile-modal").classList.remove("hidden");
+    $("reconcile-evidence").focus();
+  }
+
+  function closeReconcileModal() {
+    reconcilingEffectId = "";
+    $("reconcile-modal").classList.add("hidden");
+  }
+
+  async function loadReliability() {
+    const status = $("effect-filter").value || "uncertain";
+    const [effRes, defRes] = await Promise.all([
+      api(`/api/v1/effects?status=${encodeURIComponent(status)}&limit=50`),
+      api("/api/v1/deferred?limit=50"),
+    ]);
+
+    const effBody = $("effects-body");
+    clearEl(effBody);
+    const effects = Array.isArray(effRes.items) ? effRes.items : [];
+    if (!effects.length) {
+      appendEmptyRow(effBody, 6);
+    } else {
+      effects.forEach((eff) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", eff.id));
+        tr.appendChild(el("td", "mono", eff.effect_kind || "-"));
+        const stTd = el("td");
+        stTd.appendChild(el("span", pillClass(eff.status), eff.status || "-"));
+        tr.appendChild(stTd);
+        tr.appendChild(el("td", "mono", `${eff.attempt_count || 0}/${eff.max_attempts || 0}`));
+        tr.appendChild(el("td", "mono muted", formatLocalTime(eff.updated_at || eff.created_at)));
+        const actTd = el("td");
+        if (eff.status === "unknown" || eff.status === "running") {
+          const btn = el("button", "btn btn-secondary btn-sm", t("reconcile_btn"));
+          btn.onclick = () => openReconcileModal(eff);
+          actTd.appendChild(btn);
+        } else if (eff.reconcile_evidence) {
+          const who = eff.reconciled_by ? `${eff.reconciled_by}: ` : "";
+          actTd.appendChild(el("span", "muted", `${who}${eff.reconcile_evidence}`));
+        } else {
+          actTd.appendChild(el("span", "muted", "-"));
+        }
+        tr.appendChild(actTd);
+        effBody.appendChild(tr);
+      });
+    }
+
+    const defBody = $("deferred-body");
+    clearEl(defBody);
+    const deferred = Array.isArray(defRes.items) ? defRes.items : [];
+    if (!deferred.length) {
+      appendEmptyRow(defBody, 6);
+    } else {
+      deferred.forEach((item) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", item.id));
+        tr.appendChild(el("td", "mono", item.source || "-"));
+        tr.appendChild(el("td", "mono", item.external_event_id || "-"));
+        tr.appendChild(el("td", "", item.defer_reason || "-"));
+        tr.appendChild(el("td", "mono", item.attempts || 0));
+        tr.appendChild(el("td", "mono muted", formatLocalTime(item.expires_at)));
+        defBody.appendChild(tr);
+      });
+    }
+  }
+
+  async function runDeferredReplay(dryRun) {
+    const dryBtn = $("deferred-dryrun");
+    const runBtn = $("deferred-replay");
+    dryBtn.disabled = true;
+    runBtn.disabled = true;
+    try {
+      showError("");
+      const data = await api("/api/v1/deferred/replay", {
+        method: "POST",
+        body: JSON.stringify({ dry_run: !!dryRun }),
+      });
+      const sum = $("deferred-replay-summary");
+      clearEl(sum);
+      sum.classList.remove("hidden");
+      sum.appendChild(el("span", "pill", dryRun ? "dry_run" : "replayed"));
+      sum.appendChild(el("span", "pill", `checked: ${data.checked || 0}`));
+      sum.appendChild(el("span", "pill pill-ok", `replayed: ${data.replayed || 0}`));
+      const detail = (data.result && data.result.summary) || "";
+      if (detail) sum.appendChild(el("span", "muted", detail));
+      await loadReliability();
+    } catch (e) {
+      showError(e.message);
+    } finally {
+      dryBtn.disabled = false;
+      runBtn.disabled = false;
+    }
+  }
+
+  function setKnowledgeDisabledUI(disabled) {
+    const notice = $("kb-disabled-notice");
+    const form = $("kb-search-form");
+    const syncBtn = $("kb-sync-btn");
+    const lintBtn = $("kb-lint-btn");
+    notice.classList.toggle("hidden", !disabled);
+    form.classList.toggle("hidden", disabled);
+    syncBtn.disabled = disabled;
+    lintBtn.disabled = disabled;
+  }
+
+  function isKnowledgeDisabledError(err) {
+    const msg = String((err && err.message) || "").toLowerCase();
+    return msg.includes("knowledge engine is disabled") || msg.includes("knowledge.enabled");
+  }
+
+  async function loadKnowledge() {
+    const status = $("kb-draft-filter").value;
+    const qs = status ? `?status=${encodeURIComponent(status)}&limit=50` : "?limit=50";
+    const tbody = $("kb-drafts-body");
+    try {
+      const data = await api("/api/v1/kb/drafts" + qs);
+      setKnowledgeDisabledUI(false);
+      clearEl(tbody);
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (!items.length) {
+        appendEmptyRow(tbody, 6);
+        return;
+      }
+      items.forEach((d) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", d.id));
+        tr.appendChild(el("td", "mono", d.vault_id || "-"));
+        tr.appendChild(el("td", "mono", `${d.draft_rel_path || "-"} -> ${d.target_rel_path || "-"}`));
+        const stTd = el("td");
+        stTd.appendChild(el("span", pillClass(d.status), d.status || "-"));
+        tr.appendChild(stTd);
+        tr.appendChild(el("td", "mono", d.approval_id || "-"));
+        tr.appendChild(el("td", "mono muted", d.created_by || "-"));
+        tbody.appendChild(tr);
+      });
+    } catch (e) {
+      if (isKnowledgeDisabledError(e)) {
+        setKnowledgeDisabledUI(true);
+        clearEl(tbody);
+        appendEmptyRow(tbody, 6, t("kb_disabled_notice"));
+        return;
+      }
+      throw e;
+    }
+  }
+
+  async function runKBSearch(ev) {
+    ev.preventDefault();
+    const q = $("kb-query").value.trim();
+    if (!q) return;
+    const btn = $("kb-search-btn");
+    btn.disabled = true;
+    try {
+      showError("");
+      const data = await api("/api/v1/kb/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: q,
+          top_k: 10,
+          include_drafts: $("kb-include-drafts").checked,
+        }),
+      });
+      const list = $("kb-results");
+      clearEl(list);
+      const hits = Array.isArray(data.hits) ? data.hits : [];
+      if (!hits.length) {
+        list.appendChild(el("div", "muted", t("no_items")));
+        return;
+      }
+      hits.forEach((h) => {
+        const card = el("div", "subcard");
+        const head = el("div", "row-gap");
+        const titleText = h.title || h.rel_path || h.note_id;
+        if (isSafeDeepLink(h.deep_link)) {
+          const link = el("a", "kb-link", titleText);
+          link.href = h.deep_link;
+          if (h.deep_link.startsWith("http://") || h.deep_link.startsWith("https://")) {
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+          }
+          head.appendChild(link);
+        } else {
+          head.appendChild(el("span", "card-title", titleText));
+        }
+        head.appendChild(el("span", pillClass(h.status), h.status || "-"));
+        if (h.curation_tier) head.appendChild(el("span", "pill", h.curation_tier));
+        head.appendChild(el("span", "pill pill-accent", `score ${Number(h.score || 0).toFixed(4)}`));
+        if (h.draft_banner) head.appendChild(el("span", "pill pill-warn", h.draft_banner));
+        card.appendChild(head);
+        card.appendChild(el("div", "muted mono", `${h.vault_id || "-"} · ${h.rel_path || ""}`));
+        const preview = h.summary || h.snippet || "";
+        if (preview) card.appendChild(el("div", "", preview));
+        list.appendChild(card);
+      });
+    } catch (e) {
+      if (isKnowledgeDisabledError(e)) {
+        setKnowledgeDisabledUI(true);
+      } else {
+        showError(e.message);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function runKBSync() {
+    const btn = $("kb-sync-btn");
+    btn.disabled = true;
+    try {
+      showError("");
+      const data = await api("/api/v1/kb/sync", {
+        method: "POST",
+        body: JSON.stringify({ rebuild: false }),
+      });
+      const sum = $("kb-op-summary");
+      clearEl(sum);
+      sum.classList.remove("hidden");
+      sum.appendChild(el("span", "pill pill-ok", "sync ok"));
+      sum.appendChild(el("span", "pill", `vaults: ${data.vault_count || 0}`));
+      sum.appendChild(el("span", "pill", `scanned: ${data.scanned || 0}`));
+      sum.appendChild(el("span", "pill", `indexed: ${data.indexed || 0}`));
+      sum.appendChild(el("span", "pill", `skipped: ${data.skipped || 0}`));
+      sum.appendChild(el("span", "pill", `deleted: ${data.deleted || 0}`));
+      sum.appendChild(el("span", "muted mono", `${data.duration_ms || 0}ms`));
+      await loadKnowledge();
+    } catch (e) {
+      if (isKnowledgeDisabledError(e)) {
+        setKnowledgeDisabledUI(true);
+      } else {
+        showError(e.message);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function runKBLint() {
+    const btn = $("kb-lint-btn");
+    btn.disabled = true;
+    try {
+      showError("");
+      const data = await api("/api/v1/kb/lint");
+      const s = data.summary || {};
+      const sum = $("kb-op-summary");
+      clearEl(sum);
+      sum.classList.remove("hidden");
+      const totalIssues = data.issue_count || 0;
+      sum.appendChild(el("span", totalIssues > 0 ? "pill pill-warn" : "pill pill-ok", `lint issues: ${totalIssues}`));
+      sum.appendChild(el("span", "pill", `scanned: ${data.scanned || 0}`));
+      sum.appendChild(el("span", "pill", `broken_links: ${s.broken_wikilinks || 0}`));
+      sum.appendChild(el("span", "pill", `expired: ${s.expired_notes || 0}`));
+      sum.appendChild(el("span", "pill", `stale: ${s.zombie_notes || 0}`));
+      sum.appendChild(el("span", "pill", `bad_fm: ${s.invalid_frontmatter || 0}`));
+
+      const wrap = $("kb-lint-wrap");
+      const tbody = $("kb-lint-body");
+      clearEl(tbody);
+      const issues = Array.isArray(data.issues) ? data.issues : [];
+      if (!issues.length) {
+        wrap.classList.add("hidden");
+      } else {
+        wrap.classList.remove("hidden");
+        issues.forEach((iss) => {
+          const tr = el("tr");
+          const sevTd = el("td");
+          sevTd.appendChild(el("span", pillClass(iss.severity), iss.severity || "-"));
+          tr.appendChild(sevTd);
+          tr.appendChild(el("td", "mono", iss.kind || "-"));
+          tr.appendChild(el("td", "mono", `${iss.vault_id || "-"}:${iss.rel_path || ""}`));
+          tr.appendChild(el("td", "", iss.message || ""));
+          tbody.appendChild(tr);
+        });
+      }
+    } catch (e) {
+      if (isKnowledgeDisabledError(e)) {
+        setKnowledgeDisabledUI(true);
+      } else {
+        showError(e.message);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function loadAudit() {
     const data = await api("/api/audit?limit=40");
     const tbody = $("audit-body");
@@ -553,6 +888,8 @@
     try {
       await Promise.all([loadOverview(), loadUsage()]);
       if (activeTab === "approvals") await loadApprovals();
+      if (activeTab === "reliability") await loadReliability();
+      if (activeTab === "knowledge") await loadKnowledge();
       if (activeTab === "doctor") await loadDoctorAndJobs();
       if (activeTab === "audit") await loadAudit();
     } catch (e) {
@@ -570,6 +907,8 @@
     });
     applyI18n();
     if (tab === "approvals") loadApprovals().catch((e) => showError(e.message));
+    if (tab === "reliability") loadReliability().catch((e) => showError(e.message));
+    if (tab === "knowledge") loadKnowledge().catch((e) => showError(e.message));
     if (tab === "usage") loadUsage().catch((e) => showError(e.message));
     if (tab === "doctor") loadDoctorAndJobs().catch((e) => showError(e.message));
     if (tab === "audit") loadAudit().catch((e) => showError(e.message));
@@ -642,6 +981,40 @@
   };
 
   $("approval-filter").onchange = () => loadApprovals().catch((e) => showError(e.message));
+  $("effect-filter").onchange = () => loadReliability().catch((e) => showError(e.message));
+  $("deferred-dryrun").onclick = () => runDeferredReplay(true);
+  $("deferred-replay").onclick = () => runDeferredReplay(false);
+  $("reconcile-cancel").onclick = () => closeReconcileModal();
+  $("reconcile-save").onclick = async () => {
+    const id = reconcilingEffectId;
+    const to = $("reconcile-to").value;
+    const evidence = $("reconcile-evidence").value.trim();
+    if (!id) return;
+    if (!evidence) {
+      showError(t("reconcile_need_evidence"));
+      $("reconcile-evidence").focus();
+      return;
+    }
+    const saveBtn = $("reconcile-save");
+    saveBtn.disabled = true;
+    try {
+      showError("");
+      await api(`/api/v1/effects/${encodeURIComponent(id)}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify({ to, evidence }),
+      });
+      closeReconcileModal();
+      await Promise.all([loadReliability(), loadAudit()]);
+    } catch (e) {
+      showError(e.message);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  };
+  $("kb-search-form").onsubmit = (ev) => runKBSearch(ev);
+  $("kb-sync-btn").onclick = () => runKBSync();
+  $("kb-lint-btn").onclick = () => runKBLint();
+  $("kb-draft-filter").onchange = () => loadKnowledge().catch((e) => showError(e.message));
   $("usage-month").onchange = () => loadUsage().catch((e) => showError(e.message));
 
   $("chat-form").onsubmit = async (ev) => {
