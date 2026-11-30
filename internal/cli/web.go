@@ -9,7 +9,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
-	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -49,7 +48,7 @@ func (a *app) newWebCmd() *cobra.Command {
 				return err
 			}
 
-			st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+			st, err := openWorkspaceStore(ctx, cfg)
 			if err != nil {
 				return err
 			}
