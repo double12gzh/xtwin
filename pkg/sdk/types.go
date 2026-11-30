@@ -15,6 +15,27 @@ const (
 	HealthUnknown HealthState = "unknown"
 )
 
+// Shared channel event and outbound message metadata keys.
+const (
+	MetaKeyReplyTo   = "reply_to"
+	MetaKeySourceURL = "source_url"
+)
+
+// Canonical event source kinds carried in approval and radar payloads.
+const (
+	SourceKindIMGroup        = "im_group"
+	SourceKindDocComment     = "doc_comment"
+	SourceKindCommentMention = "comment_mention"
+)
+
+// Canonical human-in-the-loop approval kinds shared across channels, kernel, store, and CLI.
+const (
+	ApprovalKindTaskDispatch = "task_dispatch"
+	ApprovalKindDraftReply   = "draft_reply"
+	ApprovalKindKBPromote    = "kb_promote"
+	ApprovalKindToolApproval = "tool_approval"
+)
+
 // HealthReport is the unified health check card emitted by core checks and plugins.
 type HealthReport struct {
 	Name       string      `json:"name"`

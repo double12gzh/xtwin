@@ -15,7 +15,7 @@ import (
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
-const defaultApprovalKind = "task_dispatch"
+const defaultApprovalKind = store.ApprovalKindTaskDispatch
 
 func approvalFromSQLC(row sqlcgen.Approval) store.Approval {
 	return store.Approval{
@@ -142,7 +142,7 @@ func (s *Store) CreateApproval(ctx context.Context, req store.Approval) (store.A
 	if err := tx.Commit(); err != nil {
 		return store.Approval{}, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "approval.created", req.ID, req.TargetAgent)
+	_ = s.NotifyChange(ctx, store.ChangeEventApprovalCreated, req.ID, req.TargetAgent)
 	return req, nil
 }
 
@@ -207,7 +207,7 @@ func (s *Store) TransitionApproval(ctx context.Context, id, newStatus, actor str
 		return store.Approval{}, false, getErr
 	}
 	if n > 0 {
-		_ = s.NotifyChange(ctx, "approval.transitioned", id, actor)
+		_ = s.NotifyChange(ctx, store.ChangeEventApprovalTransitioned, id, actor)
 	}
 	return updated, n > 0, nil
 }
@@ -230,7 +230,7 @@ func (s *Store) ReopenApproval(ctx context.Context, id string) error {
 	}); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "approval.reopened", id, defaultSystemActor)
+	_ = s.NotifyChange(ctx, store.ChangeEventApprovalReopened, id, defaultSystemActor)
 	return nil
 }
 

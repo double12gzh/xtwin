@@ -77,7 +77,7 @@ func (c *Channel) Send(ctx context.Context, threadID, text string, meta map[stri
 	}
 	replyTo := ""
 	if meta != nil {
-		replyTo = strings.TrimSpace(meta["reply_to"])
+		replyTo = strings.TrimSpace(meta[sdk.MetaKeyReplyTo])
 	}
 	if replyTo != "" {
 		bodyBytes, _ := json.Marshal(map[string]any{

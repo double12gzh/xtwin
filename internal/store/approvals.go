@@ -16,6 +16,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/store/sqlcgen"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 // Canonical kernel task status constants (English-only; external tracker views map via config.yaml).
@@ -34,6 +35,32 @@ const (
 	ApprovalApproved = "approved"
 	ApprovalDeferred = "deferred"
 	ApprovalRejected = "rejected"
+)
+
+// Canonical approval kind constants (mirrored from pkg/sdk).
+const (
+	ApprovalKindTaskDispatch = sdk.ApprovalKindTaskDispatch
+	ApprovalKindDraftReply   = sdk.ApprovalKindDraftReply
+	ApprovalKindKBPromote    = sdk.ApprovalKindKBPromote
+	ApprovalKindToolApproval = sdk.ApprovalKindToolApproval
+)
+
+// Canonical mention-radar policy mode constants.
+const (
+	RadarModeDMDraft     = "DM_DRAFT"
+	RadarModeAutoLowRisk = "AUTO_LOW_RISK"
+	RadarModeOff         = "OFF"
+)
+
+// Canonical ApprovalPayload.Metadata keys shared across kernel, knowledge, store, and CLI.
+const (
+	ApprovalMetaVaultID       = "vault_id"
+	ApprovalMetaDraftID       = "draft_id"
+	ApprovalMetaDraftRelPath  = "draft_rel_path"
+	ApprovalMetaTargetRelPath = "target_rel_path"
+	ApprovalMetaDraftSHA256   = "draft_sha256"
+	ApprovalMetaRepo          = "repo"
+	ApprovalMetaBranch        = "branch"
 )
 
 var reApprovalNum = regexp.MustCompile(`^APR-(\d+)$`)
@@ -59,7 +86,7 @@ type Approval struct {
 
 const (
 	controlLoopMigrationErrMsg = "control-loop migration failed"
-	defaultApprovalKind        = "task_dispatch"
+	defaultApprovalKind        = ApprovalKindTaskDispatch
 )
 
 // ApprovalPayload is the standard JSON body stored inside Approval.PayloadJSON.
@@ -85,10 +112,10 @@ type ApprovalPayload struct {
 func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload ApprovalPayload) string {
 	normKind := strings.ToLower(strings.TrimSpace(firstNonEmpty(kind, defaultApprovalKind)))
 	normAgent := strings.TrimSpace(targetAgent)
-	normRepo := strings.TrimSpace(firstNonEmpty(payload.Repo, payload.Metadata["repo"]))
-	normBranch := strings.TrimSpace(firstNonEmpty(payload.Branch, payload.Metadata["branch"]))
-	normDraftPath := strings.TrimSpace(payload.Metadata["draft_rel_path"])
-	normTargetPath := strings.TrimSpace(payload.Metadata["target_rel_path"])
+	normRepo := strings.TrimSpace(firstNonEmpty(payload.Repo, payload.Metadata[ApprovalMetaRepo]))
+	normBranch := strings.TrimSpace(firstNonEmpty(payload.Branch, payload.Metadata[ApprovalMetaBranch]))
+	normDraftPath := strings.TrimSpace(payload.Metadata[ApprovalMetaDraftRelPath])
+	normTargetPath := strings.TrimSpace(payload.Metadata[ApprovalMetaTargetRelPath])
 
 	bodyMaterial := strings.TrimSpace(payload.Prompt) + "\x00" + strings.TrimSpace(payload.DraftReply)
 	bodySum := sha256.Sum256([]byte(bodyMaterial))
@@ -111,10 +138,10 @@ func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload Approval
 		normTargetPath,
 		bodyHex,
 	}
-	if draftSHA := strings.TrimSpace(payload.Metadata["draft_sha256"]); draftSHA != "" {
+	if draftSHA := strings.TrimSpace(payload.Metadata[ApprovalMetaDraftSHA256]); draftSHA != "" {
 		parts = append(parts, "draft_sha256:"+draftSHA)
 	}
-	if draftID := strings.TrimSpace(payload.Metadata["draft_id"]); draftID != "" {
+	if draftID := strings.TrimSpace(payload.Metadata[ApprovalMetaDraftID]); draftID != "" {
 		parts = append(parts, "draft_id:"+draftID)
 	}
 	canonical := strings.Join(parts, "\x00")

@@ -17,7 +17,7 @@ import (
 // When card.Kind == "draft_reply", it renders the 3-button draft confirmation card
 // (Send Reply / Convert to Task / Ignore).
 func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
-	if strings.EqualFold(strings.TrimSpace(card.Kind), "draft_reply") {
+	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
 		return buildDraftReplyCard(card)
 	}
 	title := strings.TrimSpace(card.Title)
@@ -92,7 +92,7 @@ func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
 		mdLines = append(mdLines, fmt.Sprintf("**Agent**: `%s`", card.AgentName))
 	}
 	if card.Metadata != nil {
-		if srcURL := strings.TrimSpace(card.Metadata["source_url"]); srcURL != "" {
+		if srcURL := strings.TrimSpace(card.Metadata[sdk.MetaKeySourceURL]); srcURL != "" {
 			mdLines = append(mdLines, fmt.Sprintf("**Source**: %s", srcURL))
 		}
 		if orig := strings.TrimSpace(card.Metadata["original_text"]); orig != "" {

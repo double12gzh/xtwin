@@ -306,7 +306,7 @@ func (s *Store) GetGateState(ctx context.Context) (store.GateState, error) {
 		UpdatedBy:    row.UpdatedBy,
 	}
 	if strings.TrimSpace(gs.RadarMode) == "" {
-		gs.RadarMode = "DM_DRAFT"
+		gs.RadarMode = store.RadarModeDMDraft
 	}
 	return gs, nil
 }
@@ -324,7 +324,7 @@ func (s *Store) SetGateMode(ctx context.Context, mode, actor string) (store.Gate
 	}); err != nil {
 		return store.GateState{}, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "gate.mode_changed", norm, actor)
+	_ = s.NotifyChange(ctx, store.ChangeEventGateModeChanged, norm, actor)
 	return s.GetGateState(ctx)
 }
 
@@ -344,7 +344,7 @@ func (s *Store) SetPaused(ctx context.Context, paused bool, actor string) (store
 	}); err != nil {
 		return store.GateState{}, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "gate.paused_changed", strconv.FormatBool(paused), actor)
+	_ = s.NotifyChange(ctx, store.ChangeEventGatePausedChanged, strconv.FormatBool(paused), actor)
 	return s.GetGateState(ctx)
 }
 
@@ -361,7 +361,7 @@ func (s *Store) SetExecutorType(ctx context.Context, executorType, actor string)
 	}); err != nil {
 		return store.GateState{}, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "gate.executor_changed", norm, actor)
+	_ = s.NotifyChange(ctx, store.ChangeEventGateExecutorChanged, norm, actor)
 	return s.GetGateState(ctx)
 }
 
@@ -378,7 +378,7 @@ func (s *Store) SetRadarMode(ctx context.Context, radarMode, actor string) (stor
 	}); err != nil {
 		return store.GateState{}, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "gate.radar_changed", norm, actor)
+	_ = s.NotifyChange(ctx, store.ChangeEventGateRadarChanged, norm, actor)
 	return s.GetGateState(ctx)
 }
 

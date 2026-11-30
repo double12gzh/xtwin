@@ -223,7 +223,7 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 					ActorID:   "tracker_watcher",
 					Kind:      "tracker_row",
 					Text:      fmt.Sprintf("%s (status=%s)", rec.Title, rec.Status),
-					Metadata:  map[string]string{"record_id": rec.RecordID, "source_url": rec.URL, "status": rec.Status},
+					Metadata:  map[string]string{"record_id": rec.RecordID, sdk.MetaKeySourceURL: rec.URL, "status": rec.Status},
 					Timestamp: time.Now().UTC(),
 				})
 			}

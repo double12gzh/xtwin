@@ -478,7 +478,7 @@ func (s *Store) ReconcileEffect(ctx context.Context, id, targetStatus, evidence,
 	if err := tx.Commit(); err != nil {
 		return store.Effect{}, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "effect.reconciled", eff.ID, actor)
+	_ = s.NotifyChange(ctx, store.ChangeEventEffectReconciled, eff.ID, actor)
 	return eff, nil
 }
 
@@ -560,7 +560,7 @@ func (s *Store) EnqueueDeferredEvent(ctx context.Context, source, externalEventI
 	if err := tx.Commit(); err != nil {
 		return store.DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
 	}
-	_ = s.NotifyChange(ctx, "deferred.enqueued", ev.ID, src)
+	_ = s.NotifyChange(ctx, store.ChangeEventDeferredEnqueued, ev.ID, src)
 	return ev, true, nil
 }
 

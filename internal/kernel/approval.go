@@ -20,9 +20,9 @@ import (
 
 const (
 	// ApprovalKindKBPromote identifies human-in-the-loop approvals for promoting a knowledge draft.
-	ApprovalKindKBPromote = "kb_promote"
+	ApprovalKindKBPromote = store.ApprovalKindKBPromote
 
-	defaultApprovalKind     = "task_dispatch"
+	defaultApprovalKind     = store.ApprovalKindTaskDispatch
 	approvalKeyPrefix       = "approval:"
 	metaExpectedFingerprint = "expected_fingerprint"
 	metaAllowOverwrite      = "allow_overwrite"
@@ -173,7 +173,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 
 	case store.ApprovalRejected:
 		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
-			draftID := nonEmpty(payload.Metadata["draft_id"], payload.TaskID)
+			draftID := nonEmpty(payload.Metadata[store.ApprovalMetaDraftID], payload.TaskID)
 			if draftID != "" {
 				if _, updErr := e.store.UpdateKBDraft(ctx, draftID, store.KBDraftStatusRejected, "", apr.ID, act.ActorID); updErr != nil {
 					logger.Warn(ctx, "failed updating rejected kb draft status",
@@ -237,8 +237,8 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg("no channel mounted to deliver draft reply")
 	}
 
-	isComment := payload.SourceKind == "doc_comment" ||
-		payload.SourceKind == "comment_mention" ||
+	isComment := payload.SourceKind == sdk.SourceKindDocComment ||
+		payload.SourceKind == sdk.SourceKindCommentMention ||
 		(strings.TrimSpace(payload.FileToken) != "" && strings.TrimSpace(payload.CommentID) != "")
 
 	var (
@@ -267,7 +267,7 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		}
 		meta := map[string]string{}
 		if strings.TrimSpace(payload.SourceMessageID) != "" {
-			meta["reply_to"] = strings.TrimSpace(payload.SourceMessageID)
+			meta[sdk.MetaKeyReplyTo] = strings.TrimSpace(payload.SourceMessageID)
 		}
 		return ch.Send(runCtx, targetThread, finalText, meta)
 	}
@@ -348,7 +348,7 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 	followMeta := cloneMap(payload.Metadata)
 	followMeta["source_draft_id"] = apr.ID
 	if payload.SourceURL != "" {
-		followMeta["source_url"] = payload.SourceURL
+		followMeta[sdk.MetaKeySourceURL] = payload.SourceURL
 	}
 	followThread := nonEmpty(act.ActorID, apr.ThreadID)
 
@@ -587,11 +587,11 @@ func buildKBPromoteRequest(apr store.Approval, payload ApprovalPayload, actorID 
 		ApprovalID:        apr.ID,
 		TargetFingerprint: apr.TargetFingerprint,
 		ActorID:           strings.TrimSpace(actorID),
-		VaultID:           nonEmpty(payload.Metadata["vault_id"], nonEmpty(payload.Repo, apr.TargetAgent)),
-		DraftID:           nonEmpty(payload.Metadata["draft_id"], payload.TaskID),
-		DraftRelPath:      strings.TrimSpace(payload.Metadata["draft_rel_path"]),
-		TargetRelPath:     strings.TrimSpace(payload.Metadata["target_rel_path"]),
-		DraftSHA256:       strings.TrimSpace(payload.Metadata["draft_sha256"]),
+		VaultID:           nonEmpty(payload.Metadata[store.ApprovalMetaVaultID], nonEmpty(payload.Repo, apr.TargetAgent)),
+		DraftID:           nonEmpty(payload.Metadata[store.ApprovalMetaDraftID], payload.TaskID),
+		DraftRelPath:      strings.TrimSpace(payload.Metadata[store.ApprovalMetaDraftRelPath]),
+		TargetRelPath:     strings.TrimSpace(payload.Metadata[store.ApprovalMetaTargetRelPath]),
+		DraftSHA256:       strings.TrimSpace(payload.Metadata[store.ApprovalMetaDraftSHA256]),
 		Prompt:            payload.Prompt,
 		AllowOverwrite:    allowOverwrite,
 	}
@@ -611,13 +611,13 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 	if e.outbox != nil {
 		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
 		effPayload := map[string]string{
-			"approval_id":        apr.ID,
-			"kind":               apr.Kind,
-			"vault_id":           req.VaultID,
-			"draft_id":           req.DraftID,
-			"draft_rel_path":     req.DraftRelPath,
-			"target_rel_path":    req.TargetRelPath,
-			"target_fingerprint": apr.TargetFingerprint,
+			"approval_id":                   apr.ID,
+			"kind":                          apr.Kind,
+			store.ApprovalMetaVaultID:       req.VaultID,
+			store.ApprovalMetaDraftID:       req.DraftID,
+			store.ApprovalMetaDraftRelPath:  req.DraftRelPath,
+			store.ApprovalMetaTargetRelPath: req.TargetRelPath,
+			"target_fingerprint":            apr.TargetFingerprint,
 		}
 		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_promote", idemKey, effPayload, EffectRunOptions{
 			MaxAttempts:       3,

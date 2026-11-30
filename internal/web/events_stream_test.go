@@ -122,7 +122,7 @@ func TestEventsStreamSQLiteReturns501AndFanOutSharesSingleListener(t *testing.T)
 
 	notifyStore.events <- store.ChangeNotification{
 		Channel:   "xtwin_events",
-		Event:     "approval.transitioned",
+		Event:     store.ChangeEventApprovalTransitioned,
 		Target:    "APR-001",
 		Actor:     "owner",
 		Timestamp: "2026-11-30T00:00:00Z",
@@ -141,7 +141,7 @@ func TestEventsStreamSQLiteReturns501AndFanOutSharesSingleListener(t *testing.T)
 			t.Fatalf("%s: expected text/event-stream Content-Type, got %q", name, ct)
 		}
 		body := rec.Body.String()
-		if !strings.Contains(body, "event: approval.transitioned") || !strings.Contains(body, `"APR-001"`) {
+		if !strings.Contains(body, "event: xtwin_change") || !strings.Contains(body, store.ChangeEventApprovalTransitioned) || !strings.Contains(body, `"APR-001"`) {
 			t.Fatalf("%s: unexpected SSE body: %s", name, body)
 		}
 	}

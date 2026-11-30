@@ -722,7 +722,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
 		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
 		prompt := nonEmpty(ev.UntrustedPayload, route.Body)
-		apr, aprErr := e.RequestApproval(ctx, "task_dispatch", route.AgentName, subject, ApprovalPayload{
+		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
 			Prompt:   prompt,
 			Metadata: meta,
 		}, ev.Channel, ev.ThreadID)
@@ -940,7 +940,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			return HandleResult{}, err
 		}
 		activeExec := nonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
-		radar := nonEmpty(gate.RadarMode, "DM_DRAFT")
+		radar := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()

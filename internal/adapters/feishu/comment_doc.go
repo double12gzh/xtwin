@@ -16,7 +16,7 @@ import (
 const (
 	maxDocExcerptRunes      = 4000
 	fileTypeDocx            = "docx"
-	eventKindCommentMention = "comment_mention"
+	eventKindCommentMention = sdk.SourceKindCommentMention
 )
 
 var reFeishuDocURL = regexp.MustCompile(`https://[^\s)>"']+\.(?:feishu\.cn|larksuite\.com)/(?:docx|wiki)/[A-Za-z0-9]+`)
@@ -107,7 +107,7 @@ func (c *Channel) enrichCommentEvent(ctx context.Context, ev sdk.Event) (sdk.Eve
 
 	sourceURL := c.buildDriveURL(fileType, fileToken)
 	if sourceURL != "" {
-		ev.Metadata["source_url"] = sourceURL
+		ev.Metadata[sdk.MetaKeySourceURL] = sourceURL
 	}
 
 	sections := make([]string, 0, 2)
