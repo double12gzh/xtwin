@@ -30,6 +30,7 @@ const (
 	ActionPause     = "pause"
 	ActionResume    = "resume"
 	ActionReset     = "reset"
+	ActionRemember  = "remember"
 	ActionInvalid   = "invalid"
 )
 
@@ -64,15 +65,16 @@ type Router struct {
 }
 
 var (
-	reStatus = regexp.MustCompile(`(?i)^/status$`)
-	reHelp   = regexp.MustCompile(`(?i)^/help$`)
-	reGate   = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
-	reRadar  = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	rePause  = regexp.MustCompile(`(?i)^/pause$`)
-	reResume = regexp.MustCompile(`(?i)^/resume$`)
-	reReset  = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	rePrefix = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
+	reStatus   = regexp.MustCompile(`(?i)^/status$`)
+	reHelp     = regexp.MustCompile(`(?i)^/help$`)
+	reGate     = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine   = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
+	reRadar    = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	rePause    = regexp.MustCompile(`(?i)^/pause$`)
+	reResume   = regexp.MustCompile(`(?i)^/resume$`)
+	reReset    = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	rePrefix   = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
 
 	gateAliases = map[string]string{
 		"auto":          config.GateAuto,
@@ -311,6 +313,14 @@ func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
 	}
 	if reReset.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionReset, Cleaned: cleaned}, true
+	}
+	if m := reRemember.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionRemember,
+			Body:    strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
 	}
 	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))
