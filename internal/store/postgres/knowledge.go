@@ -481,7 +481,7 @@ func (s *Store) InsertKBDraft(ctx context.Context, draft store.KBDraft) (store.K
 		return store.KBDraft{}, errcode.ErrParamMissing.WithMsg("kb draft vault_id and draft_rel_path are required")
 	}
 	if strings.TrimSpace(draft.ID) == "" {
-		draft.ID = "kbd-" + uuid.NewString()
+		draft.ID = "KBD-" + uuid.NewString()
 	}
 	if strings.TrimSpace(draft.Status) == "" {
 		draft.Status = store.KBDraftStatusPendingReview
