@@ -17,6 +17,7 @@ import (
 
 	_ "modernc.org/sqlite" // Pure-Go SQLite driver (CGO_ENABLED=0).
 
+	"github.com/double12gzh/xtwin/internal/store/sqlcgen"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
@@ -24,9 +25,17 @@ import (
 // Store wraps an embedded SQLite database serving as XTwin's local source of truth.
 type Store struct {
 	db           *sql.DB
+	queries      *sqlcgen.Queries
 	dbPath       string
 	taskIDPrefix string
 	taskNumRe    *regexp.Regexp
+}
+
+func (s *Store) q() *sqlcgen.Queries {
+	if s.queries != nil {
+		return s.queries
+	}
+	return sqlcgen.New(s.db)
 }
 
 // GateState holds the persisted approval gate, radar policy, and pause switch state.
@@ -188,6 +197,7 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 
 	st := &Store{
 		db:           db,
+		queries:      sqlcgen.New(db),
 		dbPath:       dbPath,
 		taskIDPrefix: prefix,
 		taskNumRe:    regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `-(\d+)$`),
@@ -218,57 +228,6 @@ func (s *Store) DBPath() string {
 }
 
 func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor string) error {
-	const ddl = `
-CREATE TABLE IF NOT EXISTS gate_state (
-	id INTEGER PRIMARY KEY CHECK (id = 1),
-	mode TEXT NOT NULL,
-	paused INTEGER NOT NULL DEFAULT 0,
-	executor_type TEXT NOT NULL,
-	updated_at TEXT NOT NULL,
-	updated_by TEXT NOT NULL DEFAULT 'system'
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-	id TEXT PRIMARY KEY,
-	title TEXT NOT NULL,
-	agent_name TEXT NOT NULL,
-	status TEXT NOT NULL,
-	channel TEXT NOT NULL DEFAULT '',
-	external_id TEXT NOT NULL DEFAULT '',
-	request_id TEXT NOT NULL DEFAULT '',
-	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS slots (
-	resource TEXT PRIMARY KEY,
-	holder TEXT NOT NULL,
-	agent_name TEXT NOT NULL,
-	stage TEXT NOT NULL DEFAULT '',
-	updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit_logs (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	request_id TEXT NOT NULL,
-	actor TEXT NOT NULL,
-	action TEXT NOT NULL,
-	target TEXT NOT NULL,
-	status TEXT NOT NULL,
-	summary TEXT NOT NULL,
-	duration_ms INTEGER NOT NULL DEFAULT 0,
-	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id);
-
-CREATE TABLE IF NOT EXISTS sync_cursors (
-	key TEXT PRIMARY KEY,
-	cursor_time TEXT NOT NULL,
-	cursor_id TEXT NOT NULL,
-	updated_at TEXT NOT NULL
-);
-`
 	if defaultGateMode == "" {
 		defaultGateMode = "AUTO"
 	}
@@ -284,16 +243,14 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationCore, sqliteMigrationErrMsg); err != nil {
+		return err
 	}
-	if _, err := tx.ExecContext(
-		ctx,
-		`INSERT OR IGNORE INTO gate_state (id, mode, paused, executor_type, updated_at, updated_by) VALUES (1, ?, 0, ?, ?, 'init')`,
-		defaultGateMode,
-		defaultExecutor,
-		nowRFC3339(),
-	); err != nil {
+	if err := s.q().WithTx(tx).SeedGateState(ctx, sqlcgen.SeedGateStateParams{
+		Mode:         defaultGateMode,
+		ExecutorType: defaultExecutor,
+		UpdatedAt:    nowRFC3339(),
+	}); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
 	if err := migrateControlLoopTx(ctx, tx); err != nil {
@@ -311,18 +268,39 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 	return nil
 }
 
+func taskFromSQLC(row sqlcgen.Task) Task {
+	return Task{
+		ID:         row.ID,
+		Title:      row.Title,
+		AgentName:  row.AgentName,
+		Status:     row.Status,
+		Channel:    row.Channel,
+		ExternalID: row.ExternalID,
+		RequestID:  row.RequestID,
+		Repo:       row.Repo,
+		PRNumber:   int(row.PrNumber),
+		PRURL:      row.PrUrl,
+		Worktree:   row.Worktree,
+		SourceRef:  row.SourceRef,
+		CreatedAt:  row.CreatedAt,
+		UpdatedAt:  row.UpdatedAt,
+	}
+}
+
 // GetGateState reads the current gate configuration from SQLite.
 func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
-	var gs GateState
-	var paused int
-	err := s.db.QueryRowContext(
-		ctx,
-		`SELECT mode, paused, executor_type, radar_mode, updated_at, updated_by FROM gate_state WHERE id = 1`,
-	).Scan(&gs.Mode, &paused, &gs.ExecutorType, &gs.RadarMode, &gs.UpdatedAt, &gs.UpdatedBy)
+	row, err := s.q().GetGateState(ctx)
 	if err != nil {
 		return GateState{}, errcode.ErrInternal.Wrap(err)
 	}
-	gs.Paused = paused != 0
+	gs := GateState{
+		Mode:         row.Mode,
+		Paused:       row.Paused != 0,
+		ExecutorType: row.ExecutorType,
+		RadarMode:    row.RadarMode,
+		UpdatedAt:    row.UpdatedAt,
+		UpdatedBy:    row.UpdatedBy,
+	}
 	if strings.TrimSpace(gs.RadarMode) == "" {
 		gs.RadarMode = "DM_DRAFT"
 	}
@@ -333,17 +311,14 @@ const defaultSystemActor = "system"
 
 // SetGateMode updates the persisted approval gate mode.
 func (s *Store) SetGateMode(ctx context.Context, mode, actor string) (GateState, error) {
-	now := nowRFC3339()
 	if actor == "" {
 		actor = defaultSystemActor
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
-		`UPDATE gate_state SET mode = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
-		strings.ToUpper(strings.TrimSpace(mode)),
-		now,
-		actor,
-	); err != nil {
+	if err := s.q().UpdateGateMode(ctx, sqlcgen.UpdateGateModeParams{
+		Mode:      strings.ToUpper(strings.TrimSpace(mode)),
+		UpdatedAt: nowRFC3339(),
+		UpdatedBy: actor,
+	}); err != nil {
 		return GateState{}, errcode.ErrInternal.Wrap(err)
 	}
 	return s.GetGateState(ctx)
@@ -351,20 +326,18 @@ func (s *Store) SetGateMode(ctx context.Context, mode, actor string) (GateState,
 
 // SetPaused toggles the global emergency pause flag.
 func (s *Store) SetPaused(ctx context.Context, paused bool, actor string) (GateState, error) {
-	p := 0
+	var p int64
 	if paused {
 		p = 1
 	}
 	if actor == "" {
 		actor = defaultSystemActor
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
-		`UPDATE gate_state SET paused = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
-		p,
-		nowRFC3339(),
-		actor,
-	); err != nil {
+	if err := s.q().UpdateGatePaused(ctx, sqlcgen.UpdateGatePausedParams{
+		Paused:    p,
+		UpdatedAt: nowRFC3339(),
+		UpdatedBy: actor,
+	}); err != nil {
 		return GateState{}, errcode.ErrInternal.Wrap(err)
 	}
 	return s.GetGateState(ctx)
@@ -375,13 +348,11 @@ func (s *Store) SetExecutorType(ctx context.Context, executorType, actor string)
 	if actor == "" {
 		actor = defaultSystemActor
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
-		`UPDATE gate_state SET executor_type = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
-		strings.ToLower(strings.TrimSpace(executorType)),
-		nowRFC3339(),
-		actor,
-	); err != nil {
+	if err := s.q().UpdateGateExecutorType(ctx, sqlcgen.UpdateGateExecutorTypeParams{
+		ExecutorType: strings.ToLower(strings.TrimSpace(executorType)),
+		UpdatedAt:    nowRFC3339(),
+		UpdatedBy:    actor,
+	}); err != nil {
 		return GateState{}, errcode.ErrInternal.Wrap(err)
 	}
 	return s.GetGateState(ctx)
@@ -392,13 +363,11 @@ func (s *Store) SetRadarMode(ctx context.Context, radarMode, actor string) (Gate
 	if actor == "" {
 		actor = defaultSystemActor
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
-		`UPDATE gate_state SET radar_mode = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
-		strings.ToUpper(strings.TrimSpace(radarMode)),
-		nowRFC3339(),
-		actor,
-	); err != nil {
+	if err := s.q().UpdateGateRadarMode(ctx, sqlcgen.UpdateGateRadarModeParams{
+		RadarMode: strings.ToUpper(strings.TrimSpace(radarMode)),
+		UpdatedAt: nowRFC3339(),
+		UpdatedBy: actor,
+	}); err != nil {
 		return GateState{}, errcode.ErrInternal.Wrap(err)
 	}
 	return s.GetGateState(ctx)
@@ -425,13 +394,17 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
-	_, err = s.db.ExecContext(
-		ctx,
-		`INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_id, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Title, t.AgentName, t.Status, t.Channel, t.ExternalID, t.RequestID, t.CreatedAt, t.UpdatedAt,
-	)
-	if err != nil {
+	if err := s.q().CreateTask(ctx, sqlcgen.CreateTaskParams{
+		ID:         t.ID,
+		Title:      t.Title,
+		AgentName:  t.AgentName,
+		Status:     t.Status,
+		Channel:    t.Channel,
+		ExternalID: t.ExternalID,
+		RequestID:  t.RequestID,
+		CreatedAt:  t.CreatedAt,
+		UpdatedAt:  t.UpdatedAt,
+	}); err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)
 	}
 	return t, nil
@@ -442,80 +415,57 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
-		 FROM tasks ORDER BY created_at DESC, id DESC LIMIT ?`,
-		limit,
-	)
+	rows, err := s.q().ListTasks(ctx, int64(limit))
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
-	out := make([]Task, 0, limit)
-	for rows.Next() {
-		var t Task
-		if scanErr := rows.Scan(
-			&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID,
-			&t.Repo, &t.PRNumber, &t.PRURL, &t.Worktree, &t.SourceRef, &t.CreatedAt, &t.UpdatedAt,
-		); scanErr != nil {
-			return nil, errcode.ErrInternal.Wrap(scanErr)
-		}
-		out = append(out, t)
+	out := make([]Task, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, taskFromSQLC(row))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) nextTaskID(ctx context.Context) (string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tasks`)
+	ids, err := s.q().ListTaskIDs(ctx)
 	if err != nil {
 		return "", errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
 	maxNum := 0
-	for rows.Next() {
-		var id string
-		if scanErr := rows.Scan(&id); scanErr != nil {
-			return "", errcode.ErrInternal.Wrap(scanErr)
-		}
+	for _, id := range ids {
 		if m := s.taskNumRe.FindStringSubmatch(id); len(m) == 2 {
 			if n, convErr := strconv.Atoi(m[1]); convErr == nil && n > maxNum {
 				maxNum = n
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return "", errcode.ErrInternal.Wrap(err)
-	}
 	return fmt.Sprintf("%s-%03d", s.taskIDPrefix, maxNum+1), nil
 }
 
 // AcquireSlot takes an exclusive concurrency lock on resource for holder.
 func (s *Store) AcquireSlot(ctx context.Context, resource, holder, agentName, stage string) error {
-	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT holder FROM slots WHERE resource = ?`, resource).Scan(&existing)
+	existing, err := s.q().GetSlotHolder(ctx, resource)
 	if err == nil {
 		if existing == holder {
-			_, updErr := s.db.ExecContext(
-				ctx,
-				`UPDATE slots SET agent_name = ?, stage = ?, updated_at = ? WHERE resource = ?`,
-				agentName, stage, nowRFC3339(), resource,
-			)
-			return updErr
+			return s.q().UpdateSlot(ctx, sqlcgen.UpdateSlotParams{
+				AgentName: agentName,
+				Stage:     stage,
+				UpdatedAt: nowRFC3339(),
+				Resource:  resource,
+			})
 		}
 		return errcode.ErrSlotLocked.WithMsg(fmt.Sprintf("resource %q locked by %q", resource, existing))
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	_, err = s.db.ExecContext(
-		ctx,
-		`INSERT INTO slots (resource, holder, agent_name, stage, updated_at) VALUES (?, ?, ?, ?, ?)`,
-		resource, holder, agentName, stage, nowRFC3339(),
-	)
-	if err != nil {
+	if err := s.q().InsertSlot(ctx, sqlcgen.InsertSlotParams{
+		Resource:  resource,
+		Holder:    holder,
+		AgentName: agentName,
+		Stage:     stage,
+		UpdatedAt: nowRFC3339(),
+	}); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil
@@ -523,8 +473,7 @@ func (s *Store) AcquireSlot(ctx context.Context, resource, holder, agentName, st
 
 // ReleaseSlot frees resource if it is currently held by holder.
 func (s *Store) ReleaseSlot(ctx context.Context, resource, holder string) error {
-	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT holder FROM slots WHERE resource = ?`, resource).Scan(&existing)
+	existing, err := s.q().GetSlotHolder(ctx, resource)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -534,8 +483,7 @@ func (s *Store) ReleaseSlot(ctx context.Context, resource, holder string) error 
 	if existing != holder {
 		return errcode.ErrSlotMismatch.WithMsg(fmt.Sprintf("resource %q held by %q, not %q", resource, existing, holder))
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM slots WHERE resource = ?`, resource)
-	return err
+	return s.q().DeleteSlot(ctx, resource)
 }
 
 // RecordAudit inserts a redacted immutable audit record.
@@ -546,20 +494,16 @@ func (s *Store) RecordAudit(ctx context.Context, entry AuditEntry) error {
 	if entry.RequestID == "" {
 		entry.RequestID = logger.RequestIDFromContext(ctx)
 	}
-	_, err := s.db.ExecContext(
-		ctx,
-		`INSERT INTO audit_logs (request_id, actor, action, target, status, summary, duration_ms, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.RequestID,
-		entry.Actor,
-		entry.Action,
-		entry.Target,
-		entry.Status,
-		logger.RedactSecrets(entry.Summary),
-		entry.DurationMS,
-		entry.CreatedAt,
-	)
-	if err != nil {
+	if err := s.q().InsertAuditLog(ctx, sqlcgen.InsertAuditLogParams{
+		RequestID:  entry.RequestID,
+		Actor:      entry.Actor,
+		Action:     entry.Action,
+		Target:     entry.Target,
+		Status:     entry.Status,
+		Summary:    logger.RedactSecrets(entry.Summary),
+		DurationMs: entry.DurationMS,
+		CreatedAt:  entry.CreatedAt,
+	}); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil
@@ -570,48 +514,44 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT id, request_id, actor, action, target, status, summary, duration_ms, created_at
-		 FROM audit_logs ORDER BY id DESC LIMIT ?`,
-		limit,
-	)
+	rows, err := s.q().ListAuditLogs(ctx, int64(limit))
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
-	out := make([]AuditEntry, 0, limit)
-	for rows.Next() {
-		var e AuditEntry
-		if scanErr := rows.Scan(&e.ID, &e.RequestID, &e.Actor, &e.Action, &e.Target, &e.Status, &e.Summary, &e.DurationMS, &e.CreatedAt); scanErr != nil {
-			return nil, errcode.ErrInternal.Wrap(scanErr)
-		}
-		out = append(out, e)
+	out := make([]AuditEntry, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AuditEntry{
+			ID:         row.ID,
+			RequestID:  row.RequestID,
+			Actor:      row.Actor,
+			Action:     row.Action,
+			Target:     row.Target,
+			Status:     row.Status,
+			Summary:    row.Summary,
+			DurationMS: row.DurationMs,
+			CreatedAt:  row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // AdvanceCursor atomically advances a composite cursor only when (cursorTime, cursorID) strictly moves forward.
 func (s *Store) AdvanceCursor(ctx context.Context, key, cursorTime, cursorID string) (bool, error) {
-	var prevTime, prevID string
-	err := s.db.QueryRowContext(ctx, `SELECT cursor_time, cursor_id FROM sync_cursors WHERE key = ?`, key).Scan(&prevTime, &prevID)
+	prev, err := s.q().GetSyncCursor(ctx, key)
 	if err == nil {
-		if cursorTime < prevTime || (cursorTime == prevTime && cursorID <= prevID) {
+		if cursorTime < prev.CursorTime || (cursorTime == prev.CursorTime && cursorID <= prev.CursorID) {
 			return false, nil
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false, errcode.ErrInternal.Wrap(err)
 	}
 
-	_, err = s.db.ExecContext(
-		ctx,
-		`INSERT INTO sync_cursors (key, cursor_time, cursor_id, updated_at)
-		 VALUES (?, ?, ?, ?)
-		 ON CONFLICT(key) DO UPDATE SET cursor_time = excluded.cursor_time, cursor_id = excluded.cursor_id, updated_at = excluded.updated_at`,
-		key, cursorTime, cursorID, nowRFC3339(),
-	)
-	if err != nil {
+	if err := s.q().UpsertSyncCursor(ctx, sqlcgen.UpsertSyncCursorParams{
+		Key:        key,
+		CursorTime: cursorTime,
+		CursorID:   cursorID,
+		UpdatedAt:  nowRFC3339(),
+	}); err != nil {
 		return false, errcode.ErrInternal.Wrap(err)
 	}
 	return true, nil
@@ -619,21 +559,20 @@ func (s *Store) AdvanceCursor(ctx context.Context, key, cursorTime, cursorID str
 
 // ListCursors returns all persisted sync cursors for freshness health reporting.
 func (s *Store) ListCursors(ctx context.Context) ([]SyncCursor, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, cursor_time, cursor_id, updated_at FROM sync_cursors ORDER BY key ASC`)
+	rows, err := s.q().ListSyncCursors(ctx)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
-	var out []SyncCursor
-	for rows.Next() {
-		var c SyncCursor
-		if scanErr := rows.Scan(&c.Key, &c.CursorTime, &c.CursorID, &c.UpdatedAt); scanErr != nil {
-			return nil, errcode.ErrInternal.Wrap(scanErr)
-		}
-		out = append(out, c)
+	out := make([]SyncCursor, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, SyncCursor{
+			Key:        row.Key,
+			CursorTime: row.CursorTime,
+			CursorID:   row.CursorID,
+			UpdatedAt:  row.UpdatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func nowRFC3339() string {

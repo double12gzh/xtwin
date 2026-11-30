@@ -1,0 +1,12 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    schema: "internal/store/sql/migrations"
+    queries: "internal/store/sql/queries"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "internal/store/sqlcgen"
+        emit_empty_slices: true
+        emit_exact_table_names: false
+        emit_json_tags: false

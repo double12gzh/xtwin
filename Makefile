@@ -1,6 +1,7 @@
 BINARY := bin/xtwin
 PKG := ./cmd/xtwin
 GOLANGCI_LINT := go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.5
+SQLC := go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.29.0
 
 GIT_COMMIT = $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo "dev")
 GIT_TAG = $(shell git describe --tags --exact-match 2>/dev/null || git tag --points-at HEAD 2>/dev/null | head -n 1)
@@ -15,7 +16,7 @@ LDFLAGS = -s -w \
 	-X github.com/double12gzh/xtwin/pkg/version.BuildTime=$(BUILD_TIME) \
 	-X github.com/double12gzh/xtwin/pkg/version.BuildUser=$(BUILD_USER)
 
-.PHONY: all help build build-darwin-arm64 build-darwin-amd64 build-linux-amd64 build-all test vet fmt lint lint-fix pre-commit-install check clean
+.PHONY: all help build build-darwin-arm64 build-darwin-amd64 build-linux-amd64 build-all test vet fmt lint lint-fix sqlc pre-commit-install check clean
 
 .DEFAULT_GOAL := help
 
@@ -68,6 +69,9 @@ lint: ## Run golangci-lint static analysis
 
 lint-fix: ## Run golangci-lint with auto-fix
 	$(GOLANGCI_LINT) run --fix ./...
+
+sqlc: ## Regenerate type-safe SQLite store queries via sqlc
+	$(SQLC) generate
 
 pre-commit-install: ## Install local Git pre-commit hooks
 	pre-commit install --config .pre-commit-config.yaml
