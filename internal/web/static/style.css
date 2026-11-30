@@ -398,6 +398,8 @@ h3 { margin: 0 0 8px; font-size: 16px; }
 }
 .table th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.4px; }
 .mono { font-family: var(--mono); }
+.kb-link { color: #9ec0ff; text-decoration: none; font-weight: 600; }
+.kb-link:hover { text-decoration: underline; }
 
 .modal-backdrop {
   position: fixed;

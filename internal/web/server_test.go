@@ -1219,3 +1219,37 @@ func TestWebKBModeBGitConcurrentSyncLintAndJobRun(t *testing.T) {
 		t.Fatalf("expected WarmModeBUpdateMarker searchable after concurrent syncs, code=%d err=%v body=%s", searchCode, searchErr, string(searchRaw))
 	}
 }
+
+func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
+	srv, _, _, _ := setupTestServer(t, "127.0.0.1:0", "")
+	h := srv.Handler()
+
+	reqHTML := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET / failed: status=%d", recHTML.Code)
+	}
+	html := recHTML.Body.String()
+	for _, want := range []string{`data-tab="reliability"`, `id="tab-reliability"`, `data-tab="knowledge"`, `id="tab-knowledge"`, `id="reconcile-modal"`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(html), "onclick=") {
+		t.Fatalf("index.html must not contain inline onclick handlers under strict CSP")
+	}
+
+	reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
+	recJS := httptest.NewRecorder()
+	h.ServeHTTP(recJS, reqJS)
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("GET /app.js failed: status=%d", recJS.Code)
+	}
+	js := recJS.Body.String()
+	for _, want := range []string{"/api/v1/effects", "/api/v1/deferred/replay", "/api/v1/kb/search", "/api/v1/kb/sync", "/api/v1/kb/lint", "/api/v1/kb/drafts"} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js missing endpoint wiring %q", want)
+		}
+	}
+}
