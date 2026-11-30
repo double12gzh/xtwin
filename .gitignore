@@ -11,6 +11,7 @@ data/
 logs/
 .xtwin/
 workspaces/
+docs/plans/
 *.db
 *.db-wal
 *.db-shm
