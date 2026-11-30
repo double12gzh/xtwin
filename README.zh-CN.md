@@ -34,37 +34,15 @@
 
 ## 系统架构
 
-```mermaid
-flowchart TD
-    subgraph Presets["浅度用户：预设 + 配置开箱即用"]
-        P1["solo：个人 AI 分身"]
-        P2["team / rd-team：企业 AI 员工"]
-        P1 ~~~ P2
-    end
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.png">
+    <img alt="XTwin 系统架构" src="docs/assets/architecture-zh-light.png" width="100%">
+  </picture>
+</p>
 
-    subgraph Kernel["XTwin 微内核 (纯 Go, CGO_ENABLED=0)"]
-        K1["持久化去重 + 快筛 + observe"]
-        K2["动态路由 + 门禁 + 指纹审批"]
-        K3["预算熔断 + 安全围栏 + Outbox"]
-        K4["SQLite + FTS5 知识库 + 调度"]
-        K1 --> K2 --> K3 --> K4
-    end
-
-    subgraph Guard["安全审计与观测诊断"]
-        S1["三阶段安全审计 + Web 安全加固"]
-        S2["成本账本 + Doctor + /metrics"]
-        S1 ~~~ S2
-    end
-
-    subgraph Plugins["深度用户：三层非侵入式扩展点"]
-        E1["L1：声明式 SOUL/SKILL 技能包"]
-        E2["L2：原生 MCP + Webhook + stdio RPC"]
-        E3["L3：Go pkg/sdk + pkg/app.Run()"]
-        E1 ~~~ E2 ~~~ E3
-    end
-
-    Presets --> Kernel --> Guard --> Plugins
-```
+<!-- 架构图源码：docs/assets/architecture.html（执行 ./docs/assets/render.sh 可一键重新生成） -->
 
 ## 5 分钟快速上手
 

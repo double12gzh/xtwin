@@ -34,37 +34,15 @@
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    subgraph Presets["Casual Users: Preset + Config"]
-        P1["solo: Personal AI Twin"]
-        P2["team / rd-team: AI Workforce"]
-        P1 ~~~ P2
-    end
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
+    <img alt="XTwin Architecture" src="docs/assets/architecture-light.png" width="100%">
+  </picture>
+</p>
 
-    subgraph Kernel["XTwin Microkernel (Pure Go)"]
-        K1["Dedup + Stage-1 Filter + observe"]
-        K2["Router + Gate + Fingerprint Auth"]
-        K3["Budget + Fence + Outbox Ledger"]
-        K4["SQLite + FTS5 KB + 0-Token Jobs"]
-        K1 --> K2 --> K3 --> K4
-    end
-
-    subgraph Guard["Security & Diagnostics"]
-        S1["3-Stage Scanner + Web Security"]
-        S2["Usage Ledger + Doctor + /metrics"]
-        S1 ~~~ S2
-    end
-
-    subgraph Plugins["Power Users: Non-Invasive Plugins"]
-        E1["L1: Declarative SOUL/SKILL Packs"]
-        E2["L2: MCP + Webhook + stdio JSON-RPC"]
-        E3["L3: Go pkg/sdk + pkg/app.Run()"]
-        E1 ~~~ E2 ~~~ E3
-    end
-
-    Presets --> Kernel --> Guard --> Plugins
-```
+<!-- Source template: docs/assets/architecture.html (regenerate via ./docs/assets/render.sh) -->
 
 ## 5-Minute Quickstart
 
