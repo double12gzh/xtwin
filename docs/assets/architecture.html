@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1160, initial-scale=1.0" />
+  <title>XTwin Architecture</title>
+  <style>
+    :root {
+      --page-bg: #ffffff;
+      --canvas-bg: #f8fafc;
+      --canvas-border: #e2e8f0;
+      --grid-dot: rgba(15, 23, 42, 0.055);
+
+      --card-bg: #ffffff;
+      --card-border: #e2e8f0;
+      --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.025);
+
+      --kernel-bg: #f5f7ff;
+      --kernel-border: #c7d2fe;
+      --kernel-inner-bg: #ffffff;
+      --kernel-inner-border: #dde4ff;
+      --kernel-divider: #e0e7ff;
+
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+
+      --chip-bg: #f1f5f9;
+      --chip-border: #e2e8f0;
+      --chip-text: #334155;
+
+      --accent-indigo: #4f46e5;
+      --accent-indigo-bg: #eef2ff;
+      --accent-indigo-border: #c7d2fe;
+
+      --accent-emerald: #059669;
+      --accent-emerald-bg: #ecfdf5;
+      --accent-emerald-border: #a7f3d0;
+
+      --accent-sky: #0284c7;
+      --accent-sky-bg: #f0f9ff;
+      --accent-sky-border: #bae6fd;
+
+      --accent-slate: #334155;
+      --accent-slate-bg: #f1f5f9;
+      --accent-slate-border: #cbd5e1;
+
+      --arrow-stroke: #94a3b8;
+      --arrow-pipeline: #818cf8;
+      --connector-pill-bg: #ffffff;
+      --connector-pill-border: #e2e8f0;
+      --connector-pill-text: #475569;
+
+      --logo-bg: #0f172a;
+      --logo-fg: #ffffff;
+    }
+
+    html[data-theme="dark"] {
+      --page-bg: #0d1117;
+      --canvas-bg: #11161f;
+      --canvas-border: #262c36;
+      --grid-dot: rgba(148, 163, 184, 0.075);
+
+      --card-bg: #161b22;
+      --card-border: #30363d;
+      --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 16px rgba(0, 0, 0, 0.18);
+
+      --kernel-bg: #13192b;
+      --kernel-border: #312e81;
+      --kernel-inner-bg: #161c2e;
+      --kernel-inner-border: #2a3454;
+      --kernel-divider: #26304d;
+
+      --text-primary: #f0f6fc;
+      --text-secondary: #9ca3af;
+      --text-muted: #7d8590;
+
+      --chip-bg: #1f2630;
+      --chip-border: #30363d;
+      --chip-text: #c9d1d9;
+
+      --accent-indigo: #a5b4fc;
+      --accent-indigo-bg: rgba(99, 102, 241, 0.16);
+      --accent-indigo-border: rgba(129, 140, 248, 0.34);
+
+      --accent-emerald: #6ee7b7;
+      --accent-emerald-bg: rgba(16, 185, 129, 0.14);
+      --accent-emerald-border: rgba(52, 211, 153, 0.32);
+
+      --accent-sky: #7dd3fc;
+      --accent-sky-bg: rgba(14, 165, 233, 0.14);
+      --accent-sky-border: rgba(56, 189, 248, 0.32);
+
+      --accent-slate: #cbd5e1;
+      --accent-slate-bg: rgba(148, 163, 184, 0.14);
+      --accent-slate-border: rgba(148, 163, 184, 0.28);
+
+      --arrow-stroke: #6e7681;
+      --arrow-pipeline: #818cf8;
+      --connector-pill-bg: #161b22;
+      --connector-pill-border: #30363d;
+      --connector-pill-text: #9ca3af;
+
+      --logo-bg: #f0f6fc;
+      --logo-fg: #0d1117;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 1160px;
+      height: 816px;
+      overflow: hidden;
+      background: var(--page-bg);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    .frame {
+      width: 1160px;
+      height: 816px;
+      padding: 16px;
+      display: flex;
+    }
+
+    .canvas {
+      flex: 1;
+      border-radius: 16px;
+      border: 1px solid var(--canvas-border);
+      background-color: var(--canvas-bg);
+      background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
+      padding: 20px 24px 22px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--canvas-border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .logo {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--logo-bg);
+      color: var(--logo-fg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .title {
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .mono-badge {
+      font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent-indigo-bg);
+      border: 1px solid var(--accent-indigo-border);
+      color: var(--accent-indigo);
+    }
+
+    .subtitle {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-muted);
+      letter-spacing: 0.01em;
+    }
+
+    /* Layer Containers */
+    .section {
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+      background: var(--card-bg);
+      box-shadow: var(--card-shadow);
+      padding: 13px 16px 14px;
+    }
+
+    .section.kernel {
+      background: var(--kernel-bg);
+      border: 1.5px solid var(--kernel-border);
+      padding: 14px 16px 15px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .section-label {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .section.kernel .section-label {
+      color: var(--accent-indigo);
+    }
+
+    .section-label.emerald {
+      color: var(--accent-emerald);
+    }
+
+    .section-label.sky {
+      color: var(--accent-sky);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+    }
+
+    .section-hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    /* Tier 1: Presets */
+    .presets-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    .preset-card {
+      border-radius: 9px;
+      border: 1px solid var(--card-border);
+      background: var(--canvas-bg);
+      padding: 10px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .preset-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .preset-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .preset-name {
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text-primary);
+    }
+
+    .pill {
+      font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--accent-slate-border);
+      background: var(--accent-slate-bg);
+      color: var(--accent-slate);
+    }
+
+    .pill.indigo {
+      background: var(--accent-indigo-bg);
+      border-color: var(--accent-indigo-border);
+      color: var(--accent-indigo);
+    }
+
+    .pill.sky {
+      background: var(--accent-sky-bg);
+      border-color: var(--accent-sky-border);
+      color: var(--accent-sky);
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: nowrap;
+      gap: 6px;
+    }
+
+    .chip {
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--chip-bg);
+      border: 1px solid var(--chip-border);
+      color: var(--chip-text);
+      white-space: nowrap;
+    }
+
+    html[lang="zh-CN"] .section-label {
+      text-transform: none;
+      letter-spacing: 0.02em;
+    }
+
+    /* Vertical Connectors */
+    .connector-row {
+      height: 44px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .connector-dual {
+      height: 44px;
+      flex-shrink: 0;
+      display: grid;
+      grid-template-columns: 44fr 56fr;
+      gap: 14px;
+      align-items: center;
+    }
+
+    .connector-slot {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      height: 100%;
+    }
+
+    .connector-pill {
+      position: relative;
+      z-index: 2;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 11px;
+      border-radius: 999px;
+      background: var(--connector-pill-bg);
+      border: 1px solid var(--connector-pill-border);
+      color: var(--connector-pill-text);
+      white-space: nowrap;
+    }
+
+    .connector-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    /* Tier 2: Microkernel Pipeline */
+    .pipeline {
+      display: grid;
+      grid-template-columns: 1fr 22px 1fr 22px 1fr 22px 1fr;
+      align-items: stretch;
+    }
+
+    .stage-card {
+      border-radius: 9px;
+      border: 1px solid var(--kernel-inner-border);
+      background: var(--kernel-inner-bg);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .stage-head {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .step-num {
+      font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1.5px 5.5px;
+      border-radius: 5px;
+      background: var(--accent-indigo-bg);
+      border: 1px solid var(--accent-indigo-border);
+      color: var(--accent-indigo);
+    }
+
+    .stage-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .stage-items {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .stage-items li {
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .stage-items li::before {
+      content: "";
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--accent-indigo);
+      opacity: 0.7;
+      flex-shrink: 0;
+    }
+
+    .pipe-arrow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .kernel-divider {
+      height: 1px;
+      background: var(--kernel-divider);
+      margin: 11px 0;
+    }
+
+    .engines-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 11px;
+    }
+
+    .engine-card {
+      border-radius: 9px;
+      border: 1px solid var(--kernel-inner-border);
+      background: var(--kernel-inner-bg);
+      padding: 9px 12px;
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+    }
+
+    .icon-box {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+      background: var(--accent-indigo-bg);
+      border: 1px solid var(--accent-indigo-border);
+      color: var(--accent-indigo);
+    }
+
+    .icon-box.emerald {
+      background: var(--accent-emerald-bg);
+      border-color: var(--accent-emerald-border);
+      color: var(--accent-emerald);
+    }
+
+    .engine-title {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--text-primary);
+      margin-bottom: 2px;
+      white-space: nowrap;
+    }
+
+    .engine-desc {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+
+    /* Tier 3: Bottom Split */
+    .bottom-grid {
+      display: grid;
+      grid-template-columns: 44fr 56fr;
+      gap: 14px;
+    }
+
+    .stack-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .row-card {
+      border-radius: 9px;
+      border: 1px solid var(--card-border);
+      background: var(--canvas-bg);
+      padding: 8.5px 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .tier-badge {
+      font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      width: 30px;
+      height: 26px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: var(--accent-sky-bg);
+      border: 1px solid var(--accent-sky-border);
+      color: var(--accent-sky);
+    }
+
+    .row-body {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .row-title {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .row-desc {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    code {
+      font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-primary);
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <main class="canvas" id="app"></main>
+  </div>
+
+  <script>
+    const ICONS = {
+      logo: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>`,
+      db: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>`,
+      book: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M9 10h6"/><path d="M9 6h6"/></svg>`,
+      clock: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+      shield: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`,
+      globe: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M8 7h.01"/><path d="M12 7h.01"/></svg>`,
+      activity: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>`,
+      arrowRight: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 8h10.5M9.5 4.5L13 8l-3.5 3.5" stroke="var(--arrow-pipeline)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      arrowDown: `<svg class="connector-svg" viewBox="0 0 200 44" preserveAspectRatio="xMidYMid meet"><line x1="100" y1="2" x2="100" y2="39" stroke="var(--arrow-stroke)" stroke-width="1.6" stroke-linecap="round"/><path d="M95 34.5L100 40.5L105 34.5" fill="none" stroke="var(--arrow-stroke)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      arrowBidirectional: `<svg class="connector-svg" viewBox="0 0 200 44" preserveAspectRatio="xMidYMid meet"><line x1="100" y1="5" x2="100" y2="39" stroke="var(--arrow-stroke)" stroke-width="1.6" stroke-linecap="round"/><path d="M95 9.5L100 3.5L105 9.5" fill="none" stroke="var(--arrow-stroke)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M95 34.5L100 40.5L105 34.5" fill="none" stroke="var(--arrow-stroke)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    };
+
+    const COPY = {
+      en: {
+        title: "XTwin Architecture",
+        badge: "Pure Go · CGO_ENABLED=0",
+        subtitle: "One Microkernel, Two Worlds · Zero External Middleware",
+        tier1Label: "Entry & Workspace Presets",
+        tier1Hint: "Casual Users · Zero-Code Quickstart",
+        presets: [
+          {
+            pill: "solo",
+            pillClass: "pill",
+            name: "Personal AI Twin",
+            chips: ["Telegram Bot", "CLI & Web UI", "Local SQLite", "5-Min Setup"]
+          },
+          {
+            pill: "team / rd-team",
+            pillClass: "pill indigo",
+            name: "Enterprise AI Workforce",
+            chips: ["Feishu (lark-cli)", "DingTalk (dws)", "GitHub / GitCode / GitLab", "Multi-Agent"]
+          }
+        ],
+        topConnector: "Inbound Events · Slash Commands · Webhooks · Cron Triggers",
+        kernelLabel: "XTwin Microkernel",
+        kernelHint: "Single Static Binary · Deterministic Pipeline + Embedded Core",
+        stages: [
+          { num: "01", title: "Ingress & Filter", items: ["Persistent inbound_dedup", "Stage-1 Noise Filter", "observe Shadow Mode"] },
+          { num: "02", title: "Route & Policy Gate", items: ["Dynamic Slash Router", "Human Approval Gate", "Fingerprint Auth Guard"] },
+          { num: "03", title: "Fence & Budget", items: ["PromptPayload Fencing", "Cache-Aware Cost Ledger", "Hard-Stop Circuit Breaker"] },
+          { num: "04", title: "Execute & Outbox", items: ["3-Phase SQLite Outbox", "Deferred Replay Queue", "Repo Concurrency Slots"] }
+        ],
+        engines: [
+          { icon: "db", title: "SQLite Embedded Store", desc: "Tasks · Approvals · Audit · Usage Ledger" },
+          { icon: "book", title: "FTS5 Knowledge Flywheel", desc: "CJK/ASCII 3-Way RRF · Obsidian / Git Worktree" },
+          { icon: "clock", title: "0-Token Scheduler & Daemon", desc: "Reconcilers · Watchdog · launchd / systemd" }
+        ],
+        leftConnector: "Governance & Telemetry",
+        rightConnector: "Non-Invasive Extension Points",
+        secLabel: "Security & Diagnostics",
+        secHint: "Built-in Guardrails",
+        secItems: [
+          { icon: "shield", title: "3-Stage Security Audit", desc: "<code>xtwin security scan</code> · Static · Denoiser · --with-llm" },
+          { icon: "globe", title: "Embedded Web Control Plane", desc: "<code>xtwin serve --web</code> · CSP / CSRF · 30s Login Tickets" },
+          { icon: "activity", title: "Diagnostics & Cost Forecast", desc: "<code>xtwin doctor</code> · Spend Projection · Zero-PII /metrics" }
+        ],
+        plugLabel: "3-Tier Non-Invasive Plugins",
+        plugHint: "Power Users · No Upstream Forking",
+        plugItems: [
+          { tier: "L1", title: "Declarative Packs", desc: "<code>plugin.yaml</code> + <code>SOUL.md</code> + <code>SKILL.md</code> hot reload (zero code)" },
+          { tier: "L2", title: "Protocol & Native MCP", desc: "Any language via <code>stdio</code> JSON-RPC / Webhook + Multi-turn MCP Tools" },
+          { tier: "L3", title: "Go SDK Composition", desc: "<code>pkg/sdk</code> + <code>pkg/app.Run()</code> · xcaddy-style custom single binary" }
+        ]
+      },
+      zh: {
+        title: "XTwin 系统架构",
+        badge: "纯 Go · CGO_ENABLED=0",
+        subtitle: "单微内核覆盖个人与企业双场景 · 零外部中间件",
+        tier1Label: "场景入口与开箱预设",
+        tier1Hint: "浅度用户 · 零代码快速上手",
+        presets: [
+          {
+            pill: "solo",
+            pillClass: "pill",
+            name: "个人 AI 分身",
+            chips: ["Telegram 机器人", "CLI / Web 控制台", "内置 SQLite", "5 分钟启动"]
+          },
+          {
+            pill: "team / rd-team",
+            pillClass: "pill indigo",
+            name: "企业 AI 员工团队",
+            chips: ["飞书 (lark-cli)", "钉钉 (dws)", "GitHub / GitCode / GitLab", "多 Agent 路由"]
+          }
+        ],
+        topConnector: "消息事件 · 斜杠指令 · Webhook · 定时触发",
+        kernelLabel: "XTwin 微内核",
+        kernelHint: "单文件静态二进制 · 确定性执行管线 + 内置引擎",
+        stages: [
+          { num: "01", title: "接入与快筛", items: ["持久化去重 (Dedup)", "Stage-1 零成本快筛", "observe 影子模式"] },
+          { num: "02", title: "路由与审批门禁", items: ["动态斜杠路由", "风险分级审批门禁", "指纹防漂移鉴权"] },
+          { num: "03", title: "围栏与预算熔断", items: ["PromptPayload 围栏", "缓存感知成本账本", "超预算硬熔断保护"] },
+          { num: "04", title: "执行与可靠出站", items: ["三阶段 Outbox 账本", "延迟事件重放队列", "仓库并发槽位锁"] }
+        ],
+        engines: [
+          { icon: "db", title: "SQLite 内置状态存储", desc: "任务 · 审批 · 审计日志 · 成本账本" },
+          { icon: "book", title: "FTS5 知识与记忆飞轮", desc: "中英三路 RRF 检索 · Obsidian / Git Worktree" },
+          { icon: "clock", title: "零 Token 调度与守护进程", desc: "状态对账 · 健康看门狗 · launchd / systemd" }
+        ],
+        leftConnector: "安全治理与可观测",
+        rightConnector: "三层非侵入式扩展点",
+        secLabel: "安全审计与观测诊断",
+        secHint: "内置护栏",
+        secItems: [
+          { icon: "shield", title: "三阶段安全审计", desc: "<code>xtwin security scan</code> · 静态规则 · 降噪 · --with-llm" },
+          { icon: "globe", title: "内置 Web 控制面", desc: "<code>xtwin serve --web</code> · CSP / CSRF · 30s 登录票据" },
+          { icon: "activity", title: "健康自检与成本观测", desc: "<code>xtwin doctor</code> · 月底花费预测 · 零 PII /metrics" }
+        ],
+        plugLabel: "三层非侵入式插件体系",
+        plugHint: "深度用户 · 无需魔改上游源码",
+        plugItems: [
+          { tier: "L1", title: "声明式技能包", desc: "<code>plugin.yaml</code> + <code>SOUL.md</code> + <code>SKILL.md</code> 热加载（零代码）" },
+          { tier: "L2", title: "跨语言协议与原生 MCP", desc: "任意语言 <code>stdio</code> JSON-RPC / Webhook + 多轮 MCP 工具调用" },
+          { tier: "L3", title: "Go SDK 编译期组合", desc: "<code>pkg/sdk</code> + <code>pkg/app.Run()</code> · xcaddy 式专属单二进制" }
+        ]
+      }
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const lang = params.get("lang") === "zh" ? "zh" : "en";
+    const theme = params.get("theme") === "dark" ? "dark" : "light";
+
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.documentElement.setAttribute("data-theme", theme);
+
+    const c = COPY[lang];
+
+    const app = document.getElementById("app");
+    app.innerHTML = `
+      <header class="header">
+        <div class="brand">
+          <div class="logo">${ICONS.logo}</div>
+          <h1 class="title">${c.title}</h1>
+          <span class="mono-badge">${c.badge}</span>
+        </div>
+        <div class="subtitle">${c.subtitle}</div>
+      </header>
+
+      <section class="section">
+        <div class="section-head">
+          <div class="section-label"><span class="dot"></span>${c.tier1Label}</div>
+          <div class="section-hint">${c.tier1Hint}</div>
+        </div>
+        <div class="presets-grid">
+          ${c.presets.map(p => `
+            <div class="preset-card">
+              <div class="preset-top">
+                <div class="preset-title-wrap">
+                  <span class="${p.pillClass}">${p.pill}</span>
+                  <span class="preset-name">${p.name}</span>
+                </div>
+              </div>
+              <div class="chips">
+                ${p.chips.map(ch => `<span class="chip">${ch}</span>`).join("")}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </section>
+
+      <div class="connector-row">
+        ${ICONS.arrowDown}
+        <span class="connector-pill">${c.topConnector}</span>
+      </div>
+
+      <section class="section kernel">
+        <div class="section-head">
+          <div class="section-label"><span class="dot"></span>${c.kernelLabel}</div>
+          <div class="section-hint">${c.kernelHint}</div>
+        </div>
+
+        <div class="pipeline">
+          ${c.stages.map((s, idx) => `
+            <div class="stage-card">
+              <div class="stage-head">
+                <span class="step-num">${s.num}</span>
+                <span class="stage-title">${s.title}</span>
+              </div>
+              <ul class="stage-items">
+                ${s.items.map(it => `<li>${it}</li>`).join("")}
+              </ul>
+            </div>
+            ${idx < c.stages.length - 1 ? `<div class="pipe-arrow">${ICONS.arrowRight}</div>` : ""}
+          `).join("")}
+        </div>
+
+        <div class="kernel-divider"></div>
+
+        <div class="engines-grid">
+          ${c.engines.map(e => `
+            <div class="engine-card">
+              <div class="icon-box">${ICONS[e.icon]}</div>
+              <div>
+                <div class="engine-title">${e.title}</div>
+                <div class="engine-desc">${e.desc}</div>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </section>
+
+      <div class="connector-dual">
+        <div class="connector-slot">
+          ${ICONS.arrowDown}
+          <span class="connector-pill">${c.leftConnector}</span>
+        </div>
+        <div class="connector-slot">
+          ${ICONS.arrowBidirectional}
+          <span class="connector-pill">${c.rightConnector}</span>
+        </div>
+      </div>
+
+      <div class="bottom-grid">
+        <section class="section">
+          <div class="section-head">
+            <div class="section-label emerald"><span class="dot"></span>${c.secLabel}</div>
+            <div class="section-hint">${c.secHint}</div>
+          </div>
+          <div class="stack-list">
+            ${c.secItems.map(item => `
+              <div class="row-card">
+                <div class="icon-box emerald">${ICONS[item.icon]}</div>
+                <div class="row-body">
+                  <div class="row-title">${item.title}</div>
+                  <div class="row-desc">${item.desc}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </section>
+
+        <section class="section">
+          <div class="section-head">
+            <div class="section-label sky"><span class="dot"></span>${c.plugLabel}</div>
+            <div class="section-hint">${c.plugHint}</div>
+          </div>
+          <div class="stack-list">
+            ${c.plugItems.map(item => `
+              <div class="row-card">
+                <div class="tier-badge">${item.tier}</div>
+                <div class="row-body">
+                  <div class="row-title">${item.title}</div>
+                  <div class="row-desc">${item.desc}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </section>
+      </div>
+    `;
+  </script>
+</body>
+</html>
