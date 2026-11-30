@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,7 +45,19 @@ func (n *notifyingServerStore) ListenChanges(ctx context.Context, handler func(s
 func TestEventsStreamSQLiteReturns501AndFanOutSharesSingleListener(t *testing.T) {
 	srv, st, eng, token := setupTestServer(t, "127.0.0.1:0", "XTWIN_TEST_WEB_TOKEN")
 
-	// Default SQLite backend does not implement ChangeNotifier -> clean 501 JSON response.
+	// Default SQLite backend reports realtime_events=false in /api/overview and 501 on /api/v1/events/stream.
+	ovReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/overview", nil)
+	ovReq.Header.Set("Authorization", "Bearer "+token)
+	ovRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(ovRec, ovReq)
+	var ovPayload struct {
+		StoreBackend   string `json:"store_backend"`
+		RealtimeEvents bool   `json:"realtime_events"`
+	}
+	if ovRec.Code != http.StatusOK || json.Unmarshal(ovRec.Body.Bytes(), &ovPayload) != nil || ovPayload.RealtimeEvents || ovPayload.StoreBackend != "sqlite" {
+		t.Fatalf("expected sqlite overview with realtime_events=false, got %d body=%s", ovRec.Code, ovRec.Body.String())
+	}
+
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/events/stream", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()

@@ -76,6 +76,10 @@
   let activeTab = "chat";
   let currentPaused = false;
   let defaultPluginsDir = "";
+  let realtimeEnabled = false;
+  let sseSource = null;
+  let sseFetchAbort = null;
+  let sseRefreshTimer = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -209,6 +213,13 @@
     }
 
     defaultPluginsDir = data.plugins_dir || "";
+    if (data.realtime_events) {
+      realtimeEnabled = true;
+      ensureRealtimeStream();
+    } else if (realtimeEnabled) {
+      realtimeEnabled = false;
+      closeRealtimeStream();
+    }
     if (!$("sec-path").value && defaultPluginsDir) {
       $("sec-path").placeholder = defaultPluginsDir;
     }
@@ -455,6 +466,90 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
+  function scheduleRealtimeRefresh() {
+    if (sseRefreshTimer) return;
+    sseRefreshTimer = setTimeout(() => {
+      sseRefreshTimer = null;
+      refreshAll();
+    }, 250);
+  }
+
+  function closeRealtimeStream() {
+    if (sseSource) {
+      sseSource.close();
+      sseSource = null;
+    }
+    if (sseFetchAbort) {
+      sseFetchAbort.abort();
+      sseFetchAbort = null;
+    }
+  }
+
+  async function runBearerSSELoop(token, controller) {
+    let backoffMs = 500;
+    while (!controller.signal.aborted && realtimeEnabled) {
+      try {
+        const res = await fetch("/api/v1/events/stream", {
+          headers: { Authorization: "Bearer " + token, Accept: "text/event-stream" },
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+        if (res.status === 401 || res.status === 403 || res.status === 501 || !res.ok || !res.body) {
+          return;
+        }
+        backoffMs = 500;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (let i = 0; i < frames.length; i++) {
+            const frame = frames[i];
+            if (frame.indexOf("data:") !== -1) {
+              scheduleRealtimeRefresh();
+            }
+          }
+        }
+      } catch (_err) {
+        if (controller.signal.aborted) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 5000);
+    }
+  }
+
+  function ensureRealtimeStream() {
+    if (!realtimeEnabled) return;
+    const token = sessionStorage.getItem("xtwin_web_token") || "";
+    if (token) {
+      if (sseSource) {
+        sseSource.close();
+        sseSource = null;
+      }
+      if (sseFetchAbort) return;
+      sseFetchAbort = new AbortController();
+      runBearerSSELoop(token, sseFetchAbort);
+      return;
+    }
+    if (sseFetchAbort) {
+      sseFetchAbort.abort();
+      sseFetchAbort = null;
+    }
+    if (sseSource || typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/v1/events/stream");
+    ["gate.mode_changed", "gate.paused_changed", "gate.executor_changed", "gate.radar_changed", "approval.created", "approval.transitioned", "approval.reopened", "effect.reconciled", "deferred.enqueued", "change"].forEach((evName) => {
+      es.addEventListener(evName, () => scheduleRealtimeRefresh());
+    });
+    es.onmessage = () => scheduleRealtimeRefresh();
+    sseSource = es;
+  }
+
+  window.addEventListener("beforeunload", closeRealtimeStream);
+
   async function refreshAll() {
     showError("");
     try {
@@ -510,6 +605,7 @@
     const val = $("token-input").value.trim();
     if (val) sessionStorage.setItem("xtwin_web_token", val);
     else sessionStorage.removeItem("xtwin_web_token");
+    closeRealtimeStream();
     closeTokenModal();
     refreshAll();
   };

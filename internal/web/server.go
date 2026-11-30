@@ -471,6 +471,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"agents_dir":          agentsDir,
 		"workspace_root":      cfg.WorkspaceRoot,
 		"budget_limit_usd":    cfg.Budget.MonthlyLimitUSD,
+		"store_backend":       s.opts.Store.BackendName(),
+		"realtime_events":     s.eventsHub != nil,
 		"version":             version.Get(),
 	})
 }
