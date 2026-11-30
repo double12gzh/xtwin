@@ -62,7 +62,7 @@ type app struct {
 
 type runtimeDeps struct {
 	cfg         *config.Config
-	store       *store.Store
+	store       store.Repository
 	host        *pluginhost.Host
 	mcp         *mcp.Manager
 	tools       sdk.ToolProvider
@@ -246,7 +246,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	}, nil
 }
 
-func mountConfiguredAdapters(cfg *config.Config, st *store.Store, host *pluginhost.Host) {
+func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *pluginhost.Host) {
 	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica" || cfg.HasAgentUsingExecutor("multica")) {
 		host.MountExecutor(multica.New(*cfg.Executors.Multica), "adapter")
 	}
@@ -386,9 +386,9 @@ func (e *kernelEffectExecutor) RunEffect(
 	return out.ResultJSON, out.Cached, err
 }
 
-func buildGitVaultOptions(cfg *config.Config, st *store.Store) []knowledge.GitVaultOption {
+func buildGitVaultOptions(cfg *config.Config, st store.Repository) []knowledge.GitVaultOption {
 	var opts []knowledge.GitVaultOption
-	if st != nil {
+	if !store.IsNil(st) {
 		opts = append(opts,
 			knowledge.WithGitStore(st),
 			knowledge.WithGitEffectExecutor(&kernelEffectExecutor{runner: kernel.NewEffectRunner(st)}),

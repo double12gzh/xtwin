@@ -87,12 +87,27 @@ type sessionClaims struct {
 	Nonce    string `json:"nonce"`
 }
 
+// ServerStore defines the persistence contract required by the embedded Web Console control plane.
+// It is composed from store subdomain interfaces and decouples web handlers from SQLite internals.
+type ServerStore interface {
+	store.BackendDescriber
+	store.GateStore
+	store.AuditStore
+	store.CursorStore
+	store.ApprovalStore
+	store.UsageStore
+	store.EffectStore
+	store.DeferredEventStore
+	store.WebControlStore
+	store.KnowledgeStore
+}
+
 // Options bundles runtime dependencies injected into the embedded Web Console server.
 type Options struct {
 	Addr         string
 	AuthTokenEnv string
 	Config       *config.Config
-	Store        *store.Store
+	Store        ServerStore
 	Host         *pluginhost.Host
 	Engine       *kernel.Engine
 	Tools        sdk.ToolProvider
@@ -115,7 +130,7 @@ type Server struct {
 // New constructs a validated Web Console Server.
 // Non-loopback bind addresses strictly require an auth token via auth_token_env to prevent accidental public exposure.
 func New(opts Options) (*Server, error) {
-	if opts.Config == nil || opts.Store == nil || opts.Engine == nil {
+	if opts.Config == nil || store.IsNil(opts.Store) || opts.Engine == nil {
 		return nil, errcode.ErrConfigInvalid.WithMsg("web server requires config, store, and engine")
 	}
 	addr := strings.TrimSpace(opts.Addr)

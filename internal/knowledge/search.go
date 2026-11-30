@@ -116,14 +116,17 @@ func WithSearchNow(nowFn func() time.Time) SearchOption {
 // Searcher executes 3-way hybrid RRF (k=60) retrieval over SQLite FTS5 BM25,
 // exact identifier/path/tag matching, and optional Fail-Open cosine similarity.
 type Searcher struct {
-	store    *store.Store
+	store    store.KnowledgeStore
 	vaults   map[string]VaultProvider
 	embedder *Embedder
 	nowFn    func() time.Time
 }
 
 // NewSearcher constructs a Searcher backed by st and optional SearchOption hooks.
-func NewSearcher(st *store.Store, opts ...SearchOption) *Searcher {
+func NewSearcher(st store.KnowledgeStore, opts ...SearchOption) *Searcher {
+	if store.IsNil(st) {
+		st = nil
+	}
 	s := &Searcher{
 		store:  st,
 		vaults: make(map[string]VaultProvider),

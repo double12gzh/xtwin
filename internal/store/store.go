@@ -227,6 +227,16 @@ func (s *Store) DBPath() string {
 	return s.dbPath
 }
 
+// BackendName returns the logical storage engine identifier ("sqlite").
+func (s *Store) BackendName() string {
+	return "sqlite"
+}
+
+// BackendInfo returns a human-readable, secret-free backend status prefix for health diagnostics.
+func (s *Store) BackendInfo() string {
+	return fmt.Sprintf("SQLite ready at %s", s.dbPath)
+}
+
 func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor string) error {
 	if defaultGateMode == "" {
 		defaultGateMode = "AUTO"

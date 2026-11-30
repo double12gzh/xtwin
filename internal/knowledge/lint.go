@@ -140,7 +140,7 @@ func WithLintStaleDays(days int) LintOption {
 // Linter inspects Markdown knowledge vaults for broken wikilinks, invalid YAML frontmatter,
 // expired valid_until notes, and zero-hit zombie notes.
 type Linter struct {
-	store           *store.Store
+	store           store.KnowledgeStore
 	vaults          map[string]VaultProvider
 	vaultOrder      []string
 	nowFn           func() time.Time
@@ -148,7 +148,10 @@ type Linter struct {
 }
 
 // NewLinter constructs a Linter with an optional telemetry store and functional options.
-func NewLinter(st *store.Store, opts ...LintOption) *Linter {
+func NewLinter(st store.KnowledgeStore, opts ...LintOption) *Linter {
+	if store.IsNil(st) {
+		st = nil
+	}
 	l := &Linter{
 		store:           st,
 		vaults:          make(map[string]VaultProvider),

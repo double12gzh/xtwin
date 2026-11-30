@@ -56,15 +56,18 @@ type SyncStats struct {
 	DurationMS int64    `json:"duration_ms"`
 }
 
-// Syncer incrementally synchronizes a VaultProvider into SQLite kb_notes, kb_notes_fts, and optional kb_embeddings.
+// Syncer incrementally synchronizes a VaultProvider into kb_notes, kb_notes_fts, and optional kb_embeddings.
 type Syncer struct {
-	store    *store.Store
+	store    store.KnowledgeStore
 	tokenize TokenizerFunc
 	embedFn  EmbedFunc
 }
 
 // NewSyncer constructs a Syncer backed by st using the pure-Go CJK+ASCII Tokenize function by default.
-func NewSyncer(st *store.Store, opts ...SyncOption) *Syncer {
+func NewSyncer(st store.KnowledgeStore, opts ...SyncOption) *Syncer {
+	if store.IsNil(st) {
+		st = nil
+	}
 	s := &Syncer{
 		store:    st,
 		tokenize: Tokenize,
@@ -79,7 +82,7 @@ func NewSyncer(st *store.Store, opts ...SyncOption) *Syncer {
 
 // NewConfiguredSyncer constructs a Syncer wired with pure-Go Tokenize and an optional
 // Fail-Open Embedder when cfg.Embedding.Enabled is true.
-func NewConfiguredSyncer(st *store.Store, cfg config.KnowledgeConfig, opts ...SyncOption) *Syncer {
+func NewConfiguredSyncer(st store.KnowledgeStore, cfg config.KnowledgeConfig, opts ...SyncOption) *Syncer {
 	allOpts := make([]SyncOption, 0, len(opts)+2)
 	allOpts = append(allOpts, WithTokenizer(Tokenize))
 	if cfg.Embedding.Enabled {

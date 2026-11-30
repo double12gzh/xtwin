@@ -37,11 +37,14 @@ type EffectOutcome struct {
 // EffectRunner enforces the strict 3-phase Outbox transaction boundary:
 // short ReserveEffect TX -> external I/O outside TX -> short FinalizeEffect TX.
 type EffectRunner struct {
-	store *store.Store
+	store store.EffectStore
 }
 
-// NewEffectRunner constructs an EffectRunner backed by the given SQLite store.
-func NewEffectRunner(st *store.Store) *EffectRunner {
+// NewEffectRunner constructs an EffectRunner backed by the given Outbox effect store.
+func NewEffectRunner(st store.EffectStore) *EffectRunner {
+	if store.IsNil(st) {
+		st = nil
+	}
 	return &EffectRunner{store: st}
 }
 

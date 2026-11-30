@@ -89,10 +89,18 @@ type ArchiveResult struct {
 	Writeback WritebackResult `json:"writeback"`
 }
 
+// GovernStore defines the persistence contract required by Governor for draft lifecycle,
+// approval gate creation, and audit logging.
+type GovernStore interface {
+	store.KBDraftStore
+	store.ApprovalStore
+	store.AuditStore
+}
+
 // Governor implements governed draft capture, approval-gated promotion, global WikiLink rewriting, and archival.
 type Governor struct {
 	cfg          config.KnowledgeConfig
-	store        *store.Store
+	store        GovernStore
 	searcher     *Searcher
 	syncer       *Syncer
 	vaults       map[string]VaultProvider
@@ -101,7 +109,10 @@ type Governor struct {
 }
 
 // NewGovernor constructs a Governor wired with store, searcher, syncer, and configured vaults.
-func NewGovernor(cfg config.KnowledgeConfig, st *store.Store, searcher *Searcher, syncer *Syncer, vaults ...VaultProvider) *Governor {
+func NewGovernor(cfg config.KnowledgeConfig, st GovernStore, searcher *Searcher, syncer *Syncer, vaults ...VaultProvider) *Governor {
+	if store.IsNil(st) {
+		st = nil
+	}
 	vaultMap := make(map[string]VaultProvider, len(vaults))
 	order := make([]string, 0, len(vaults))
 	for _, v := range vaults {
