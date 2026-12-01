@@ -26,17 +26,23 @@ import (
 )
 
 type stubTracker struct {
-	synced  map[string]string
-	records []sdk.TrackerRecord
+	synced       map[string]string
+	syncedFields map[string]map[string]any
+	syncErr      error
+	records      []sdk.TrackerRecord
 }
 
 func (s *stubTracker) Name() string { return "stub_tracker" }
-func (s *stubTracker) SyncTask(_ context.Context, taskID, status string, _ map[string]any) error {
+func (s *stubTracker) SyncTask(_ context.Context, taskID, status string, fields map[string]any) error {
 	if s.synced == nil {
 		s.synced = map[string]string{}
 	}
+	if s.syncedFields == nil {
+		s.syncedFields = map[string]map[string]any{}
+	}
 	s.synced[taskID] = status
-	return nil
+	s.syncedFields[taskID] = fields
+	return s.syncErr
 }
 func (s *stubTracker) Health(_ context.Context) sdk.HealthReport {
 	return sdk.HealthReport{Name: "stub_tracker", Kind: "tracker", State: sdk.HealthHealthy}
@@ -58,6 +64,9 @@ func TestForgePRReconcilerAndTrackerWatcherJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.UpdateTaskStatus(ctx, task.ID, store.TaskStatusPROpen, "demo", 42, "https://example/pr/42", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, task.ID, store.TaskPatch{SourceRef: "rec_demo_42"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.AcquireSlot(ctx, "demo", task.ID, "dev", "pr"); err != nil {
@@ -83,7 +92,7 @@ func TestForgePRReconcilerAndTrackerWatcherJobs(t *testing.T) {
 
 	recJob := NewForgePRReconcilerJob(cfg, st, []sdk.Tracker{tr})
 	recJob.fetcher = func(_ context.Context, _ config.RepoConfig, prNum int) (sdk.PRSummary, error) {
-		return sdk.PRSummary{Number: prNum, State: "closed", Merged: true, HTMLURL: "https://example/pr/42"}, nil
+		return sdk.PRSummary{Number: prNum, State: "closed", Merged: true, Head: "feat/demo-42", HTMLURL: "https://example/pr/42"}, nil
 	}
 
 	var emitted []sdk.Event
@@ -102,6 +111,40 @@ func TestForgePRReconcilerAndTrackerWatcherJobs(t *testing.T) {
 	}
 	if tr.synced[task.ID] != store.TaskStatusMerged {
 		t.Fatalf("expected tracker synced as merged, got %#v", tr.synced)
+	}
+	if sf := tr.syncedFields[task.ID]; sf["record_id"] != "rec_demo_42" || sf["head"] != "feat/demo-42" || sf["repo"] != "demo" {
+		t.Fatalf("expected source_ref and head forwarded to tracker SyncTask, got %#v", sf)
+	}
+	// Verify tracker sync failure raises an alert instead of silently hiding drift.
+	taskFail, err := st.CreateTask(ctx, "Closed PR", "dev", store.TaskStatusPROpen, "cli", "", "req-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, taskFail.ID, store.TaskPatch{Repo: "demo", PRNumber: 43, PRURL: "https://example/pr/43"}); err != nil {
+		t.Fatal(err)
+	}
+	tr.syncErr = errors.New("bitable write rejected")
+	resErr, err := recJob.Run(ctx, false)
+	if err != nil || resErr.Changed != 1 || len(resErr.Alerts) != 1 || resErr.Alerts[0].Severity != sdk.HealthWarning {
+		t.Fatalf("expected warning alert on tracker sync error, got %#v err=%v", resErr, err)
+	}
+	tr.syncErr = nil
+	// Verify empty PR HTMLURL falls back to stored task.PRURL.
+	taskFallback, err := st.CreateTask(ctx, "Fallback URL PR", "dev", store.TaskStatusPROpen, "cli", "", "req-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, taskFallback.ID, store.TaskPatch{Repo: "demo", PRNumber: 44, PRURL: "https://example/pr/44"}); err != nil {
+		t.Fatal(err)
+	}
+	recJob.fetcher = func(_ context.Context, _ config.RepoConfig, prNum int) (sdk.PRSummary, error) {
+		return sdk.PRSummary{Number: prNum, State: "closed", Merged: true, HTMLURL: ""}, nil
+	}
+	if _, err := recJob.Run(ctx, false); err != nil {
+		t.Fatalf("fallback URL reconcile failed: %v", err)
+	}
+	if sf := tr.syncedFields[taskFallback.ID]; sf["pr_url"] != "https://example/pr/44" {
+		t.Fatalf("expected stored task PRURL preserved when forge omits HTMLURL, got %#v", sf)
 	}
 	// Verify concurrency slot was released.
 	if err := st.AcquireSlot(ctx, "demo", "RD-999", "dev", "next"); err != nil {
