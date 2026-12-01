@@ -109,6 +109,34 @@ func (q *Queries) GetSyncCursorForUpdate(ctx context.Context, key string) (GetSy
 	return i, err
 }
 
+const getTask = `-- name: GetTask :one
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+FROM tasks
+WHERE id = $1
+`
+
+func (q *Queries) GetTask(ctx context.Context, id string) (Task, error) {
+	row := q.db.QueryRowContext(ctx, getTask, id)
+	var i Task
+	err := row.Scan(
+		&i.ID,
+		&i.Title,
+		&i.AgentName,
+		&i.Status,
+		&i.Channel,
+		&i.ExternalID,
+		&i.RequestID,
+		&i.Repo,
+		&i.PrNumber,
+		&i.PrUrl,
+		&i.Worktree,
+		&i.SourceRef,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const insertAuditLog = `-- name: InsertAuditLog :exec
 INSERT INTO audit_logs (request_id, actor, action, target, status, summary, duration_ms, created_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -466,6 +494,49 @@ func (q *Queries) UpdateSlot(ctx context.Context, arg UpdateSlotParams) error {
 		arg.Resource,
 	)
 	return err
+}
+
+const updateTaskMetadata = `-- name: UpdateTaskMetadata :execrows
+UPDATE tasks
+SET status = CASE WHEN $1::text != '' THEN $1::text ELSE status END,
+    repo = CASE WHEN $2::text != '' THEN $2::text ELSE repo END,
+    pr_number = CASE WHEN $3::integer > 0 THEN $3::integer ELSE pr_number END,
+    pr_url = CASE WHEN $4::text != '' THEN $4::text ELSE pr_url END,
+    worktree = CASE WHEN $5::text != '' THEN $5::text ELSE worktree END,
+    source_ref = CASE WHEN $6::text != '' THEN $6::text ELSE source_ref END,
+    external_id = CASE WHEN $7::text != '' THEN $7::text ELSE external_id END,
+    updated_at = $8::text
+WHERE id = $9::text
+`
+
+type UpdateTaskMetadataParams struct {
+	Status     string
+	Repo       string
+	PrNumber   int32
+	PrUrl      string
+	Worktree   string
+	SourceRef  string
+	ExternalID string
+	UpdatedAt  string
+	ID         string
+}
+
+func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadataParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateTaskMetadata,
+		arg.Status,
+		arg.Repo,
+		arg.PrNumber,
+		arg.PrUrl,
+		arg.Worktree,
+		arg.SourceRef,
+		arg.ExternalID,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const updateTaskStatus = `-- name: UpdateTaskStatus :execrows

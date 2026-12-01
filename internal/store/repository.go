@@ -23,12 +23,25 @@ type GateStore interface {
 	SetRadarMode(ctx context.Context, radarMode, actor string) (GateState, error)
 }
 
+// TaskPatch specifies optional non-empty metadata fields to update on an existing task.
+type TaskPatch struct {
+	Status     string
+	Repo       string
+	PRNumber   int
+	PRURL      string
+	Worktree   string
+	SourceRef  string
+	ExternalID string
+}
+
 // TaskStore manages canonical work items tracked by XTwin.
 type TaskStore interface {
 	CreateTask(ctx context.Context, title, agentName, status, channel, externalID, requestID string) (Task, error)
+	GetTask(ctx context.Context, taskID string) (Task, error)
 	ListTasks(ctx context.Context, limit int) ([]Task, error)
 	ListTasksByStatus(ctx context.Context, status string, limit int) ([]Task, error)
 	UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error
+	UpdateTask(ctx context.Context, taskID string, patch TaskPatch) (Task, error)
 }
 
 // SlotStore manages exclusive concurrency locks over logical workspace resources.
