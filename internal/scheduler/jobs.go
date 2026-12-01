@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/doctor"
@@ -72,11 +74,21 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 		}
 		repoName, repoCfg, ok := j.cfg.ResolveRepo(task.Repo)
 		if !ok {
+			logger.Warn(ctx, "skipping pr_open task with unknown repo",
+				zap.String("task_id", task.ID),
+				zap.String("repo", task.Repo),
+			)
 			continue
 		}
 		res.Checked++
 		pr, fetchErr := j.fetchPR(ctx, repoCfg, task.PRNumber)
 		if fetchErr != nil {
+			logger.Warn(ctx, "failed fetching remote PR state during reconciliation",
+				zap.String("task_id", task.ID),
+				zap.String("repo", repoName),
+				zap.Int("pr_number", task.PRNumber),
+				zap.String("error", logger.RedactSecrets(fetchErr.Error())),
+			)
 			continue
 		}
 		isMerged := pr.Merged || strings.EqualFold(pr.State, "merged")
@@ -88,18 +100,66 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 		if isMerged {
 			newStatus = store.TaskStatusMerged
 		}
+		prURL := strings.TrimSpace(pr.HTMLURL)
+		if prURL == "" {
+			prURL = strings.TrimSpace(task.PRURL)
+		}
 		res.Changed++
 		if dryRun {
 			continue
 		}
-		_ = j.store.UpdateTaskStatus(ctx, task.ID, newStatus, repoName, task.PRNumber, pr.HTMLURL, "")
-		_ = j.store.ReleaseSlot(ctx, repoName, task.ID)
-		for _, tr := range j.trackers {
-			_ = tr.SyncTask(ctx, task.ID, newStatus, map[string]any{
-				"repo":      repoName,
-				"pr_number": task.PRNumber,
-				"pr_url":    pr.HTMLURL,
+		if err := j.store.UpdateTaskStatus(ctx, task.ID, newStatus, repoName, task.PRNumber, prURL, ""); err != nil {
+			redacted := logger.RedactSecrets(err.Error())
+			logger.Warn(ctx, "failed updating reconciled task status",
+				zap.String("task_id", task.ID),
+				zap.String("status", newStatus),
+				zap.String("error", redacted),
+			)
+			res.Alerts = append(res.Alerts, sdk.AlertNotice{
+				Key:      fmt.Sprintf("pr_reconcile_store:%s", task.ID),
+				Severity: sdk.HealthWarning,
+				Title:    fmt.Sprintf("Failed persisting reconciled status for %s", task.ID),
+				Body:     redacted,
 			})
+			continue
+		}
+		_ = j.store.ReleaseSlot(ctx, repoName, task.ID)
+		_ = j.store.RecordAudit(ctx, store.AuditEntry{
+			RequestID: logger.RequestIDFromContext(ctx),
+			Actor:     "scheduler",
+			Action:    "forge.pr_reconcile",
+			Target:    task.ID,
+			Status:    newStatus,
+			Summary:   fmt.Sprintf("reconciled %s PR #%d -> %s (%s)", repoName, task.PRNumber, newStatus, prURL),
+		})
+		syncFields := map[string]any{
+			"repo":      repoName,
+			"pr_number": task.PRNumber,
+			"pr_url":    prURL,
+			"progress":  fmt.Sprintf("PR #%d %s (%s)", task.PRNumber, newStatus, prURL),
+		}
+		if strings.TrimSpace(pr.Head) != "" {
+			syncFields["head"] = strings.TrimSpace(pr.Head)
+		}
+		if strings.TrimSpace(task.SourceRef) != "" {
+			syncFields["record_id"] = strings.TrimSpace(task.SourceRef)
+			syncFields["source_ref"] = strings.TrimSpace(task.SourceRef)
+		}
+		for _, tr := range j.trackers {
+			if syncErr := tr.SyncTask(ctx, task.ID, newStatus, syncFields); syncErr != nil {
+				redacted := logger.RedactSecrets(syncErr.Error())
+				logger.Warn(ctx, "failed syncing reconciled task to tracker",
+					zap.String("task_id", task.ID),
+					zap.String("tracker", tr.Name()),
+					zap.String("error", redacted),
+				)
+				res.Alerts = append(res.Alerts, sdk.AlertNotice{
+					Key:      fmt.Sprintf("tracker_sync:%s:%s", tr.Name(), task.ID),
+					Severity: sdk.HealthWarning,
+					Title:    fmt.Sprintf("Tracker %s sync failed for %s", tr.Name(), task.ID),
+					Body:     redacted,
+				})
+			}
 		}
 		// Conservative opt-in worktree cleanup (strictly confined inside <workspace_root>/.worktrees).
 		if j.cfg.Scheduler.CleanupWorktree && task.Worktree != "" && repoCfg.Path != "" {
