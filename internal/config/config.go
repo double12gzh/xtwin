@@ -213,6 +213,8 @@ type FeishuBaseTrackerConfig struct {
 	TableID         string            `json:"table_id,omitempty" yaml:"table_id,omitempty"`
 	CLIBin          string            `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
 	StatusMapping   map[string]string `json:"status_mapping,omitempty" yaml:"status_mapping,omitempty"`
+	FieldMapping    map[string]string `json:"field_mapping,omitempty" yaml:"field_mapping,omitempty"`
+	SelectFields    []string          `json:"select_fields,omitempty" yaml:"select_fields,omitempty"`
 	TriggerStatuses []string          `json:"trigger_statuses,omitempty" yaml:"trigger_statuses,omitempty"`
 }
 

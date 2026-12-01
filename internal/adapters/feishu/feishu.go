@@ -547,28 +547,42 @@ func NewBaseTracker(cfg config.FeishuBaseTrackerConfig) *BaseTracker {
 func (b *BaseTracker) Name() string { return "feishu_base" }
 
 // SyncTask upserts a task record into the configured Feishu Base table.
+// It honors optional field_mapping, select_fields, and status_mapping from config.yaml,
+// and resolves an existing record_id from fields or via PollRecords lookup to update in place.
 func (b *BaseTracker) SyncTask(ctx context.Context, taskID, status string, fields map[string]any) error {
 	if strings.TrimSpace(b.cfg.BaseToken) == "" || strings.TrimSpace(b.cfg.TableID) == "" {
 		return errcode.ErrConfigInvalid.
 			WithMsg("feishu_base tracker requires base_token and table_id").
 			WithHint("set trackers.feishu_base.base_token and table_id in config.yaml or .env")
 	}
-	payload := make(map[string]any, len(fields)+2)
-	for k, v := range fields {
-		payload[k] = v
+
+	recordID := extractRecordID(fields)
+	if recordID == "" && strings.TrimSpace(taskID) != "" {
+		foundID, err := b.findRecordID(ctx, taskID, extractScalar(fields[fieldKeyPRURL]))
+		if err != nil {
+			return err
+		}
+		recordID = foundID
 	}
-	payload["task_id"] = taskID
-	payload["status"] = b.mapStatus(status)
+
+	payload := b.buildSyncPayload(taskID, status, recordID, fields)
+	if len(payload) == 0 {
+		return nil
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
-	_, err = runLarkJSON(ctx, b.bin, b.execFn, []string{
+	args := []string{
 		"base", "+record-upsert", "--as", "user",
 		"--base-token", b.cfg.BaseToken,
 		"--table-id", b.cfg.TableID,
-		"--json", string(raw),
-	}, "")
+	}
+	if recordID != "" {
+		args = append(args, "--record-id", recordID)
+	}
+	args = append(args, "--json", string(raw))
+	_, err = runLarkJSON(ctx, b.bin, b.execFn, args, "")
 	return err
 }
 
