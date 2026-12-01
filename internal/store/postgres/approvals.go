@@ -37,6 +37,22 @@ func approvalFromSQLC(row sqlcgen.Approval) store.Approval {
 	}
 }
 
+// GetTask retrieves a single task by ID from PostgreSQL.
+func (s *Store) GetTask(ctx context.Context, taskID string) (store.Task, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return store.Task{}, errcode.ErrParamMissing.WithMsg("task id is required")
+	}
+	row, err := s.queries.GetTask(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", id))
+	}
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	return taskFromSQLC(row), nil
+}
+
 // UpdateTaskStatus transitions a task's canonical status and optionally updates PR metadata.
 func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error {
 	n, err := s.queries.UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
@@ -55,6 +71,32 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo strin
 		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
 	}
 	return nil
+}
+
+// UpdateTask updates non-empty status, repo, PR, worktree, source_ref, and external_id fields on a task and returns the updated record.
+func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskPatch) (store.Task, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return store.Task{}, errcode.ErrParamMissing.WithMsg("task id is required")
+	}
+	n, err := s.queries.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
+		Status:     strings.TrimSpace(patch.Status),
+		Repo:       strings.TrimSpace(patch.Repo),
+		PrNumber:   int32(patch.PRNumber),
+		PrUrl:      strings.TrimSpace(patch.PRURL),
+		Worktree:   strings.TrimSpace(patch.Worktree),
+		SourceRef:  strings.TrimSpace(patch.SourceRef),
+		ExternalID: strings.TrimSpace(patch.ExternalID),
+		UpdatedAt:  nowRFC3339(),
+		ID:         id,
+	})
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	if n == 0 {
+		return store.Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", id))
+	}
+	return s.GetTask(ctx, id)
 }
 
 // ListTasksByStatus returns tasks matching canonical status (e.g. "pr_open").

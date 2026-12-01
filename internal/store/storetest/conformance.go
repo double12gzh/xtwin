@@ -104,6 +104,23 @@ func testGateTasksSlotsAuditCursors(ctx context.Context, t *testing.T, repo stor
 	if err := repo.UpdateTaskStatus(ctx, "NO-SUCH-TASK", store.TaskStatusClosed, "", 0, "", ""); !errors.Is(err, errcode.ErrTaskNotFound) {
 		t.Fatalf("expected ErrTaskNotFound for missing task, got %v", err)
 	}
+	gotTask, err := repo.GetTask(ctx, t1.ID)
+	if err != nil || gotTask.ID != t1.ID || gotTask.PRNumber != 17 || gotTask.Worktree != "/tmp/wt1" {
+		t.Fatalf("unexpected GetTask: %+v err=%v", gotTask, err)
+	}
+	if _, err := repo.GetTask(ctx, "NO-SUCH-TASK"); !errors.Is(err, errcode.ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound from GetTask, got %v", err)
+	}
+	patchedTask, err := repo.UpdateTask(ctx, t1.ID, store.TaskPatch{
+		SourceRef:  "rec_12345",
+		ExternalID: "ext-updated-1",
+	})
+	if err != nil || patchedTask.Status != store.TaskStatusPROpen || patchedTask.PRNumber != 17 || patchedTask.SourceRef != "rec_12345" || patchedTask.ExternalID != "ext-updated-1" {
+		t.Fatalf("unexpected UpdateTask result: %+v err=%v", patchedTask, err)
+	}
+	if _, err := repo.UpdateTask(ctx, "NO-SUCH-TASK", store.TaskPatch{Status: store.TaskStatusClosed}); !errors.Is(err, errcode.ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound from UpdateTask, got %v", err)
+	}
 	prTasks, err := repo.ListTasksByStatus(ctx, store.TaskStatusPROpen, 10)
 	if err != nil || len(prTasks) != 1 || prTasks[0].ID != t1.ID || prTasks[0].PRNumber != 17 {
 		t.Fatalf("unexpected ListTasksByStatus: %+v err=%v", prTasks, err)

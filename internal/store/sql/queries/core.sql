@@ -31,6 +31,11 @@ WHERE id = 1;
 INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_id, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
+-- name: GetTask :one
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+FROM tasks
+WHERE id = ?;
+
 -- name: ListTasks :many
 SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
 FROM tasks
@@ -54,6 +59,18 @@ SET status = CASE WHEN CAST(sqlc.arg(status) AS TEXT) != '' THEN CAST(sqlc.arg(s
     pr_number = CASE WHEN CAST(sqlc.arg(pr_number) AS INTEGER) > 0 THEN CAST(sqlc.arg(pr_number) AS INTEGER) ELSE pr_number END,
     pr_url = CASE WHEN CAST(sqlc.arg(pr_url) AS TEXT) != '' THEN CAST(sqlc.arg(pr_url) AS TEXT) ELSE pr_url END,
     worktree = CASE WHEN CAST(sqlc.arg(worktree) AS TEXT) != '' THEN CAST(sqlc.arg(worktree) AS TEXT) ELSE worktree END,
+    updated_at = CAST(sqlc.arg(updated_at) AS TEXT)
+WHERE id = CAST(sqlc.arg(id) AS TEXT);
+
+-- name: UpdateTaskMetadata :execrows
+UPDATE tasks
+SET status = CASE WHEN CAST(sqlc.arg(status) AS TEXT) != '' THEN CAST(sqlc.arg(status) AS TEXT) ELSE status END,
+    repo = CASE WHEN CAST(sqlc.arg(repo) AS TEXT) != '' THEN CAST(sqlc.arg(repo) AS TEXT) ELSE repo END,
+    pr_number = CASE WHEN CAST(sqlc.arg(pr_number) AS INTEGER) > 0 THEN CAST(sqlc.arg(pr_number) AS INTEGER) ELSE pr_number END,
+    pr_url = CASE WHEN CAST(sqlc.arg(pr_url) AS TEXT) != '' THEN CAST(sqlc.arg(pr_url) AS TEXT) ELSE pr_url END,
+    worktree = CASE WHEN CAST(sqlc.arg(worktree) AS TEXT) != '' THEN CAST(sqlc.arg(worktree) AS TEXT) ELSE worktree END,
+    source_ref = CASE WHEN CAST(sqlc.arg(source_ref) AS TEXT) != '' THEN CAST(sqlc.arg(source_ref) AS TEXT) ELSE source_ref END,
+    external_id = CASE WHEN CAST(sqlc.arg(external_id) AS TEXT) != '' THEN CAST(sqlc.arg(external_id) AS TEXT) ELSE external_id END,
     updated_at = CAST(sqlc.arg(updated_at) AS TEXT)
 WHERE id = CAST(sqlc.arg(id) AS TEXT);
 

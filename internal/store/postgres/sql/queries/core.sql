@@ -32,6 +32,11 @@ WHERE id = 1;
 INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_id, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
 
+-- name: GetTask :one
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+FROM tasks
+WHERE id = $1;
+
 -- name: ListTasks :many
 SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
 FROM tasks
@@ -55,6 +60,18 @@ SET status = CASE WHEN sqlc.arg(status)::text != '' THEN sqlc.arg(status)::text 
     pr_number = CASE WHEN sqlc.arg(pr_number)::integer > 0 THEN sqlc.arg(pr_number)::integer ELSE pr_number END,
     pr_url = CASE WHEN sqlc.arg(pr_url)::text != '' THEN sqlc.arg(pr_url)::text ELSE pr_url END,
     worktree = CASE WHEN sqlc.arg(worktree)::text != '' THEN sqlc.arg(worktree)::text ELSE worktree END,
+    updated_at = sqlc.arg(updated_at)::text
+WHERE id = sqlc.arg(id)::text;
+
+-- name: UpdateTaskMetadata :execrows
+UPDATE tasks
+SET status = CASE WHEN sqlc.arg(status)::text != '' THEN sqlc.arg(status)::text ELSE status END,
+    repo = CASE WHEN sqlc.arg(repo)::text != '' THEN sqlc.arg(repo)::text ELSE repo END,
+    pr_number = CASE WHEN sqlc.arg(pr_number)::integer > 0 THEN sqlc.arg(pr_number)::integer ELSE pr_number END,
+    pr_url = CASE WHEN sqlc.arg(pr_url)::text != '' THEN sqlc.arg(pr_url)::text ELSE pr_url END,
+    worktree = CASE WHEN sqlc.arg(worktree)::text != '' THEN sqlc.arg(worktree)::text ELSE worktree END,
+    source_ref = CASE WHEN sqlc.arg(source_ref)::text != '' THEN sqlc.arg(source_ref)::text ELSE source_ref END,
+    external_id = CASE WHEN sqlc.arg(external_id)::text != '' THEN sqlc.arg(external_id)::text ELSE external_id END,
     updated_at = sqlc.arg(updated_at)::text
 WHERE id = sqlc.arg(id)::text;
 
