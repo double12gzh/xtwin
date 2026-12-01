@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -21,6 +22,16 @@ import (
 const (
 	osDarwin = "darwin"
 	osLinux  = "linux"
+)
+
+var (
+	execCombinedOutput = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).CombinedOutput() // #nosec G204 -- controlled service supervisor commands
+	}
+	darwinBootoutTimeout    = 10 * time.Second
+	darwinBootoutPoll       = 150 * time.Millisecond
+	darwinBootstrapAttempts = 4
+	darwinBootstrapBackoff  = 250 * time.Millisecond
 )
 
 // Spec defines an isolated per-workspace OS daemon definition.
@@ -189,22 +200,88 @@ func loadService(ctx context.Context, spec Spec) error {
 	switch spec.GOOS {
 	case osDarwin:
 		uid := strconv.Itoa(os.Getuid())
-		domain := "gui/" + uid
-		_ = exec.CommandContext(ctx, "launchctl", "bootout", domain+"/"+spec.Label).Run()   // #nosec G204
-		cmd := exec.CommandContext(ctx, "launchctl", "bootstrap", domain, spec.ServiceFile) // #nosec G204
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return errcode.ErrInternal.WithMsg(fmt.Sprintf("launchctl bootstrap failed: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).Wrap(err)
-		}
-		return nil
+		return loadDarwinService(ctx, "gui/"+uid, spec)
 	case osLinux:
-		_ = exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
-		cmd := exec.CommandContext(ctx, "systemctl", "--user", "enable", "--now", spec.Label+".service") // #nosec G204
-		if out, err := cmd.CombinedOutput(); err != nil {
+		_, _ = execCombinedOutput(ctx, "systemctl", "--user", "daemon-reload")
+		if out, err := execCombinedOutput(ctx, "systemctl", "--user", "enable", "--now", spec.Label+".service"); err != nil {
 			return errcode.ErrInternal.WithMsg(fmt.Sprintf("systemctl enable failed: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).Wrap(err)
 		}
 		return nil
 	default:
 		return errcode.ErrParamInvalid.WithMsg("unsupported OS")
+	}
+}
+
+func loadDarwinService(ctx context.Context, domain string, spec Spec) error {
+	target := domain + "/" + spec.Label
+	_, _ = execCombinedOutput(ctx, "launchctl", "bootout", target)
+	if err := waitDarwinServiceUnloaded(ctx, target); err != nil {
+		return err
+	}
+
+	var (
+		lastOut []byte
+		lastErr error
+	)
+	attempts := darwinBootstrapAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		lastOut, lastErr = execCombinedOutput(ctx, "launchctl", "bootstrap", domain, spec.ServiceFile)
+		if lastErr == nil {
+			return nil
+		}
+		if i == attempts-1 || !isTransientLaunchctlBootstrapErr(string(lastOut), lastErr) {
+			break
+		}
+		delay := darwinBootstrapBackoff * time.Duration(i+1)
+		if err := sleepWithContext(ctx, delay); err != nil {
+			return errcode.ErrInternal.WithMsg("launchctl bootstrap canceled").Wrap(err)
+		}
+	}
+	return errcode.ErrInternal.WithMsg(fmt.Sprintf("launchctl bootstrap failed: %s", logger.RedactSecrets(strings.TrimSpace(string(lastOut))))).Wrap(lastErr)
+}
+
+func waitDarwinServiceUnloaded(ctx context.Context, target string) error {
+	deadline := time.Now().Add(darwinBootoutTimeout)
+	for {
+		if !isDarwinServiceLoaded(ctx, target) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		if err := sleepWithContext(ctx, darwinBootoutPoll); err != nil {
+			return errcode.ErrInternal.WithMsg("launchctl bootout wait canceled").Wrap(err)
+		}
+	}
+}
+
+func isDarwinServiceLoaded(ctx context.Context, target string) bool {
+	_, err := execCombinedOutput(ctx, "launchctl", "print", target)
+	return err == nil
+}
+
+func isTransientLaunchctlBootstrapErr(out string, err error) bool {
+	combined := strings.ToLower(out)
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "input/output error") || strings.Contains(combined, "bootstrap failed: 5")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -237,7 +314,11 @@ func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
     <string>1</string>
     <key>LARKSUITE_CLI_NO_SKILLS_NOTIFIER</key>
     <string>1</string>
+    <key>XTWIN_LOG_CONSOLE</key>
+    <string>false</string>
   </dict>
+  <key>Umask</key>
+  <integer>63</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -282,6 +363,8 @@ After=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
+Environment=XTWIN_LOG_CONSOLE=false
 WorkingDirectory=%s
 ExecStart=%s serve --workspace %s
 Restart=on-failure
