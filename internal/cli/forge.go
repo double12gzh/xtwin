@@ -7,7 +7,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -65,12 +67,16 @@ func (a *app) newForgeCmd() *cobra.Command {
 	_ = listCmd.MarkFlagRequired("repo")
 
 	var (
-		createRepo  string
-		createHead  string
-		createBase  string
-		createTitle string
-		createBody  string
-		createDraft bool
+		createRepo        string
+		createHead        string
+		createBase        string
+		createTitle       string
+		createBody        string
+		createDraft       bool
+		createTaskID      string
+		createWorktree    string
+		createSourceRef   string
+		createSyncTracker bool
 	)
 	createCmd := &cobra.Command{
 		Use:   "create",
@@ -86,6 +92,16 @@ func (a *app) newForgeCmd() *cobra.Command {
 			name, repoCfg, ok := deps.cfg.ResolveRepo(createRepo)
 			if !ok {
 				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", createRepo))
+			}
+			taskID := strings.TrimSpace(createTaskID)
+			if taskID == "" && (createSyncTracker || strings.TrimSpace(createWorktree) != "" || strings.TrimSpace(createSourceRef) != "") {
+				return errcode.ErrParamInvalid.WithMsg("--worktree, --source-ref, and --sync-tracker require --task-id")
+			}
+			if taskID != "" {
+				// Pre-validate task existence before mutating remote Forge state.
+				if _, getErr := deps.store.GetTask(ctx, taskID); getErr != nil {
+					return getErr
+				}
 			}
 			base := strings.TrimSpace(createBase)
 			if base == "" {
@@ -107,11 +123,51 @@ func (a *app) newForgeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return response.OK(ctx, map[string]any{
+
+			out := map[string]any{
 				"repo":  name,
 				"forge": fg.Name(),
 				"pr":    pr,
-			})
+			}
+			if taskID != "" {
+				updatedTask, updErr := deps.store.UpdateTask(ctx, taskID, store.TaskPatch{
+					Status:    store.TaskStatusPROpen,
+					Repo:      name,
+					PRNumber:  pr.Number,
+					PRURL:     pr.HTMLURL,
+					Worktree:  strings.TrimSpace(createWorktree),
+					SourceRef: strings.TrimSpace(createSourceRef),
+				})
+				if updErr != nil {
+					out["task_updated"] = false
+					hint := fmt.Sprintf("PR #%d was created (%s), but updating local task %s failed; bind it manually via 'xtwin task update %s --status pr_open --repo %s --pr-number %d --pr-url %s'", pr.Number, pr.HTMLURL, taskID, taskID, name, pr.Number, pr.HTMLURL)
+					return emitPartialFailure(ctx, out, hint, updErr)
+				}
+				_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+					RequestID: logger.RequestIDFromContext(ctx),
+					Actor:     "cli",
+					Action:    "forge.pr_create",
+					Target:    updatedTask.ID,
+					Status:    "ok",
+					Summary:   fmt.Sprintf("opened %s PR #%d (%s)", name, pr.Number, pr.HTMLURL),
+				})
+				out["task"] = updatedTask
+				out["task_updated"] = true
+				if createSyncTracker {
+					headRef := strings.TrimSpace(pr.Head)
+					if headRef == "" {
+						headRef = strings.TrimSpace(createHead)
+					}
+					progress := fmt.Sprintf("PR #%d opened (%s)", pr.Number, pr.HTMLURL)
+					syncResults, syncErr := syncTaskTrackers(ctx, deps, updatedTask, headRef, progress)
+					out["tracker_sync"] = syncResults
+					if syncErr != nil {
+						hint := fmt.Sprintf("PR #%d was created (%s) and task %s updated to pr_open, but tracker sync failed; do NOT recreate the PR — retry tracker sync with 'xtwin task update %s --status pr_open --sync-tracker'", pr.Number, pr.HTMLURL, updatedTask.ID, updatedTask.ID)
+						return emitPartialFailure(ctx, out, hint, syncErr)
+					}
+				}
+			}
+			return response.OK(ctx, out)
 		},
 	}
 	createCmd.Flags().StringVar(&createRepo, "repo", "", "Repository key or short alias")
@@ -120,6 +176,10 @@ func (a *app) newForgeCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&createTitle, "title", "", "Pull Request title")
 	createCmd.Flags().StringVar(&createBody, "body", "", "Pull Request body")
 	createCmd.Flags().BoolVar(&createDraft, "draft", false, "Open as draft PR")
+	createCmd.Flags().StringVar(&createTaskID, "task-id", "", "Optional local task ID to automatically bind as pr_open with repo/PR metadata")
+	createCmd.Flags().StringVar(&createWorktree, "worktree", "", "Optional Git worktree path to record on --task-id")
+	createCmd.Flags().StringVar(&createSourceRef, "source-ref", "", "Optional external tracker record ID to record on --task-id")
+	createCmd.Flags().BoolVar(&createSyncTracker, "sync-tracker", false, "Sync bound --task-id to mounted trackers after PR creation")
 	_ = createCmd.MarkFlagRequired("repo")
 	_ = createCmd.MarkFlagRequired("head")
 	_ = createCmd.MarkFlagRequired("title")
