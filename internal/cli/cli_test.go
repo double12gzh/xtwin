@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,5 +245,215 @@ func TestServeChannelEventDedupNormalization(t *testing.T) {
 	})
 	if tgCh.startCalls != 1 {
 		t.Fatalf("expected duplicate on telegram channel to skip StartProgress, got startCalls=%d", tgCh.startCalls)
+	}
+}
+
+func TestTaskUpdateAndForgePRCreateTaskBinding(t *testing.T) {
+	ws := t.TempDir()
+	var forgeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forgeCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   42,
+				"title":    "TEST-42: demo change",
+				"state":    "open",
+				"html_url": "https://gitcode.example/acme/demo/merge_requests/42",
+				"head":     map[string]any{"ref": "agent/feat/TEST-42-demo"},
+				"base":     map[string]any{"ref": "main"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_FORGE_TOKEN", "tok-demo-123")
+	cfgYAML := `version: "1"
+preset: team
+workspace:
+  name: demo-ws
+  task_id_prefix: RD
+  data_dir: ./data
+  log_dir: ./logs
+roles:
+  default: triage
+agents:
+  triage:
+    route_prefix: /triage
+executor:
+  type: echo
+repos:
+  demo-repo:
+    short: demo
+    forge: gitcode
+    api_base: ` + srv.URL + `
+    owner: acme
+    repo: demo
+    token_env: TEST_FORGE_TOKEN
+    default_branch: main
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 0. task create validation rejects invalid status / unknown repo without creating orphan tasks.
+	if _, err := runCLIForTest(t, "task", "create", "--workspace", ws, "--title", "Bad status", "--status", "pr-open"); err == nil {
+		t.Fatalf("expected error on invalid --status in task create")
+	}
+	if _, err := runCLIForTest(t, "task", "create", "--workspace", ws, "--title", "Bad repo", "--repo", "no-such-repo"); err == nil {
+		t.Fatalf("expected error on unknown --repo in task create")
+	}
+
+	// 1. Create task with optional metadata (must still get RD-001, proving failed creates left no orphans).
+	createOut, err := runCLIForTest(t, "task", "create", "--workspace", ws,
+		"--title", "Add header", "--status", "in_progress",
+		"--repo", "demo", "--source-ref", "rec_init_1", "--external-id", "ext_init_1")
+	if err != nil {
+		t.Fatalf("task create failed: %v\nout=%s", err, createOut)
+	}
+	var createObj struct {
+		OK   bool       `json:"ok"`
+		Task store.Task `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(createOut), &createObj); err != nil {
+		t.Fatalf("invalid create JSON: %v\nout=%s", err, createOut)
+	}
+	if !createObj.OK || createObj.Task.ID != "RD-001" || createObj.Task.Repo != "demo-repo" || createObj.Task.SourceRef != "rec_init_1" || createObj.Task.ExternalID != "ext_init_1" {
+		t.Fatalf("unexpected created task: %#v", createObj.Task)
+	}
+
+	// 2. task update validation edge cases: missing fields, missing id, conflicting ids, negative pr-number,
+	// invalid status, unknown repo, unknown task.
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001"); err == nil {
+		t.Fatalf("expected error when no update fields provided")
+	}
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "--status", "closed"); err == nil {
+		t.Fatalf("expected error when task id omitted")
+	}
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001", "--id", "RD-002", "--status", "closed"); err == nil {
+		t.Fatalf("expected error on conflicting arg and --id")
+	}
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001", "--pr-number", "-1"); err == nil {
+		t.Fatalf("expected error on negative --pr-number")
+	}
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001", "--status", "in_review_custom"); err == nil {
+		t.Fatalf("expected error on non-canonical --status")
+	}
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001", "--repo", "typo_repo"); err == nil {
+		t.Fatalf("expected error on unknown --repo")
+	}
+	if _, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-999", "--status", "closed"); err == nil {
+		t.Fatalf("expected ErrTaskNotFound for unknown task")
+	}
+
+	// 3. Valid task update using positional ID and short repo alias.
+	updOut, err := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001",
+		"--status", "in_progress", "--worktree", "/tmp/wt/RD-001", "--source-ref", "rec_updated_1")
+	if err != nil {
+		t.Fatalf("task update failed: %v\nout=%s", err, updOut)
+	}
+	var updObj struct {
+		OK   bool       `json:"ok"`
+		Task store.Task `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(updOut), &updObj); err != nil {
+		t.Fatalf("invalid update JSON: %v\nout=%s", err, updOut)
+	}
+	if !updObj.OK || updObj.Task.Worktree != "/tmp/wt/RD-001" || updObj.Task.SourceRef != "rec_updated_1" || updObj.Task.Repo != "demo-repo" {
+		t.Fatalf("unexpected updated task: %#v", updObj.Task)
+	}
+
+	// 4. forge pr create with non-existent --task-id or task-only flags without --task-id must fail BEFORE calling Forge API.
+	if _, err := runCLIForTest(t, "forge", "pr", "create", "--workspace", ws,
+		"--repo", "demo", "--head", "agent/feat/TEST-42-demo", "--title", "TEST-42: demo", "--sync-tracker"); err == nil {
+		t.Fatalf("expected error when --sync-tracker passed without --task-id")
+	}
+	if _, err := runCLIForTest(t, "forge", "pr", "create", "--workspace", ws,
+		"--repo", "demo", "--head", "agent/feat/TEST-42-demo", "--title", "TEST-42: demo", "--task-id", "RD-404"); err == nil {
+		t.Fatalf("expected error for unknown --task-id")
+	}
+	if forgeCalls.Load() != 0 {
+		t.Fatalf("expected 0 remote forge calls when pre-flight validation fails, got %d", forgeCalls.Load())
+	}
+
+	// 5. forge pr create with valid --task-id creates PR and binds task as pr_open.
+	prOut, err := runCLIForTest(t, "forge", "pr", "create", "--workspace", ws,
+		"--repo", "demo", "--head", "agent/feat/TEST-42-demo", "--title", "TEST-42: demo change",
+		"--task-id", "RD-001", "--worktree", "/tmp/wt/RD-001-demo-repo")
+	if err != nil {
+		t.Fatalf("forge pr create failed: %v\nout=%s", err, prOut)
+	}
+	if forgeCalls.Load() != 1 {
+		t.Fatalf("expected 1 forge call, got %d", forgeCalls.Load())
+	}
+	var prObj struct {
+		OK          bool       `json:"ok"`
+		TaskUpdated bool       `json:"task_updated"`
+		Task        store.Task `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(prOut), &prObj); err != nil {
+		t.Fatalf("invalid forge pr create JSON: %v\nout=%s", err, prOut)
+	}
+	if !prObj.OK || !prObj.TaskUpdated || prObj.Task.Status != store.TaskStatusPROpen || prObj.Task.Repo != "demo-repo" ||
+		prObj.Task.PRNumber != 42 || prObj.Task.PRURL != "https://gitcode.example/acme/demo/merge_requests/42" ||
+		prObj.Task.Worktree != "/tmp/wt/RD-001-demo-repo" || prObj.Task.SourceRef != "rec_updated_1" {
+		t.Fatalf("unexpected bound task after forge pr create: %#v", prObj)
+	}
+
+	// 6. Partial failure: when tracker sync fails after Forge PR create / DB update, emit structured
+	// JSON preserving PR + task metadata and return ExitError{Printed: true}.
+	cfgWithBrokenTracker := cfgYAML + `trackers:
+  feishu_base:
+    enabled: true
+    base_token: ""
+    table_id: ""
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgWithBrokenTracker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partialOut, partialErr := runCLIForTest(t, "forge", "pr", "create", "--workspace", ws,
+		"--repo", "demo", "--head", "agent/feat/TEST-42-demo", "--title", "TEST-42: demo partial",
+		"--task-id", "RD-001", "--sync-tracker")
+	var exitErr *ExitError
+	if !errors.As(partialErr, &exitErr) || !exitErr.Printed {
+		t.Fatalf("expected ExitError{Printed:true} on partial tracker sync failure, got %v", partialErr)
+	}
+	var partialObj struct {
+		OK          bool             `json:"ok"`
+		TaskUpdated bool             `json:"task_updated"`
+		Error       string           `json:"error"`
+		ActionHint  string           `json:"action_hint"`
+		PR          sdk.PRSummary    `json:"pr"`
+		Task        store.Task       `json:"task"`
+		TrackerSync []map[string]any `json:"tracker_sync"`
+	}
+	if err := json.Unmarshal([]byte(partialOut), &partialObj); err != nil {
+		t.Fatalf("invalid partial failure JSON: %v\nout=%s", err, partialOut)
+	}
+	if partialObj.OK || !partialObj.TaskUpdated || partialObj.PR.Number != 42 || partialObj.Task.ID != "RD-001" ||
+		len(partialObj.TrackerSync) != 1 || partialObj.Error == "" || partialObj.ActionHint == "" {
+		t.Fatalf("expected preserved PR/task/tracker_sync details on partial failure, got %#v", partialObj)
+	}
+
+	updPartialOut, updPartialErr := runCLIForTest(t, "task", "update", "--workspace", ws, "RD-001",
+		"--status", "merged", "--sync-tracker")
+	exitErr = nil
+	if !errors.As(updPartialErr, &exitErr) || !exitErr.Printed {
+		t.Fatalf("expected ExitError{Printed:true} on task update tracker sync failure, got %v", updPartialErr)
+	}
+	var updPartialObj struct {
+		OK          bool             `json:"ok"`
+		TaskUpdated bool             `json:"task_updated"`
+		Task        store.Task       `json:"task"`
+		TrackerSync []map[string]any `json:"tracker_sync"`
+	}
+	if err := json.Unmarshal([]byte(updPartialOut), &updPartialObj); err != nil {
+		t.Fatalf("invalid task update partial failure JSON: %v\nout=%s", err, updPartialOut)
+	}
+	if updPartialObj.OK || !updPartialObj.TaskUpdated || updPartialObj.Task.Status != store.TaskStatusMerged || len(updPartialObj.TrackerSync) != 1 {
+		t.Fatalf("unexpected task update partial failure JSON: %#v", updPartialObj)
 	}
 }

@@ -1,9 +1,15 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
 )
@@ -39,9 +45,13 @@ func (a *app) newTaskCmd() *cobra.Command {
 	listCmd.Flags().IntVar(&listLimit, "limit", 50, "Maximum number of tasks to return")
 
 	var (
-		title  string
-		agent  string
-		status string
+		title            string
+		agent            string
+		status           string
+		createRepo       string
+		createSourceRef  string
+		createExternalID string
+		createWorktree   string
 	)
 	createCmd := &cobra.Command{
 		Use:   "create",
@@ -54,12 +64,34 @@ func (a *app) newTaskCmd() *cobra.Command {
 			}
 			defer deps.close()
 
+			validatedStatus, statusErr := validateTaskStatus(status)
+			if statusErr != nil {
+				return statusErr
+			}
+			if validatedStatus == "" {
+				validatedStatus = store.TaskStatusOpen
+			}
+			resolvedRepo, repoErr := resolveValidatedRepoName(deps, createRepo)
+			if repoErr != nil {
+				return repoErr
+			}
 			if agent == "" {
 				agent = deps.cfg.Roles.Default
 			}
-			task, err := deps.store.CreateTask(ctx, title, agent, status, "cli", "", logger.RequestIDFromContext(ctx))
+			task, err := deps.store.CreateTask(ctx, title, agent, validatedStatus, "cli", strings.TrimSpace(createExternalID), logger.RequestIDFromContext(ctx))
 			if err != nil {
 				return err
+			}
+			if resolvedRepo != "" || strings.TrimSpace(createSourceRef) != "" || strings.TrimSpace(createWorktree) != "" {
+				updated, updErr := deps.store.UpdateTask(ctx, task.ID, store.TaskPatch{
+					Repo:      resolvedRepo,
+					SourceRef: strings.TrimSpace(createSourceRef),
+					Worktree:  strings.TrimSpace(createWorktree),
+				})
+				if updErr != nil {
+					return updErr
+				}
+				task = updated
 			}
 			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
 				RequestID: logger.RequestIDFromContext(ctx),
@@ -75,7 +107,113 @@ func (a *app) newTaskCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&title, "title", "", "Task title")
 	createCmd.Flags().StringVar(&agent, "agent", "", "Target agent (defaults to roles.default)")
 	createCmd.Flags().StringVar(&status, "status", "open", "Initial task status")
+	createCmd.Flags().StringVar(&createRepo, "repo", "", "Optional target repository key or short alias")
+	createCmd.Flags().StringVar(&createSourceRef, "source-ref", "", "Optional external tracker record ID (e.g. Feishu Base record_id)")
+	createCmd.Flags().StringVar(&createExternalID, "external-id", "", "Optional external execution/issue ID")
+	createCmd.Flags().StringVar(&createWorktree, "worktree", "", "Optional Git worktree path")
 	_ = createCmd.MarkFlagRequired("title")
+
+	var (
+		updID          string
+		updStatus      string
+		updRepo        string
+		updPRNumber    int
+		updPRURL       string
+		updWorktree    string
+		updSourceRef   string
+		updExternalID  string
+		updHead        string
+		updProgress    string
+		updSyncTracker bool
+	)
+	updateCmd := &cobra.Command{
+		Use:   "update [task_id]",
+		Short: "Update status, repository, PR, worktree, or external reference metadata on an existing task",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			taskID := strings.TrimSpace(updID)
+			if len(args) == 1 {
+				argID := strings.TrimSpace(args[0])
+				if taskID != "" && !strings.EqualFold(taskID, argID) {
+					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("conflicting task IDs: arg=%q --id=%q", argID, taskID))
+				}
+				taskID = argID
+			}
+			if taskID == "" {
+				return errcode.ErrParamMissing.WithMsg("task id is required (pass positional <task_id> or --id)")
+			}
+			if updPRNumber < 0 {
+				return errcode.ErrParamInvalid.WithMsg("pr-number must be >= 0")
+			}
+
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			validatedStatus, statusErr := validateTaskStatus(updStatus)
+			if statusErr != nil {
+				return statusErr
+			}
+			resolvedRepo, repoErr := resolveValidatedRepoName(deps, updRepo)
+			if repoErr != nil {
+				return repoErr
+			}
+			patch := store.TaskPatch{
+				Status:     validatedStatus,
+				Repo:       resolvedRepo,
+				PRNumber:   updPRNumber,
+				PRURL:      strings.TrimSpace(updPRURL),
+				Worktree:   strings.TrimSpace(updWorktree),
+				SourceRef:  strings.TrimSpace(updSourceRef),
+				ExternalID: strings.TrimSpace(updExternalID),
+			}
+			if patch.Status == "" && patch.Repo == "" && patch.PRNumber == 0 && patch.PRURL == "" &&
+				patch.Worktree == "" && patch.SourceRef == "" && patch.ExternalID == "" {
+				return errcode.ErrParamInvalid.WithMsg("at least one field (--status, --repo, --pr-number, --pr-url, --worktree, --source-ref, --external-id) must be provided")
+			}
+
+			task, err := deps.store.UpdateTask(ctx, taskID, patch)
+			if err != nil {
+				return err
+			}
+			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     "cli",
+				Action:    "task.update",
+				Target:    task.ID,
+				Status:    "ok",
+				Summary:   fmt.Sprintf("status=%s repo=%s pr=#%d", task.Status, task.Repo, task.PRNumber),
+			})
+
+			out := map[string]any{
+				"task":         task,
+				"task_updated": true,
+			}
+			if updSyncTracker {
+				syncResults, syncErr := syncTaskTrackers(ctx, deps, task, strings.TrimSpace(updHead), strings.TrimSpace(updProgress))
+				out["tracker_sync"] = syncResults
+				if syncErr != nil {
+					hint := fmt.Sprintf("task %s was updated locally, but tracker sync failed; retry with 'xtwin task update %s --status %s --sync-tracker'", task.ID, task.ID, task.Status)
+					return emitPartialFailure(ctx, out, hint, syncErr)
+				}
+			}
+			return response.OK(ctx, out)
+		},
+	}
+	updateCmd.Flags().StringVar(&updID, "id", "", "Task ID to update (optional when passed as positional argument)")
+	updateCmd.Flags().StringVar(&updStatus, "status", "", "Updated canonical task status (open|pending_approval|in_progress|pr_open|merged|closed)")
+	updateCmd.Flags().StringVar(&updRepo, "repo", "", "Repository key or short alias from config.yaml")
+	updateCmd.Flags().IntVar(&updPRNumber, "pr-number", 0, "Associated Pull Request / Merge Request number")
+	updateCmd.Flags().StringVar(&updPRURL, "pr-url", "", "Associated Pull Request / Merge Request URL")
+	updateCmd.Flags().StringVar(&updWorktree, "worktree", "", "Git worktree path used for this task")
+	updateCmd.Flags().StringVar(&updSourceRef, "source-ref", "", "External tracker record ID (e.g. Feishu Base record_id)")
+	updateCmd.Flags().StringVar(&updExternalID, "external-id", "", "External execution/issue ID (e.g. Multica issue UUID)")
+	updateCmd.Flags().StringVar(&updHead, "head", "", "Optional Git branch name forwarded when --sync-tracker is set")
+	updateCmd.Flags().StringVar(&updProgress, "progress", "", "Optional progress note forwarded when --sync-tracker is set")
+	updateCmd.Flags().BoolVar(&updSyncTracker, "sync-tracker", false, "Sync updated task state to mounted trackers (e.g. feishu_base)")
 
 	var (
 		slotResource string
@@ -141,6 +279,123 @@ func (a *app) newTaskCmd() *cobra.Command {
 	_ = relCmd.MarkFlagRequired("resource")
 	_ = relCmd.MarkFlagRequired("holder")
 
-	taskCmd.AddCommand(listCmd, createCmd, acqCmd, relCmd)
+	taskCmd.AddCommand(listCmd, createCmd, updateCmd, acqCmd, relCmd)
 	return taskCmd
+}
+
+func validateTaskStatus(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	switch s {
+	case store.TaskStatusOpen,
+		store.TaskStatusPending,
+		store.TaskStatusInProgress,
+		store.TaskStatusPROpen,
+		store.TaskStatusMerged,
+		store.TaskStatusClosed:
+		return s, nil
+	default:
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf(
+			"unsupported task status %q (expected open|pending_approval|in_progress|pr_open|merged|closed)",
+			s,
+		))
+	}
+}
+
+func resolveValidatedRepoName(deps *runtimeDeps, rawRepo string) (string, error) {
+	trimmed := strings.TrimSpace(rawRepo)
+	if trimmed == "" {
+		return "", nil
+	}
+	if deps != nil && deps.cfg != nil && len(deps.cfg.Repos) > 0 {
+		if canonical, _, ok := deps.cfg.ResolveRepo(trimmed); ok {
+			return canonical, nil
+		}
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", rawRepo))
+	}
+	return trimmed, nil
+}
+
+func emitPartialFailure(ctx context.Context, out map[string]any, hint string, cause error) error {
+	code := errcode.ErrInternal.Code
+	category := errcode.ErrInternal.Category
+	msg := errcode.ErrInternal.Msg
+	exitCode := 1
+	if cause != nil {
+		msg = logger.RedactSecrets(cause.Error())
+		var ec *errcode.ErrCode
+		if errors.As(cause, &ec) && ec != nil {
+			code = ec.Code
+			if ec.Category != "" {
+				category = ec.Category
+			}
+			if ec.Msg != "" {
+				msg = logger.RedactSecrets(ec.Msg)
+			}
+			exitCode = ec.EffectiveExitCode()
+		}
+	}
+	out["ok"] = false
+	out["code"] = code
+	out["category"] = category
+	out["error"] = msg
+	if strings.TrimSpace(hint) != "" {
+		out["action_hint"] = hint
+	}
+	_ = response.JSON(ctx, out)
+	return &ExitError{
+		Code:    exitCode,
+		Printed: true,
+		Err:     cause,
+	}
+}
+
+func syncTaskTrackers(ctx context.Context, deps *runtimeDeps, task store.Task, head, progress string) ([]map[string]any, error) {
+	if deps == nil || deps.host == nil {
+		return nil, nil
+	}
+	trackers := deps.host.Trackers()
+	if len(trackers) == 0 {
+		return nil, nil
+	}
+	fields := make(map[string]any, 6)
+	if task.Repo != "" {
+		fields["repo"] = task.Repo
+	}
+	if task.PRNumber > 0 {
+		fields["pr_number"] = task.PRNumber
+	}
+	if task.PRURL != "" {
+		fields["pr_url"] = task.PRURL
+	}
+	if head != "" {
+		fields["head"] = head
+	}
+	if progress != "" {
+		fields["progress"] = progress
+	}
+	if task.SourceRef != "" {
+		fields["record_id"] = task.SourceRef
+		fields["source_ref"] = task.SourceRef
+	}
+
+	results := make([]map[string]any, 0, len(trackers))
+	var firstErr error
+	for _, tr := range trackers {
+		err := tr.SyncTask(ctx, task.ID, task.Status, fields)
+		entry := map[string]any{
+			"tracker": tr.Name(),
+			"synced":  err == nil,
+		}
+		if err != nil {
+			entry["error"] = logger.RedactSecrets(err.Error())
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		results = append(results, entry)
+	}
+	return results, firstErr
 }

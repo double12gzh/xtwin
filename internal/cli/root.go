@@ -193,7 +193,12 @@ func (a *app) loadRuntime(ctx context.Context) (*runtimeDeps, error) {
 }
 
 func (a *app) loadRuntimeForDaemon(ctx context.Context) (*runtimeDeps, error) {
-	return a.loadRuntimeWithConsole(ctx, true)
+	consoleLogs := true
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("XTWIN_LOG_CONSOLE"))) {
+	case "0", "false", "no", "off":
+		consoleLogs = false
+	}
+	return a.loadRuntimeWithConsole(ctx, consoleLogs)
 }
 
 func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*runtimeDeps, error) {
