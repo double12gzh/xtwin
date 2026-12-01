@@ -339,3 +339,186 @@ func TestFeishuDraftCardReplyCommentFallbackAndTokenUpdate(t *testing.T) {
 		t.Fatalf("expected open_ids inside card object, got: %s", updateBody)
 	}
 }
+
+func TestBaseTrackerSyncTaskFieldMappingSelectFieldsAndRecordID(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Explicit record_id: skips +record-list, passes --record-id, formats select_fields as arrays,
+	// omits unmapped pr_number, combines head+pr_url, and does NOT clobber 关联工单 on update.
+	var calls [][]string
+	tr := NewBaseTracker(config.FeishuBaseTrackerConfig{
+		Enabled:   true,
+		BaseToken: "base_tok",
+		TableID:   "tbl_123",
+		StatusMapping: map[string]string{
+			"pr_open": "PR待合并",
+			"merged":  "已合并",
+		},
+		FieldMapping: map[string]string{
+			"task_id":  "关联工单",
+			"status":   "状态",
+			"repo":     "目标仓库",
+			"pr_url":   "分支与PR",
+			"progress": "最近进展",
+			"title":    "需求标题",
+		},
+		SelectFields: []string{"状态", "目标仓库"},
+	})
+	tr.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		copied := append([]string(nil), args...)
+		calls = append(calls, copied)
+		return `{"ok":true}`, "", nil
+	}
+
+	err := tr.SyncTask(ctx, "RD-001", "merged", map[string]any{
+		"record_id": "rec_existing_1",
+		"repo":      "demo-service",
+		"pr_number": 4,
+		"pr_url":    "https://gitcode.com/org/repo/merge_requests/4",
+		"head":      "feat/rd-001",
+		"progress":  "PR #4 merged",
+	})
+	if err != nil {
+		t.Fatalf("SyncTask with explicit record_id failed: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected exactly 1 lark-cli call when record_id supplied, got %d: %#v", len(calls), calls)
+	}
+	joined := strings.Join(calls[0], " ")
+	if !strings.Contains(joined, "+record-upsert") || !strings.Contains(joined, "--record-id rec_existing_1") {
+		t.Fatalf("expected +record-upsert with --record-id rec_existing_1, got %v", calls[0])
+	}
+	var payload map[string]any
+	for i := 0; i < len(calls[0])-1; i++ {
+		if calls[0][i] == "--json" {
+			if jErr := json.Unmarshal([]byte(calls[0][i+1]), &payload); jErr != nil {
+				t.Fatalf("invalid --json payload: %v", jErr)
+			}
+		}
+	}
+	if _, clobbered := payload["关联工单"]; clobbered {
+		t.Fatalf("expected existing 关联工单 not to be overwritten on update, got %#v", payload)
+	}
+	if _, leaked := payload["pr_number"]; leaked {
+		t.Fatalf("expected unmapped pr_number omitted, got %#v", payload)
+	}
+	statusArr, _ := payload["状态"].([]any)
+	if len(statusArr) != 1 || statusArr[0] != "已合并" {
+		t.Fatalf("expected select array [已合并] for 状态, got %#v", payload["状态"])
+	}
+	repoArr, _ := payload["目标仓库"].([]any)
+	if len(repoArr) != 1 || repoArr[0] != "demo-service" {
+		t.Fatalf("expected select array [demo-service] for 目标仓库, got %#v", payload["目标仓库"])
+	}
+	if payload["分支与PR"] != "feat/rd-001\nhttps://gitcode.com/org/repo/merge_requests/4" {
+		t.Fatalf("unexpected 分支与PR value: %#v", payload["分支与PR"])
+	}
+	if payload["最近进展"] != "PR #4 merged" {
+		t.Fatalf("unexpected 最近进展 value: %#v", payload["最近进展"])
+	}
+
+	// 2. Missing record_id: looks up via +record-list, skips blank rows, avoids false RD-0010 match,
+	// resolves exact RD-001 row rec_real_1, and updates with --record-id rec_real_1.
+	calls = nil
+	tr.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		copied := append([]string(nil), args...)
+		calls = append(calls, copied)
+		if strings.Contains(strings.Join(args, " "), "+record-list") {
+			return `{"ok":true,"data":{"record_id_list":["rec_blank","rec_10","rec_real_1"],"fields":["需求标题","关联工单","状态"],"data":[[null,null,null],["Task 10","RD-0010 / issue:x",["PR待合并"]],["Task 1","RD-001 / issue:y",["PR待合并"]]]}}`, "", nil
+		}
+		return `{"ok":true}`, "", nil
+	}
+	if err := tr.SyncTask(ctx, "RD-001", "merged", map[string]any{"repo": "demo-service"}); err != nil {
+		t.Fatalf("SyncTask lookup fallback failed: %v", err)
+	}
+	if len(calls) != 2 || !strings.Contains(strings.Join(calls[1], " "), "--record-id rec_real_1") {
+		t.Fatalf("expected +record-list then +record-upsert --record-id rec_real_1, got %#v", calls)
+	}
+
+	// 3. PollRecords skips completely blank rows.
+	recs, err := tr.PollRecords(ctx, 20)
+	if err != nil || len(recs) != 2 || recs[0].RecordID != "rec_10" || recs[1].RecordID != "rec_real_1" {
+		t.Fatalf("expected 2 non-blank records, got %#v err=%v", recs, err)
+	}
+
+	// 4. Lookup miss creates a new row with 关联工单 set and no --record-id flag.
+	calls = nil
+	if err := tr.SyncTask(ctx, "RD-099", "pr_open", map[string]any{"title": "Brand New", "repo": "demo-service"}); err != nil {
+		t.Fatalf("SyncTask create path failed: %v", err)
+	}
+	if len(calls) != 2 || strings.Contains(strings.Join(calls[1], " "), "--record-id") {
+		t.Fatalf("expected create without --record-id, got %#v", calls)
+	}
+	var createPayload map[string]any
+	for i := 0; i < len(calls[1])-1; i++ {
+		if calls[1][i] == "--json" {
+			_ = json.Unmarshal([]byte(calls[1][i+1]), &createPayload)
+		}
+	}
+	if createPayload["关联工单"] != "RD-099" || createPayload["需求标题"] != "Brand New" {
+		t.Fatalf("expected 关联工单 and 需求标题 on create, got %#v", createPayload)
+	}
+
+	// 5. Token boundary matching handles CJK neighbors and rejects prefix/suffix collisions.
+	if !matchesTaskIDToken("工单RD-001已合并", "RD-001") {
+		t.Fatalf("expected CJK-adjacent token match")
+	}
+	if matchesTaskIDToken("RD-0010 / issue", "RD-001") || matchesTaskIDToken("ARD-001", "RD-001") {
+		t.Fatalf("expected partial identifier not to match")
+	}
+
+	// 6. PollRecords lookup error must propagate rather than silently creating duplicate rows.
+	tr.execFn = func(_ context.Context, _ string, _ []string, _ string) (string, string, error) {
+		return `{"ok":false,"error":"network down"}`, "", errors.New("network down")
+	}
+	if err := tr.SyncTask(ctx, "RD-001", "merged", nil); err == nil {
+		t.Fatalf("expected SyncTask to fail when lookup fails")
+	}
+
+	// 7. Blank rows containing empty select arrays [] or whitespace strings are skipped by PollRecords.
+	tr.execFn = func(_ context.Context, _ string, _ []string, _ string) (string, string, error) {
+		return `{"ok":true,"data":{"record_id_list":["rec_empty_arr","rec_ws","rec_valid"],"fields":["需求标题","关联工单","状态"],"data":[["",null,[]],["   ","",[]],["Real Task","RD-007",["待分析"]]]}}`, "", nil
+	}
+	recs, err = tr.PollRecords(ctx, 20)
+	if err != nil || len(recs) != 1 || recs[0].RecordID != "rec_valid" {
+		t.Fatalf("expected empty-array and whitespace rows skipped, got %#v err=%v", recs, err)
+	}
+
+	// 8. FieldMapping omitting "status" does not leak raw "status" key; canonical select_fields
+	// wraps direct mapped-column input; explicit mapped column deterministically beats canonical key.
+	partialTr := NewBaseTracker(config.FeishuBaseTrackerConfig{
+		Enabled:   true,
+		BaseToken: "base_tok",
+		TableID:   "tbl_123",
+		FieldMapping: map[string]string{
+			"repo": "目标仓库",
+		},
+		SelectFields: []string{"repo"},
+	})
+	var partialPayload map[string]any
+	partialTr.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--json" {
+				_ = json.Unmarshal([]byte(args[i+1]), &partialPayload)
+			}
+		}
+		return `{"ok":true}`, "", nil
+	}
+	for iter := 0; iter < 10; iter++ {
+		partialPayload = nil
+		if err := partialTr.SyncTask(ctx, "RD-001", "merged", map[string]any{
+			"record_id": "rec_1",
+			"repo":      "canonical_repo",
+			"目标仓库":      "explicit_repo",
+		}); err != nil {
+			t.Fatalf("partialTr SyncTask failed: %v", err)
+		}
+		if _, leakedStatus := partialPayload["status"]; leakedStatus {
+			t.Fatalf("expected unmapped status key omitted, got %#v", partialPayload)
+		}
+		repoSel, _ := partialPayload["目标仓库"].([]any)
+		if len(repoSel) != 1 || repoSel[0] != "explicit_repo" {
+			t.Fatalf("iter %d: expected explicit 目标仓库 formatted as select array [explicit_repo], got %#v", iter, partialPayload["目标仓库"])
+		}
+	}
+}
