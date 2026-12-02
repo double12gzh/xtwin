@@ -32,6 +32,8 @@ const (
 	ActionHelp      = "help"
 	ActionDigest    = "digest"
 	ControlDigest   = ActionDigest
+	ActionMenu      = "menu"
+	ControlMenu     = ActionMenu
 	ActionGateSet   = "gate_set"
 	ActionEngineSet = "engine_set"
 	ActionRadarSet  = "radar_set"
@@ -103,6 +105,7 @@ var (
 	reStatus   = regexp.MustCompile(`(?i)^/status$`)
 	reHelp     = regexp.MustCompile(`(?i)^/help$`)
 	reDigest   = regexp.MustCompile(`(?i)^/digest$`)
+	reMenu     = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
 	reGate     = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
 	reEngine   = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
 	reRadar    = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
@@ -570,6 +573,19 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		threadTitle = extractEventThreadTitle(ev)
 	}
 
+	if ev.Metadata != nil {
+		if menuTok := nonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); menuTok != "" {
+			return RouteResult{
+				Mode:         RouteModeControl,
+				Action:       ActionMenu,
+				Arg:          menuTok,
+				Body:         menuTok,
+				Cleaned:      strings.TrimSpace(ev.Text),
+				MatchedLayer: RouteModeControl,
+			}
+		}
+	}
+
 	cleaned := strings.TrimSpace(ev.Text)
 	if cleaned == "" {
 		return RouteResult{Mode: RouteModeIgnore, Action: "empty_message"}
@@ -728,6 +744,10 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 	}
 	if reDigest.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionDigest, Cleaned: cleaned}, true
+	}
+	if m := reMenu.FindStringSubmatch(cleaned); len(m) > 0 {
+		arg := strings.TrimSpace(m[1])
+		return RouteResult{Mode: RouteModeControl, Action: ActionMenu, Arg: arg, Body: arg, Cleaned: cleaned}, true
 	}
 	if rePause.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionPause, Cleaned: cleaned}, true

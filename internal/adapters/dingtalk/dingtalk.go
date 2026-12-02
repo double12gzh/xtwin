@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -72,17 +73,22 @@ var (
 	reSpaces    = regexp.MustCompile(`\s+`)
 )
 
-// Channel implements sdk.ServeableChannel for DingTalk strictly via the `dws` CLI.
+// Channel implements sdk.ServeableChannel, sdk.InteractiveChannel, and sdk.ProgressChannel for DingTalk strictly via the `dws` CLI.
 type Channel struct {
-	cfg          config.DingTalkChannelConfig
-	bin          string
-	execFn       ExecFunc
-	replyPrefix  string
-	auditStore   AuditRecorder
-	nowFn        func() time.Time
-	sentMu       sync.Mutex
-	sentMsgOrder []string
-	sentMsgIDs   map[string]struct{}
+	cfg                 config.DingTalkChannelConfig
+	bin                 string
+	execFn              ExecFunc
+	replyPrefix         string
+	auditStore          AuditRecorder
+	nowFn               func() time.Time
+	cardPool            *CardPool
+	activeChildPID      atomic.Int64
+	leaseIdleOverride   time.Duration
+	leaseMaxAgeOverride time.Duration
+	leaseTickOverride   time.Duration
+	sentMu              sync.Mutex
+	sentMsgOrder        []string
+	sentMsgIDs          map[string]struct{}
 }
 
 // NewChannel constructs a DingTalk Channel bound to cfg.
@@ -100,6 +106,7 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 		cfg:        cfg,
 		bin:        ResolveDWSBinary(cfg.CLIBin),
 		nowFn:      func() time.Time { return time.Now().UTC() },
+		cardPool:   NewCardPool(maxActiveCards),
 		sentMsgIDs: make(map[string]struct{}),
 	}
 }
@@ -168,6 +175,10 @@ func (c *Channel) Health(ctx context.Context) sdk.HealthReport {
 			Detail:     detail,
 			ActionHint: "run 'dws auth login' to sign in to DingTalk",
 		}
+	}
+
+	if warnRep, warn := c.inspectEventBusWarning(ctx); warn {
+		return warnRep
 	}
 
 	profileInfo := "default"
@@ -343,6 +354,15 @@ func BuildListenArgs(cfg config.DingTalkChannelConfig) ([]string, error) {
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported channels.dingtalk.listen_kind %q", cfg.ListenKind))
 	}
 
+	if kind == kindAtMe && strings.TrimSpace(cfg.TargetChatID) == "" && strings.TrimSpace(cfg.TargetUserID) == "" {
+		args := make([]string, 0, len(DefaultStreamEvents)+8)
+		args = append(args, "event", "consume")
+		args = append(args, DefaultStreamEvents...)
+		args = append(args, "--flatten", "-f", "ndjson")
+		args = appendProfileFlag(args, cfg.Profile)
+		return args, nil
+	}
+
 	args := []string{"event", "+listen-im", "--kind", kind, "--events", "message", "-f", "ndjson"}
 	switch kind {
 	case kindGroup:
@@ -380,9 +400,13 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		sawReady := c.runConsumerOnce(ctx, args, onEvent)
+		sawReady, rotated := c.runConsumerSession(ctx, args, onEvent)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if rotated {
+			attempt = 0
+			continue
 		}
 		delay := 5 * time.Second
 		if sawReady {
@@ -408,21 +432,39 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 }
 
 func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent func(context.Context, sdk.Event)) bool {
+	sawReady, _ := c.runConsumerSession(ctx, args, onEvent)
+	return sawReady
+}
+
+func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent func(context.Context, sdk.Event)) (ready, rotated bool) {
 	cmd := exec.Command(c.bin, args...) // #nosec G204 -- configured dws binary
 	cmd.Env = dwsEnv()
 	cmd.Stdin = nil
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return false
+		return false, false
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return false
+		return false, false
 	}
+	startedAt := time.Now().UTC()
 	if err := cmd.Start(); err != nil {
 		logger.Warn(ctx, "failed starting dingtalk dws event consumer", zap.Error(err))
-		return false
+		return false, false
 	}
+	childPID := 0
+	if cmd.Process != nil {
+		childPID = cmd.Process.Pid
+		c.activeChildPID.Store(int64(childPID))
+	}
+	defer c.activeChildPID.CompareAndSwap(int64(childPID), 0)
+
+	var (
+		lastActivityNano atomic.Int64
+		wasRotated       atomic.Bool
+	)
+	lastActivityNano.Store(startedAt.UnixNano())
 
 	doneCh := make(chan struct{})
 	go func() {
@@ -434,6 +476,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 		case <-doneCh:
 		}
 	}()
+	c.startLeaseMonitor(ctx, cmd, childPID, startedAt, &lastActivityNano, doneCh, &wasRotated)
 
 	var (
 		sawReady bool
@@ -450,6 +493,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 				continue
 			}
 			if strings.Contains(line, "[event] ready ") {
+				lastActivityNano.Store(time.Now().UTC().UnixNano())
 				readyMu.Lock()
 				sawReady = true
 				readyMu.Unlock()
@@ -467,6 +511,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 		if line == "" {
 			continue
 		}
+		lastActivityNano.Store(time.Now().UTC().UnixNano())
 		evCtx, _ := logger.EnsureRequestID(ctx, "dt")
 		if ev, ok := c.AcceptInboundEvent(evCtx, line); ok && onEvent != nil {
 			ev.RequestID = logger.RequestIDFromContext(evCtx)
@@ -487,7 +532,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 
 	readyMu.Lock()
 	defer readyMu.Unlock()
-	return sawReady
+	return sawReady, wasRotated.Load()
 }
 
 // AcceptInboundEvent parses one flattened `dws event` NDJSON line and enforces Channel-level
@@ -785,11 +830,13 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 
 	a2uiEvent := asJSONMap(body["a2uiEvent"])
 	a2uiAction := asJSONMap(a2uiEvent[eventKindAction])
+	a2uiEvtInner := asJSONMap(a2uiEvent["event"])
 	a2uiCtx := asJSONMap(a2uiAction["context"])
+	a2uiEvtCtx := asJSONMap(a2uiEvtInner["context"])
 	a2uiTopCtx := asJSONMap(a2uiEvent["context"])
 	actionData := asJSONMap(body["actionData"])
 	legacyCtx := asJSONMap(actionData["context"])
-	ctxSources := []map[string]any{a2uiCtx, a2uiTopCtx, a2uiAction, legacyCtx}
+	ctxSources := []map[string]any{a2uiCtx, a2uiEvtCtx, a2uiTopCtx, a2uiAction, a2uiEvtInner, legacyCtx}
 
 	approvalID := firstMapString(ctxSources, "approval_id", "approvalId")
 	action := firstMapString(ctxSources, eventKindAction)
@@ -797,10 +844,11 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		if s, isStr := a2uiEvent[eventKindAction].(string); isStr && strings.TrimSpace(s) != "" && !strings.HasPrefix(strings.TrimSpace(s), "{") {
 			action = strings.TrimSpace(s)
 		} else {
-			action = firstNonEmptyString(a2uiAction["name"])
+			action = firstNonEmptyString(a2uiAction["name"], a2uiEvtInner["name"])
 		}
 	}
 	expectedFP := firstMapString(ctxSources, "expected_fingerprint", "expectedFingerprint")
+	menuIntentID := firstMapString(ctxSources, "menu_intent_id", "intent_id")
 
 	meta := map[string]string{
 		metaKeyConversationID: cid,
@@ -820,10 +868,31 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	if expectedFP != "" {
 		meta["expected_fingerprint"] = expectedFP
 	}
+	if menuIntentID != "" {
+		meta["menu_intent_id"] = menuIntentID
+		meta["intent_id"] = menuIntentID
+	}
 
 	if approvalID == "" || action == "" {
 		if approvalID != "" {
 			return sdk.Event{}, false
+		}
+		if menuIntentID != "" {
+			fallbackID := "dt:menu:" + menuIntentID
+			if bizID != "" {
+				fallbackID = fmt.Sprintf("dt:menu:%s:%s", bizID, menuIntentID)
+			}
+			return sdk.Event{
+				ID:        nonEmpty(resolvedEventID, fallbackID),
+				Channel:   channelName,
+				ActorID:   actorID,
+				ActorName: actorName,
+				ThreadID:  cid,
+				Kind:      "card",
+				Text:      "/menu " + menuIntentID,
+				Metadata:  meta,
+				Timestamp: ts,
+			}, true
 		}
 		outcome := firstMapString(ctxSources, "outcome")
 		if outcome == "" {
@@ -1065,6 +1134,7 @@ func (c *Channel) runJSON(ctx context.Context, args []string) (map[string]any, e
 		cmd := exec.CommandContext(ctx, c.bin, args...) // #nosec G204 -- configured dws binary
 		cmd.Env = dwsEnv()
 		cmd.Stdin = nil
+		cmd.WaitDelay = 250 * time.Millisecond
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf

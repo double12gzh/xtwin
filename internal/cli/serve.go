@@ -168,7 +168,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	defer cancel()
 	hCtx = kernel.WithSourceChannel(hCtx, channel)
 	ev.Metadata = sanitizeInboundActionMetadata(ev.Metadata)
-	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
+	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" && ev.Metadata["menu_intent_id"] == "" && ev.Metadata["intent_id"] == "" {
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
 	}
@@ -242,6 +242,26 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	}
 	if res.SuppressSourceReply {
 		return
+	}
+	if res.MenuCard != nil {
+		if ic, ok := channel.(sdk.InteractiveChannel); ok && channel.Name() == "dingtalk" {
+			if buttonsJSON := res.MenuCard.ButtonsPayloadJSON(); buttonsJSON != "" {
+				menuMeta := map[string]string{"menu_buttons_json": buttonsJSON}
+				if ev.Metadata != nil && strings.TrimSpace(ev.Metadata["biz_id"]) != "" {
+					menuMeta["existing_biz_id"] = strings.TrimSpace(ev.Metadata["biz_id"])
+				}
+				if _, menuErr := ic.SendApprovalCard(hCtx, ev.ThreadID, sdk.ApprovalCard{
+					ApprovalID: "MENU",
+					Kind:       "menu",
+					Title:      res.MenuCard.Title,
+					Subject:    "Control Menu",
+					Summary:    res.MenuCard.Markdown,
+					Metadata:   menuMeta,
+				}); menuErr == nil {
+					return
+				}
+			}
+		}
 	}
 	if res.Reply != "" {
 		if sendErr := eng.SendChannelReply(hCtx, channel, ev, res.Reply, replyMeta(ev)); sendErr != nil {

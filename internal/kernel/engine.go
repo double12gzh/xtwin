@@ -163,6 +163,7 @@ type HandleResult struct {
 	Dispatch            *sdk.DispatchResult `json:"dispatch,omitempty"`
 	GateState           *store.GateState    `json:"gate_state,omitempty"`
 	Approval            *store.Approval     `json:"approval,omitempty"`
+	MenuCard            *MenuCardView       `json:"menu_card,omitempty"`
 	DurationMS          int64               `json:"duration_ms"`
 }
 
@@ -202,6 +203,7 @@ type Engine struct {
 	stormCoalescer      *StormCoalescer
 	resourceTools       *ResourceToolProvider
 	taskTools           *TaskHandbackToolProvider
+	menuRegistry        *MenuIntentRegistry
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -266,6 +268,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		stormCoalescer:      stormCoalescer,
 		resourceTools:       resTools,
 		taskTools:           taskTools,
+		menuRegistry:        NewMenuIntentRegistry(),
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
 	}
@@ -1338,8 +1341,10 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /digest, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /menu, /digest, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
 			e.cfg.Identity.ReplyPrefix, routes)
+	case ActionMenu:
+		return e.handleMenu(ctx, ev, route, start)
 	case ActionDigest:
 		if e.store != nil {
 			gate, _ = e.store.GetGateState(ctx)

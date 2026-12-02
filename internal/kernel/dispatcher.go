@@ -88,6 +88,9 @@ func SanitizeInboundMetadata(raw map[string]string) map[string]string {
 
 // ClassifyEventLane deterministically assigns an inbound event to control_ro, interactive, or work.
 func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
+	if ev.Metadata != nil && (strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "") {
+		return LaneInteractive
+	}
 	if ev.Kind == "action" {
 		return LaneInteractive
 	}
@@ -97,6 +100,12 @@ func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
 	}
 	route := r.routeEvent(ev, false)
 	if route.Mode == RouteModeControl {
+		if route.Action == ActionMenu {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(route.Arg)), "mnu_") {
+				return LaneInteractive
+			}
+			return LaneControlRO
+		}
 		if route.Action == ActionStatus || route.Action == ActionHelp || route.Action == ActionDigest {
 			return LaneControlRO
 		}
