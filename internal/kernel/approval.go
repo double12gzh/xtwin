@@ -35,6 +35,7 @@ const (
 	approvalAuditError       = "error"
 	controlChannelWeb        = "web"
 	controlChannelCLI        = "cli"
+	actionSendDraftReply     = "send_draft_reply"
 	actionConvertDraftToTask = "convert_draft_to_task"
 )
 
@@ -120,7 +121,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	action := strings.ToLower(strings.TrimSpace(act.Action))
 	var targetStatus string
 	switch action {
-	case "approve", "approve_task", "send_draft_reply", actionConvertDraftToTask:
+	case "approve", "approve_task", actionSendDraftReply, actionConvertDraftToTask:
 		targetStatus = store.ApprovalApproved
 	case "defer", "defer_task":
 		targetStatus = store.ApprovalDeferred
@@ -184,7 +185,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 
 	switch action {
-	case "send_draft_reply":
+	case actionSendDraftReply:
 		return e.executeDraftReply(ctx, apr, payload, act, start)
 	case actionConvertDraftToTask:
 		return e.executeConvertDraftToTask(ctx, apr, payload, act, start)

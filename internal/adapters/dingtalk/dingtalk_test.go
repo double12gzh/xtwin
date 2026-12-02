@@ -2,6 +2,7 @@ package dingtalk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,7 +23,10 @@ import (
 )
 
 func TestDingTalkHealthSendAndListenArgs(t *testing.T) {
-	var calledArgs []string
+	var (
+		calledArgs []string
+		allCalls   []string
+	)
 	ch := NewChannel(config.DingTalkChannelConfig{
 		Enabled:       true,
 		Profile:       "corp1:u1",
@@ -31,8 +35,12 @@ func TestDingTalkHealthSendAndListenArgs(t *testing.T) {
 	})
 	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
 		calledArgs = args
+		allCalls = append(allCalls, strings.Join(args, " "))
 		if len(args) > 0 && args[0] == "auth" {
 			return `{"success":true,"authenticated":true}`, "", nil
+		}
+		if len(args) > 1 && args[0] == "event" && args[1] == "status" {
+			return `{"success":true,"consumers":[]}`, "", nil
 		}
 		return `{"success":true,"messageId":"msg_out_1"}`, "", nil
 	}
@@ -41,8 +49,8 @@ func TestDingTalkHealthSendAndListenArgs(t *testing.T) {
 	if rep.State != sdk.HealthHealthy || !strings.Contains(rep.Detail, "corp1:u1") {
 		t.Fatalf("expected healthy dws channel, got %#v", rep)
 	}
-	if !strings.Contains(strings.Join(calledArgs, " "), "auth status --readonly --format json --profile corp1:u1") {
-		t.Fatalf("unexpected auth status args: %v", calledArgs)
+	if !strings.Contains(strings.Join(allCalls, "\n"), "auth status --readonly --format json --profile corp1:u1") {
+		t.Fatalf("unexpected auth status args: %v", allCalls)
 	}
 
 	// Unauthenticated dws should report warning with login hint.
@@ -79,10 +87,14 @@ func TestDingTalkHealthSendAndListenArgs(t *testing.T) {
 		t.Fatalf("unexpected DM send args: %s", joinedDM)
 	}
 
-	// Listen args for Golden Route vs explicit EventKey consume.
+	// Listen args: default / at-me subscribes to 3 unified stream topics; explicit ListenKind / Events stay backward-compatible.
 	listenArgs, err := BuildListenArgs(config.DingTalkChannelConfig{ListenKind: "at-me", Profile: "corp1:u1"})
-	if err != nil || !strings.Contains(strings.Join(listenArgs, " "), "event +listen-im --kind at-me --events message -f ndjson --profile corp1:u1") {
-		t.Fatalf("unexpected listen-im args: %v err=%v", listenArgs, err)
+	if err != nil || !strings.Contains(strings.Join(listenArgs, " "), "event consume user_im_message_receive_at user_im_message_receive_o2o_all user_card_action_triggered --flatten -f ndjson --profile corp1:u1") {
+		t.Fatalf("unexpected unified stream args: %v err=%v", listenArgs, err)
+	}
+	explicitKindArgs, err := BuildListenArgs(config.DingTalkChannelConfig{ListenKind: "all-direct", Profile: "corp1:u1"})
+	if err != nil || !strings.Contains(strings.Join(explicitKindArgs, " "), "event +listen-im --kind all-direct --events message -f ndjson --profile corp1:u1") {
+		t.Fatalf("unexpected explicit listen-im args: %v err=%v", explicitKindArgs, err)
 	}
 	consumeArgs, err := BuildListenArgs(config.DingTalkChannelConfig{
 		Events: []string{"user_im_message_receive_at_me", "user_card_action_triggered"},
@@ -997,4 +1009,276 @@ func TestDingTalkImageAttachmentExtraction(t *testing.T) {
 	if !ok || quoteEv.Metadata[sdk.MetaKeyRootMessageID] != "msg_root_7" || quoteEv.Metadata[sdk.MetaKeyReplyTo] != "msg_root_7" {
 		t.Fatalf("expected DingTalk root_message_id=msg_root_7 and reply_to=msg_root_7, got ok=%v meta=%#v", ok, quoteEv.Metadata)
 	}
+}
+
+func TestDingTalkA2UIInteractiveProgress20CardPoolAndAdaptiveLayout(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. DisplayWidth & adaptive button layout (<=17 side-by-side 2-column Row; >17 stacked single-column).
+	if got := DisplayWidth("Approve"); got != 7 {
+		t.Fatalf("expected DisplayWidth('Approve')=7, got %d", got)
+	}
+	if got := DisplayWidth("批准并立即发布到生产环境"); got != 24 {
+		t.Fatalf("expected CJK DisplayWidth=24, got %d", got)
+	}
+
+	shortComponents, shortChildren := LayoutActionButtons("act", []CardButtonSpec{
+		{Label: "Approve", Action: "approve", Primary: true, Context: map[string]any{"approval_id": "APR-1", "action": "approve"}},
+		{Label: "Reject", Action: "reject", Context: map[string]any{"approval_id": "APR-1", "action": "reject"}},
+	})
+	if len(shortChildren) != 1 || !strings.Contains(shortChildren[0], "row") {
+		t.Fatalf("expected 2 short buttons (<=17 width) placed side-by-side in 1 Row, got children=%v comps=%+v", shortChildren, shortComponents)
+	}
+
+	wideComponents, wideChildren := LayoutActionButtons("act", []CardButtonSpec{
+		{Label: "批准并立即执行高风险发布任务", Action: "approve", Primary: true, Context: map[string]any{"approval_id": "APR-1", "action": "approve"}},
+		{Label: "拒绝并归档当前待办请求条目", Action: "reject", Context: map[string]any{"approval_id": "APR-1", "action": "reject"}},
+	})
+	if len(wideChildren) != 2 {
+		t.Fatalf("expected wide buttons (>17 width) stacked single-column, got children=%v comps=%+v", wideChildren, wideComponents)
+	}
+
+	// 2. InteractiveChannel (group + DM openDingTalkId) + ProgressChannel + 20-card active LRU eviction.
+	var (
+		mu      sync.Mutex
+		calls   [][]string
+		cardSeq int
+	)
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:       true,
+		Profile:       "corp1:u1",
+		DefaultChatID: "cid_default",
+	})
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := append([]string(nil), args...)
+		calls = append(calls, cp)
+		if len(args) >= 3 && args[0] == "chat" && args[1] == "message" && args[2] == "send-a2ui-card" {
+			cardSeq++
+			return fmt.Sprintf(`{"success":true,"data":{"bizId":"biz_%d"}}`, cardSeq), "", nil
+		}
+		return `{"success":true}`, "", nil
+	}
+
+	var ic sdk.InteractiveChannel = ch
+	var pc sdk.ProgressChannel = ch
+
+	// DM target via dm:<openDingTalkId> uses --open-dingtalk-id.
+	dmBiz, err := ic.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
+		ApprovalID: "APR-DM-1",
+		Kind:       sdk.ApprovalKindDraftReply,
+		Subject:    "Reply to order-api thread",
+		AgentName:  "ops-bot",
+		Summary:    "We rolled back v1.4.2.",
+	})
+	if err != nil || dmBiz != "biz_1" {
+		t.Fatalf("SendApprovalCard DM failed: biz=%q err=%v", dmBiz, err)
+	}
+	mu.Lock()
+	firstCall := strings.Join(calls[0], " ")
+	mu.Unlock()
+	if !strings.Contains(firstCall, "chat message send-a2ui-card") || !strings.Contains(firstCall, "--open-dingtalk-id DdOwner01") || strings.Contains(firstCall, "--conversation-id") {
+		t.Fatalf("expected --open-dingtalk-id for DM card, got: %s", firstCall)
+	}
+
+	// Finalize biz_1 via UpdateCallbackCard so active PROCESSING count goes back to 0.
+	if err := ic.UpdateCallbackCard(ctx, dmBiz, sdk.ActionOutcome{
+		ApprovalID: "APR-DM-1",
+		Status:     "approved",
+		Title:      "Sent | APR-DM-1",
+		Body:       "Draft reply delivered.",
+	}, "DdOwner01"); err != nil {
+		t.Fatalf("UpdateCallbackCard failed: %v", err)
+	}
+	if ch.ActiveCardCount() != 0 {
+		t.Fatalf("expected 0 active PROCESSING cards after UpdateCallbackCard FINISH, got %d", ch.ActiveCardCount())
+	}
+
+	// Open 20 active PROCESSING progress cards in group conversation.
+	refs := make([]string, 0, 21)
+	for i := 1; i <= 20; i++ {
+		ref, startErr := pc.StartProgress(ctx, sdk.Event{
+			ID:        fmt.Sprintf("ev_%d", i),
+			RequestID: fmt.Sprintf("req_%d", i),
+			ThreadID:  "cid_grp_pool",
+		}, "ops-bot", fmt.Sprintf("Checking shard %d", i))
+		if startErr != nil {
+			t.Fatalf("StartProgress #%d failed: %v", i, startErr)
+		}
+		refs = append(refs, ref)
+	}
+	if ch.ActiveCardCount() != 20 {
+		t.Fatalf("expected 20 active PROCESSING cards, got %d", ch.ActiveCardCount())
+	}
+
+	// Opening the 21st active PROCESSING card must evict & finalize the oldest (refs[0] == "biz_2") with --flow-status FINISH!
+	ref21, err := pc.StartProgress(ctx, sdk.Event{
+		ID:        "ev_21",
+		RequestID: "req_21",
+		ThreadID:  "cid_grp_pool",
+	}, "ops-bot", "Checking shard 21")
+	if err != nil || ref21 == "" {
+		t.Fatalf("StartProgress #21 failed: ref=%q err=%v", ref21, err)
+	}
+	if ch.ActiveCardCount() != 20 {
+		t.Fatalf("expected active PROCESSING card pool capped at 20 after eviction, got %d", ch.ActiveCardCount())
+	}
+
+	mu.Lock()
+	sawEvictFinish := false
+	for _, call := range calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "chat message update-a2ui-card") &&
+			strings.Contains(joined, "--biz-id "+refs[0]) &&
+			strings.Contains(joined, "--flow-status FINISH") {
+			sawEvictFinish = true
+		}
+	}
+	mu.Unlock()
+	if !sawEvictFinish {
+		t.Fatalf("expected oldest PROCESSING card %s finalized with --flow-status FINISH upon 21st card creation", refs[0])
+	}
+
+	// FinishProgress with error sends --flow-status ERROR.
+	if err := pc.FinishProgress(ctx, sdk.Event{ThreadID: "cid_grp_pool"}, ref21, "ops-bot", sdk.DispatchResult{}, errors.New("upstream timeout")); err != nil {
+		t.Fatalf("FinishProgress error path failed: %v", err)
+	}
+	if ch.ActiveCardCount() != 19 {
+		t.Fatalf("expected 19 active cards after FinishProgress on #21, got %d", ch.ActiveCardCount())
+	}
+}
+
+func TestDingTalkBusForeignConsumerWarningAndStreamLeaseRotation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Config defaults & 5m minimum floor for StreamIdleTimeout / StreamMaxAge.
+	defCfg := config.DingTalkChannelConfig{}
+	if defCfg.StreamIdleTimeoutDuration() != 30*time.Minute || defCfg.StreamMaxAgeDuration() != 2*time.Hour {
+		t.Fatalf("unexpected default stream rotation durations: idle=%v age=%v", defCfg.StreamIdleTimeoutDuration(), defCfg.StreamMaxAgeDuration())
+	}
+	clampedCfg := config.DingTalkChannelConfig{StreamIdleTimeout: "30s", StreamMaxAge: "1m"}
+	if clampedCfg.StreamIdleTimeoutDuration() != 5*time.Minute || clampedCfg.StreamMaxAgeDuration() != 5*time.Minute {
+		t.Fatalf("expected stream rotation durations clamped to >=5m, got idle=%v age=%v", clampedCfg.StreamIdleTimeoutDuration(), clampedCfg.StreamMaxAgeDuration())
+	}
+
+	// 2. Foreign consumer PID on bus surfaces sdk.HealthWarning with remediation hint when CheckEventBus or WithEventBusProbe is active,
+	// while default readonly Health avoids live event-bus control-plane calls.
+	chWarn := NewChannel(config.DingTalkChannelConfig{Enabled: true, Profile: "corp1:u1"})
+	var eventStatusCalls int
+	chWarn.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) > 0 && args[0] == "auth" {
+			return `{"success":true,"authenticated":true}`, "", nil
+		}
+		if len(args) > 1 && args[0] == "event" && args[1] == "status" {
+			eventStatusCalls++
+			return `{"success":true,"consumers":[{"pid":999999,"event_key":"user_im_message_receive_at","subscribe_id":"sub_foreign"}]}`, "", nil
+		}
+		return `{"success":true}`, "", nil
+	}
+	repReadonly := chWarn.Health(ctx)
+	if repReadonly.State != sdk.HealthHealthy || eventStatusCalls != 0 {
+		t.Fatalf("expected default readonly Health to skip event status, got rep=%#v calls=%d", repReadonly, eventStatusCalls)
+	}
+	repProbe := chWarn.Health(WithEventBusProbe(ctx))
+	if repProbe.State != sdk.HealthWarning || !strings.Contains(repProbe.Detail, "foreign_consumer_on_bus") || repProbe.ActionHint == "" {
+		t.Fatalf("expected WithEventBusProbe to surface foreign_consumer_on_bus HealthWarning, got %#v", repProbe)
+	}
+	chWarnCfg := NewChannel(config.DingTalkChannelConfig{Enabled: true, Profile: "corp1:u1", CheckEventBus: true})
+	chWarnCfg.execFn = chWarn.execFn
+	rep := chWarnCfg.Health(ctx)
+	if rep.State != sdk.HealthWarning || !strings.Contains(rep.Detail, "foreign_consumer_on_bus") || rep.ActionHint == "" {
+		t.Fatalf("expected CheckEventBus=true foreign_consumer_on_bus HealthWarning, got %#v", rep)
+	}
+
+	// 3. Stream lease rotation sends SIGTERM (never SIGKILL first) on idle expiry and reconnects seamlessly.
+	dir := t.TempDir()
+	termLog := filepath.Join(dir, "signals.log")
+	fakeDWS := filepath.Join(dir, "dws-rotate.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+trap 'echo SIGTERM >> %q; exit 0' TERM
+echo '[event] ready event_count=3 bus_pid=12345' >&2
+echo '{"type":"user_im_message_receive_at","event_id":"evt_rot_1","message_id":"msg_rot_1","conversation_id":"cid_rot","sender":"Alice","sender_open_dingtalk_id":"odt_1","content":"@ops-bot ping"}'
+while true; do
+  sleep 1
+done
+`, termLog)
+	if err := os.WriteFile(fakeDWS, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	chRot := NewChannel(config.DingTalkChannelConfig{
+		Enabled: true,
+		CLIBin:  fakeDWS,
+	})
+	chRot.setLeaseTimingForTest(80*time.Millisecond, 500*time.Millisecond, 20*time.Millisecond)
+
+	listenCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var deliveries int
+	var mu sync.Mutex
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- chRot.Listen(listenCtx, func(_ context.Context, _ sdk.Event) {
+			mu.Lock()
+			deliveries++
+			n := deliveries
+			mu.Unlock()
+			if n >= 2 {
+				cancel()
+			}
+		})
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for stream lease rotation and seamless reconnect")
+	}
+
+	mu.Lock()
+	gotDeliveries := deliveries
+	mu.Unlock()
+	if gotDeliveries < 2 {
+		t.Fatalf("expected >= 2 deliveries across stream rotation reconnect, got %d", gotDeliveries)
+	}
+	sigBytes, err := os.ReadFile(termLog)
+	if err != nil || !strings.Contains(string(sigBytes), "SIGTERM") {
+		t.Fatalf("expected child consumer rotated cleanly via SIGTERM, log=%q err=%v", string(sigBytes), err)
+	}
+}
+
+func TestDingTalkA2UICardOfflineLintWithRealDWSIfInstalled(t *testing.T) {
+	dwsBin := ResolveDWSBinary("")
+	if dwsBin == "dws" {
+		if _, err := os.Stat("/opt/homebrew/bin/dws"); err != nil {
+			t.Skip("dws CLI not installed locally; skipping offline aicard schema check")
+		}
+	}
+	msgs := BuildNewA2UICardMessages("xtwin-apr-test", "Approval Required | APR-001", "**Subject**: Deploy order-api", []CardButtonSpec{
+		{Label: "Approve", Action: "approve", Primary: true, Context: map[string]any{"approval_id": "APR-001", "action": "approve"}},
+		{Label: "Reject", Action: "reject", Context: map[string]any{"approval_id": "APR-001", "action": "reject"}},
+	})
+	rawBytes, err := jsonMarshalForTest(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardPath := filepath.Join(t.TempDir(), "card.a2ui.json")
+	if err := os.WriteFile(cardPath, rawBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+	res, lintErr := ch.runJSON(context.Background(), []string{"aicard", "lint", "--file", cardPath, "--preflight", "new-card", "--format", "json"})
+	if lintErr != nil {
+		t.Skipf("dws aicard lint subcommand not available: %v", lintErr)
+	}
+	data := asJSONMap(res["data"])
+	if valid, ok := data["valid"].(bool); ok && !valid {
+		t.Fatalf("dws aicard lint rejected generated A2UI v1.0 card: %#v", res)
+	}
+}
+
+func jsonMarshalForTest(v any) ([]byte, error) {
+	return json.Marshal(v)
 }

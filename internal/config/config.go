@@ -185,27 +185,75 @@ type TelegramChannelConfig struct {
 
 // DingTalkChannelConfig configures the optional built-in DingTalk Channel backed strictly by `dws` CLI.
 type DingTalkChannelConfig struct {
-	Enabled          bool     `json:"enabled" yaml:"enabled"`
-	CLIBin           string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
-	Profile          string   `json:"profile,omitempty" yaml:"profile,omitempty"`
-	ListenKind       string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
-	Events           []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
-	TargetChatID     string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
-	TargetUserID     string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
-	DefaultChatID    string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
-	SendAs           string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
-	RobotCode        string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
-	ReplyMode        string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
-	AITag            *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
-	MaxCommandAge    string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
-	RadarPollHistory bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
+	Enabled           bool     `json:"enabled" yaml:"enabled"`
+	CLIBin            string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Profile           string   `json:"profile,omitempty" yaml:"profile,omitempty"`
+	ListenKind        string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
+	Events            []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
+	TargetChatID      string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
+	TargetUserID      string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
+	DefaultChatID     string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	SendAs            string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
+	RobotCode         string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
+	ReplyMode         string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
+	AITag             *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
+	MaxCommandAge     string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
+	StreamIdleTimeout string   `json:"stream_idle_timeout,omitempty" yaml:"stream_idle_timeout,omitempty"`
+	StreamMaxAge      string   `json:"stream_max_age,omitempty" yaml:"stream_max_age,omitempty"`
+	CheckEventBus     bool     `json:"check_event_bus,omitempty" yaml:"check_event_bus,omitempty"`
+	RadarPollHistory  bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
 }
 
-const defaultDingTalkMaxCommandAge = 90 * time.Second
+const (
+	defaultDingTalkMaxCommandAge     = 90 * time.Second
+	defaultDingTalkStreamIdleTimeout = 30 * time.Minute
+	defaultDingTalkStreamMaxAge      = 2 * time.Hour
+	minDingTalkStreamRotation        = 5 * time.Minute
+)
 
 // MaxCommandAgeDuration parses DingTalkChannelConfig.MaxCommandAge with a safe 90s fallback.
 func (d DingTalkChannelConfig) MaxCommandAgeDuration() time.Duration {
 	return ParseDurationOr(d.MaxCommandAge, defaultDingTalkMaxCommandAge)
+}
+
+// StreamIdleTimeoutDuration parses DingTalkChannelConfig.StreamIdleTimeout (default 30m, floor 5m, 0 when off).
+func (d DingTalkChannelConfig) StreamIdleTimeoutDuration() time.Duration {
+	return parseClampedStreamDuration(d.StreamIdleTimeout, defaultDingTalkStreamIdleTimeout)
+}
+
+// StreamMaxAgeDuration parses DingTalkChannelConfig.StreamMaxAge (default 2h, floor 5m, 0 when off).
+func (d DingTalkChannelConfig) StreamMaxAgeDuration() time.Duration {
+	return parseClampedStreamDuration(d.StreamMaxAge, defaultDingTalkStreamMaxAge)
+}
+
+func isDisabledDurationToken(s string) bool {
+	switch s {
+	case "0", "0s", "off", "false", "disabled", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseClampedStreamDuration(raw string, fallback time.Duration) time.Duration {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return fallback
+	}
+	if isDisabledDurationToken(s) {
+		return 0
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return fallback
+	}
+	if parsed <= 0 {
+		return 0
+	}
+	if parsed < minDingTalkStreamRotation {
+		return minDingTalkStreamRotation
+	}
+	return parsed
 }
 
 // ChannelsConfig holds optional inbound/outbound IM channel adapter configurations.
@@ -495,10 +543,10 @@ type AdmissionConfig struct {
 // StormWindowDuration parses AdmissionConfig.StormWindow (default 300s; disabled <= 0 when set to 0/off/negative).
 func (a AdmissionConfig) StormWindowDuration() time.Duration {
 	raw := strings.ToLower(strings.TrimSpace(a.StormWindow))
-	switch raw {
-	case "":
+	if raw == "" {
 		return defaultAdmissionStormWindow
-	case "0", "0s", "off", "false", "disabled", "none":
+	}
+	if isDisabledDurationToken(raw) {
 		return 0
 	}
 	d, err := time.ParseDuration(raw)
@@ -1126,6 +1174,12 @@ func (c *Config) Validate() error {
 		if err := validatePositiveDuration("channels.dingtalk.max_command_age", c.Channels.DingTalk.MaxCommandAge); err != nil {
 			return err
 		}
+		if err := validateOptionalStreamDuration("channels.dingtalk.stream_idle_timeout", c.Channels.DingTalk.StreamIdleTimeout); err != nil {
+			return err
+		}
+		if err := validateOptionalStreamDuration("channels.dingtalk.stream_max_age", c.Channels.DingTalk.StreamMaxAge); err != nil {
+			return err
+		}
 	}
 	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
 		return err
@@ -1168,8 +1222,7 @@ func (c *Config) validateAdmission() error {
 	if c.Admission.MaxInlineChars < 0 {
 		return errcode.ErrConfigInvalid.WithMsg("admission.max_inline_chars must be >= 0")
 	}
-	if sw := strings.ToLower(strings.TrimSpace(c.Admission.StormWindow)); sw != "" &&
-		sw != "0" && sw != "off" && sw != "false" && sw != "disabled" && sw != "none" {
+	if sw := strings.ToLower(strings.TrimSpace(c.Admission.StormWindow)); sw != "" && !isDisabledDurationToken(sw) {
 		if _, err := time.ParseDuration(sw); err != nil {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.storm_window invalid duration %q: %v", c.Admission.StormWindow, err)).Wrap(err)
 		}
@@ -1284,6 +1337,17 @@ func validatePositiveDuration(field, raw string) error {
 	}
 	if d <= 0 {
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q must be > 0", field, raw))
+	}
+	return nil
+}
+
+func validateOptionalStreamDuration(field, raw string) error {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || isDisabledDurationToken(s) {
+		return nil
+	}
+	if _, err := time.ParseDuration(s); err != nil {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q is not a valid duration: %v", field, raw, err)).Wrap(err)
 	}
 	return nil
 }
