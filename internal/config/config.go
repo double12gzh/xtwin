@@ -243,10 +243,11 @@ type ModelPricing struct {
 
 // WebConfig configures the optional embedded single-binary Web Console (`xtwin serve --web`).
 type WebConfig struct {
-	Enabled       bool     `json:"enabled" yaml:"enabled"`
-	Addr          string   `json:"addr,omitempty" yaml:"addr,omitempty"`
-	AuthTokenEnv  string   `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
-	ExpectedHosts []string `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
+	Enabled                      bool     `json:"enabled" yaml:"enabled"`
+	Addr                         string   `json:"addr,omitempty" yaml:"addr,omitempty"`
+	AuthTokenEnv                 string   `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
+	AllowUnauthenticatedLoopback bool     `json:"allow_unauthenticated_loopback,omitempty" yaml:"allow_unauthenticated_loopback,omitempty"`
+	ExpectedHosts                []string `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
 }
 
 // BudgetConfig controls monthly cost attribution, soft warnings, and optional hard-stop circuit breaking.

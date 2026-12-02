@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -455,5 +457,158 @@ repos:
 	}
 	if updPartialObj.OK || !updPartialObj.TaskUpdated || updPartialObj.Task.Status != store.TaskStatusMerged || len(updPartialObj.TrackerSync) != 1 {
 		t.Fatalf("unexpected task update partial failure JSON: %#v", updPartialObj)
+	}
+}
+
+func TestInboundActionStripsTrustedControlPlaneAndCLIApprovalAuth(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+workspace:
+  name: auth-ws
+  task_id_prefix: A
+  data_dir: ./data
+  log_dir: ./logs
+gate:
+  mode: AUTO
+  owner_ids:
+    - owner-id-1
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Create two pending approvals via CLI.
+	create1Out, err := runCLIForTest(t, "approval", "create", "--workspace", ws, "--subject", "Channel spoof check", "--prompt", "echo 1")
+	if err != nil {
+		t.Fatalf("approval create 1 failed: %v\nout=%s", err, create1Out)
+	}
+	var c1 struct {
+		Approval store.Approval `json:"approval"`
+	}
+	if err := json.Unmarshal([]byte(create1Out), &c1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Inbound channel action attempting to smuggle Metadata["trusted_control_plane"]="true" MUST NOT bypass gate.owner_ids.
+	cfg, err := config.Load(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	ch := &mockServeProgressChannel{name: "feishu"}
+	handleServeChannelEvent(ctx, 5*time.Second, eng, ch, sdk.Event{
+		ID:      "ev-spoof-1",
+		Channel: "feishu",
+		ActorID: "intruder-open-id",
+		Kind:    "action",
+		Metadata: map[string]string{
+			"approval_id":           c1.Approval.ID,
+			"action":                "approve",
+			"trusted_control_plane": "true",
+		},
+	})
+	// Custom L2/L3 channel named "web" or "cli" attempting to smuggle trusted_control_plane on action or message events MUST ALSO fail!
+	for _, chLabel := range []string{"web", "cli"} {
+		spoofCh := &mockServeProgressChannel{name: chLabel}
+		handleServeChannelEvent(ctx, 5*time.Second, eng, spoofCh, sdk.Event{
+			ID:      "ev-spoof-act-" + chLabel,
+			Channel: chLabel,
+			ActorID: "intruder-open-id",
+			Kind:    "action",
+			Metadata: map[string]string{
+				"approval_id":           c1.Approval.ID,
+				"action":                "approve",
+				"trusted_control_plane": "true",
+			},
+		})
+		handleServeChannelEvent(ctx, 5*time.Second, eng, spoofCh, sdk.Event{
+			ID:      "ev-spoof-ctrl-" + chLabel,
+			Channel: chLabel,
+			ActorID: "intruder-open-id",
+			Kind:    "message",
+			Text:    "/pause",
+			Metadata: map[string]string{
+				"trusted_control_plane": "true",
+			},
+		})
+	}
+	if gs, gsErr := st.GetGateState(ctx); gsErr != nil || gs.Paused {
+		_ = st.Close()
+		t.Fatalf("expected spoofed /pause on custom web/cli ServeableChannel to be rejected, got gate=%+v err=%v", gs, gsErr)
+	}
+	if _, setErr := st.SetGateMode(ctx, config.GateAllManual, "owner-id-1"); setErr != nil {
+		_ = st.Close()
+		t.Fatal(setErr)
+	}
+	handleServeChannelEvent(ctx, 5*time.Second, eng, ch, sdk.Event{
+		ID:      "ev-spoof-msg-meta",
+		Channel: "feishu",
+		ActorID: "intruder-open-id",
+		Kind:    "message",
+		Text:    "run check",
+		Metadata: map[string]string{
+			"trusted_control_plane": "true",
+		},
+	})
+	pendingList, err := st.ListApprovals(ctx, store.ApprovalPending, 10)
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	for _, item := range pendingList {
+		if strings.Contains(item.PayloadJSON, "trusted_control_plane") {
+			_ = st.Close()
+			t.Fatalf("inbound channel message smuggled trusted_control_plane into Approval.PayloadJSON: %s", item.PayloadJSON)
+		}
+	}
+	gotAfterSpoof, err := st.GetApproval(ctx, c1.Approval.ID)
+	_ = st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAfterSpoof.Status != store.ApprovalPending {
+		t.Fatalf("expected spoofed inbound channel action to remain pending, got status=%q decided_by=%q", gotAfterSpoof.Status, gotAfterSpoof.DecidedBy)
+	}
+
+	// 3. Explicit --actor not in owner_ids is still rejected on CLI.
+	if _, err := runCLIForTest(t, "approval", "approve", "--workspace", ws, c1.Approval.ID, "--actor", "stranger"); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for explicit non-owner --actor, got %v", err)
+	}
+
+	// 4. Default local CLI control plane (`xtwin approval approve <ID>` without --actor) succeeds and records decided_by="cli-operator".
+	aprOut, err := runCLIForTest(t, "approval", "approve", "--workspace", ws, c1.Approval.ID)
+	if err != nil {
+		t.Fatalf("expected local CLI approval without --actor to succeed, got err=%v\nout=%s", err, aprOut)
+	}
+	listOut, err := runCLIForTest(t, "approval", "list", "--workspace", ws, "--status", "approved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listResp struct {
+		Items []store.Approval `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(listOut), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 1 || listResp.Items[0].DecidedBy != "cli-operator" {
+		t.Fatalf("expected decided_by=cli-operator, got %#v", listResp.Items)
 	}
 }

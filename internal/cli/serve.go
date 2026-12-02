@@ -136,6 +136,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	}()
 	hCtx, cancel := context.WithTimeout(evCtx, eventTimeout)
 	defer cancel()
+	ev.Metadata = sanitizeInboundActionMetadata(ev.Metadata)
 	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
@@ -145,6 +146,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		if !keep {
 			return
 		}
+		enriched.Metadata = sanitizeInboundActionMetadata(enriched.Metadata)
 		ev = enriched
 	}
 	chName := strings.TrimSpace(ev.Channel)
@@ -224,7 +226,22 @@ func replyMeta(ev sdk.Event) map[string]string {
 	return m
 }
 
+func sanitizeInboundActionMetadata(raw map[string]string) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if k == kernel.MetaTrustedControlPlane {
+			continue
+		}
+		cp[k] = v
+	}
+	return cp
+}
+
 func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {
+	meta := sanitizeInboundActionMetadata(ev.Metadata)
 	act := sdk.ActionEvent{
 		ApprovalID:    ev.Metadata["approval_id"],
 		Action:        ev.Metadata["action"],
@@ -232,7 +249,7 @@ func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.Serveab
 		CallbackToken: ev.Metadata["callback_token"],
 		Channel:       ch.Name(),
 		ThreadID:      ev.ThreadID,
-		Metadata:      ev.Metadata,
+		Metadata:      meta,
 	}
 	outcome, err := eng.HandleAction(ctx, act)
 	if err != nil {

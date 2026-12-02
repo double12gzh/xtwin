@@ -499,7 +499,20 @@ func TestConsoleLoginTicketCookieCSRFAndBearerExempt(t *testing.T) {
 }
 
 func TestUnauthenticatedLoopbackCrossOriginAndCookieCSRF(t *testing.T) {
-	srv, st, _, _ := setupTestServer(t, "127.0.0.1:0", "UNSET_LOOPBACK_TOKEN")
+	srv0, st, eng, _ := setupTestServer(t, "127.0.0.1:0", "UNSET_LOOPBACK_TOKEN")
+	cfgUnauth := *srv0.opts.Config
+	cfgUnauth.Web.AllowUnauthenticatedLoopback = true
+	srv, err := New(Options{
+		Addr:         "127.0.0.1:0",
+		AuthTokenEnv: "UNSET_LOOPBACK_TOKEN",
+		Config:       &cfgUnauth,
+		Store:        st,
+		Host:         srv0.opts.Host,
+		Engine:       eng,
+	})
+	if err != nil {
+		t.Fatalf("web.New AllowUnauthenticatedLoopback failed: %v", err)
+	}
 	h := srv.Handler()
 
 	// Cross-origin Origin on POST must be blocked even when authToken == "".
@@ -686,8 +699,8 @@ func TestV1EffectsAndDeferredEndpoints(t *testing.T) {
 	if rec := doAuth(http.MethodPost, "/api/v1/effects/EFF-missing/reconcile", `{"to":"succeeded","evidence":"ok"}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on missing effect, got %d", rec.Code)
 	}
-	if rec := doAuth(http.MethodPost, "/api/v1/effects/"+eff.ID+"/reconcile", `{"to":"succeeded","evidence":"confirmed delivered"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"owner-1"`) {
-		t.Fatalf("expected 200 reconcile with default actor owner-1, got %d %s", rec.Code, rec.Body.String())
+	if rec := doAuth(http.MethodPost, "/api/v1/effects/"+eff.ID+"/reconcile", `{"to":"succeeded","evidence":"confirmed delivered"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"`+PrincipalWebToken+`"`) {
+		t.Fatalf("expected 200 reconcile with principal %s, got %d %s", PrincipalWebToken, rec.Code, rec.Body.String())
 	}
 	if rec := doAuth(http.MethodPost, "/api/v1/effects/"+eff.ID+"/reconcile", `{"to":"dropped","evidence":"duplicate"}`); rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on terminal effect reconcile, got %d (%s)", rec.Code, rec.Body.String())

@@ -320,7 +320,14 @@ func (a *app) newKBCmd() *cobra.Command {
 					if meta == nil {
 						meta = make(map[string]string, 1)
 					}
-					meta["allow_overwrite"] = "true"
+					meta["allow_overwrite"] = metaValueTrue
+				}
+				if !cmd.Flags().Changed("actor") {
+					if meta == nil {
+						meta = make(map[string]string, 1)
+					}
+					meta[kernel.MetaTrustedControlPlane] = metaValueTrue
+					ctx = kernel.WithTrustedControlPlane(ctx)
 				}
 				eng := deps.newEngine()
 				out, actErr := eng.HandleAction(ctx, sdk.ActionEvent{

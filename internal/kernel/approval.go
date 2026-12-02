@@ -22,13 +22,40 @@ const (
 	// ApprovalKindKBPromote identifies human-in-the-loop approvals for promoting a knowledge draft.
 	ApprovalKindKBPromote = store.ApprovalKindKBPromote
 
+	// MetaTrustedControlPlane marks an internal authenticated control-plane action (Web/CLI)
+	// when paired with an unforgeable trustedControlPlaneKey in context.Context.
+	MetaTrustedControlPlane = "trusted_control_plane"
+
 	defaultApprovalKind     = store.ApprovalKindTaskDispatch
 	approvalKeyPrefix       = "approval:"
 	metaExpectedFingerprint = "expected_fingerprint"
 	metaAllowOverwrite      = "allow_overwrite"
 	approvalAuditDenied     = "denied"
 	approvalAuditError      = "error"
+	controlChannelWeb       = "web"
+	controlChannelCLI       = "cli"
 )
+
+type trustedControlPlaneKey struct{}
+
+// WithTrustedControlPlane marks ctx as originating from an authenticated internal control plane
+// (such as Bearer/Cookie-authenticated Web API or local operator CLI). External channel payloads
+// cannot construct this context capability.
+func WithTrustedControlPlane(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, trustedControlPlaneKey{}, true)
+}
+
+// IsTrustedControlPlane reports whether ctx carries the internal control-plane capability.
+func IsTrustedControlPlane(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	ok, _ := ctx.Value(trustedControlPlaneKey{}).(bool)
+	return ok
+}
 
 // ApprovalPayload is the standard JSON body stored inside Approval.PayloadJSON.
 type ApprovalPayload = store.ApprovalPayload
@@ -83,7 +110,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	start := time.Now()
 	ctx, _ = logger.EnsureRequestID(ctx, "act")
 
-	if !e.router.IsOwnerAllowed(act.ActorID) {
+	if !e.isAuthorizedApprover(ctx, act) {
 		e.recordAudit(ctx, act.ActorID, "approval."+act.Action, act.ApprovalID, approvalAuditDenied, "unauthorized operator", time.Since(start).Milliseconds())
 		return sdk.ActionOutcome{}, errcode.ErrUnauthorized
 	}
@@ -201,6 +228,22 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}
 		return e.executeApprovedAction(ctx, apr, payload, act, start)
 	}
+}
+
+func (e *Engine) isAuthorizedApprover(ctx context.Context, act sdk.ActionEvent) bool {
+	if e.router.IsOwnerAllowed(act.ActorID) {
+		return true
+	}
+	if !IsTrustedControlPlane(ctx) {
+		return false
+	}
+	if act.Metadata == nil || act.Metadata[MetaTrustedControlPlane] != metaFlagTrue {
+		return false
+	}
+	if strings.TrimSpace(act.ActorID) == "" {
+		return false
+	}
+	return act.Channel == controlChannelWeb || act.Channel == controlChannelCLI
 }
 
 func (e *Engine) resolveChannel(preferred string) sdk.Channel {
@@ -412,6 +455,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 
 	meta := cloneMap(payload.Metadata)
+	delete(meta, MetaTrustedControlPlane)
 	meta["approval_id"] = apr.ID
 	meta["approved_by"] = act.ActorID
 	meta["request_id"] = logger.RequestIDFromContext(ctx)
@@ -460,9 +504,10 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		Instruction:      instruction,
 		Meta:             meta,
 	}
-	sysPrompt := e.cfg.ReadAgentSoul(apr.TargetAgent)
+	canonicalAgent, agentCfg := e.lookupAgentConfig(apr.TargetAgent)
+	sysPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
 	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
-		if add := strings.TrimSpace(dp.SystemPromptAddendum(apr.TargetAgent)); add != "" {
+		if add := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); add != "" {
 			if sysPrompt != "" {
 				sysPrompt += "\n\n---\n\n" + add
 			} else {
@@ -471,7 +516,6 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		}
 	}
 
-	agentCfg := e.cfg.Agents[apr.TargetAgent]
 	dispReq := sdk.DispatchRequest{
 		RequestID:        meta["request_id"],
 		AgentName:        apr.TargetAgent,

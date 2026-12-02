@@ -67,7 +67,16 @@ const (
 	routeV1KBDrafts     = "/api/v1/kb/drafts"
 	jsonKeyVaultID      = "vault_id"
 	queryParamVault     = "vault"
+
+	// PrincipalWebToken identifies an API caller authenticated via Bearer token.
+	PrincipalWebToken = "web:token"
+	// PrincipalWebConsole identifies a browser caller authenticated via session cookie.
+	PrincipalWebConsole = "web:console"
+	// PrincipalWebLoopback identifies an unauthenticated local loopback caller (only when explicitly enabled).
+	PrincipalWebLoopback = "web:loopback"
 )
+
+type webPrincipalKey struct{}
 
 type allowedHostRule struct {
 	host      string
@@ -149,16 +158,35 @@ func New(opts Options) (*Server, error) {
 		tokenEnv = defaultAuthTokenEnv
 	}
 	token := strings.TrimSpace(os.Getenv(tokenEnv))
+	loopback := isLoopbackAddr(addr)
 
-	if !isLoopbackAddr(addr) && token == "" {
+	if !loopback && token == "" {
 		return nil, errcode.ErrConfigInvalid.
 			WithMsg(fmt.Sprintf("binding web console to non-loopback address %q requires %s to be set", addr, tokenEnv)).
 			WithHint(fmt.Sprintf("bind to 127.0.0.1:8080 or export %s in workspace .env", tokenEnv))
 	}
 
-	sessionKey := make([]byte, 32)
-	if _, err := rand.Read(sessionKey); err != nil {
-		return nil, errcode.ErrInternal.WithMsg("failed to initialize web session key").Wrap(err)
+	dataDir := strings.TrimSpace(opts.Config.Workspace.DataDir)
+	if token == "" && !opts.Config.Web.AllowUnauthenticatedLoopback && dataDir != "" {
+		secretBytes, err := LoadOrCreateDataSecret(dataDir, webAuthTokenFilename, 32, true)
+		if err != nil {
+			return nil, err
+		}
+		token = string(secretBytes)
+	}
+
+	var sessionKey []byte
+	if dataDir != "" {
+		var err error
+		sessionKey, err = LoadOrCreateDataSecret(dataDir, webSessionKeyFilename, 32, false)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		sessionKey = make([]byte, 32)
+		if _, err := rand.Read(sessionKey); err != nil {
+			return nil, errcode.ErrInternal.WithMsg("failed to initialize web session key").Wrap(err)
+		}
 	}
 
 	var eventsHub *changeHub
@@ -170,7 +198,7 @@ func New(opts Options) (*Server, error) {
 		opts:          opts,
 		addr:          addr,
 		authToken:     token,
-		isLoopback:    isLoopbackAddr(addr),
+		isLoopback:    loopback,
 		expectedHosts: parseAllowedHostRules(opts.Config.Web.ExpectedHosts),
 		sessionKey:    sessionKey,
 		eventsHub:     eventsHub,
@@ -201,10 +229,14 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info(ctx, "xtwin web console listening",
+		logFields := []zap.Field{
 			zap.String("addr", ln.Addr().String()),
 			zap.Bool("auth_required", s.authToken != ""),
-		)
+		}
+		if s.authToken != "" {
+			logFields = append(logFields, zap.String("login_hint", "xtwin web login-url"))
+		}
+		logger.Info(ctx, "xtwin web console listening", logFields...)
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}
@@ -355,7 +387,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 					return
 				}
 				// Bearer Token clients remain CSRF-exempt.
-				next.ServeHTTP(w, r)
+				ctx := context.WithValue(r.Context(), webPrincipalKey{}, PrincipalWebToken)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 		}
@@ -386,7 +419,12 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		next.ServeHTTP(w, r)
+		principal := PrincipalWebLoopback
+		if cookieValid {
+			principal = PrincipalWebConsole
+		}
+		ctx := context.WithValue(r.Context(), webPrincipalKey{}, principal)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -488,8 +526,7 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		Text    string `json:"text"`
-		ActorID string `json:"actor_id"`
+		Text string `json:"text"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
@@ -499,9 +536,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamMissing.WithMsg("text is required"))
 		return
 	}
-	actor := strings.TrimSpace(req.ActorID)
-	if actor == "" {
-		actor = s.defaultOperatorID()
+	actor := s.principalFromRequest(r)
+	if s.isTrustedControlPlane(actor) {
+		ctx = kernel.WithTrustedControlPlane(ctx)
 	}
 
 	res, err := s.opts.Engine.HandleEvent(ctx, sdk.Event{
@@ -541,7 +578,7 @@ func (s *Server) handleGateSet(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, http.StatusBadRequest, err)
 		return
 	}
-	actor := s.defaultOperatorID()
+	actor := s.principalFromRequest(r)
 	var (
 		gs  store.GateState
 		err error
@@ -630,20 +667,23 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	approvalID := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
 		Action              string `json:"action"`
-		ActorID             string `json:"actor_id"`
 		ExpectedFingerprint string `json:"expected_fingerprint"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
 		return
 	}
-	actor := strings.TrimSpace(req.ActorID)
-	if actor == "" {
-		actor = s.defaultOperatorID()
-	}
+	actor := s.principalFromRequest(r)
 	var meta map[string]string
 	if fp := strings.TrimSpace(req.ExpectedFingerprint); fp != "" {
 		meta = map[string]string{"expected_fingerprint": fp}
+	}
+	if s.isTrustedControlPlane(actor) {
+		if meta == nil {
+			meta = make(map[string]string, 1)
+		}
+		meta[kernel.MetaTrustedControlPlane] = "true"
+		ctx = kernel.WithTrustedControlPlane(ctx)
 	}
 	outcome, err := s.opts.Engine.HandleAction(ctx, sdk.ActionEvent{
 		ApprovalID: approvalID,
@@ -754,11 +794,17 @@ func (s *Server) handleJobRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(ctx, w, http.StatusOK, map[string]any{"result": res})
 }
 
-func (s *Server) defaultOperatorID() string {
-	if len(s.opts.Config.Gate.OwnerIDs) > 0 && strings.TrimSpace(s.opts.Config.Gate.OwnerIDs[0]) != "" {
-		return strings.TrimSpace(s.opts.Config.Gate.OwnerIDs[0])
+func (s *Server) principalFromRequest(r *http.Request) string {
+	if r != nil {
+		if p, ok := r.Context().Value(webPrincipalKey{}).(string); ok && strings.TrimSpace(p) != "" {
+			return p
+		}
 	}
-	return "web-operator"
+	return PrincipalWebLoopback
+}
+
+func (s *Server) isTrustedControlPlane(principal string) bool {
+	return s.authToken != "" && (principal == PrincipalWebToken || principal == PrincipalWebConsole)
 }
 
 func decodeJSONBody(r *http.Request, dst any) error {
@@ -1117,16 +1163,12 @@ func (s *Server) handleEffectReconcile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		To       string `json:"to"`
 		Evidence string `json:"evidence"`
-		ActorID  string `json:"actor_id"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
 		return
 	}
-	actor := strings.TrimSpace(req.ActorID)
-	if actor == "" {
-		actor = s.defaultOperatorID()
-	}
+	actor := s.principalFromRequest(r)
 
 	eff, err := s.opts.Store.ReconcileEffect(ctx, effectID, req.To, req.Evidence, actor)
 	if err != nil {

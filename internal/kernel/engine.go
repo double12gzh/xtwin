@@ -589,6 +589,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	text := ev.Text
 	meta := cloneMap(ev.Metadata)
+	delete(meta, MetaTrustedControlPlane)
 	meta["request_id"] = ev.RequestID
 	if ev.Channel != "" {
 		meta["channel"] = ev.Channel
@@ -884,9 +885,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		Meta:             meta,
 	}
 	rendered := payload.Render(e.cfg.Executor.RenderMode)
-	systemPrompt := e.cfg.ReadAgentSoul(route.AgentName)
+	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
+	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
 	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
-		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(route.AgentName)); addendum != "" {
+		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
 			if systemPrompt != "" {
 				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
 			} else {
@@ -894,7 +896,6 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 	}
-	agentCfg := e.cfg.Agents[route.AgentName]
 	req := sdk.DispatchRequest{
 		RequestID:        ev.RequestID,
 		AgentName:        route.AgentName,
@@ -968,7 +969,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 }
 
 func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
-	if route.Action != ActionStatus && route.Action != ActionHelp && !e.router.IsOwnerAllowed(ev.ActorID) {
+	authorized := e.router.IsOwnerAllowed(ev.ActorID) ||
+		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI))
+	if route.Action != ActionStatus && route.Action != ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrUnauthorized
 	}
@@ -1102,12 +1105,53 @@ func (e *Engine) checkBudget(ctx context.Context, actor, target string, start ti
 }
 
 func (e *Engine) resolveExecutorName(agentName, gateExecutor string) string {
-	if agentCfg, ok := e.cfg.Agents[agentName]; ok {
-		if ex := strings.ToLower(strings.TrimSpace(agentCfg.Executor)); ex != "" {
-			return ex
-		}
+	_, agentCfg := e.lookupAgentConfig(agentName)
+	if ex := strings.ToLower(strings.TrimSpace(agentCfg.Executor)); ex != "" {
+		return ex
 	}
 	return nonEmpty(gateExecutor, nonEmpty(e.cfg.Executor.Type, "echo"))
+}
+
+func (e *Engine) lookupAgentConfig(name string) (string, config.AgentConfig) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || e == nil {
+		return name, config.AgentConfig{}
+	}
+	if e.cfg != nil {
+		if ag, ok := e.cfg.Agents[name]; ok {
+			return name, ag
+		}
+		if ag, ok := e.cfg.Agents[trimmed]; ok {
+			return trimmed, ag
+		}
+		keys := make([]string, 0, len(e.cfg.Agents))
+		for k := range e.cfg.Agents {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.EqualFold(strings.TrimSpace(k), trimmed) {
+				return k, e.cfg.Agents[k]
+			}
+		}
+	}
+	if dp, isDP := e.plugins.(DeclarativeProvider); isDP && dp != nil {
+		decl := dp.DeclarativeAgents()
+		if ag, ok := decl[trimmed]; ok {
+			return trimmed, ag
+		}
+		keys := make([]string, 0, len(decl))
+		for k := range decl {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.EqualFold(strings.TrimSpace(k), trimmed) {
+				return k, decl[k]
+			}
+		}
+	}
+	return trimmed, config.AgentConfig{}
 }
 
 func (e *Engine) resolveAgentAdmissionMode(agentName string) string {
@@ -1389,7 +1433,7 @@ func cloneMap(src map[string]string) map[string]string {
 
 func mergeMap(dst, extra map[string]string) {
 	for k, v := range extra {
-		if strings.TrimSpace(k) != "" {
+		if trimmed := strings.TrimSpace(k); trimmed != "" && trimmed != MetaTrustedControlPlane {
 			dst[k] = v
 		}
 	}
