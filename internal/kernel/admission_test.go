@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -471,5 +472,162 @@ func TestObserveModeSkipsGateApprovalsDeclarativeCaseInsensitiveAndZeroPII(t *te
 	}
 	if _, statErr := os.Stat(filepath.Join(dataDir, "resources")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected PreviewAdmission/ShouldSkipProgress not to create resources dir, statErr=%v", statErr)
+	}
+}
+
+func TestTruncateInlineTextHeadTailPreservesStackBottomAndResourceID(t *testing.T) {
+	head := "HEADER_CONTEXT_START: service=order-api region=us-east-1 trace=tr-01\n"
+	middle := strings.Repeat("  at internal/worker/frame.go:88 +0x120\n", 100)
+	tail := "Caused by: panic: nil pointer dereference at handler.go:142"
+	full := head + middle + tail
+
+	outPlain, didTrunc, origR, inlineR := TruncateInlineText(full, 400)
+	if !didTrunc || inlineR > 400 || origR <= 400 {
+		t.Fatalf("unexpected TruncateInlineText bounds: trunc=%v orig=%d inline=%d", didTrunc, origR, inlineR)
+	}
+	if !strings.Contains(outPlain, "HEADER_CONTEXT_START: service=order-api") {
+		t.Fatalf("expected head preserved in TruncateInlineText:\n%s", outPlain)
+	}
+	if !strings.Contains(outPlain, "Caused by: panic: nil pointer dereference at handler.go:142") {
+		t.Fatalf("expected stack-bottom tail preserved in TruncateInlineText:\n%s", outPlain)
+	}
+
+	outWithRes, didTruncRes, _, inlineRes := TruncateInlineTextWithResource(full, 400, "req-trace-01")
+	if !didTruncRes || inlineRes > 400 {
+		t.Fatalf("unexpected TruncateInlineTextWithResource bounds: trunc=%v inline=%d", didTruncRes, inlineRes)
+	}
+	if !strings.Contains(outWithRes, "resource_id=req-trace-01") ||
+		!strings.Contains(outWithRes, "HEADER_CONTEXT_START") ||
+		!strings.Contains(outWithRes, "Caused by: panic: nil pointer dereference at handler.go:142") {
+		t.Fatalf("expected head, resource_id, and stack tail in TruncateInlineTextWithResource:\n%s", outWithRes)
+	}
+}
+
+func TestResourceReadChunkToolPaginationValidationAndSymlinkRejection(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	resDir := filepath.Join(dataDir, "resources")
+	if err := os.MkdirAll(resDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	content := "0123456789你好世界ABCDEFGHIJ" // 24 runes
+	if err := os.WriteFile(filepath.Join(resDir, "req-chunk-1.txt"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(resDir, "sym-escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	tp := NewResourceToolProvider(dataDir)
+	defs, err := tp.ListTools(ctx)
+	if err != nil || len(defs) != 1 || defs[0].QualifiedName != "resource__read_chunk" {
+		t.Fatalf("expected resource__read_chunk tool definition, got %+v err=%v", defs, err)
+	}
+
+	// Page 1 (10 runes).
+	res1, err := tp.CallTool(ctx, "resource__read_chunk", `{"resource_id":"req-chunk-1","offset_chars":0,"limit_chars":10}`)
+	if err != nil {
+		t.Fatalf("page 1 CallTool failed: %v", err)
+	}
+	var p1 struct {
+		Content     string `json:"content"`
+		OffsetChars int    `json:"offset_chars"`
+		NextOffset  int    `json:"next_offset"`
+		TotalChars  int    `json:"total_chars"`
+		EOF         bool   `json:"eof"`
+	}
+	if err := json.Unmarshal([]byte(res1.Content), &p1); err != nil {
+		t.Fatalf("unmarshal p1 failed: %v (raw=%s)", err, res1.Content)
+	}
+	if p1.Content != "0123456789" || p1.OffsetChars != 0 || p1.NextOffset != 10 || p1.TotalChars != 24 || p1.EOF {
+		t.Fatalf("unexpected page 1 payload: %+v", p1)
+	}
+
+	// Page 2 with .txt suffix included in resource_id -> reads remaining 14 runes and hits EOF!
+	res2, err := tp.CallTool(ctx, "resource__read_chunk", `{"resource_id":"req-chunk-1.txt","offset_chars":10,"limit_chars":20}`)
+	if err != nil {
+		t.Fatalf("page 2 CallTool failed: %v", err)
+	}
+	var p2 struct {
+		Content     string `json:"content"`
+		OffsetChars int    `json:"offset_chars"`
+		NextOffset  int    `json:"next_offset"`
+		TotalChars  int    `json:"total_chars"`
+		EOF         bool   `json:"eof"`
+	}
+	if err := json.Unmarshal([]byte(res2.Content), &p2); err != nil {
+		t.Fatal(err)
+	}
+	if p2.Content != "你好世界ABCDEFGHIJ" || p2.OffsetChars != 10 || p2.NextOffset != 24 || !p2.EOF {
+		t.Fatalf("unexpected page 2 payload: %+v", p2)
+	}
+
+	// Path traversal / invalid IDs rejected with ErrParamInvalid.
+	for _, badID := range []string{"", "../secret", "sub/file", "a..b", strings.Repeat("x", 97)} {
+		rawArgs, _ := json.Marshal(map[string]any{"resource_id": badID})
+		if _, err := tp.CallTool(ctx, "resource__read_chunk", string(rawArgs)); !errors.Is(err, errcode.ErrParamInvalid) {
+			t.Fatalf("expected ErrParamInvalid for bad resource_id %q, got %v", badID, err)
+		}
+	}
+
+	// Symlink inside resources/ MUST be rejected via os.Lstat!
+	if _, err := tp.CallTool(ctx, "resource__read_chunk", `{"resource_id":"sym-escape"}`); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for symlinked resource file, got %v", err)
+	}
+
+	// 4-byte emoji UTF-8 boundaries, offset_chars > total_chars, and oversized UntrustedPayload archiving in Engine!
+	emojiContent := "🚀🔥💧🌍🌟AB" // 7 runes (5x 4-byte emojis + 2 ASCII)
+	if err := os.WriteFile(filepath.Join(resDir, "emoji-runes.txt"), []byte(emojiContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resEmoji, err := tp.CallTool(ctx, "resource__read_chunk", `{"resource_id":"emoji-runes","offset_chars":1,"limit_chars":3}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resEmoji.Content, `"content":"🔥💧🌍"`) {
+		t.Fatalf("expected clean 4-byte emoji slice, got %s", resEmoji.Content)
+	}
+	resPastEnd, err := tp.CallTool(ctx, "resource__read_chunk", `{"resource_id":"emoji-runes","offset_chars":999,"limit_chars":10}`)
+	if err != nil || !strings.Contains(resPastEnd.Content, `"eof":true`) || !strings.Contains(resPastEnd.Content, `"content":""`) {
+		t.Fatalf("expected clean EOF when offset_chars > total_chars, got %s err=%v", resPastEnd.Content, err)
+	}
+
+	st, err := store.Open(ctx, dataDir, "ADM", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	recExec := &recordReqExec{name: "echo"}
+	eng := NewEngine(&config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: dataDir},
+		Admission: config.AdmissionConfig{Enabled: true, MaxInlineChars: 300},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": recExec}})
+
+	hugePayload := "PAYLOAD_HEAD_MARKER\n" + strings.Repeat("frame()\n", 120) + "PAYLOAD_TAIL_PANIC: boom"
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:               "ev-big-payload",
+		RequestID:        "req-big-payload-1",
+		Channel:          "feishu",
+		ActorID:          "u-1",
+		Text:             "short comment mention",
+		UntrustedPayload: hugePayload,
+	}); err != nil {
+		t.Fatalf("HandleEvent with oversized UntrustedPayload failed: %v", err)
+	}
+	if !strings.Contains(recExec.lastReq.UntrustedContent, "resource_id=req-big-payload-1-payload") ||
+		!strings.Contains(recExec.lastReq.UntrustedContent, "PAYLOAD_TAIL_PANIC: boom") {
+		t.Fatalf("expected oversized UntrustedPayload archived with resource_id and tail preserved, got:\n%s", recExec.lastReq.UntrustedContent)
+	}
+	resArchived, err := tp.CallTool(ctx, "resource__read_chunk", `{"resource_id":"req-big-payload-1-payload","offset_chars":0,"limit_chars":30}`)
+	if err != nil || !strings.Contains(resArchived.Content, "PAYLOAD_HEAD_MARKER") {
+		t.Fatalf("expected archived UntrustedPayload readable via resource__read_chunk, got %s err=%v", resArchived.Content, err)
 	}
 }

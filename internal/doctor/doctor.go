@@ -42,6 +42,7 @@ type Store interface {
 	MonthlyUsageSummary(ctx context.Context, yearMonth string, limitUSD, warnPct float64) (store.UsageSummary, error)
 	ListEffects(ctx context.Context, statusFilter string, limit int) ([]store.Effect, error)
 	ListPendingDeferredEvents(ctx context.Context, limit int) ([]store.DeferredEvent, error)
+	ListDeadLetterDeferredEvents(ctx context.Context, limit int) ([]store.DeferredEvent, error)
 }
 
 // Run evaluates all workspace components and returns a structured, actionable Summary.
@@ -402,12 +403,31 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 			ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
 		}
 	}
-	if len(items) == 0 {
+	deadLetters, dlErr := st.ListDeadLetterDeferredEvents(ctx, 200)
+	if dlErr != nil {
+		return sdk.HealthReport{
+			Name:       doctorCheckDeferredQueue,
+			Kind:       doctorKindOutbox,
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed reading dead-letter deferred events: %s", logger.RedactSecrets(dlErr.Error())),
+			ActionHint: "inspect deferred_events table for poison-pill payloads",
+		}
+	}
+	if len(items) == 0 && len(deadLetters) == 0 {
 		return sdk.HealthReport{
 			Name:   doctorCheckDeferredQueue,
 			Kind:   doctorKindOutbox,
 			State:  sdk.HealthHealthy,
 			Detail: fmt.Sprintf("no pending deferred events (capacity=%d)", capacity),
+		}
+	}
+	if len(items) == 0 && len(deadLetters) > 0 {
+		return sdk.HealthReport{
+			Name:       doctorCheckDeferredQueue,
+			Kind:       doctorKindOutbox,
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%d dead-letter deferred event(s) exhausted max retries (capacity=%d)", len(deadLetters), capacity),
+			ActionHint: "inspect via 'xtwin deferred list --status dead_letter' and resolve upstream payload or handler failures",
 		}
 	}
 
@@ -424,11 +444,15 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 			}
 		}
 	}
+	detail := fmt.Sprintf("%d pending deferred event(s) awaiting replay (capacity=%d, oldest=%s)", len(items), capacity, oldestAge.Round(time.Second))
+	if len(deadLetters) > 0 {
+		detail = fmt.Sprintf("%s; %d dead-letter event(s)", detail, len(deadLetters))
+	}
 	return sdk.HealthReport{
 		Name:       doctorCheckDeferredQueue,
 		Kind:       doctorKindOutbox,
 		State:      sdk.HealthWarning,
-		Detail:     fmt.Sprintf("%d pending deferred event(s) awaiting replay (capacity=%d, oldest=%s)", len(items), capacity, oldestAge.Round(time.Second)),
+		Detail:     detail,
 		ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
 	}
 }

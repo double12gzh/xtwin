@@ -517,6 +517,32 @@ func testDeferredEventsAndLease(ctx context.Context, t *testing.T, repo store.Re
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("expected 0 pending deferred events after replay, got %+v err=%v", remaining, err)
 	}
+
+	// Poison-pill deferred event must transition to dead_letter after max_attempts (default 12)
+	// and stop appearing in ListPendingDeferredEvents / ClaimPendingDeferredEvents!
+	poison, inserted, err := repo.EnqueueDeferredEvent(ctx, "telegram", "poison-ev-1", `{"text":"poison"}`, "bad payload", time.Hour, 10)
+	if err != nil || !inserted || poison.Status != store.DeferredStatusPending || poison.MaxAttempts != store.DefaultDeferredMaxAttempts {
+		t.Fatalf("expected fresh pending deferred event with max_attempts=12, got %+v inserted=%v err=%v", poison, inserted, err)
+	}
+	for attempt := 1; attempt <= store.DefaultDeferredMaxAttempts; attempt++ {
+		if err := repo.IncrementDeferredAttempt(ctx, poison.ID, fmt.Sprintf("attempt %d failed", attempt)); err != nil {
+			t.Fatalf("IncrementDeferredAttempt #%d failed: %v", attempt, err)
+		}
+	}
+	pendingAfterCap, err := repo.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pendingAfterCap) != 0 {
+		t.Fatalf("expected dead-lettered event excluded from ListPendingDeferredEvents, got %+v err=%v", pendingAfterCap, err)
+	}
+	if claimer, ok := repo.(store.DistributedDeferredClaimer); ok {
+		claimedAfterCap, claimErr := claimer.ClaimPendingDeferredEvents(ctx, 10)
+		if claimErr != nil || len(claimedAfterCap) != 0 {
+			t.Fatalf("expected dead-lettered event excluded from ClaimPendingDeferredEvents, got %+v err=%v", claimedAfterCap, claimErr)
+		}
+	}
+	deadLetters, err := repo.ListDeadLetterDeferredEvents(ctx, 10)
+	if err != nil || len(deadLetters) != 1 || deadLetters[0].ID != poison.ID || deadLetters[0].Status != store.DeferredStatusDeadLetter || deadLetters[0].Attempts != store.DefaultDeferredMaxAttempts {
+		t.Fatalf("expected 1 dead_letter deferred event with attempts=12, got %+v err=%v", deadLetters, err)
+	}
 }
 
 func testWebTicketsAndMetrics(ctx context.Context, t *testing.T, repo store.Repository) {

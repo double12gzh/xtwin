@@ -28,7 +28,7 @@ const (
 	defaultWebTicketTTL   = 30 * time.Second
 	defaultDeferredCap    = 200
 	effectSelectColumns   = `id, effect_kind, idempotency_key, status, max_attempts, attempt_count, payload_json, result_json, prior_dropped_audit, reconcile_evidence, reconciled_by, request_id, created_at, updated_at`
-	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at`
+	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at`
 )
 
 // RecordInboundDedup atomically records an inbound event ID for ttl and reports whether it was already active.
@@ -593,14 +593,23 @@ func (s *Store) EnqueueDeferredEvent(ctx context.Context, source, externalEventI
 		src, extID,
 	))
 	if err == nil {
-		return existing, false, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		if existing.Status == store.DeferredStatusPending && existing.ReplayedAt == "" && existing.ExpiresAt > nowStr {
+			return existing, false, nil
+		}
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM deferred_events WHERE id = $1`, existing.ID); delErr != nil {
+			return store.DeferredEvent{}, false, errcode.ErrInternal.Wrap(delErr)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return store.DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
 	}
 
 	var pendingCount int
-	if cntErr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM deferred_events WHERE replayed_at = '' AND expires_at > $1`, nowStr).Scan(&pendingCount); cntErr != nil {
+	if cntErr := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM deferred_events WHERE status = $1 AND replayed_at = '' AND expires_at > $2`,
+		store.DeferredStatusPending,
+		nowStr,
+	).Scan(&pendingCount); cntErr != nil {
 		return store.DeferredEvent{}, false, errcode.ErrInternal.Wrap(cntErr)
 	}
 	if pendingCount >= maxItems {
@@ -613,15 +622,17 @@ func (s *Store) EnqueueDeferredEvent(ctx context.Context, source, externalEventI
 		ExternalEventID: extID,
 		EventJSON:       evJSON,
 		DeferReason:     logger.RedactSecrets(strings.TrimSpace(deferReason)),
+		Status:          store.DeferredStatusPending,
+		MaxAttempts:     store.DefaultDeferredMaxAttempts,
 		Attempts:        0,
 		ExpiresAt:       expiresAt,
 		CreatedAt:       nowStr,
 	}
 	if _, insErr := tx.ExecContext(
 		ctx,
-		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at)
-		 VALUES ($1, $2, $3, $4, $5, 0, $6, '', $7)`,
-		ev.ID, ev.Source, ev.ExternalEventID, ev.EventJSON, ev.DeferReason, ev.ExpiresAt, ev.CreatedAt,
+		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, '', $9)`,
+		ev.ID, ev.Source, ev.ExternalEventID, ev.EventJSON, ev.DeferReason, ev.Status, ev.MaxAttempts, ev.ExpiresAt, ev.CreatedAt,
 	); insErr != nil {
 		return store.DeferredEvent{}, false, errcode.ErrInternal.Wrap(insErr)
 	}
@@ -645,6 +656,37 @@ func (s *Store) ListPendingDeferredEvents(ctx context.Context, limit int) ([]sto
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
 	return deferredFromSQLC(rows), nil
+}
+
+// ListDeadLetterDeferredEvents returns unexpired dead-lettered deferred events that exhausted max_attempts.
+func (s *Store) ListDeadLetterDeferredEvents(ctx context.Context, limit int) ([]store.DeferredEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.queries.ListDeadLetterDeferredEvents(ctx, sqlcgen.ListDeadLetterDeferredEventsParams{
+		ExpiresAt: nowRFC3339(),
+		Limit:     int32(limit),
+	})
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	out := make([]store.DeferredEvent, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, store.DeferredEvent{
+			ID:              r.ID,
+			Source:          r.Source,
+			ExternalEventID: r.ExternalEventID,
+			EventJSON:       r.EventJson,
+			DeferReason:     r.DeferReason,
+			Status:          r.Status,
+			MaxAttempts:     int(r.MaxAttempts),
+			Attempts:        int(r.Attempts),
+			ExpiresAt:       r.ExpiresAt,
+			ReplayedAt:      r.ReplayedAt,
+			CreatedAt:       r.CreatedAt,
+		})
+	}
+	return out, nil
 }
 
 // ClaimPendingDeferredEvents atomically claims up to limit pending deferred events using
@@ -675,6 +717,8 @@ func (s *Store) ClaimPendingDeferredEvents(ctx context.Context, limit int) ([]st
 			ExternalEventID: r.ExternalEventID,
 			EventJSON:       r.EventJson,
 			DeferReason:     r.DeferReason,
+			Status:          r.Status,
+			MaxAttempts:     int(r.MaxAttempts),
 			Attempts:        int(r.Attempts),
 			ExpiresAt:       r.ExpiresAt,
 			ReplayedAt:      r.ReplayedAt,
@@ -696,17 +740,29 @@ func (s *Store) MarkDeferredReplayed(ctx context.Context, id string) error {
 	if defID == "" {
 		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE deferred_events SET replayed_at = $1, lease_until = '' WHERE id = $2`, nowRFC3339(), defID)
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE deferred_events SET replayed_at = $1, status = $2, attempts = attempts + 1, lease_until = '' WHERE id = $3 AND replayed_at = ''`,
+		nowRFC3339(), store.DeferredStatusReplayed, defID,
+	)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		var marker int
+		chkErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = $1`, defID).Scan(&marker)
+		if errors.Is(chkErr, sql.ErrNoRows) {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		}
+		if chkErr != nil {
+			return errcode.ErrInternal.Wrap(chkErr)
+		}
 	}
 	return nil
 }
 
-// IncrementDeferredAttempt records a failed replay attempt and releases its lease for future retry.
+// IncrementDeferredAttempt records a failed replay attempt, transitioning to dead_letter when
+// attempts >= max_attempts (default 12), and releases its lease.
 func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string) error {
 	defID := strings.TrimSpace(id)
 	if defID == "" {
@@ -714,14 +770,33 @@ func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string)
 	}
 	res, err := s.db.ExecContext(
 		ctx,
-		`UPDATE deferred_events SET attempts = attempts + 1, defer_reason = $1, lease_until = '' WHERE id = $2`,
-		logger.RedactSecrets(strings.TrimSpace(reason)), defID,
+		`UPDATE deferred_events
+		 SET attempts = attempts + 1,
+		     defer_reason = $1,
+		     lease_until = '',
+		     status = CASE
+		         WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN $2 ELSE max_attempts END)
+		         THEN $3
+		         ELSE status
+		     END
+		 WHERE id = $4 AND replayed_at = ''`,
+		logger.RedactSecrets(strings.TrimSpace(reason)),
+		store.DefaultDeferredMaxAttempts,
+		store.DeferredStatusDeadLetter,
+		defID,
 	)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		var marker int
+		chkErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = $1`, defID).Scan(&marker)
+		if errors.Is(chkErr, sql.ErrNoRows) {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		}
+		if chkErr != nil {
+			return errcode.ErrInternal.Wrap(chkErr)
+		}
 	}
 	return nil
 }
@@ -832,7 +907,8 @@ func (s *Store) ReadWebMetrics(ctx context.Context) (store.WebMetricsSnapshot, e
 	var oldestDeferred sql.NullString
 	if err := s.db.QueryRowContext(
 		ctx,
-		`SELECT COUNT(*), MIN(created_at) FROM deferred_events WHERE replayed_at = '' AND expires_at > $1`,
+		`SELECT COUNT(*), MIN(created_at) FROM deferred_events WHERE status = $1 AND replayed_at = '' AND expires_at > $2`,
+		store.DeferredStatusPending,
 		nowStr,
 	).Scan(&snap.DeferredPending, &oldestDeferred); err != nil {
 		return store.WebMetricsSnapshot{}, errcode.ErrInternal.Wrap(err)
@@ -882,7 +958,7 @@ func scanDeferredRow(sc rowScanner) (store.DeferredEvent, error) {
 	var d store.DeferredEvent
 	err := sc.Scan(
 		&d.ID, &d.Source, &d.ExternalEventID, &d.EventJSON, &d.DeferReason,
-		&d.Attempts, &d.ExpiresAt, &d.ReplayedAt, &d.CreatedAt,
+		&d.Status, &d.MaxAttempts, &d.Attempts, &d.ExpiresAt, &d.ReplayedAt, &d.CreatedAt,
 	)
 	return d, err
 }
@@ -896,6 +972,8 @@ func deferredFromSQLC(rows []sqlcgen.ListPendingDeferredEventsRow) []store.Defer
 			ExternalEventID: r.ExternalEventID,
 			EventJSON:       r.EventJson,
 			DeferReason:     r.DeferReason,
+			Status:          r.Status,
+			MaxAttempts:     int(r.MaxAttempts),
 			Attempts:        int(r.Attempts),
 			ExpiresAt:       r.ExpiresAt,
 			ReplayedAt:      r.ReplayedAt,

@@ -699,16 +699,60 @@ func (j *DataRetentionPrunerJob) Run(ctx context.Context, dryRun bool) (sdk.JobR
 	if err != nil {
 		return sdk.JobResult{}, err
 	}
+	var resourcesDeleted int64
+	if j.cfg != nil && strings.TrimSpace(j.cfg.Workspace.DataDir) != "" {
+		resourcesDeleted = pruneExpiredResourceFiles(j.cfg.Workspace.DataDir, olderThan, time.Now().UTC())
+	}
 
-	totalDeleted := int(dedupDeleted + deferredDeleted + effectsDeleted)
+	totalDeleted := int(dedupDeleted + deferredDeleted + effectsDeleted + resourcesDeleted)
 	return sdk.JobResult{
-		Checked: 3,
+		Checked: 4,
 		Changed: totalDeleted,
 		Summary: fmt.Sprintf(
-			"pruned %d record(s) (dedup=%d, deferred=%d, terminal_effects=%d, retention_days=%d)",
-			totalDeleted, dedupDeleted, deferredDeleted, effectsDeleted, retentionDays,
+			"pruned %d record(s) (dedup=%d, deferred=%d, terminal_effects=%d, resources=%d, retention_days=%d)",
+			totalDeleted, dedupDeleted, deferredDeleted, effectsDeleted, resourcesDeleted, retentionDays,
 		),
 	}, nil
+}
+
+func pruneExpiredResourceFiles(dataDir string, olderThan time.Duration, now time.Time) int64 {
+	if strings.TrimSpace(dataDir) == "" || olderThan <= 0 {
+		return 0
+	}
+	resDir := filepath.Clean(filepath.Join(dataDir, "resources"))
+	dirInfo, err := os.Lstat(resDir)
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return 0
+	}
+	entries, err := os.ReadDir(resDir)
+	if err != nil {
+		return 0
+	}
+	cutoff := now.Add(-olderThan)
+	var deleted int64
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if strings.ContainsAny(name, `/\`) || !strings.HasSuffix(strings.ToLower(name), ".txt") {
+			continue
+		}
+		target := filepath.Join(resDir, name)
+		if filepath.Dir(target) != resDir {
+			continue
+		}
+		fi, statErr := os.Lstat(target)
+		if statErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		if !fi.ModTime().After(cutoff) {
+			if rmErr := os.Remove(target); rmErr == nil {
+				deleted++
+			}
+		}
+	}
+	return deleted
 }
 
 // KBVaultSyncStore defines the persistence contract required by KBVaultSyncJob.

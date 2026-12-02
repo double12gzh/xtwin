@@ -8,6 +8,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
 )
@@ -99,10 +100,13 @@ func (a *app) newDeferredCmd() *cobra.Command {
 		Short: "Inspect and replay queued deferred inbound events",
 	}
 
-	var listLimit int
+	var (
+		listStatus string
+		listLimit  int
+	)
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List pending deferred events in FIFO order",
+		Short: "List pending or dead-letter deferred events in FIFO order",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
@@ -111,17 +115,31 @@ func (a *app) newDeferredCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			items, err := deps.store.ListPendingDeferredEvents(ctx, listLimit)
+			normStatus := strings.ToLower(strings.TrimSpace(listStatus))
+			if normStatus == "" {
+				normStatus = store.DeferredStatusPending
+			}
+			var items []store.DeferredEvent
+			switch normStatus {
+			case store.DeferredStatusPending:
+				items, err = deps.store.ListPendingDeferredEvents(ctx, listLimit)
+			case store.DeferredStatusDeadLetter:
+				items, err = deps.store.ListDeadLetterDeferredEvents(ctx, listLimit)
+			default:
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported deferred status %q (expected pending or dead_letter)", listStatus))
+			}
 			if err != nil {
 				return err
 			}
 			return response.OK(ctx, map[string]any{
-				"count": len(items),
-				"items": items,
+				"status": normStatus,
+				"count":  len(items),
+				"items":  items,
 			})
 		},
 	}
-	listCmd.Flags().IntVar(&listLimit, "limit", 50, "Maximum pending deferred events to return")
+	listCmd.Flags().StringVar(&listStatus, "status", store.DeferredStatusPending, "Filter by status: pending | dead_letter")
+	listCmd.Flags().IntVar(&listLimit, "limit", 50, "Maximum deferred events to return")
 
 	var dryRun bool
 	replayCmd := &cobra.Command{

@@ -1199,15 +1199,32 @@ func (s *Server) handleEffectReconcile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeferredList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	if status == "" {
+		status = store.DeferredStatusPending
+	}
 	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
-	items, err := s.opts.Store.ListPendingDeferredEvents(ctx, limit)
+	var (
+		items []store.DeferredEvent
+		err   error
+	)
+	switch status {
+	case store.DeferredStatusPending:
+		items, err = s.opts.Store.ListPendingDeferredEvents(ctx, limit)
+	case store.DeferredStatusDeadLetter:
+		items, err = s.opts.Store.ListDeadLetterDeferredEvents(ctx, limit)
+	default:
+		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported deferred status %q", status)))
+		return
+	}
 	if err != nil {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"count": len(items),
-		"items": items,
+		"status": status,
+		"count":  len(items),
+		"items":  items,
 	})
 }
 

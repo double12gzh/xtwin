@@ -1318,3 +1318,82 @@ func TestBuildSearchSnippetPrefersBodyPreviewAndSearchHitPreservesSummary(t *tes
 		t.Fatalf("expected SearchHit.Snippet to contain body excerpt (/etc/resolv.conf), got %q", hit.Snippet)
 	}
 }
+
+func TestSearchExtractsFullBodyHitWindowBeyondBodyPreview(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	vaultDir := t.TempDir()
+	vault, err := NewLocalVault(config.VaultConfig{
+		ID:       "default",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	notePath := filepath.Join(vaultDir, "01-Notes", "deep-runbook.md")
+	if err := os.MkdirAll(filepath.Dir(notePath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lead := strings.Repeat("Standard architecture overview and general background prose. ", 30) // ~1830 runes (well past 300-rune BodyPreview!)
+	targetSection := "DEEP_HIT_ANCHOR: ERR_SHARD_EPOCH_STALE 分片纪元过期 — remediate by running shard-rebalance --epoch-sync."
+	tail := strings.Repeat(" Post-incident checklist and verification steps for operators.", 25)
+	md := "---\ntitle: Shard Operations Runbook\nstatus: published\nsummary: General shard guide\n---\n\n" + lead + "\n\n" + targetSection + "\n\n" + tail + "\n"
+	if err := os.WriteFile(notePath, []byte(md), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewSyncer(st).SyncVault(ctx, vault, false); err != nil {
+		t.Fatalf("SyncVault failed: %v", err)
+	}
+
+	// 1. With vault attached: ASCII identifier hit deep in note extracts ±120-rune window with ... markers!
+	withVault := NewSearcher(st, WithVaults(vault))
+	resID, err := withVault.Search(ctx, SearchRequest{Query: "ERR_SHARD_EPOCH_STALE", TopK: 3})
+	if err != nil || len(resID.Hits) != 1 {
+		t.Fatalf("expected 1 hit for ERR_SHARD_EPOCH_STALE, got %+v err=%v", resID.Hits, err)
+	}
+	snipID := resID.Hits[0].Snippet
+	if !strings.Contains(snipID, "ERR_SHARD_EPOCH_STALE") || !strings.Contains(snipID, "shard-rebalance --epoch-sync") {
+		t.Fatalf("expected deep hit-window snippet around ERR_SHARD_EPOCH_STALE, got %q", snipID)
+	}
+	if !strings.HasPrefix(snipID, "...") || !strings.HasSuffix(snipID, "...") {
+		t.Fatalf("expected clipped hit-window snippet to have leading and trailing ..., got %q", snipID)
+	}
+
+	// 2. CJK phrase hit AND natural-sentence CJK query (without spaces) deep in note both extract ±120-rune window!
+	resCJK, err := withVault.Search(ctx, SearchRequest{Query: "分片纪元过期", TopK: 3})
+	if err != nil || len(resCJK.Hits) != 1 || !strings.Contains(resCJK.Hits[0].Snippet, "分片纪元过期") {
+		t.Fatalf("expected CJK deep hit-window snippet, got %+v err=%v", resCJK.Hits, err)
+	}
+	resCJKSentence, err := withVault.Search(ctx, SearchRequest{Query: "如何解决分片纪元过期线上告警", TopK: 3})
+	if err != nil || len(resCJKSentence.Hits) != 1 || !strings.Contains(resCJKSentence.Hits[0].Snippet, "分片纪元过期") {
+		t.Fatalf("expected natural CJK sentence query to extract deep hit-window snippet around 分片纪元过期, got %+v err=%v", resCJKSentence.Hits, err)
+	}
+
+	// 3. Without vault attached: gracefully falls back to stored BodyPreview without error.
+	noVault := NewSearcher(st)
+	resFallback, err := noVault.Search(ctx, SearchRequest{Query: "ERR_SHARD_EPOCH_STALE", TopK: 3})
+	if err != nil || len(resFallback.Hits) != 1 || !strings.Contains(resFallback.Hits[0].Snippet, "Standard architecture overview") {
+		t.Fatalf("expected BodyPreview fallback when vault is nil, got %+v err=%v", resFallback.Hits, err)
+	}
+
+	// 4. Concurrent SetVaults + Search must be data-race free under -race!
+	for i := 0; i < 8; i++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			withVault.SetVaults(vault)
+		}()
+		if _, sErr := withVault.Search(ctx, SearchRequest{Query: "ERR_SHARD_EPOCH_STALE", TopK: 3}); sErr != nil {
+			t.Fatal(sErr)
+		}
+		<-done
+	}
+}

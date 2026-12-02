@@ -194,6 +194,7 @@ type Engine struct {
 	kbDraftProposer     KBDraftProposer
 	procBudgetMu        sync.RWMutex
 	procBudget          *SubprocessBudget
+	resourceTools       *ResourceToolProvider
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -222,6 +223,10 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	if st != nil {
 		outbox = NewEffectRunner(st)
 	}
+	var resTools *ResourceToolProvider
+	if cfg != nil && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+		resTools = NewResourceToolProvider(cfg.Workspace.DataDir)
+	}
 	return &Engine{
 		cfg:                 cfg,
 		store:               st,
@@ -230,9 +235,28 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		plugins:             plugins,
 		dedup:               NewIdempotencyCache(2000),
 		outbox:              outbox,
+		resourceTools:       resTools,
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
 	}
+}
+
+// ResourceToolProvider returns the built-in resource__read_chunk ToolProvider when DataDir is configured.
+func (e *Engine) ResourceToolProvider() sdk.ToolProvider {
+	if e == nil || e.resourceTools == nil {
+		return nil
+	}
+	return e.resourceTools
+}
+
+// BuiltinToolProvider composes Engine's built-in resource__read_chunk provider with optional extra providers (e.g. KB + MCP).
+func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider {
+	all := make([]sdk.ToolProvider, 0, len(extra)+1)
+	if e != nil && e.resourceTools != nil {
+		all = append(all, e.resourceTools)
+	}
+	all = append(all, extra...)
+	return ComposeToolProviders(all...)
 }
 
 // SetKnowledgeRetriever attaches an optional Pre-Dispatch knowledge retriever to Engine.
@@ -497,6 +521,34 @@ func dedupFallbackKey(channel, id string) string {
 	return ch + ":" + strings.TrimSpace(id)
 }
 
+func archiveOversizedResource(ctx context.Context, dataDir, resID, raw string) (string, bool) {
+	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(resID) == "" {
+		return "", false
+	}
+	archiveDir := filepath.Clean(filepath.Join(dataDir, "resources"))
+	if dirInfo, statErr := os.Lstat(archiveDir); statErr == nil && dirInfo.Mode()&os.ModeSymlink != 0 {
+		logger.Warn(ctx, "refusing to archive resource inside symlinked resources directory")
+		return "", false
+	}
+	if mkErr := os.MkdirAll(archiveDir, 0o750); mkErr != nil {
+		logger.Warn(ctx, "failed to create admission archive directory", zap.Error(mkErr))
+		return "", false
+	}
+	archivePath := filepath.Join(archiveDir, resID+".txt")
+	if filepath.Dir(archivePath) != archiveDir {
+		return "", false
+	}
+	if fi, statErr := os.Lstat(archivePath); statErr == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		logger.Warn(ctx, "refusing to overwrite non-regular resource archive file")
+		return "", false
+	}
+	if writeErr := os.WriteFile(archivePath, []byte(raw), 0o600); writeErr != nil {
+		logger.Warn(ctx, "failed to archive oversized admission text", zap.Error(writeErr))
+		return "", false
+	}
+	return archivePath, true
+}
+
 // SendChannelReply delivers an outbound channel message protected by the Outbox EffectRunner.
 func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Event, text string, meta map[string]string) error {
 	if ch == nil {
@@ -671,21 +723,17 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}, nil
 		}
 		if adm.Truncated {
+			inlineOut := adm.Text
 			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
-				archiveDir := filepath.Join(e.cfg.Workspace.DataDir, "resources")
-				if mkErr := os.MkdirAll(archiveDir, 0o750); mkErr != nil {
-					logger.Warn(ctx, "failed to create admission archive directory", zap.Error(mkErr))
-				} else {
-					archivePath := filepath.Join(archiveDir, sanitizeRequestID(ev.RequestID)+".txt")
-					if writeErr := os.WriteFile(archivePath, []byte(text), 0o600); writeErr != nil {
-						logger.Warn(ctx, "failed to archive oversized admission text", zap.Error(writeErr))
-					} else {
-						meta["admission_archive_path"] = archivePath
-					}
+				resID := sanitizeRequestID(ev.RequestID)
+				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, resID, text); ok {
+					meta["admission_archive_path"] = archivePath
+					meta["admission_resource_id"] = resID
+					inlineOut = e.admission.TruncateWithResource(text, adm.Route, resID)
 				}
 			}
-			text = adm.Text
-			ev.Text = adm.Text
+			text = inlineOut
+			ev.Text = inlineOut
 			meta["admission_truncated"] = metaFlagTrue
 		}
 	}
@@ -695,6 +743,14 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			maxInline = defaultAdmissionMaxInlineChars
 		}
 		if bounded, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
+			if strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+				payloadResID := sanitizeRequestID(ev.RequestID) + "-payload"
+				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
+					meta["admission_payload_archive_path"] = archivePath
+					meta["admission_payload_resource_id"] = payloadResID
+					bounded, _, _, _ = TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
+				}
+			}
 			ev.UntrustedPayload = bounded
 			meta["admission_payload_truncated"] = metaFlagTrue
 		}

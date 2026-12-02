@@ -37,6 +37,9 @@ func (f *fakePostgresDoctorStore) ListEffects(context.Context, string, int) ([]s
 func (f *fakePostgresDoctorStore) ListPendingDeferredEvents(context.Context, int) ([]store.DeferredEvent, error) {
 	return nil, nil
 }
+func (f *fakePostgresDoctorStore) ListDeadLetterDeferredEvents(context.Context, int) ([]store.DeferredEvent, error) {
+	return nil, nil
+}
 
 func TestDoctorSupportsNonSQLiteBackendViaStoreInterface(t *testing.T) {
 	cfg := &config.Config{

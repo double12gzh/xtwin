@@ -25,6 +25,9 @@ func (f *fakeClaimingDeferredStore) ListPendingDeferredEvents(context.Context, i
 	f.listCalls++
 	return f.pending, nil
 }
+func (f *fakeClaimingDeferredStore) ListDeadLetterDeferredEvents(context.Context, int) ([]store.DeferredEvent, error) {
+	return nil, nil
+}
 func (f *fakeClaimingDeferredStore) ClaimPendingDeferredEvents(context.Context, int) ([]store.DeferredEvent, error) {
 	f.claimCalls++
 	return f.pending, nil
