@@ -152,7 +152,7 @@ func isRadarInterceptSource(ev sdk.Event) (bool, string) {
 }
 
 func (e *Engine) isBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
-	if route.Mode == RouteModeControl || route.Prefix != "" || route.MatchedLayer == "mention_alias" {
+	if route.Mode == RouteModeControl || route.Prefix != "" || route.MatchedLayer == matchedLayerMentionAlias {
 		return true
 	}
 	if ev.Metadata != nil {
@@ -163,8 +163,13 @@ func (e *Engine) isBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
 			return false
 		}
 	}
-	if e != nil && e.admission != nil && e.admission.hasExplicitAgentMention(ev.Text) {
-		return true
+	if e != nil && e.admission != nil {
+		if e.admission.hasExplicitAgentMention(ev.Text) {
+			return true
+		}
+		if ev.Metadata != nil && e.admission.hasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames]) {
+			return true
+		}
 	}
 	return false
 }

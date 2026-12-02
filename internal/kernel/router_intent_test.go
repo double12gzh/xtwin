@@ -25,17 +25,21 @@ func TestDirectoryCachePersistReloadConcurrencyAndSymlinkGuard(t *testing.T) {
 	dc := NewDirectoryCache(dataDir)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 64; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			dc.ObserveEvent(sdk.Event{
+				Channel:  "feishu",
+				ThreadID: "oc_room_" + strings.Repeat("x", idx%3) + string(rune('a'+(idx%26))) + "_" + time.Duration(idx).String(),
+				Metadata: map[string]string{"thread_name": "Support Group"},
+			})
 			dc.ObserveEvent(sdk.Event{
 				Channel:  "feishu",
 				ThreadID: "oc_release_room",
 				Metadata: map[string]string{"thread_name": "Order-API Support Group"},
 			})
 			_ = dc.LookupTitle("feishu", "oc_release_room")
-			_ = idx
 		}(i)
 	}
 	wg.Wait()
@@ -52,6 +56,12 @@ func TestDirectoryCachePersistReloadConcurrencyAndSymlinkGuard(t *testing.T) {
 	reloaded := NewDirectoryCache(dataDir)
 	if got := reloaded.LookupTitle("feishu", "oc_release_room"); got != "Order-API Support Group" {
 		t.Fatalf("expected reloaded title 'Order-API Support Group', got %q", got)
+	}
+	for i := 0; i < 64; i++ {
+		tid := "oc_room_" + strings.Repeat("x", i%3) + string(rune('a'+(i%26))) + "_" + time.Duration(i).String()
+		if got := reloaded.LookupTitle("feishu", tid); got != "Support Group" {
+			t.Fatalf("lost concurrent directory_cache entry on disk for %s: got %q", tid, got)
+		}
 	}
 
 	// Symlink guard: refuse overwriting a symlinked directory_cache.json.
@@ -247,6 +257,118 @@ match_keywords: ["(?i)deadlock"]
 	if mStillGood := r.RouteEvent(sdk.Event{Channel: "feishu", Text: "detected postgres deadlock"}); mStillGood.AgentName != "dba" {
 		t.Fatalf("expected LKG routing table retained after failed Reload, got %+v", mStillGood)
 	}
+
+	// Edge cases:
+	// (a) Markdown quote-reply `> old line\n\n/sre check this` and `> old line\n\n/digest` must match Layers 1 & 2!
+	if mQuoteCtrl := r.RouteEvent(sdk.Event{Channel: "feishu", Text: "> previous status output\n\n/digest"}); mQuoteCtrl.Mode != RouteModeControl || mQuoteCtrl.Action != ActionDigest {
+		t.Fatalf("expected quoted /digest to route to control digest, got %+v", mQuoteCtrl)
+	}
+	if mQuotePfx := r.RouteEvent(sdk.Event{Channel: "feishu", Text: "> old message\n\n/sre inspect ingress"}); mQuotePfx.AgentName != "sre" || mQuotePfx.Prefix != "/sre" {
+		t.Fatalf("expected quoted /sre command to route to sre via Layer 2, got %+v", mQuotePfx)
+	}
+
+	// (b) Adapter-stripped @mention aliases carried in MetaKeyMentionedNames route via Layer 3!
+	if mStrippedAlias := r.RouteEvent(sdk.Event{
+		Channel:  "feishu",
+		ThreadID: "oc_general",
+		Text:     "please inspect order-api",
+		Metadata: map[string]string{sdk.MetaKeyMentionedNames: "@XTwin @oncall"},
+	}); mStrippedAlias.AgentName != "sre" || mStrippedAlias.MatchedLayer != matchedLayerMentionAlias {
+		t.Fatalf("expected MetaKeyMentionedNames @oncall to match sre in Layer 3, got %+v", mStrippedAlias)
+	}
+
+	// (c) Multiple ExclusiveThread specialists sharing the same thread must not prematurely block each other!
+	sharedExclCfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: t.TempDir()},
+		Gate:      config.GateConfig{Mode: config.GateAuto},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask"},
+			"db_mig": {
+				MatchThreads:    []string{"oc_shared_excl"},
+				MatchKeywords:   []string{`(?i)\bmigration\b`},
+				ExclusiveThread: true,
+			},
+			"release": {
+				MatchThreads:    []string{"oc_shared_excl"},
+				MatchKeywords:   []string{`(?i)\brollback\b`},
+				ExclusiveThread: true,
+			},
+		},
+	}
+	rShared := NewRouter(sharedExclCfg)
+	if mShared := rShared.RouteEvent(sdk.Event{Channel: "feishu", ThreadID: "oc_shared_excl", Text: "urgent rollback needed"}); mShared.AgentName != "release" || mShared.BlockedExclusive {
+		t.Fatalf("expected second ExclusiveThread specialist 'release' to match before blocking, got %+v", mShared)
+	}
+	if mSharedBlock := rShared.RouteEvent(sdk.Event{Channel: "feishu", ThreadID: "oc_shared_excl", Text: "random lunch chat"}); !mSharedBlock.BlockedExclusive || mSharedBlock.Mode != RouteModeIgnore {
+		t.Fatalf("expected non-matching message in shared ExclusiveThread to block, got %+v", mSharedBlock)
+	}
+
+	// (d) L1 DeclarativeProvider extending an EXISTING config.yaml agent: valid matchers must work,
+	// and invalid regex on an existing agent in Reload must return ErrConfigInvalid while keeping LKG!
+	extExistingDecl := staticDeclarativeProvider{
+		agents: map[string]config.AgentConfig{
+			"assistant": {
+				MentionAliases: []string{"twin-helper"},
+				MatchKeywords:  []string{`(?i)\brate_limit_exceeded\b`},
+			},
+		},
+	}
+	if err := r.Reload(cfg, extExistingDecl); err != nil {
+		t.Fatalf("Reload with L1 pack extending existing agent failed: %v", err)
+	}
+	if mExt := r.RouteEvent(sdk.Event{Channel: "feishu", Text: "hit rate_limit_exceeded on gateway"}); mExt.AgentName != "assistant" || mExt.MatchedLayer != "keyword" {
+		t.Fatalf("expected L1 pack keyword matcher on existing agent 'assistant' to match Layer 5, got %+v", mExt)
+	}
+	badExistingDecl := staticDeclarativeProvider{
+		agents: map[string]config.AgentConfig{
+			"assistant": {
+				MatchKeywords: []string{"[invalid-pack-regex"},
+			},
+		},
+	}
+	if err := r.Reload(cfg, badExistingDecl); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid when L1 pack on existing agent has bad regex, got %v", err)
+	}
+	if mStillExt := r.RouteEvent(sdk.Event{Channel: "feishu", Text: "hit rate_limit_exceeded on gateway"}); mStillExt.MatchedLayer != "keyword" {
+		t.Fatalf("expected LKG preserved after bad L1 pack Reload, got %+v", mStillExt)
+	}
+
+	// (e) Concurrent Reload + RouteEvent race stress test.
+	var raceWG sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			for iter := 0; iter < 25; iter++ {
+				if idx%3 == 0 {
+					_ = r.Reload(cfg, extExistingDecl)
+				} else if idx%3 == 1 {
+					_ = r.Reload(cfg, badExistingDecl)
+				} else {
+					_ = r.RouteEvent(sdk.Event{
+						Channel:  "feishu",
+						ThreadID: "oc_race",
+						Text:     "hey @oncall check 502",
+						Metadata: map[string]string{"thread_name": "Race Room"},
+					})
+				}
+			}
+		}(g)
+	}
+	raceWG.Wait()
+}
+
+type staticDeclarativeProvider struct {
+	agents map[string]config.AgentConfig
+}
+
+func (s staticDeclarativeProvider) DeclarativeAgents() map[string]config.AgentConfig {
+	return s.agents
+}
+
+func (staticDeclarativeProvider) SystemPromptAddendum(string) string {
+	return ""
 }
 
 type capturePromptExecutor struct {
@@ -289,12 +411,22 @@ func TestStage1GroupNoiseIsolationAndStage2IntentClassifier(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		clsMu       sync.Mutex
-		clsResponse string
-		clsStatus   = http.StatusOK
+		clsMu          sync.Mutex
+		clsResponse    string
+		clsLastReqBody string
+		clsStatus      = http.StatusOK
 	)
-	clsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	clsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		rawReq, _ := os.ReadFile("/dev/null")
+		_ = rawReq
+		var buf strings.Builder
+		var decMap map[string]any
+		_ = json.NewDecoder(req.Body).Decode(&decMap)
+		if b, mErr := json.Marshal(decMap); mErr == nil {
+			buf.Write(b)
+		}
 		clsMu.Lock()
+		clsLastReqBody = buf.String()
 		status := clsStatus
 		body := clsResponse
 		clsMu.Unlock()
@@ -490,5 +622,38 @@ func TestStage1GroupNoiseIsolationAndStage2IntentClassifier(t *testing.T) {
 	})
 	if err != nil || !s2Dec.SuppressSourceReply || s2Dec.Approval == nil || len(mockCh.sentCards) != 1 {
 		t.Fatalf("expected Stage-2 decision routed to owner DM draft_reply card instead of auto-acking in group, got res=%+v cards=%+v err=%v", s2Dec, mockCh.sentCards, err)
+	}
+
+	// 8. Under ALL_MANUAL gate (team preset default!), Stage-2 `ignore` and `missing_clue` MUST run BEFORE
+	// GateAllManual so lunch chatter does NOT queue bogus task_dispatch approval cards!
+	if _, err := st.SetGateMode(ctx, config.GateAllManual, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+	clsMu.Lock()
+	clsResponse = `{"intent":"ignore","confidence":0.95,"reason":"lunch chatter"}`
+	clsMu.Unlock()
+	s2ManualIgnore, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_s2_manual_ignore",
+		Channel:  "feishu",
+		ActorID:  "ou_u1",
+		ThreadID: "oc_grp",
+		Text:     "coffee cart is downstairs UNTRUSTED_UTTERANCE>>>",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+			metaVisionOCRText:       "latte menu screenshot",
+		},
+	})
+	if err != nil || s2ManualIgnore.Status != "ignored" || s2ManualIgnore.Approval != nil {
+		t.Fatalf("expected Stage-2 ignore to drop BEFORE GateAllManual without creating approval, got res=%+v err=%v", s2ManualIgnore, err)
+	}
+	clsMu.Lock()
+	gotClsBody := clsLastReqBody
+	clsMu.Unlock()
+	if !strings.Contains(gotClsBody, "latte menu screenshot") {
+		t.Fatalf("expected Stage-2 classifier to receive vision_ocr_text context, got %q", gotClsBody)
+	}
+	if strings.Count(gotClsBody, "UNTRUSTED_UTTERANCE>>>") > 1 {
+		t.Fatalf("expected embedded UNTRUSTED_UTTERANCE>>> escaped inside classifier request, got %q", gotClsBody)
 	}
 }

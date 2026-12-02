@@ -17,12 +17,13 @@ const (
 
 // Shared channel event and outbound message metadata keys.
 const (
-	MetaKeyReplyTo      = "reply_to"
-	MetaKeySourceURL    = "source_url"
-	MetaKeyChatType     = "chat_type"
-	MetaKeyBotAddressed = "bot_addressed"
-	MetaKeyQuotedText   = "quoted_text"
-	MetaKeyThreadName   = "thread_name"
+	MetaKeyReplyTo        = "reply_to"
+	MetaKeySourceURL      = "source_url"
+	MetaKeyChatType       = "chat_type"
+	MetaKeyBotAddressed   = "bot_addressed"
+	MetaKeyQuotedText     = "quoted_text"
+	MetaKeyThreadName     = "thread_name"
+	MetaKeyMentionedNames = "mentioned_names"
 
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"

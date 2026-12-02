@@ -349,4 +349,19 @@ func TestTelegramDownloadAttachmentAndSizeCap(t *testing.T) {
 	if _, _, err := ch.DownloadAttachment(context.Background(), sdk.Event{}, sdk.AttachmentRef{Kind: "image", FileID: "oversized_id"}, 1024); err == nil {
 		t.Fatal("expected oversized Telegram file_size rejected before streaming")
 	}
+
+	// Stripped @bot mention in group caption is preserved in MetaKeyMentionedNames for Layer 3 routing.
+	updAlias, _, okAlias := ParseUpdate(tgUpdate{
+		UpdateID: 501,
+		Message: &tgMessage{
+			MessageID: 88,
+			From:      &tgUser{ID: 77, FirstName: "Alice"},
+			Chat:      tgChat{ID: -10055, Type: "supergroup", Title: "Ops Group"},
+			Caption:   "@sre_bot check screenshot",
+			Photo:     []tgPhotoSize{{FileID: "ph_1", Width: 800, Height: 600, FileSize: 500}},
+		},
+	}, "sre_bot", nil)
+	if !okAlias || !strings.Contains(updAlias.Metadata[sdk.MetaKeyMentionedNames], "@sre_bot") {
+		t.Fatalf("expected Telegram @sre_bot preserved in MetaKeyMentionedNames, got ok=%v meta=%#v", okAlias, updAlias.Metadata)
+	}
 }

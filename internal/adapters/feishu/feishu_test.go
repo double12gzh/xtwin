@@ -577,6 +577,22 @@ func TestFeishuChatTypeOwnerPassiveParseAndThreadActivityReader(t *testing.T) {
 	if !strings.Contains(strings.Join(capturedArgs, " "), "im +chat-messages-list") {
 		t.Fatalf("unexpected Feishu history poll args: %v", capturedArgs)
 	}
+
+	// Stripped @mention names are preserved in MetaKeyMentionedNames for Layer 3 specialist routing,
+	// and unquoted history items missing create_time do NOT falsely auto-resolve!
+	aliasRaw := `{"event_id":"ev_alias_1","message_id":"om_a1","chat_id":"oc_grp_1","chat_type":"group","sender_id":"ou_user1","sender_type":"user","content":"{\"text\":\"@_user_1 @_user_2 inspect order-api\"}","mentions":[{"id":"ou_bot","name":"XTwin"},{"id":"ou_sre","name":"oncall"}]}`
+	evAlias, ok := ParseInboundEventWithBot("im.message.receive_v1", aliasRaw, "ou_bot")
+	if !ok || !strings.Contains(evAlias.Metadata[sdk.MetaKeyMentionedNames], "@oncall") {
+		t.Fatalf("expected Feishu mentions preserved in MetaKeyMentionedNames, got ok=%v meta=%#v", ok, evAlias.Metadata)
+	}
+
+	pollCh.execFn = func(_ context.Context, _ string, _ []string, _ string) (string, string, error) {
+		return `{"ok":true,"data":{"items":[{"message_id":"om_notime","sender":{"id":"ou_owner","sender_type":"user"}}]}}`, "", nil
+	}
+	activeNoTS, _, err := pollCh.HasActorActivitySince(ctx, "oc_grp_1", "om_q1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"ou_owner"})
+	if err != nil || activeNoTS {
+		t.Fatalf("expected Feishu unquoted item without timestamp NOT to falsely auto-resolve, got active=%v err=%v", activeNoTS, err)
+	}
 }
 
 func TestFeishuImageAndPostAttachmentExtraction(t *testing.T) {

@@ -22,6 +22,8 @@ const (
 	RouteModeControl = "control"
 	RouteModeDirect  = "direct"
 	RouteModeDefault = "default"
+
+	matchedLayerMentionAlias = "mention_alias"
 )
 
 // Control actions handled deterministically at zero token cost.
@@ -91,8 +93,9 @@ type routerTable struct {
 type Router struct {
 	mu          sync.Mutex
 	baseCfg     *config.Config
+	dataDir     string
 	extraAgents map[string]config.AgentConfig
-	dirCache    *DirectoryCache
+	dirCache    atomic.Pointer[DirectoryCache]
 	table       atomic.Pointer[routerTable]
 }
 
@@ -138,9 +141,10 @@ func NewRouter(cfg *config.Config) *Router {
 	}
 	r := &Router{
 		baseCfg:     cfg,
+		dataDir:     strings.TrimSpace(cfg.Workspace.DataDir),
 		extraAgents: make(map[string]config.AgentConfig),
-		dirCache:    NewDirectoryCache(cfg.Workspace.DataDir),
 	}
+	r.dirCache.Store(NewDirectoryCache(cfg.Workspace.DataDir))
 	tbl, err := buildRouterTable(cfg, nil, false)
 	if err != nil {
 		tbl = &routerTable{
@@ -160,7 +164,7 @@ func (r *Router) DirectoryCache() *DirectoryCache {
 	if r == nil {
 		return nil
 	}
-	return r.dirCache
+	return r.dirCache.Load()
 }
 
 func (r *Router) currentTable() *routerTable {
@@ -187,22 +191,25 @@ func (r *Router) Reload(cfg *config.Config, decl DeclarativeProvider) error {
 	if decl != nil {
 		extra = decl.DeclarativeAgents()
 	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	nextTbl, err := buildRouterTable(cfg, extra, true)
 	if err != nil {
 		return err
 	}
-
-	r.mu.Lock()
 	r.baseCfg = cfg
 	r.extraAgents = make(map[string]config.AgentConfig, len(extra))
 	for k, v := range extra {
 		r.extraAgents[k] = v
 	}
-	if strings.TrimSpace(cfg.Workspace.DataDir) != "" && r.dirCache == nil {
-		r.dirCache = NewDirectoryCache(cfg.Workspace.DataDir)
+	newDir := strings.TrimSpace(cfg.Workspace.DataDir)
+	if newDir != "" && (r.dirCache.Load() == nil || newDir != r.dataDir) {
+		r.dirCache.Store(NewDirectoryCache(newDir))
+		r.dataDir = newDir
 	}
 	r.table.Store(nextTbl)
-	r.mu.Unlock()
 	return nil
 }
 
@@ -230,6 +237,20 @@ func (r *Router) RegisterAgents(extra map[string]config.AgentConfig) {
 }
 
 func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, strictRegex bool) (*routerTable, error) {
+	if strictRegex {
+		for pIdx, pm := range cfg.Plugins {
+			for i, kw := range pm.MatchKeywords {
+				if trimmed := strings.TrimSpace(kw); trimmed != "" {
+					if _, err := regexp.Compile(trimmed); err != nil {
+						return nil, errcode.ErrConfigInvalid.
+							WithMsg(fmt.Sprintf("plugins[%d].match_keywords[%d] invalid RE2 regex %q: %v", pIdx, i, kw, err)).
+							Wrap(err)
+					}
+				}
+			}
+		}
+	}
+
 	routes := make(map[string]prefixRoute, len(cfg.Agents)+len(extra))
 	agents := make(map[string]prefixRoute, len(cfg.Agents)+len(extra)+1)
 	agentsLower := make(map[string]prefixRoute, len(cfg.Agents)+len(extra)+1)
@@ -242,12 +263,18 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 		}
 		lowerName := strings.ToLower(trimmedName)
 		if agent.isExtra {
-			if _, exists := agentsLower[lowerName]; exists {
+			if existingPR, exists := agentsLower[lowerName]; exists {
 				if pfx := normalizePrefix(agent.cfg.RoutePrefix); pfx != "" {
 					if _, pfxExists := routes[pfx]; !pfxExists {
-						label := nonEmpty(agent.cfg.RouteLabel, trimmedName)
-						routes[pfx] = prefixRoute{AgentName: trimmedName, Label: label}
+						routes[pfx] = existingPR
 					}
+				}
+				cm, err := compileAgentMatcher(existingPR.AgentName, existingPR.Label, agent.cfg, strictRegex)
+				if err != nil {
+					return err
+				}
+				if cm.hasRules() {
+					matchers = append(matchers, cm)
 				}
 				return nil
 			}
@@ -533,11 +560,11 @@ func (r *Router) RouteEvent(ev sdk.Event) RouteMatch {
 
 func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 	var threadTitle string
-	if r != nil && r.dirCache != nil {
+	if dc := r.DirectoryCache(); dc != nil {
 		if observeDirectory {
-			threadTitle = r.dirCache.ObserveEvent(ev)
+			threadTitle = dc.ObserveEvent(ev)
 		} else {
-			threadTitle = r.dirCache.ResolveEventTitle(ev)
+			threadTitle = dc.ResolveEventTitle(ev)
 		}
 	} else {
 		threadTitle = extractEventThreadTitle(ev)
@@ -548,16 +575,23 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		return RouteResult{Mode: RouteModeIgnore, Action: "empty_message"}
 	}
 
+	utteranceRaw, _ := SplitQuotedUtterance(ev)
+	utterance := strings.TrimSpace(utteranceRaw)
+	if utterance == "" {
+		utterance = cleaned
+	}
+
 	tbl := r.currentTable()
 
-	// Layer 1: Built-in control slash commands.
-	if ctrl, ok := parseControlWithTable(cleaned); ok {
+	// Layer 1: Built-in control slash commands (evaluated on user's new utterance).
+	if ctrl, ok := parseControlWithTable(utterance); ok {
+		ctrl.Cleaned = cleaned
 		ctrl.MatchedLayer = RouteModeControl
 		return ctrl
 	}
 
 	// Layer 2: Explicit /prefix route command (plus coordinator /pm <control> aliases).
-	if m := rePrefix.FindStringSubmatch(cleaned); len(m) > 0 {
+	if m := rePrefix.FindStringSubmatch(utterance); len(m) > 0 {
 		pfx := strings.ToLower(m[1])
 		body := strings.TrimSpace(m[2])
 		if body != "" && (pfx == tbl.coordinatorPrefix || pfx == "/pm") {
@@ -580,34 +614,37 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		}
 	}
 
-	utteranceRaw, _ := SplitQuotedUtterance(ev)
-	utterance := strings.TrimSpace(utteranceRaw)
-	if utterance == "" {
-		utterance = cleaned
+	mentionedNames := ""
+	if ev.Metadata != nil {
+		mentionedNames = strings.TrimSpace(ev.Metadata[sdk.MetaKeyMentionedNames])
 	}
 
-	// Layer 3: @MentionAliases match against new utterance (excluding quoted_text), respecting MatchChannels.
+	// Layer 3: @MentionAliases match against new utterance or adapter-preserved message mentions (never quoted_text), respecting MatchChannels.
 	for _, matcher := range tbl.matchers {
 		if len(matcher.MentionPatterns) == 0 || !matcher.allowsChannel(ev.Channel) {
 			continue
 		}
 		for _, re := range matcher.MentionPatterns {
-			if re.MatchString(utterance) {
+			if re.MatchString(utterance) || (mentionedNames != "" && re.MatchString(mentionedNames)) {
 				return RouteResult{
 					Mode:         RouteModeDirect,
 					AgentName:    matcher.AgentName,
 					Label:        matcher.Label,
 					Body:         utterance,
 					Cleaned:      cleaned,
-					MatchedLayer: "mention_alias",
+					MatchedLayer: matchedLayerMentionAlias,
 				}
 			}
 		}
 	}
 
 	// Layer 4: MatchThreads / MatchThreadNames binding (exact threadID matchers evaluated before title matchers).
+	// Evaluate all thread-bound specialists before applying ExclusiveThread blocking so multiple specialists
+	// sharing an exclusive room never prematurely block each other's keywords.
+	var blockedExclusive *compiledAgentMatcher
 	for pass := 0; pass < 2; pass++ {
-		for _, matcher := range tbl.matchers {
+		for i := range tbl.matchers {
+			matcher := &tbl.matchers[i]
 			if !matcher.hasThreadConstraint() || !matcher.allowsChannel(ev.Channel) {
 				continue
 			}
@@ -637,17 +674,20 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 					MatchedLayer: "thread_binding",
 				}
 			}
-			if matcher.ExclusiveThread {
-				return RouteResult{
-					Mode:             RouteModeIgnore,
-					Action:           "exclusive_thread_filtered",
-					AgentName:        matcher.AgentName,
-					Label:            matcher.Label,
-					Cleaned:          cleaned,
-					MatchedLayer:     "exclusive_thread",
-					BlockedExclusive: true,
-				}
+			if matcher.ExclusiveThread && blockedExclusive == nil {
+				blockedExclusive = matcher
 			}
+		}
+	}
+	if blockedExclusive != nil {
+		return RouteResult{
+			Mode:             RouteModeIgnore,
+			Action:           "exclusive_thread_filtered",
+			AgentName:        blockedExclusive.AgentName,
+			Label:            blockedExclusive.Label,
+			Cleaned:          cleaned,
+			MatchedLayer:     "exclusive_thread",
+			BlockedExclusive: true,
 		}
 	}
 

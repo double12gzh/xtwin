@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,8 @@ const (
 	maxMessageRunes       = 4000
 	callbackPrefix        = "xtwin:"
 )
+
+var reTelegramAtMention = regexp.MustCompile(`(?:^|[\s,;:([{"'，、])@([a-zA-Z0-9_-]+)`)
 
 // Channel implements sdk.ServeableChannel and sdk.InteractiveChannel over the Telegram Bot HTTP API.
 type Channel struct {
@@ -560,6 +563,14 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 	if strings.TrimSpace(msg.Chat.Title) != "" {
 		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(msg.Chat.Title)
 	}
+	if mentionedNames, mentionCount := extractTelegramMentions(rawText); mentionCount > 0 {
+		meta["mention_count"] = strconv.Itoa(mentionCount)
+		meta[sdk.MetaKeyMentionedNames] = mentionedNames
+	}
+	msgTS := time.Now().UTC()
+	if msg.Date > 0 {
+		msgTS = time.Unix(msg.Date, 0).UTC()
+	}
 
 	return sdk.Event{
 		ID:          fmt.Sprintf("tg:msg:%d:%d", msg.Chat.ID, msg.MessageID),
@@ -571,8 +582,31 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 		Text:        cleanText,
 		Attachments: attachments,
 		Metadata:    meta,
-		Timestamp:   time.Now().UTC(),
+		Timestamp:   msgTS,
 	}, "", true
+}
+
+func extractTelegramMentions(raw string) (string, int) {
+	matches := reTelegramAtMention.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return "", 0
+	}
+	seen := make(map[string]struct{}, len(matches))
+	names := make([]string, 0, len(matches))
+	count := 0
+	for _, m := range matches {
+		if len(m) < 2 || strings.TrimSpace(m[1]) == "" {
+			continue
+		}
+		count++
+		tok := "@" + strings.TrimSpace(m[1])
+		key := strings.ToLower(tok)
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			names = append(names, tok)
+		}
+	}
+	return strings.Join(names, " "), count
 }
 
 func extractTelegramPhotoAttachments(photos []tgPhotoSize) []sdk.AttachmentRef {

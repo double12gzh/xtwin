@@ -265,7 +265,10 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 	}
 
 	isPrefixCommand := route.Prefix != ""
-	explicitAddressed := isPrefixCommand || route.MatchedLayer == "mention_alias" || f.hasExplicitAgentMention(utteranceRaw)
+	explicitAddressed := isPrefixCommand || route.MatchedLayer == matchedLayerMentionAlias || f.hasExplicitAgentMention(utteranceRaw)
+	if !explicitAddressed && ev.Metadata != nil {
+		explicitAddressed = f.hasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames])
+	}
 
 	if !hasAttachments && f.filterPureAck && !isPrefixCommand {
 		if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {

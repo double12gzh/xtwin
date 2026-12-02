@@ -957,48 +957,23 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			DurationMS: time.Since(start).Milliseconds(),
 		}, errcode.ErrGateBlocked.WithMsg("workspace is paused")
 	}
-	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
-		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
-		prompt := nonEmpty(ev.UntrustedPayload, route.Body)
-		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
-			Prompt:   prompt,
-			Metadata: meta,
-		}, ev.Channel, ev.ThreadID)
-		if aprErr != nil {
-			e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
-			return HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     metricStatusGateBlocked,
-				Route:      route,
-				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
-				GateState:  &gate,
-				DurationMS: time.Since(start).Milliseconds(),
-			}, errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate")
-		}
-		e.deliverApprovalCard(ctx, apr, ev, prompt)
-		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
-		return HandleResult{
-			RequestID:  ev.RequestID,
-			Status:     metricStatusPendingApproval,
-			Route:      route,
-			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
-			GateState:  &gate,
-			Approval:   &apr,
-			DurationMS: time.Since(start).Milliseconds(),
-		}, errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID))
-	}
-
 	if gate.RadarMode != "" && meta["radar_mode"] == "" {
 		meta["radar_mode"] = gate.RadarMode
 	}
-	// Stage 5: optional Stage-2 lightweight intent gate (ambiguous non-command group messages, Fail-Open)
-	// followed by before_dispatch governance hooks.
+
+	// Stage 4b: optional Stage-2 lightweight intent gate (ambiguous non-command group messages, Fail-Open).
+	// Runs after pause check and before ALL_MANUAL approval queueing so off-topic chatter (`ignore`) and
+	// incomplete reports (`missing_clue`) never spam operators with manual task_dispatch approvals.
 	utteranceOnly, _ := SplitQuotedUtterance(evForRoute)
 	if cls := e.intentClassifier(); cls != nil && cls.Enabled() &&
 		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
 		route.Prefix == "" {
 		hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
-		verdict := cls.Classify(ctx, utteranceOnly, hasClue)
+		clsInput := utteranceOnly
+		if ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText]); ocrSnippet != "" && !strings.Contains(clsInput, ocrSnippet) {
+			clsInput = strings.TrimSpace(clsInput) + "\n[Image OCR]\n" + truncateRunes(ocrSnippet, 1000)
+		}
+		verdict := cls.Classify(ctx, clsInput, hasClue)
 		if !verdict.FellOpen {
 			switch verdict.Intent {
 			case IntentIgnore:
@@ -1033,6 +1008,39 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 	}
+
+	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
+		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+		prompt := nonEmpty(ev.UntrustedPayload, route.Body)
+		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
+			Prompt:   prompt,
+			Metadata: meta,
+		}, ev.Channel, ev.ThreadID)
+		if aprErr != nil {
+			e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      route,
+				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			}, errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate")
+		}
+		e.deliverApprovalCard(ctx, apr, ev, prompt)
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
+		return HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     metricStatusPendingApproval,
+			Route:      route,
+			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
+			GateState:  &gate,
+			Approval:   &apr,
+			DurationMS: time.Since(start).Milliseconds(),
+		}, errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID))
+	}
+
+	// Stage 5: before_dispatch governance hooks.
 
 	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText])
 	if e.plugins != nil {

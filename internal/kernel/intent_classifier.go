@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 
 	"go.uber.org/zap"
@@ -109,8 +110,9 @@ func (c *HTTPIntentClassifier) Classify(ctx context.Context, utterance string, h
 		return IntentClassification{Intent: IntentTriage, FellOpen: true}
 	}
 
+	safeUtterance := sanitizeClassifierUtterance(utterance)
 	userContent := fmt.Sprintf("has_attachment_or_ocr_clue=%t\nmessage:\n<<<UNTRUSTED_UTTERANCE\n%s\nUNTRUSTED_UTTERANCE>>>",
-		hasClueAttachment, strings.TrimSpace(utterance))
+		hasClueAttachment, safeUtterance)
 
 	reqPayload := map[string]any{
 		"model":       model,
@@ -216,6 +218,12 @@ func (c *HTTPIntentClassifier) Classify(ctx context.Context, utterance string, h
 	}
 	parsed.Intent = intent
 	return parsed
+}
+
+var reUntrustedUtteranceMarker = regexp.MustCompile(`(?i)(?:<<<)?untrusted_utterance(?:>>>)?`)
+
+func sanitizeClassifierUtterance(raw string) string {
+	return strings.TrimSpace(reUntrustedUtteranceMarker.ReplaceAllString(raw, "[ESCAPED_UTTERANCE_MARKER]"))
 }
 
 func isLoopbackClassifierEndpoint(baseURL string) bool {

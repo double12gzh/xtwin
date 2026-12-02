@@ -321,6 +321,38 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 	if autoResolveAudits != 2 {
 		t.Fatalf("expected 2 approval.auto_resolve_owner audit entries, got %d", autoResolveAudits)
 	}
+
+	// 5. Approving a DM_DRAFT approval via CLI-style `Action: "approve"` (not just `send_draft_reply`)
+	// must deliver DraftReply to SourceChatID rather than re-running executeApprovedAction!
+	colleagueEv3 := sdk.Event{
+		ID:       "ev_grp_q3",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague_c",
+		ThreadID: "oc_support_group",
+		Kind:     "message",
+		Text:     "please confirm retry window",
+		Metadata: map[string]string{
+			"chat_type":     "group",
+			"message_id":    "om_q3",
+			"bot_addressed": "true",
+		},
+	}
+	res3, err := eng.HandleEvent(ctx, colleagueEv3)
+	if err != nil || res3.Approval == nil {
+		t.Fatalf("HandleEvent colleagueEv3 failed: res=%+v err=%v", res3, err)
+	}
+	outApprove, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: res3.Approval.ID,
+		Action:     "approve",
+		ActorID:    "ou_owner_1",
+		Channel:    "feishu",
+	})
+	if err != nil || outApprove.Status != "sent" {
+		t.Fatalf("expected Action=approve on draft_reply to send draft reply (status=sent), got out=%+v err=%v", outApprove, err)
+	}
+	if len(mockCh.sentMsgs) != 1 || mockCh.sentMsgs[0].ThreadID != "oc_support_group" || !strings.Contains(mockCh.sentMsgs[0].Text, "confirm retry window") {
+		t.Fatalf("expected draft reply delivered to oc_support_group, got %+v", mockCh.sentMsgs)
+	}
 }
 
 func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
