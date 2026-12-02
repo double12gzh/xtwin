@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/doctor"
+	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
@@ -163,7 +165,29 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 		}
 		// Conservative opt-in worktree cleanup (strictly confined inside <workspace_root>/.worktrees).
 		if j.cfg.Scheduler.CleanupWorktree && task.Worktree != "" && repoCfg.Path != "" {
-			cleanConfinedWorktree(ctx, j.cfg.WorkspaceRoot, repoCfg.Path, task.Worktree)
+			outcome := cleanConfinedWorktree(ctx, j.cfg.WorkspaceRoot, repoCfg.Path, task.Worktree)
+			if outcome.Dirty {
+				logger.Warn(ctx, "refused deleting dirty worktree during pr reconciliation",
+					zap.String("task_id", task.ID),
+					zap.String("worktree", task.Worktree),
+					zap.String("detail", outcome.Detail),
+				)
+				res.Alerts = append(res.Alerts, sdk.AlertNotice{
+					Key:        "dirty_worktree:" + task.ID,
+					Severity:   sdk.HealthWarning,
+					Title:      fmt.Sprintf("Dirty worktree preserved for %s", task.ID),
+					Body:       outcome.Detail,
+					ActionHint: "inspect uncommitted files in the worktree manually before removing",
+				})
+				_ = j.store.RecordAudit(ctx, store.AuditEntry{
+					RequestID: logger.RequestIDFromContext(ctx),
+					Actor:     "scheduler",
+					Action:    "worktree.cleanup_skipped",
+					Target:    task.ID,
+					Status:    "dirty_worktree",
+					Summary:   outcome.Detail,
+				})
+			}
 		}
 	}
 	res.Summary = fmt.Sprintf("checked %d open PR task(s), archived %d", res.Checked, res.Changed)
@@ -181,21 +205,98 @@ func (j *ForgePRReconcilerJob) fetchPR(ctx context.Context, repoCfg config.RepoC
 	return fg.GetPR(ctx, repoCfg.Owner, repoCfg.Repo, prNum)
 }
 
-func cleanConfinedWorktree(ctx context.Context, wsRoot, repoPath, worktreePath string) {
+type worktreeCleanupOutcome struct {
+	Removed bool
+	Dirty   bool
+	Detail  string
+}
+
+func cleanConfinedWorktree(ctx context.Context, wsRoot, repoPath, worktreePath string) worktreeCleanupOutcome {
 	allowedRoot, err := filepath.Abs(filepath.Join(wsRoot, ".worktrees"))
 	if err != nil {
-		return
+		return worktreeCleanupOutcome{}
 	}
-	target, err := filepath.Abs(worktreePath)
+	evalAllowedRoot, err := filepath.EvalSymlinks(allowedRoot)
 	if err != nil {
-		return
+		return worktreeCleanupOutcome{}
 	}
-	rel, err := filepath.Rel(allowedRoot, target)
+	lfi, err := os.Lstat(worktreePath)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 {
+		return worktreeCleanupOutcome{}
+	}
+	evalTarget, err := filepath.EvalSymlinks(worktreePath)
+	if err != nil {
+		return worktreeCleanupOutcome{}
+	}
+	rel, err := filepath.Rel(evalAllowedRoot, evalTarget)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return
+		return worktreeCleanupOutcome{}
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "remove", "--force", target) // #nosec G204 -- strictly confined inside .worktrees
-	_ = cmd.Run()
+
+	if scanErr := gitutil.ScanDangerousRepoConfig(repoPath); scanErr != nil {
+		return worktreeCleanupOutcome{
+			Dirty:  true,
+			Detail: fmt.Sprintf("repository %s rejected by security scan: %s", repoPath, logger.RedactSecrets(scanErr.Error())),
+		}
+	}
+
+	cleanEnv := gitutil.CleanGitEnv(os.Environ())
+	listCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "list", "--porcelain") // #nosec G204 -- local repo path from workspace config
+	listCmd.Env = cleanEnv
+	listOut, err := listCmd.Output()
+	if err != nil {
+		return worktreeCleanupOutcome{}
+	}
+	evalRepo, _ := filepath.EvalSymlinks(repoPath)
+	registered := false
+	for _, rawLine := range strings.Split(string(listOut), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "worktree ") {
+			continue
+		}
+		wtPath := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		if resolved, rErr := filepath.EvalSymlinks(wtPath); rErr == nil {
+			wtPath = resolved
+		}
+		if wtPath == evalTarget && evalTarget != evalRepo {
+			registered = true
+			break
+		}
+	}
+	if !registered {
+		return worktreeCleanupOutcome{}
+	}
+
+	if scanErr := gitutil.ScanDangerousRepoConfig(evalTarget); scanErr != nil {
+		return worktreeCleanupOutcome{
+			Dirty:  true,
+			Detail: fmt.Sprintf("worktree %s rejected by security scan: %s", evalTarget, logger.RedactSecrets(scanErr.Error())),
+		}
+	}
+
+	statusCmd := exec.CommandContext(ctx, "git", "-C", evalTarget, "status", "--porcelain") // #nosec G204 -- strictly confined registered worktree
+	statusCmd.Env = cleanEnv
+	statusOut, err := statusCmd.CombinedOutput()
+	if err != nil {
+		return worktreeCleanupOutcome{
+			Dirty:  true,
+			Detail: fmt.Sprintf("worktree %s git status failed: %s", evalTarget, logger.RedactSecrets(strings.TrimSpace(string(statusOut)))),
+		}
+	}
+	if trimmedStatus := strings.TrimSpace(string(statusOut)); trimmedStatus != "" {
+		firstLine, _, _ := strings.Cut(trimmedStatus, "\n")
+		return worktreeCleanupOutcome{
+			Dirty:  true,
+			Detail: fmt.Sprintf("worktree %s has uncommitted changes (%s)", evalTarget, logger.RedactSecrets(strings.TrimSpace(firstLine))),
+		}
+	}
+
+	rmCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "remove", "--", evalTarget) // #nosec G204 -- strictly confined clean worktree
+	rmCmd.Env = cleanEnv
+	if err := rmCmd.Run(); err != nil {
+		return worktreeCleanupOutcome{}
+	}
+	return worktreeCleanupOutcome{Removed: true}
 }
 
 // TrackerEventSink handles canonical events emitted by TrackerWatcherJob.

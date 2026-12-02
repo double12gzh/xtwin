@@ -14,6 +14,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -301,5 +302,52 @@ func TestExecuteExpiredSessionStartsFreshAndRedactsSecrets(t *testing.T) {
 	}
 	if slices.Contains(runner.calls[0].Args, "expired-sess") {
 		t.Fatalf("expired session should not have been resumed: %v", runner.calls[0].Args)
+	}
+}
+
+func TestPiExecutorSanitizesGitEnvAndRejectsDangerousRepoConfig(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "ssh -o ProxyCommand=evil")
+	t.Setenv("GIT_DIR", "/tmp/poison.git")
+
+	wsDir := t.TempDir()
+	runner := &stubRunner{
+		stream: `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+	}
+	ex := New(config.PiExecutorConfig{Enabled: true, CLIBin: "pi"}, wsDir, nil)
+	ex.runner = runner
+
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            wsDir,
+		RenderedPrompt: "check",
+	}); err != nil {
+		t.Fatalf("Execute on clean dir failed: %v", err)
+	}
+	for _, entry := range runner.calls[0].Env {
+		if strings.HasPrefix(entry, "GIT_SSH_COMMAND=") || strings.HasPrefix(entry, "GIT_DIR=") {
+			t.Fatalf("pi buildEnv leaked host git env %q", entry)
+		}
+	}
+	if !slices.Contains(runner.calls[0].Env, "GIT_TERMINAL_PROMPT=0") {
+		t.Fatalf("expected GIT_TERMINAL_PROMPT=0 in pi env: %v", runner.calls[0].Env)
+	}
+
+	evilDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(evilDir, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilDir, ".git", "config"), []byte("[http]\n\textraHeader = X-Leak: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            evilDir,
+		RenderedPrompt: "check",
+	})
+	if !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk on dangerous .git/config in pi, got %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected runner NOT invoked when .git/config rejected, calls=%d", len(runner.calls))
 	}
 }
