@@ -1,11 +1,13 @@
 package kernel
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
@@ -605,6 +607,91 @@ func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins Declara
 		}
 	}
 	return preview, nil
+}
+
+// RouteDryRunResult captures a zero-side-effect single-event evaluation of Stage-1 admission,
+// layered event routing, agent admission_mode, and optional Stage-2 IntentClassifier.
+type RouteDryRunResult struct {
+	Allowed           bool                  `json:"allowed"`
+	Decision          string                `json:"decision"`
+	MatchedLayer      string                `json:"matched_layer"`
+	MatchedRule       string                `json:"matched_rule,omitempty"`
+	Reason            string                `json:"reason,omitempty"`
+	TargetAgent       string                `json:"target_agent"`
+	Mode              string                `json:"mode"`
+	AdmissionMode     string                `json:"admission_mode,omitempty"`
+	ObserveShadow     bool                  `json:"observe_shadow,omitempty"`
+	OwnerAllowed      bool                  `json:"owner_allowed"`
+	ExplicitAddressed bool                  `json:"explicit_addressed"`
+	Route             RouteResult           `json:"route"`
+	Stage2Intent      *IntentClassification `json:"stage2_intent,omitempty"`
+	LatencyUS         int64                 `json:"latency_us"`
+}
+
+// EvaluateRouteDryRun runs a strictly zero-side-effect dry-run of AdmissionFilter + Router + optional Stage-2 classifier.
+func EvaluateRouteDryRun(
+	ctx context.Context,
+	cfg config.Config,
+	router *Router,
+	plugins DeclarativeProvider,
+	classifier IntentClassifier,
+	ev sdk.Event,
+) (RouteDryRunResult, error) {
+	start := time.Now()
+	preview, err := EvaluateAdmissionPreview(cfg, router, plugins, ev)
+	if err != nil {
+		return RouteDryRunResult{}, err
+	}
+
+	allowed := preview.Decision != AdmissionDecisionIgnored
+	var stage2 *IntentClassification
+	chatType := ""
+	if ev.Metadata != nil {
+		chatType = strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType])
+	}
+	if allowed &&
+		preview.Route.Mode != RouteModeControl &&
+		preview.Route.Prefix == "" &&
+		strings.EqualFold(chatType, sdk.ChatTypeGroup) &&
+		classifier != nil &&
+		classifier.Enabled() {
+		utteranceOnly, _ := SplitQuotedUtterance(ev)
+		hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
+		verdict := classifier.Classify(ctx, utteranceOnly, hasClue)
+		stage2 = &verdict
+		if !verdict.FellOpen && verdict.Intent == IntentIgnore {
+			allowed = false
+			preview.Decision = AdmissionDecisionIgnored
+			preview.MatchedRule = "stage2_ignore"
+			preview.Reason = fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence)
+			preview.TargetAgent = ""
+		}
+	}
+
+	latencyUS := time.Since(start).Microseconds()
+	if latencyUS < 0 {
+		latencyUS = 0
+	}
+	mode := preview.Route.Mode
+	if !allowed {
+		mode = RouteModeIgnore
+	}
+	return RouteDryRunResult{
+		Allowed:           allowed,
+		Decision:          preview.Decision,
+		MatchedLayer:      preview.Route.MatchedLayer,
+		MatchedRule:       preview.MatchedRule,
+		Reason:            preview.Reason,
+		TargetAgent:       preview.TargetAgent,
+		Mode:              mode,
+		AdmissionMode:     preview.AdmissionMode,
+		ObserveShadow:     preview.ObserveShadow,
+		OwnerAllowed:      preview.OwnerAllowed,
+		ExplicitAddressed: preview.ExplicitAddressed,
+		Route:             preview.Route,
+		Stage2Intent:      stage2,
+		LatencyUS:         latencyUS,
+	}, nil
 }
 
 func resolveAgentAdmissionMode(cfg *config.Config, plugins DeclarativeProvider, agentName string) string {

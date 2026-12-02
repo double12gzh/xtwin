@@ -14,6 +14,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
 // RunRepositoryConformance executes end-to-end behavioral and concurrency assertions
@@ -54,6 +55,9 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	})
 	t.Run("knowledge_fts_tags_before_limit_and_drafts", func(t *testing.T) {
 		testKnowledgeConformance(ctx, t, repo)
+	})
+	t.Run("query_audits_and_why_causal_trace", func(t *testing.T) {
+		testQueryAuditsAndWhyTrace(ctx, t, repo)
 	})
 	if notifier, ok := repo.(store.ChangeNotifier); ok {
 		t.Run("realtime_listen_notify", func(t *testing.T) {
@@ -838,5 +842,101 @@ func testDistributedJobLock(ctx context.Context, t *testing.T, locker store.Dist
 	}
 	if err := release3(ctx); err != nil {
 		t.Fatalf("release3 failed: %v", err)
+	}
+}
+
+func testQueryAuditsAndWhyTrace(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	traceCtx := logger.WithRequestID(ctx, "req-why-alpha")
+	task, err := repo.CreateTask(traceCtx, "Investigate order-api latency", "ops-bot", store.TaskStatusOpen, "feishu", "ext-why-1", "req-why-alpha")
+	if err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+	apr, err := repo.CreateApproval(traceCtx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "ops-bot",
+		Subject:     "Approve order-api trace",
+		PayloadJSON: fmt.Sprintf(`{"task_id":%q,"prompt":"check order-api p95"}`, task.ID),
+		Channel:     "feishu",
+		ThreadID:    "oc_ops",
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval failed: %v", err)
+	}
+
+	actCtx := logger.WithRequestID(ctx, "req-why-approve")
+	eff, _, err := repo.ReserveEffect(actCtx, "approval.task_dispatch", "approval:"+apr.ID+":"+apr.TargetFingerprint, `{"step":"dispatch"}`, 3, true)
+	if err != nil {
+		t.Fatalf("ReserveEffect failed: %v", err)
+	}
+	if _, err := repo.FinalizeEffect(actCtx, eff.ID, store.EffectStatusSucceeded, `{"ok":true}`); err != nil {
+		t.Fatalf("FinalizeEffect failed: %v", err)
+	}
+	if err := repo.RecordAudit(actCtx, store.AuditEntry{
+		Actor:   "ops-lead",
+		Action:  "approval.approve",
+		Target:  apr.ID,
+		Status:  "ok",
+		Summary: "dispatched order-api investigation",
+	}); err != nil {
+		t.Fatalf("RecordAudit auto request_id failed: %v", err)
+	}
+	if err := repo.RecordUsage(actCtx, store.UsageEntry{
+		Actor:            "ops-lead",
+		AgentName:        "ops-bot",
+		Executor:         "openai",
+		Model:            "gpt-4o-mini",
+		PromptTokens:     400,
+		CompletionTokens: 120,
+		CostUSD:          0.002,
+	}); err != nil {
+		t.Fatalf("RecordUsage failed: %v", err)
+	}
+	if err := repo.RecordKBTelemetry(traceCtx, store.KBTelemetryEntry{
+		VaultID: "v1",
+		RelPath: "notes/tagged.md",
+		Score:   0.88,
+		Source:  store.KBTelemetrySourceInject,
+	}); err != nil {
+		t.Fatalf("RecordKBTelemetry failed: %v", err)
+	}
+	_, _ = repo.RecordInboundDedup(traceCtx, "feishu", "req-why-alpha", "allow", time.Hour)
+
+	// QueryAudits filters by RequestID, Target, Actor, Action, substring Query, and Limit.
+	filtered, err := repo.QueryAudits(ctx, store.AuditFilter{
+		RequestID: "req-why-approve",
+		Actor:     "ops-lead",
+		Action:    "approval.approve",
+		Target:    apr.ID,
+		Query:     "order-api",
+		Limit:     10,
+	})
+	if err != nil || len(filtered) != 1 || filtered[0].RequestID != "req-why-approve" {
+		t.Fatalf("QueryAudits expected 1 matching entry with auto-populated request_id, got %+v err=%v", filtered, err)
+	}
+
+	// TraceWhy must resolve identically whether queried by request_id, task_id, approval_id, or effect_id!
+	for _, ref := range []string{"req-why-alpha", task.ID, apr.ID, eff.ID} {
+		trace, traceErr := repo.TraceWhy(ctx, ref)
+		if traceErr != nil {
+			t.Fatalf("TraceWhy(%q) failed: %v", ref, traceErr)
+		}
+		if len(trace.Tasks) == 0 || trace.Tasks[0].ID != task.ID {
+			t.Fatalf("TraceWhy(%q) missing task %s: %+v", ref, task.ID, trace.Tasks)
+		}
+		if len(trace.Approvals) == 0 || trace.Approvals[0].ID != apr.ID {
+			t.Fatalf("TraceWhy(%q) missing approval %s: %+v", ref, apr.ID, trace.Approvals)
+		}
+		if len(trace.Effects) == 0 || trace.Effects[0].ID != eff.ID {
+			t.Fatalf("TraceWhy(%q) missing effect %s: %+v", ref, eff.ID, trace.Effects)
+		}
+		if len(trace.Usage) == 0 || len(trace.KBHits) == 0 || len(trace.Audits) == 0 || len(trace.Timeline) < 4 {
+			t.Fatalf("TraceWhy(%q) incomplete correlation: usage=%d kb=%d audits=%d timeline=%d",
+				ref, len(trace.Usage), len(trace.KBHits), len(trace.Audits), len(trace.Timeline))
+		}
+	}
+
+	if _, err := repo.TraceWhy(ctx, "REQ-DOES-NOT-EXIST-999"); !errors.Is(err, errcode.ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound on unknown causal ref, got %v", err)
 	}
 }

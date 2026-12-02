@@ -213,7 +213,14 @@ func (a *app) newGateCmd() *cobra.Command {
 }
 
 func (a *app) newAuditCmd() *cobra.Command {
-	var limit int
+	var (
+		limit     int
+		requestID string
+		target    string
+		actor     string
+		action    string
+		query     string
+	)
 	auditCmd := &cobra.Command{
 		Use:   "audit",
 		Short: "Query immutable local write & execution audit records",
@@ -221,7 +228,7 @@ func (a *app) newAuditCmd() *cobra.Command {
 
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List recent audit entries",
+		Short: "List or filter recent audit entries",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
@@ -230,7 +237,20 @@ func (a *app) newAuditCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			items, err := deps.store.ListAudits(ctx, limit)
+			var items []store.AuditEntry
+			if strings.TrimSpace(requestID) != "" || strings.TrimSpace(target) != "" ||
+				strings.TrimSpace(actor) != "" || strings.TrimSpace(action) != "" || strings.TrimSpace(query) != "" {
+				items, err = deps.store.QueryAudits(ctx, store.AuditFilter{
+					RequestID: requestID,
+					Target:    target,
+					Actor:     actor,
+					Action:    action,
+					Query:     query,
+					Limit:     limit,
+				})
+			} else {
+				items, err = deps.store.ListAudits(ctx, limit)
+			}
 			if err != nil {
 				return err
 			}
@@ -241,6 +261,11 @@ func (a *app) newAuditCmd() *cobra.Command {
 		},
 	}
 	listCmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of audit records to return")
+	listCmd.Flags().StringVar(&requestID, "filter-request-id", "", "Filter audits by exact request_id")
+	listCmd.Flags().StringVar(&target, "target", "", "Filter audits by exact target ID")
+	listCmd.Flags().StringVar(&actor, "actor", "", "Filter audits by exact actor")
+	listCmd.Flags().StringVar(&action, "action", "", "Filter audits by exact action")
+	listCmd.Flags().StringVar(&query, "query", "", "Case-insensitive substring search across audit summary, target, action, actor, and request_id")
 	auditCmd.AddCommand(listCmd)
 	return auditCmd
 }

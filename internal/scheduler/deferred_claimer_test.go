@@ -46,6 +46,9 @@ func (f *fakeClaimingDeferredStore) RecordAudit(context.Context, store.AuditEntr
 func (f *fakeClaimingDeferredStore) ListAudits(context.Context, int) ([]store.AuditEntry, error) {
 	return nil, nil
 }
+func (f *fakeClaimingDeferredStore) QueryAudits(context.Context, store.AuditFilter) ([]store.AuditEntry, error) {
+	return nil, nil
+}
 
 func TestDeferredReplayerUsesDistributedSkipLockedClaimer(t *testing.T) {
 	rawEv, err := json.Marshal(sdk.Event{
@@ -102,6 +105,9 @@ type fakeDistributedRunnerStore struct {
 
 func (f *fakeDistributedRunnerStore) RecordAudit(context.Context, store.AuditEntry) error { return nil }
 func (f *fakeDistributedRunnerStore) ListAudits(context.Context, int) ([]store.AuditEntry, error) {
+	return nil, nil
+}
+func (f *fakeDistributedRunnerStore) QueryAudits(context.Context, store.AuditFilter) ([]store.AuditEntry, error) {
 	return nil, nil
 }
 func (f *fakeDistributedRunnerStore) AdvanceCursor(context.Context, string, string, string) (bool, error) {

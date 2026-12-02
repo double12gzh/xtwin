@@ -574,6 +574,16 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]store.AuditEntry, 
 	return out, nil
 }
 
+// QueryAudits filters audit_logs in PostgreSQL using conjunctive exact and case-insensitive substring predicates.
+func (s *Store) QueryAudits(ctx context.Context, filter store.AuditFilter) ([]store.AuditEntry, error) {
+	return store.QueryAuditsWithDB(ctx, s.db, true, filter)
+}
+
+// TraceWhy resolves the full correlated causal timeline for ref in PostgreSQL.
+func (s *Store) TraceWhy(ctx context.Context, ref string) (store.WhyTrace, error) {
+	return store.TraceWhyWithDB(ctx, s.db, true, ref)
+}
+
 // AdvanceCursor atomically advances a composite cursor under row-level FOR UPDATE locking.
 func (s *Store) AdvanceCursor(ctx context.Context, key, cursorTime, cursorID string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
