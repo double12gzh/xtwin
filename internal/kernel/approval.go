@@ -238,6 +238,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
 			return e.executeKBPromote(ctx, apr, payload, act, start)
 		}
+		if strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply) {
+			return e.executeDraftReply(ctx, apr, payload, act, start)
+		}
 		return e.executeApprovedAction(ctx, apr, payload, act, start)
 	}
 }

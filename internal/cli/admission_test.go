@@ -361,3 +361,65 @@ func TestServeSkipsProgressCardForAdmissionIgnoreAndObserve(t *testing.T) {
 		t.Fatalf("expected 1 progress lifecycle for normal event, got start=%d finish=%d", pc.startCalls, pc.finishCalls)
 	}
 }
+
+type staticDecisionClassifier struct{}
+
+func (staticDecisionClassifier) Enabled() bool      { return true }
+func (staticDecisionClassifier) Threshold() float64 { return 0.75 }
+func (staticDecisionClassifier) Classify(_ context.Context, _ string, _ bool) kernel.IntentClassification {
+	return kernel.IntentClassification{Intent: kernel.IntentDecision, Confidence: 0.95}
+}
+
+func TestServeDoesNotLeakDraftReplyIntoPublicGroupProgressCard(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-serve-decision-leak",
+			TaskIDPrefix: "L",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"ou_owner"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// RadarMode=AUTO_LOW_RISK allows public group progress card to start, while Stage-2 `decision` intercepts into DM draft!
+	if _, err := st.SetRadarMode(ctx, store.RadarModeAutoLowRisk, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+	eng.SetIntentClassifier(staticDecisionClassifier{})
+
+	pc := &mockServeProgressChannel{name: "feishu"}
+	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
+		ID:       "srv-dec-1",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague",
+		ThreadID: "oc_public_group",
+		Kind:     "message",
+		Text:     "please approve SECRET_CANARY_BYPASS_TOKEN_99",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+			"message_id":            "om_pub_1",
+		},
+	})
+	if strings.Contains(pc.lastFinishRes.Output, "SECRET_CANARY_BYPASS_TOKEN_99") || strings.Contains(pc.lastFinishRes.Output, "Echo (assistant)") {
+		t.Fatalf("leaked private DM draft reply onto public group progress card: %q", pc.lastFinishRes.Output)
+	}
+}

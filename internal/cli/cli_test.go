@@ -128,6 +128,7 @@ type mockServeProgressChannel struct {
 	finishCalls   int
 	sentTexts     []string
 	lastStartChan string
+	lastFinishRes sdk.DispatchResult
 }
 
 func (m *mockServeProgressChannel) Name() string { return m.name }
@@ -146,8 +147,9 @@ func (m *mockServeProgressChannel) StartProgress(_ context.Context, ev sdk.Event
 	m.lastStartChan = ev.Channel
 	return "card-progress-1", nil
 }
-func (m *mockServeProgressChannel) FinishProgress(_ context.Context, _ sdk.Event, _, _ string, _ sdk.DispatchResult, _ error) error {
+func (m *mockServeProgressChannel) FinishProgress(_ context.Context, _ sdk.Event, _, _ string, res sdk.DispatchResult, _ error) error {
 	m.finishCalls++
+	m.lastFinishRes = res
 	return nil
 }
 

@@ -22,9 +22,10 @@ type directoryCacheDisk struct {
 // at <DataDir>/directory_cache.json (0600) so MatchThreadNames routes resolve even when
 // subsequent events omit the conversation title.
 type DirectoryCache struct {
-	mu      sync.RWMutex
-	path    string
-	entries map[string]string
+	mu        sync.RWMutex
+	persistMu sync.Mutex
+	path      string
+	entries   map[string]string
 }
 
 // NewDirectoryCache loads or initializes the workspace group directory cache at <dataDir>/directory_cache.json.
@@ -107,15 +108,19 @@ func (d *DirectoryCache) Observe(channel, threadID, title string) {
 		return
 	}
 	d.entries[key] = cleanTitle
-	snapshot := make(map[string]string, len(d.entries))
-	for k, v := range d.entries {
-		snapshot[k] = v
-	}
 	targetPath := d.path
 	d.mu.Unlock()
 
 	if targetPath != "" {
+		d.persistMu.Lock()
+		d.mu.RLock()
+		snapshot := make(map[string]string, len(d.entries))
+		for k, v := range d.entries {
+			snapshot[k] = v
+		}
+		d.mu.RUnlock()
 		saveDirectorySnapshot(targetPath, snapshot)
+		d.persistMu.Unlock()
 	}
 }
 

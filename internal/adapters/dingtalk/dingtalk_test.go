@@ -901,6 +901,15 @@ func TestDingTalkChatTypeNormalizationAndThreadActivityReader(t *testing.T) {
 	if !ok || grpEv.Metadata["chat_type"] != "group" || grpEv.Metadata["bot_addressed"] != "true" {
 		t.Fatalf("expected group chat_type and bot_addressed=true, got ok=%v meta=%#v", ok, grpEv.Metadata)
 	}
+	if !strings.Contains(grpEv.Metadata[sdk.MetaKeyMentionedNames], "@ops-bot") {
+		t.Fatalf("expected stripped @ops-bot preserved in MetaKeyMentionedNames for Layer 3 routing, got %#v", grpEv.Metadata)
+	}
+
+	// Leading multi-@ pure CC preserves mention_count >= 4, and explicit isInAtList=false marks bot_addressed=false!
+	ccEv, ok := ParseInboundEvent(`{"event_id":"ev_cc_1","message_id":"msg_cc1","conversation_id":"cid_support_01","conversation_type":"2","isInAtList":false,"sender_open_dingtalk_id":"DdOwner01","content":"@XTwin @Alice @Bob @Charlie cc 请知悉"}`)
+	if !ok || ccEv.Metadata["mention_count"] != "4" || ccEv.Metadata["bot_addressed"] != "false" {
+		t.Fatalf("expected mention_count=4 and bot_addressed=false when isInAtList=false, got %#v", ccEv.Metadata)
+	}
 
 	dmEv, ok := ParseInboundEvent(`{"event_id":"ev_dm_1","type":"im_o2o_message","message_id":"msg_d1","conversation_id":"cid_dm_01","sender_open_dingtalk_id":"DdUser1","content":"hello"}`)
 	if !ok || dmEv.Metadata["chat_type"] != "direct" {
@@ -943,6 +952,15 @@ func TestDingTalkChatTypeNormalizationAndThreadActivityReader(t *testing.T) {
 	joined := strings.Join(capturedArgs, " ")
 	if !strings.Contains(joined, "chat +chat-messages") || !strings.Contains(joined, "--open-conversation-id cid_support_01") || !strings.Contains(joined, "--profile work") {
 		t.Fatalf("unexpected dws history poll args: %v", capturedArgs)
+	}
+
+	// Unquoted history item missing timestamp must NOT falsely auto-resolve when afterTime is set!
+	pollCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{"items":[{"message_id":"msg_old_notime","sender_open_dingtalk_id":"DdOwner01"}]}`, "", nil
+	}
+	activeNoTS, _, err := pollCh.HasActorActivitySince(ctx, "cid_support_01", "msg_g1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"DdOwner01"})
+	if err != nil || activeNoTS {
+		t.Fatalf("expected unquoted item without timestamp NOT to falsely auto-resolve, got active=%v err=%v", activeNoTS, err)
 	}
 }
 

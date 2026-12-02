@@ -68,6 +68,7 @@ const (
 
 var (
 	reLeadingAt = regexp.MustCompile(`^(@\S+\s+)+`)
+	reAtToken   = regexp.MustCompile(`(?:^|[\s,;:([{"'，、])@([^\s@,;:)}"'，。！？、]+)`)
 	reSpaces    = regexp.MustCompile(`\s+`)
 )
 
@@ -644,7 +645,7 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
 	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
 	senderOpenID := firstNonEmptyString(raw[metaKeySenderOpenID], raw["senderOpenDingtalkId"], raw["openDingTalkId"])
-	rawText, attachments, richAt := extractDingTalkMessageAndAttachments(raw)
+	rawText, attachments, richAt, richMentions := extractDingTalkMessageAndAttachments(raw)
 	text := cleanMentionText(rawText)
 	if text == "" && len(attachments) > 0 {
 		text = sdk.PlaceholderImageAttachment
@@ -678,13 +679,27 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	if title := firstNonEmptyString(raw["conversation_title"], raw["conversationTitle"], raw["group_name"], raw["groupName"]); title != "" {
 		meta[sdk.MetaKeyThreadName] = title
 	}
+	mentionedNames, mentionCount := collectDingTalkMentions(rawText, richMentions)
+	if mentionCount > 0 {
+		meta["mention_count"] = strconv.Itoa(mentionCount)
+	}
+	if len(mentionedNames) > 0 {
+		meta[sdk.MetaKeyMentionedNames] = strings.Join(mentionedNames, " ")
+	}
 	if chatType == sdk.ChatTypeGroup {
-		addressed := richAt ||
-			reLeadingAt.MatchString(strings.TrimSpace(rawText)) ||
-			strings.HasPrefix(text, "/") ||
-			isTruthyBool(raw["is_in_at_list"]) ||
-			isTruthyBool(raw["isInAtList"]) ||
-			strings.Contains(strings.ToLower(evType), "at")
+		hasExplicitAtFlag := raw["is_in_at_list"] != nil || raw["isInAtList"] != nil
+		var addressed bool
+		if hasExplicitAtFlag {
+			addressed = isTruthyBool(raw["is_in_at_list"]) ||
+				isTruthyBool(raw["isInAtList"]) ||
+				strings.HasPrefix(text, "/") ||
+				strings.Contains(strings.ToLower(evType), "at")
+		} else {
+			addressed = richAt ||
+				reLeadingAt.MatchString(strings.TrimSpace(rawText)) ||
+				strings.HasPrefix(text, "/") ||
+				strings.Contains(strings.ToLower(evType), "at")
+		}
 		if addressed {
 			meta[sdk.MetaKeyBotAddressed] = strTrue
 		} else {
@@ -822,7 +837,7 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	}, true
 }
 
-func extractDingTalkMessageAndAttachments(raw map[string]any) (rawText string, attachments []sdk.AttachmentRef, sawAt bool) {
+func extractDingTalkMessageAndAttachments(raw map[string]any) (rawText string, attachments []sdk.AttachmentRef, sawAt bool, richMentions []string) {
 	content := raw["content"]
 	rawText = extractRawMessageText(content)
 
@@ -866,6 +881,12 @@ func extractDingTalkMessageAndAttachments(raw map[string]any) (rawText string, a
 				}
 				if em["at"] != nil || firstNonEmptyString(em["openDingTalkId"], em["userId"]) != "" {
 					sawAt = true
+					atMap := asJSONMap(em["at"])
+					if atName := firstNonEmptyString(em["name"], em["nick"], atMap["name"], atMap["nick"]); atName != "" {
+						richMentions = append(richMentions, "@"+strings.TrimPrefix(strings.TrimSpace(atName), "@"))
+					} else {
+						richMentions = append(richMentions, "@_at_user")
+					}
 				}
 				if t := firstNonEmptyString(em["text"]); t != "" {
 					parts = append(parts, t)
@@ -887,7 +908,40 @@ func extractDingTalkMessageAndAttachments(raw map[string]any) (rawText string, a
 	if cm := asJSONMap(content); len(cm) > 0 {
 		inspectMap(cm)
 	}
-	return rawText, attachments, sawAt
+	return rawText, attachments, sawAt, richMentions
+}
+
+func collectDingTalkMentions(rawText string, richMentions []string) (names []string, count int) {
+	seen := make(map[string]struct{})
+	for _, m := range reAtToken.FindAllStringSubmatch(rawText, -1) {
+		if len(m) < 2 || strings.TrimSpace(m[1]) == "" {
+			continue
+		}
+		count++
+		tok := "@" + strings.TrimSpace(m[1])
+		key := strings.ToLower(tok)
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			names = append(names, tok)
+		}
+	}
+	for _, rm := range richMentions {
+		trimmed := strings.TrimSpace(rm)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "@_at_user" {
+			count++
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			names = append(names, trimmed)
+			count++
+		}
+	}
+	return names, count
 }
 
 func extractRawMessageText(content any) string {
@@ -1469,7 +1523,8 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 			}
 		}
 		if !floor.IsZero() {
-			if ts, ok := parseEventTimestamp(item); ok && ts.UTC().Truncate(time.Second).Before(floor) {
+			ts, ok := parseEventTimestamp(item)
+			if !ok || ts.UTC().Truncate(time.Second).Before(floor) {
 				continue
 			}
 		}

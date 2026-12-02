@@ -491,6 +491,9 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 	}
 	if len(mentions) > 0 {
 		meta["mention_count"] = strconv.Itoa(len(mentions))
+		if mentionedNames := extractFeishuMentionedNames(mentions); mentionedNames != "" {
+			meta[sdk.MetaKeyMentionedNames] = mentionedNames
+		}
 	}
 	if quoted := extractFeishuQuotedText(envelope); quoted != "" {
 		meta[sdk.MetaKeyQuotedText] = quoted
@@ -556,6 +559,29 @@ func mentionsContain(mentions []any, targetOpenID string) bool {
 		}
 	}
 	return false
+}
+
+func extractFeishuMentionedNames(mentions []any) string {
+	seen := make(map[string]struct{}, len(mentions))
+	names := make([]string, 0, len(mentions))
+	for _, item := range mentions {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(name), "@"))
+		if trimmed == "" {
+			continue
+		}
+		tok := "@" + trimmed
+		key := strings.ToLower(tok)
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			names = append(names, tok)
+		}
+	}
+	return strings.Join(names, " ")
 }
 
 func stripMentionNames(text string, mentions []any) string {
@@ -802,7 +828,8 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 			return true, senderID, nil
 		}
 		if !floor.IsZero() {
-			if ts, ok := parseFeishuMessageTime(item); ok && ts.UTC().Truncate(time.Second).Before(floor) {
+			ts, ok := parseFeishuMessageTime(item)
+			if !ok || ts.UTC().Truncate(time.Second).Before(floor) {
 				continue
 			}
 		}
@@ -875,7 +902,29 @@ func parseFeishuMessageTime(item map[string]any) (time.Time, bool) {
 				}
 				return time.Unix(n, 0).UTC(), true
 			}
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n > 0 {
+				if n >= 1e11 {
+					return time.UnixMilli(n).UTC(), true
+				}
+				return time.Unix(n, 0).UTC(), true
+			}
 		case float64:
+			n := int64(v)
+			if n >= 1e11 {
+				return time.UnixMilli(n).UTC(), true
+			}
+			if n > 0 {
+				return time.Unix(n, 0).UTC(), true
+			}
+		case int64:
+			if v >= 1e11 {
+				return time.UnixMilli(v).UTC(), true
+			}
+			if v > 0 {
+				return time.Unix(v, 0).UTC(), true
+			}
+		case int:
 			n := int64(v)
 			if n >= 1e11 {
 				return time.UnixMilli(n).UTC(), true

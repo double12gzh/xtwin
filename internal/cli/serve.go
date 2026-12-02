@@ -214,9 +214,16 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	}
 	if cardRef != "" && progressCh != nil {
 		var disp sdk.DispatchResult
-		if res.Dispatch != nil {
+		switch {
+		case res.SuppressSourceReply:
+			if res.Approval != nil {
+				disp.Output = "Escalated for owner review."
+			} else {
+				disp.Output = "No action required."
+			}
+		case res.Dispatch != nil:
 			disp = *res.Dispatch
-		} else {
+		default:
 			disp.Output = res.Reply
 		}
 		if finishErr := progressCh.FinishProgress(hCtx, ev, cardRef, route.AgentName, disp, handleErr); finishErr == nil {
