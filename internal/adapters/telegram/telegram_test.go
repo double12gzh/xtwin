@@ -149,3 +149,95 @@ func TestTelegramParseUpdateGroupMentionSlashAndCallback(t *testing.T) {
 		t.Fatalf("unexpected callback parse: ok=%v cqID=%q ev=%#v", ok, cqID, evAct)
 	}
 }
+
+func TestTelegramListenOffsetCommitAfterOnEventAndCancelMidBatch(t *testing.T) {
+	t.Setenv("TEST_TG_TOKEN", "123456:mock-token")
+
+	listenCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu          sync.Mutex
+		pollOffsets []int64
+		seenTexts   []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+		w.Header().Set("Content-Type", "application/json")
+
+		switch method {
+		case "getMe":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"id": 999, "is_bot": true, "first_name": "XTwin", "username": "xtwin_bot"},
+			})
+		case "getUpdates":
+			var body struct {
+				Offset int64 `json:"offset"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			pollNum := len(pollOffsets)
+			pollOffsets = append(pollOffsets, body.Offset)
+			seenCountAtPoll := len(seenTexts)
+			mu.Unlock()
+
+			switch pollNum {
+			case 0:
+				// First batch: updates 100 and 101 both complete synchronously before poll #1.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok": true,
+					"result": []map[string]any{
+						{"update_id": 100, "message": map[string]any{"message_id": 1, "from": map[string]any{"id": 10, "first_name": "u"}, "chat": map[string]any{"id": 1001, "type": "private"}, "text": "msg-100"}},
+						{"update_id": 101, "message": map[string]any{"message_id": 2, "from": map[string]any{"id": 10, "first_name": "u"}, "chat": map[string]any{"id": 1001, "type": "private"}, "text": "msg-101"}},
+					},
+				})
+			case 1:
+				if seenCountAtPoll != 2 {
+					t.Errorf("expected both batch-0 onEvent calls to complete BEFORE poll #1, saw %d", seenCountAtPoll)
+				}
+				// Second batch: cancel listenCtx during msg-200 so msg-201 must NOT run or advance offset!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok": true,
+					"result": []map[string]any{
+						{"update_id": 200, "message": map[string]any{"message_id": 3, "from": map[string]any{"id": 10, "first_name": "u"}, "chat": map[string]any{"id": 1001, "type": "private"}, "text": "msg-200"}},
+						{"update_id": 201, "message": map[string]any{"message_id": 4, "from": map[string]any{"id": 10, "first_name": "u"}, "chat": map[string]any{"id": 1001, "type": "private"}, "text": "msg-201"}},
+					},
+				})
+			default:
+				cancel()
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": []any{}})
+			}
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
+		}
+	}))
+	defer srv.Close()
+
+	ch := NewChannel(config.TelegramChannelConfig{
+		Enabled:        true,
+		TokenEnv:       "TEST_TG_TOKEN",
+		APIBase:        srv.URL,
+		PollTimeoutSec: 1,
+	})
+
+	_ = ch.Listen(listenCtx, func(_ context.Context, ev sdk.Event) {
+		mu.Lock()
+		seenTexts = append(seenTexts, ev.Text)
+		mu.Unlock()
+		if ev.Text == "msg-200" {
+			cancel()
+		}
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pollOffsets) < 2 || pollOffsets[0] != 0 || pollOffsets[1] != 102 {
+		t.Fatalf("expected pollOffsets [0, 102], got %v", pollOffsets)
+	}
+	if len(seenTexts) != 3 || seenTexts[0] != "msg-100" || seenTexts[1] != "msg-101" || seenTexts[2] != "msg-200" {
+		t.Fatalf("expected msg-201 NOT to run after ctx cancel during msg-200, got seenTexts=%v", seenTexts)
+	}
+}

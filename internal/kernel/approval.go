@@ -547,7 +547,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			MaxAttempts:       3,
 			AllowRetryDropped: true,
 		}, func(runCtx context.Context) (string, error) {
-			res, callErr := execImpl.Execute(runCtx, dispReq)
+			res, callErr := e.executeWithSubprocessBudget(runCtx, execImpl, dispReq, true)
 			if callErr != nil {
 				return "", callErr
 			}
@@ -576,7 +576,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		}
 	} else {
 		var execErr error
-		dispRes, execErr = execImpl.Execute(ctx, dispReq)
+		dispRes, execErr = e.executeWithSubprocessBudget(ctx, execImpl, dispReq, true)
 		if execErr != nil {
 			_ = e.store.ReopenApproval(ctx, apr.ID)
 			e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
