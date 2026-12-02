@@ -152,7 +152,7 @@ func isRadarInterceptSource(ev sdk.Event) (bool, string) {
 }
 
 func (e *Engine) isBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
-	if route.Mode == RouteModeControl || route.Mode == RouteModeDirect {
+	if route.Mode == RouteModeControl || route.Prefix != "" || route.MatchedLayer == "mention_alias" {
 		return true
 	}
 	if ev.Metadata != nil {
@@ -169,20 +169,31 @@ func (e *Engine) isBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
 	return false
 }
 
-func (e *Engine) shouldInterceptIntoDMDraft(ev sdk.Event, route RouteResult, gate store.GateState) bool {
+func (e *Engine) shouldInterceptIntoDMDraft(ev sdk.Event, _ RouteResult, gate store.GateState, meta map[string]string) bool {
 	if e == nil || !e.hasOwnerDMTarget() {
 		return false
+	}
+	isSource, sourceKind := isRadarInterceptSource(ev)
+	if !isSource {
+		return false
+	}
+	if e.isConfiguredOwner(ev.ActorID) {
+		return false
+	}
+	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["intent"]), IntentDecision) {
+		return true
 	}
 	radarMode := strings.ToUpper(strings.TrimSpace(nonEmpty(gate.RadarMode, store.RadarModeDMDraft)))
 	if radarMode != store.RadarModeDMDraft {
 		return false
 	}
-	isSource, _ := isRadarInterceptSource(ev)
-	if !isSource {
-		return false
-	}
-	if e.isConfiguredOwner(ev.ActorID) && route.Mode == RouteModeDirect {
-		return false
+	if e.cfg != nil && strings.EqualFold(strings.TrimSpace(e.cfg.Preset), "solo") {
+		explicitDM := strings.TrimSpace(e.cfg.Gate.OwnerDMThreadID) != ""
+		explicitRadarToggle := strings.TrimSpace(gate.UpdatedBy) != "" && !strings.EqualFold(strings.TrimSpace(gate.UpdatedBy), "init")
+		isDocComment := sourceKind == sdk.SourceKindDocComment || sourceKind == sdk.SourceKindCommentMention
+		if !explicitDM && !explicitRadarToggle && !isDocComment {
+			return false
+		}
 	}
 	return true
 }
@@ -191,7 +202,7 @@ func (e *Engine) shouldSkipRadarGroupProgress(ctx context.Context, ev sdk.Event)
 	if e == nil || e.cfg == nil {
 		return false
 	}
-	route := e.ParseRoute(ev.Text)
+	route := e.RouteEvent(ev)
 	if ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
 		if e.isConfiguredOwner(ev.ActorID) && !e.isBotAddressedInGroup(ev, route) {
 			return true
@@ -204,11 +215,11 @@ func (e *Engine) shouldSkipRadarGroupProgress(ctx context.Context, ev sdk.Event)
 	if !isSource {
 		return false
 	}
-	if e.isConfiguredOwner(ev.ActorID) && route.Mode == RouteModeDirect {
+	if e.isConfiguredOwner(ev.ActorID) {
 		return false
 	}
 	if e.store == nil {
-		return true
+		return e.shouldInterceptIntoDMDraft(ev, route, store.GateState{RadarMode: store.RadarModeDMDraft}, ev.Metadata)
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -216,7 +227,7 @@ func (e *Engine) shouldSkipRadarGroupProgress(ctx context.Context, ev sdk.Event)
 	if err != nil {
 		return false
 	}
-	return e.shouldInterceptIntoDMDraft(ev, route, gs)
+	return e.shouldInterceptIntoDMDraft(ev, route, gs, ev.Metadata)
 }
 
 func (e *Engine) interceptRadarDMDraft(

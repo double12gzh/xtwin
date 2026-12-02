@@ -103,17 +103,23 @@ type RolesConfig struct {
 
 // AgentConfig defines one specialist or personal twin persona.
 type AgentConfig struct {
-	Description   string            `json:"description,omitempty" yaml:"description,omitempty"`
-	SoulFile      string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
-	MemoryFile    string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
-	RoutePrefix   string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
-	RouteLabel    string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
-	Executor      string            `json:"executor,omitempty" yaml:"executor,omitempty"`
-	AdmissionMode string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
-	CWD           string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
-	Model         string            `json:"model,omitempty" yaml:"model,omitempty"`
-	Tools         []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
-	Env           map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Description      string            `json:"description,omitempty" yaml:"description,omitempty"`
+	SoulFile         string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	MemoryFile       string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
+	RoutePrefix      string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel       string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	MentionAliases   []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
+	MatchChannels    []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
+	MatchThreads     []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
+	MatchThreadNames []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
+	MatchKeywords    []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
+	ExclusiveThread  bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
+	Executor         string            `json:"executor,omitempty" yaml:"executor,omitempty"`
+	AdmissionMode    string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	CWD              string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	Model            string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools            []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	Env              map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // ExecutorConfig configures the active execution backend.
@@ -402,15 +408,50 @@ func (r RepoConfig) ShouldBlockQuickActions() bool {
 	return r.BlockQuickActions == nil || *r.BlockQuickActions
 }
 
-const defaultAdmissionMinLength = 2
+const (
+	defaultAdmissionMinLength            = 2
+	defaultClassifierTimeout             = 5 * time.Second
+	maxClassifierTimeout                 = 10 * time.Second
+	defaultClassifierConfidenceThreshold = 0.75
+)
 
-// AdmissionConfig configures the Stage-1 deterministic inbound noise filter.
+// IntentClassifierConfig configures the optional Stage-2 lightweight intent gate.
+type IntentClassifierConfig struct {
+	Enabled             bool    `json:"enabled" yaml:"enabled"`
+	BaseURL             string  `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv           string  `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Model               string  `json:"model,omitempty" yaml:"model,omitempty"`
+	Timeout             string  `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	ConfidenceThreshold float64 `json:"confidence_threshold,omitempty" yaml:"confidence_threshold,omitempty"`
+}
+
+// TimeoutDuration parses IntentClassifierConfig.Timeout (default 5s, strictly clamped <= 10s).
+func (c IntentClassifierConfig) TimeoutDuration() time.Duration {
+	d := ParseDurationOr(c.Timeout, defaultClassifierTimeout)
+	if d > maxClassifierTimeout {
+		return maxClassifierTimeout
+	}
+	return d
+}
+
+// EffectiveConfidenceThreshold returns ConfidenceThreshold with a 0.75 fallback.
+func (c IntentClassifierConfig) EffectiveConfidenceThreshold() float64 {
+	if c.ConfidenceThreshold <= 0 {
+		return defaultClassifierConfidenceThreshold
+	}
+	return c.ConfidenceThreshold
+}
+
+// AdmissionConfig configures the Stage-1 deterministic inbound noise filter and optional Stage-2 intent gate.
 type AdmissionConfig struct {
-	Enabled        bool     `json:"enabled" yaml:"enabled"`
-	FilterPureAck  *bool    `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
-	MinLength      *int     `json:"min_length,omitempty" yaml:"min_length,omitempty"`
-	MaxInlineChars int      `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
-	IgnorePatterns []string `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
+	Enabled               bool                   `json:"enabled" yaml:"enabled"`
+	FilterPureAck         *bool                  `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
+	FilterPureCC          bool                   `json:"filter_pure_cc,omitempty" yaml:"filter_pure_cc,omitempty"`
+	FilterDeferredProvide bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
+	MinLength             *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
+	MaxInlineChars        int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
+	IgnorePatterns        []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
+	Classifier            IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
 }
 
 // PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).
@@ -984,6 +1025,18 @@ func (c *Config) Validate() error {
 		default:
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("agents.%s.admission_mode %q is invalid (expected auto or observe)", name, agent.AdmissionMode))
 		}
+		for i, kw := range agent.MatchKeywords {
+			if _, err := regexp.Compile(kw); err != nil {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("agents.%s.match_keywords[%d] invalid RE2 regex %q: %v", name, i, kw, err)).Wrap(err)
+			}
+		}
+	}
+	for pIdx, pm := range c.Plugins {
+		for i, kw := range pm.MatchKeywords {
+			if _, err := regexp.Compile(kw); err != nil {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("plugins[%d].match_keywords[%d] invalid RE2 regex %q: %v", pIdx, i, kw, err)).Wrap(err)
+			}
+		}
 	}
 	if err := c.validateAdmission(); err != nil {
 		return err
@@ -1044,6 +1097,12 @@ func (c *Config) validateAdmission() error {
 		if _, err := regexp.Compile(pat); err != nil {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)
 		}
+	}
+	if err := validatePositiveDuration("admission.classifier.timeout", c.Admission.Classifier.Timeout); err != nil {
+		return err
+	}
+	if c.Admission.Classifier.ConfidenceThreshold < 0 || c.Admission.Classifier.ConfidenceThreshold > 1 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.classifier.confidence_threshold must be between 0 and 1")
 	}
 	return nil
 }

@@ -21,6 +21,8 @@ const (
 	MetaKeySourceURL    = "source_url"
 	MetaKeyChatType     = "chat_type"
 	MetaKeyBotAddressed = "bot_addressed"
+	MetaKeyQuotedText   = "quoted_text"
+	MetaKeyThreadName   = "thread_name"
 
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"
@@ -296,11 +298,17 @@ type PluginManifest struct {
 	FailOpen    bool              `json:"fail_open,omitempty" yaml:"fail_open,omitempty"`
 	Env         map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	// L1 declarative pack fields (zero-code persona, route, and SKILL.md injection).
-	AgentName   string   `json:"agent_name,omitempty" yaml:"agent_name,omitempty"`
-	RoutePrefix string   `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
-	RouteLabel  string   `json:"route_label,omitempty" yaml:"route_label,omitempty"`
-	SoulFile    string   `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
-	SkillFiles  []string `json:"skill_files,omitempty" yaml:"skill_files,omitempty"`
-	AttachTo    []string `json:"attach_to,omitempty" yaml:"attach_to,omitempty"`
-	SourcePath  string   `json:"source_path,omitempty" yaml:"-"`
+	AgentName        string   `json:"agent_name,omitempty" yaml:"agent_name,omitempty"`
+	RoutePrefix      string   `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel       string   `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	MentionAliases   []string `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
+	MatchChannels    []string `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
+	MatchThreads     []string `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
+	MatchThreadNames []string `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
+	MatchKeywords    []string `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
+	ExclusiveThread  bool     `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
+	SoulFile         string   `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	SkillFiles       []string `json:"skill_files,omitempty" yaml:"skill_files,omitempty"`
+	AttachTo         []string `json:"attach_to,omitempty" yaml:"attach_to,omitempty"`
+	SourcePath       string   `json:"source_path,omitempty" yaml:"-"`
 }

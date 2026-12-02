@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/double12gzh/xtwin/internal/config"
@@ -36,8 +37,18 @@ func loadDeclarativePack(m sdk.PluginManifest) (DeclarativePack, error) {
 		RouteLabel:  strings.TrimSpace(m.RouteLabel),
 		AttachTo:    append([]string(nil), m.AttachTo...),
 	}
-	if pack.RoutePrefix != "" && pack.AgentName == "" {
+	hasMatchers := pack.RoutePrefix != "" ||
+		len(m.MentionAliases) > 0 ||
+		len(m.MatchThreads) > 0 ||
+		len(m.MatchThreadNames) > 0 ||
+		len(m.MatchKeywords) > 0
+	if hasMatchers && pack.AgentName == "" {
 		pack.AgentName = m.Name
+	}
+	for i, kw := range m.MatchKeywords {
+		if _, err := regexp.Compile(kw); err != nil {
+			return DeclarativePack{}, errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("plugin %q match_keywords[%d] invalid RE2 regex %q: %v", m.Name, i, kw, err)).Wrap(err)
+		}
 	}
 
 	if baseDir != "" {
@@ -107,9 +118,15 @@ func (h *Host) DeclarativeAgents() map[string]config.AgentConfig {
 			label = p.AgentName
 		}
 		out[p.AgentName] = config.AgentConfig{
-			Description: p.Manifest.Description,
-			RoutePrefix: p.RoutePrefix,
-			RouteLabel:  label,
+			Description:      p.Manifest.Description,
+			RoutePrefix:      p.RoutePrefix,
+			RouteLabel:       label,
+			MentionAliases:   append([]string(nil), p.Manifest.MentionAliases...),
+			MatchChannels:    append([]string(nil), p.Manifest.MatchChannels...),
+			MatchThreads:     append([]string(nil), p.Manifest.MatchThreads...),
+			MatchThreadNames: append([]string(nil), p.Manifest.MatchThreadNames...),
+			MatchKeywords:    append([]string(nil), p.Manifest.MatchKeywords...),
+			ExclusiveThread:  p.Manifest.ExclusiveThread,
 		}
 	}
 	return out

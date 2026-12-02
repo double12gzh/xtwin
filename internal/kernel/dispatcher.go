@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,8 +53,6 @@ const (
 	deferReasonDispatcherQueueFull  = "dispatcher_queue_full"
 )
 
-var reExecutorControlAlias = regexp.MustCompile(`(?i)^/executor(?:\s+(\S+))?$`)
-
 type preEnrichedContextKey struct{}
 
 func withPreEnriched(ctx context.Context) context.Context {
@@ -98,21 +95,12 @@ func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
 	if r == nil {
 		r = NewRouter(&config.Config{})
 	}
-	route := r.Parse(ev.Text)
+	route := r.routeEvent(ev, false)
 	if route.Mode == RouteModeControl {
 		if route.Action == ActionStatus || route.Action == ActionHelp || route.Action == ActionDigest {
 			return LaneControlRO
 		}
 		return LaneInteractive
-	}
-	if route.Mode == RouteModeDefault {
-		if m := reExecutorControlAlias.FindStringSubmatch(strings.TrimSpace(ev.Text)); len(m) > 0 {
-			sub := strings.ToLower(strings.TrimSpace(m[1]))
-			if isStatusSubcommand(sub) {
-				return LaneControlRO
-			}
-			return LaneInteractive
-		}
 	}
 	return LaneWork
 }

@@ -661,8 +661,11 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	if replyTo := firstNonEmptyString(raw["reply_to_message_id"], raw["replyToMessageId"], raw["originalMsgId"], raw["original_message_id"], raw["inReplyTo"]); replyTo != "" {
 		meta[sdk.MetaKeyReplyTo] = replyTo
 	}
+	if quoted := extractDingTalkQuotedText(raw); quoted != "" {
+		meta[sdk.MetaKeyQuotedText] = quoted
+	}
 	if title := firstNonEmptyString(raw["conversation_title"], raw["conversationTitle"], raw["group_name"], raw["groupName"]); title != "" {
-		meta["thread_name"] = title
+		meta[sdk.MetaKeyThreadName] = title
 	}
 	if chatType == sdk.ChatTypeGroup {
 		addressed := reLeadingAt.MatchString(strings.TrimSpace(rawText)) ||
@@ -825,6 +828,18 @@ func extractRawMessageText(content any) string {
 	case map[string]any:
 		if t, ok := v["text"].(string); ok {
 			return strings.TrimSpace(t)
+		}
+	}
+	return ""
+}
+
+func extractDingTalkQuotedText(raw map[string]any) string {
+	if s := firstNonEmptyString(raw[sdk.MetaKeyQuotedText], raw["quoteContent"], raw["quote_content"], raw["originalContent"], raw["original_content"]); s != "" {
+		return s
+	}
+	if contentMap := asJSONMap(raw["content"]); len(contentMap) > 0 {
+		if s := firstNonEmptyString(contentMap["quoteContent"], contentMap["quote_content"], contentMap[sdk.MetaKeyQuotedText]); s != "" {
+			return s
 		}
 	}
 	return ""
