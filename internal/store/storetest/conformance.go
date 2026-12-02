@@ -303,6 +303,31 @@ func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Reposito
 	if err != nil || deleted != 1 {
 		t.Fatalf("DeleteSessionsByThread failed: deleted=%d err=%v", deleted, err)
 	}
+
+	// Verify pi:<channel>:<threadID>:<agent> and pi:<channel>:<threadID>:topic:<root>:<agent> sessions are also deleted by DeleteSessionsByThread.
+	for _, k := range []string{
+		"pi:feishu:thread-2:dev",
+		"pi:feishu:thread-2:topic:om_root_1:dev",
+		"pi:feishu:thread-2:topic:om_root_2:dev",
+		"pi:feishu:thread-3:dev",
+	} {
+		if err := repo.UpsertSession(ctx, store.AgentSession{
+			SessionKey: k,
+			Executor:   "pi",
+			AgentName:  "dev",
+			SessionID:  "sess-" + k,
+			CWD:        "/tmp",
+		}); err != nil {
+			t.Fatalf("UpsertSession(%s) failed: %v", k, err)
+		}
+	}
+	deletedPi, err := repo.DeleteSessionsByThread(ctx, "feishu", "thread-2")
+	if err != nil || deletedPi != 3 {
+		t.Fatalf("DeleteSessionsByThread for pi topic keys failed: deleted=%d err=%v", deletedPi, err)
+	}
+	if _, keepFound, keepErr := repo.GetSession(ctx, "pi:feishu:thread-3:dev"); keepErr != nil || !keepFound {
+		t.Fatalf("expected pi:feishu:thread-3:dev preserved, found=%v err=%v", keepFound, keepErr)
+	}
 }
 
 func testInboundDedupConcurrentClaim(ctx context.Context, t *testing.T, repo store.Repository) {

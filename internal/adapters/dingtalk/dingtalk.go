@@ -670,8 +670,36 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	if subID != "" {
 		meta[metaKeySubscribeID] = subID
 	}
-	if replyTo := firstNonEmptyString(raw["reply_to_message_id"], raw["replyToMessageId"], raw["originalMsgId"], raw["original_message_id"], raw["inReplyTo"]); replyTo != "" {
+	contentMap := asJSONMap(raw["content"])
+	replyTo := firstNonEmptyString(
+		raw["reply_to_message_id"],
+		raw["replyToMessageId"],
+		raw["originalMsgId"],
+		raw["original_message_id"],
+		raw["quoteMsgId"],
+		raw["quote_message_id"],
+		raw["inReplyTo"],
+		contentMap["reply_to_message_id"],
+		contentMap["replyToMessageId"],
+		contentMap["originalMsgId"],
+		contentMap["original_message_id"],
+		contentMap["quoteMsgId"],
+		contentMap["quote_message_id"],
+	)
+	if replyTo != "" {
 		meta[sdk.MetaKeyReplyTo] = replyTo
+	}
+	rootMsgID := firstNonEmptyString(
+		raw[sdk.MetaKeyRootMessageID],
+		raw["rootMessageId"],
+		raw["thread_root_id"],
+		raw["threadRootId"],
+		contentMap[sdk.MetaKeyRootMessageID],
+		contentMap["rootMessageId"],
+		replyTo,
+	)
+	if rootMsgID != "" {
+		meta[sdk.MetaKeyRootMessageID] = rootMsgID
 	}
 	if quoted := extractDingTalkQuotedText(raw); quoted != "" {
 		meta[sdk.MetaKeyQuotedText] = quoted

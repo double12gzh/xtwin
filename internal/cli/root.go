@@ -225,6 +225,9 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
 		toolProviders = append(toolProviders, kernel.NewResourceToolProvider(cfg.Workspace.DataDir))
 	}
+	if hbTools := kernel.NewTaskHandbackToolProvider(st, cfg.Roles.Default, st); hbTools != nil {
+		toolProviders = append(toolProviders, hbTools)
+	}
 	if cfg.Knowledge.Enabled {
 		vaults, _, kbErr := knowledge.BuildVaults(cfg.Knowledge, buildGitVaultOptions(cfg, st)...)
 		if kbErr != nil {

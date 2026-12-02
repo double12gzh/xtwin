@@ -380,6 +380,7 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		msgType    string
 		msgID      string
 		parentID   string
+		rootID     string
 		rawContent string
 		mentions   []any
 	)
@@ -402,6 +403,7 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		}
 		msgID, _ = msgMap["message_id"].(string)
 		parentID, _ = msgMap["parent_id"].(string)
+		rootID, _ = msgMap["root_id"].(string)
 		rawContent, _ = msgMap["content"].(string)
 		mentions, _ = msgMap["mentions"].([]any)
 	} else {
@@ -421,6 +423,7 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 			msgID, _ = envelope["id"].(string)
 		}
 		parentID, _ = envelope["parent_id"].(string)
+		rootID, _ = envelope["root_id"].(string)
 		rawContent, _ = envelope["content"].(string)
 		mentions, _ = envelope["mentions"].([]any)
 	}
@@ -485,6 +488,12 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 	if strings.TrimSpace(parentID) != "" {
 		meta["parent_id"] = strings.TrimSpace(parentID)
 		meta[sdk.MetaKeyReplyTo] = strings.TrimSpace(parentID)
+	}
+	if strings.TrimSpace(rootID) != "" {
+		meta["root_id"] = strings.TrimSpace(rootID)
+		meta[sdk.MetaKeyRootMessageID] = strings.TrimSpace(rootID)
+	} else if strings.TrimSpace(parentID) != "" {
+		meta[sdk.MetaKeyRootMessageID] = strings.TrimSpace(parentID)
 	}
 	if strings.TrimSpace(chatName) != "" {
 		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(chatName)

@@ -364,4 +364,23 @@ func TestTelegramDownloadAttachmentAndSizeCap(t *testing.T) {
 	if !okAlias || !strings.Contains(updAlias.Metadata[sdk.MetaKeyMentionedNames], "@sre_bot") {
 		t.Fatalf("expected Telegram @sre_bot preserved in MetaKeyMentionedNames, got ok=%v meta=%#v", okAlias, updAlias.Metadata)
 	}
+
+	// Populate MetaKeyRootMessageID from reply_to_message chain.
+	updReplyChain, _, okReply := ParseUpdate(tgUpdate{
+		UpdateID: 502,
+		Message: &tgMessage{
+			MessageID: 95,
+			From:      &tgUser{ID: 77, FirstName: "Alice"},
+			Chat:      tgChat{ID: -10055, Type: "supergroup"},
+			ReplyToMessage: &tgMessage{
+				MessageID:      90,
+				ReplyToMessage: &tgMessage{MessageID: 80},
+				Text:           "intermediate reply",
+			},
+			Text: "@sre_bot any update?",
+		},
+	}, "sre_bot", nil)
+	if !okReply || updReplyChain.Metadata[sdk.MetaKeyReplyTo] != "90" || updReplyChain.Metadata[sdk.MetaKeyRootMessageID] != "80" {
+		t.Fatalf("expected reply_to=90 and root_message_id=80, got ok=%v meta=%#v", okReply, updReplyChain.Metadata)
+	}
 }

@@ -991,4 +991,10 @@ func TestDingTalkImageAttachmentExtraction(t *testing.T) {
 	if err != nil || mime != "image/png" || !strings.Contains(string(data), "dingtalk-img") {
 		t.Fatalf("expected DingTalk DownloadAttachment PNG bytes, got len=%d mime=%q err=%v", len(data), mime, err)
 	}
+
+	// 4. Populate MetaKeyRootMessageID from DingTalk quoted/reply message_id.
+	quoteEv, ok := ParseInboundEvent(`{"event_id":"ev_qt_1","message_id":"msg_child_9","conversation_id":"cid_ops_01","conversation_type":"2","sender_open_dingtalk_id":"DdUser1","originalMsgId":"msg_root_7","content":{"text":"@ops-bot following up","quoteMsgId":"msg_root_7"}}`)
+	if !ok || quoteEv.Metadata[sdk.MetaKeyRootMessageID] != "msg_root_7" || quoteEv.Metadata[sdk.MetaKeyReplyTo] != "msg_root_7" {
+		t.Fatalf("expected DingTalk root_message_id=msg_root_7 and reply_to=msg_root_7, got ok=%v meta=%#v", ok, quoteEv.Metadata)
+	}
 }

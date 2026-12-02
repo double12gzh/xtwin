@@ -410,6 +410,7 @@ func (r RepoConfig) ShouldBlockQuickActions() bool {
 
 const (
 	defaultAdmissionMinLength            = 2
+	defaultAdmissionStormWindow          = 300 * time.Second
 	defaultClassifierTimeout             = 5 * time.Second
 	maxClassifierTimeout                 = 10 * time.Second
 	defaultClassifierConfidenceThreshold = 0.75
@@ -485,9 +486,29 @@ type AdmissionConfig struct {
 	FilterDeferredProvide bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
 	MinLength             *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
 	MaxInlineChars        int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
+	StormWindow           string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
 	IgnorePatterns        []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
 	Classifier            IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
 	Vision                *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
+}
+
+// StormWindowDuration parses AdmissionConfig.StormWindow (default 300s; disabled <= 0 when set to 0/off/negative).
+func (a AdmissionConfig) StormWindowDuration() time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(a.StormWindow))
+	switch raw {
+	case "":
+		return defaultAdmissionStormWindow
+	case "0", "0s", "off", "false", "disabled", "none":
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return defaultAdmissionStormWindow
+	}
+	if d <= 0 {
+		return 0
+	}
+	return d
 }
 
 // PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).
@@ -1146,6 +1167,12 @@ func (c *Config) validateAdmission() error {
 	}
 	if c.Admission.MaxInlineChars < 0 {
 		return errcode.ErrConfigInvalid.WithMsg("admission.max_inline_chars must be >= 0")
+	}
+	if sw := strings.ToLower(strings.TrimSpace(c.Admission.StormWindow)); sw != "" &&
+		sw != "0" && sw != "off" && sw != "false" && sw != "disabled" && sw != "none" {
+		if _, err := time.ParseDuration(sw); err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.storm_window invalid duration %q: %v", c.Admission.StormWindow, err)).Wrap(err)
+		}
 	}
 	for i, pat := range c.Admission.IgnorePatterns {
 		if _, err := regexp.Compile(pat); err != nil {

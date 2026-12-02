@@ -70,11 +70,15 @@ func (s *Store) DeleteSessionsByThread(ctx context.Context, channel, threadID st
 		return 0, nil
 	}
 	prefix := ch + ":" + th + ":"
-	n, err := s.queries.DeleteAgentSessionsByPrefix(ctx, prefix+"%")
+	n1, err := s.queries.DeleteAgentSessionsByPrefix(ctx, prefix+"%")
 	if err != nil {
 		return 0, errcode.ErrInternal.Wrap(err)
 	}
-	return n, nil
+	n2, err := s.queries.DeleteAgentSessionsByPrefix(ctx, "pi:"+prefix+"%")
+	if err != nil {
+		return n1, errcode.ErrInternal.Wrap(err)
+	}
+	return n1 + n2, nil
 }
 
 // ListSessions lists recent persisted sessions ordered by updated_at descending.
