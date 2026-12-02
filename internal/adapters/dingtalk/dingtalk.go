@@ -38,6 +38,15 @@ type AuditRecorder interface {
 const (
 	channelName            = "dingtalk"
 	eventKindAction        = "action"
+	eventTypeCardAction    = "user_card_action_triggered"
+	metaKeyConversationID  = "conversation_id"
+	metaKeyMessageID       = "message_id"
+	metaKeySenderOpenID    = "sender_open_dingtalk_id"
+	metaKeySenderUserID    = "sender_user_id"
+	metaKeyEventType       = "event_type"
+	metaKeySubscribeID     = "subscribe_id"
+	metaKeyBizID           = "biz_id"
+	metaKeyCallbackToken   = "callback_token"
 	sendAsUser             = "user"
 	sendAsBot              = "bot"
 	replyModeQuote         = "quote"
@@ -212,8 +221,8 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 	format := ""
 	if meta != nil {
 		replyTo = strings.TrimSpace(meta[sdk.MetaKeyReplyTo])
-		senderOpenID = strings.TrimSpace(meta["sender_open_dingtalk_id"])
-		eventType = strings.TrimSpace(meta["event_type"])
+		senderOpenID = strings.TrimSpace(meta[metaKeySenderOpenID])
+		eventType = strings.TrimSpace(meta[metaKeyEventType])
 		format = strings.ToLower(strings.TrimSpace(meta["format"]))
 	}
 
@@ -487,6 +496,7 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	if err != nil {
 		return sdk.Event{}, false
 	}
+	raw = unwrapDWSEnvelope(raw)
 	ev, ok, hasTimestamp := parseInboundEventMap(raw, now)
 	if !ok {
 		return sdk.Event{}, false
@@ -494,7 +504,7 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	if c.isSelfEcho(raw, ev) {
 		logger.Debug(ctx, "ignoring dingtalk self-echo event",
 			zap.String("event_id", ev.ID),
-			zap.String("message_id", ev.Metadata["message_id"]),
+			zap.String(metaKeyMessageID, ev.Metadata[metaKeyMessageID]),
 		)
 		return sdk.Event{}, false
 	}
@@ -531,7 +541,79 @@ func unmarshalJSONMap(rawLine string) (map[string]any, error) {
 	return raw, nil
 }
 
+func unwrapDWSEnvelope(raw map[string]any) map[string]any {
+	if len(raw) == 0 {
+		return raw
+	}
+	inner := asJSONMap(raw["data"])
+	if len(inner) == 0 {
+		return raw
+	}
+	merged := make(map[string]any, len(raw)+len(inner))
+	for k, v := range raw {
+		if k == "data" {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range inner {
+		if v == nil {
+			continue
+		}
+		if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+			if _, exists := merged[k]; exists {
+				continue
+			}
+		}
+		merged[k] = v
+	}
+	return merged
+}
+
+func asJSONMap(v any) map[string]any {
+	switch val := v.(type) {
+	case map[string]any:
+		return val
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil
+		}
+		m, err := unmarshalJSONMap(trimmed)
+		if err != nil {
+			return nil
+		}
+		return m
+	default:
+		return nil
+	}
+}
+
+func firstNonEmptyString(vals ...any) string {
+	for _, v := range vals {
+		if s := anyToString(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstMapString(maps []map[string]any, keys ...string) string {
+	for _, m := range maps {
+		if len(m) == 0 {
+			continue
+		}
+		for _, k := range keys {
+			if s := anyToString(m[k]); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
 func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, bool) {
+	raw = unwrapDWSEnvelope(raw)
 	if isBotOrSelfPayload(raw) {
 		return sdk.Event{}, false, false
 	}
@@ -540,19 +622,19 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 		ts = now.UTC()
 	}
 
-	evType, _ := raw["type"].(string)
-	eventID, _ := raw["event_id"].(string)
-	subID, _ := raw["subscribe_id"].(string)
+	evType := firstNonEmptyString(raw["type"], raw[metaKeyEventType], raw["eventType"])
+	eventID := firstNonEmptyString(raw["event_id"], raw["eventId"], raw["id"])
+	subID := firstNonEmptyString(raw[metaKeySubscribeID], raw["subscribeId"])
 
-	if evType == "user_card_action_triggered" {
+	if evType == eventTypeCardAction {
 		ev, ok := parseCardActionEvent(raw, eventID, subID, ts)
 		return ev, ok, hasTS
 	}
 
-	msgID, _ := raw["message_id"].(string)
-	convID, _ := raw["conversation_id"].(string)
-	senderName, _ := raw["sender"].(string)
-	senderOpenID, _ := raw["sender_open_dingtalk_id"].(string)
+	msgID := firstNonEmptyString(raw[metaKeyMessageID], raw["messageId"])
+	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
+	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
+	senderOpenID := firstNonEmptyString(raw[metaKeySenderOpenID], raw["senderOpenDingtalkId"], raw["openDingTalkId"])
 	text := extractMessageText(raw["content"])
 	if text == "" {
 		return sdk.Event{}, false, false
@@ -562,13 +644,13 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	}
 
 	meta := map[string]string{
-		"conversation_id":         convID,
-		"message_id":              msgID,
-		"sender_open_dingtalk_id": senderOpenID,
-		"event_type":              evType,
+		metaKeyConversationID: convID,
+		metaKeyMessageID:      msgID,
+		metaKeySenderOpenID:   senderOpenID,
+		metaKeyEventType:      evType,
 	}
 	if subID != "" {
-		meta["subscribe_id"] = subID
+		meta[metaKeySubscribeID] = subID
 	}
 
 	return sdk.Event{
@@ -585,39 +667,94 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 }
 
 func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Time) (sdk.Event, bool) {
-	payload, _ := raw["payload"].(map[string]any)
-	body, _ := payload["body"].(map[string]any)
+	payload := asJSONMap(raw["payload"])
+	body := asJSONMap(payload["body"])
+	if len(body) == 0 {
+		body = asJSONMap(raw["body"])
+	}
+	if len(body) == 0 && (payload["a2uiEvent"] != nil || payload["actionData"] != nil) {
+		body = payload
+	}
 	if len(body) == 0 {
 		return sdk.Event{}, false
 	}
-	operatorDTO, _ := body["operatorDTO"].(map[string]any)
-	actorID := anyToString(operatorDTO["uid"])
 
-	convDTO, _ := body["conversationContextDTO"].(map[string]any)
-	cid, _ := convDTO["cid"].(string)
-	bizDTO, _ := body["bizInfoDTO"].(map[string]any)
-	bizID, _ := bizDTO["bizId"].(string)
+	operatorDTO := asJSONMap(body["operatorDTO"])
+	openID := firstNonEmptyString(operatorDTO["openDingTalkId"], operatorDTO["open_dingtalk_id"], raw[metaKeySenderOpenID])
+	userID := firstNonEmptyString(operatorDTO["userId"], operatorDTO["staffId"], operatorDTO["uid"])
+	actorName := firstNonEmptyString(operatorDTO["nick"], operatorDTO["name"])
+	actorID := nonEmpty(openID, userID)
 
-	actionData, _ := body["actionData"].(map[string]any)
-	ctxObj, _ := actionData["context"].(map[string]any)
+	bizDTO := asJSONMap(body["bizInfoDTO"])
+	convDTO := asJSONMap(body["conversationContextDTO"])
+	cid := firstNonEmptyString(bizDTO["openConversationId"], bizDTO["conversationId"], convDTO["cid"], raw[metaKeyConversationID])
+	bizID := firstNonEmptyString(bizDTO["bizId"], raw[metaKeyBizID])
 
-	approvalID, _ := ctxObj["approval_id"].(string)
-	action, _ := ctxObj[eventKindAction].(string)
-	if approvalID == "" && action == "" {
-		outcome, _ := ctxObj["outcome"].(string)
+	resolvedEventID := firstNonEmptyString(
+		eventID,
+		raw["eventId"],
+		raw[metaKeyMessageID],
+		raw["messageId"],
+		payload["eventId"],
+		body["callbackId"],
+		body["callback_id"],
+	)
+
+	a2uiEvent := asJSONMap(body["a2uiEvent"])
+	a2uiAction := asJSONMap(a2uiEvent[eventKindAction])
+	a2uiCtx := asJSONMap(a2uiAction["context"])
+	a2uiTopCtx := asJSONMap(a2uiEvent["context"])
+	actionData := asJSONMap(body["actionData"])
+	legacyCtx := asJSONMap(actionData["context"])
+	ctxSources := []map[string]any{a2uiCtx, a2uiTopCtx, a2uiAction, legacyCtx}
+
+	approvalID := firstMapString(ctxSources, "approval_id", "approvalId")
+	action := firstMapString(ctxSources, eventKindAction)
+	if action == "" && approvalID != "" {
+		if s, isStr := a2uiEvent[eventKindAction].(string); isStr && strings.TrimSpace(s) != "" && !strings.HasPrefix(strings.TrimSpace(s), "{") {
+			action = strings.TrimSpace(s)
+		} else {
+			action = firstNonEmptyString(a2uiAction["name"])
+		}
+	}
+	expectedFP := firstMapString(ctxSources, "expected_fingerprint", "expectedFingerprint")
+
+	meta := map[string]string{
+		metaKeyConversationID: cid,
+		metaKeyBizID:          bizID,
+		metaKeyEventType:      eventTypeCardAction,
+		metaKeySubscribeID:    subID,
+	}
+	if bizID != "" {
+		meta[metaKeyCallbackToken] = bizID
+	}
+	if openID != "" {
+		meta[metaKeySenderOpenID] = openID
+	}
+	if userID != "" {
+		meta[metaKeySenderUserID] = userID
+	}
+	if expectedFP != "" {
+		meta["expected_fingerprint"] = expectedFP
+	}
+
+	if approvalID == "" || action == "" {
+		if approvalID != "" {
+			return sdk.Event{}, false
+		}
+		outcome := firstMapString(ctxSources, "outcome")
 		if outcome == "" {
 			return sdk.Event{}, false
 		}
-		meta := map[string]string{
-			"conversation_id": cid,
-			"biz_id":          bizID,
-			"event_type":      "user_card_action_triggered",
-			"subscribe_id":    subID,
+		fallbackID := "dt:card:" + outcome
+		if bizID != "" {
+			fallbackID = fmt.Sprintf("dt:card:%s:%s", bizID, outcome)
 		}
 		return sdk.Event{
-			ID:        nonEmpty(eventID, "dt:card:"+bizID),
+			ID:        nonEmpty(resolvedEventID, fallbackID),
 			Channel:   channelName,
 			ActorID:   actorID,
+			ActorName: actorName,
 			ThreadID:  cid,
 			Kind:      "card",
 			Text:      outcome,
@@ -626,21 +763,21 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		}, true
 	}
 
+	meta["approval_id"] = approvalID
+	meta[eventKindAction] = action
+	fallbackID := fmt.Sprintf("dt:card:%s:%s", approvalID, action)
+	if bizID != "" {
+		fallbackID = fmt.Sprintf("dt:card:%s:%s:%s", bizID, approvalID, action)
+	}
 	return sdk.Event{
-		ID:       nonEmpty(eventID, fmt.Sprintf("dt:card:%s:%s", approvalID, action)),
-		Channel:  channelName,
-		ActorID:  actorID,
-		ThreadID: cid,
-		Kind:     eventKindAction,
-		Text:     action,
-		Metadata: map[string]string{
-			"approval_id":     approvalID,
-			eventKindAction:   action,
-			"conversation_id": cid,
-			"biz_id":          bizID,
-			"event_type":      "user_card_action_triggered",
-			"subscribe_id":    subID,
-		},
+		ID:        nonEmpty(resolvedEventID, fallbackID),
+		Channel:   channelName,
+		ActorID:   actorID,
+		ActorName: actorName,
+		ThreadID:  cid,
+		Kind:      eventKindAction,
+		Text:      action,
+		Metadata:  meta,
 		Timestamp: ts,
 	}, true
 }
@@ -858,7 +995,7 @@ func isBotOrSelfPayload(raw map[string]any) bool {
 		return false
 	}
 	containers := []map[string]any{raw}
-	if payload, ok := raw["payload"].(map[string]any); ok {
+	if payload := asJSONMap(raw["payload"]); len(payload) > 0 {
 		containers = append(containers, payload)
 	}
 	for _, m := range containers {
@@ -901,7 +1038,7 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 	if c == nil {
 		return false
 	}
-	if msgID := ev.Metadata["message_id"]; msgID != "" && c.hasSentMessageID(msgID) {
+	if msgID := ev.Metadata[metaKeyMessageID]; msgID != "" && c.hasSentMessageID(msgID) {
 		return true
 	}
 	if robotCode := strings.TrimSpace(c.cfg.RobotCode); robotCode != "" {
@@ -910,7 +1047,7 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 		}
 		for _, key := range []string{
 			"sender_id", "senderId",
-			"sender_open_dingtalk_id", "senderOpenDingtalkId",
+			metaKeySenderOpenID, "senderOpenDingtalkId",
 			"sender_chatbot_user_id", "senderChatbotUserId",
 		} {
 			if anyToString(raw[key]) == robotCode {
@@ -1005,11 +1142,14 @@ func parseEventTimestamp(raw map[string]any) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	containers := []map[string]any{raw}
-	if payload, ok := raw["payload"].(map[string]any); ok {
+	if payload := asJSONMap(raw["payload"]); len(payload) > 0 {
 		containers = append(containers, payload)
-		if body, ok := payload["body"].(map[string]any); ok {
+		if body := asJSONMap(payload["body"]); len(body) > 0 {
 			containers = append(containers, body)
 		}
+	}
+	if body := asJSONMap(raw["body"]); len(body) > 0 {
+		containers = append(containers, body)
 	}
 	tsKeys := []string{
 		"timestamp", "create_at", "created_at", "createAt",
