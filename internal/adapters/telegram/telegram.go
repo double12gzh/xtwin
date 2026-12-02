@@ -330,19 +330,27 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 		attempt = 0
 
 		for _, upd := range updates {
-			if upd.UpdateID >= offset {
-				offset = upd.UpdateID + 1
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			ev, callbackQueryID, ok := ParseUpdate(upd, c.currentBotUsername(), c.allowed)
 			if callbackQueryID != "" {
 				_ = c.answerCallbackQuery(ctx, callbackQueryID)
 			}
-			if !ok || onEvent == nil {
-				continue
+			if ok && onEvent != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				evCtx, _ := logger.EnsureRequestID(ctx, "tg")
+				ev.RequestID = logger.RequestIDFromContext(evCtx)
+				onEvent(evCtx, ev)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 			}
-			evCtx, _ := logger.EnsureRequestID(ctx, "tg")
-			ev.RequestID = logger.RequestIDFromContext(evCtx)
-			onEvent(evCtx, ev)
+			if upd.UpdateID >= offset {
+				offset = upd.UpdateID + 1
+			}
 		}
 	}
 }

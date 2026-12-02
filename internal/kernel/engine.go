@@ -192,6 +192,8 @@ type Engine struct {
 	kbPromoterMu        sync.RWMutex
 	kbPromoter          KBPromoter
 	kbDraftProposer     KBDraftProposer
+	procBudgetMu        sync.RWMutex
+	procBudget          *SubprocessBudget
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -391,6 +393,47 @@ func (e *Engine) Outbox() *EffectRunner {
 // EffectRunner returns the Engine's 3-phase EffectRunner (alias for Outbox).
 func (e *Engine) EffectRunner() *EffectRunner {
 	return e.outbox
+}
+
+// Router returns the Engine's deterministic Router.
+func (e *Engine) Router() *Router {
+	if e == nil {
+		return nil
+	}
+	return e.router
+}
+
+// SetSubprocessBudget attaches an optional SubprocessBudget semaphore for subprocess-backed executors.
+func (e *Engine) SetSubprocessBudget(b *SubprocessBudget) {
+	if e == nil {
+		return
+	}
+	e.procBudgetMu.Lock()
+	e.procBudget = b
+	e.procBudgetMu.Unlock()
+}
+
+const (
+	executorNameEcho   = "echo"
+	executorNameOpenAI = "openai"
+)
+
+func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.Executor, req sdk.DispatchRequest, interactive bool) (sdk.DispatchResult, error) {
+	var b *SubprocessBudget
+	if e != nil {
+		e.procBudgetMu.RLock()
+		b = e.procBudget
+		e.procBudgetMu.RUnlock()
+	}
+	name := strings.ToLower(strings.TrimSpace(execImpl.Name()))
+	if b != nil && name != executorNameEcho && name != executorNameOpenAI {
+		release, err := b.Acquire(ctx, interactive)
+		if err != nil {
+			return sdk.DispatchResult{}, err
+		}
+		defer release()
+	}
+	return execImpl.Execute(ctx, req)
 }
 
 // ParseRoute exposes deterministic zero-token routing preview for channel progress hooks.
@@ -918,7 +961,8 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		zap.String("channel", ev.Channel),
 	)
 
-	dispRes, err := execImpl.Execute(ctx, req)
+	interactiveExec := IsInteractiveExecution(ctx) && !isDeferredReplayContext(ctx)
+	dispRes, err := e.executeWithSubprocessBudget(ctx, execImpl, req, interactiveExec)
 	if err != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)

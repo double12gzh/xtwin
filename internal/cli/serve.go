@@ -18,6 +18,8 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
+const defaultServeDrainTimeout = 20 * time.Second
+
 func (a *app) newServeCmd() *cobra.Command {
 	var (
 		webFlag bool
@@ -51,6 +53,19 @@ func (a *app) newServeCmd() *cobra.Command {
 			}
 
 			eng := deps.newEngine()
+			eng.SetSubprocessBudget(kernel.DefaultSubprocessBudget())
+			evTimeout := deps.cfg.EventTimeoutDuration()
+			dispatcher := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+				Router:           eng.Router(),
+				DeferredStore:    deps.store,
+				DeferredTTL:      deps.cfg.Outbox.DeferredTTLDuration(),
+				DeferredMaxItems: deps.cfg.Outbox.DeferredMaxItems,
+				EventTimeout:     evTimeout,
+				Handler: func(hCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
+					handleServeChannelEvent(hCtx, evTimeout, eng, channel, ev)
+					return nil
+				},
+			})
 			runner := buildScheduler(deps, eng)
 
 			var webSrv *web.Server
@@ -104,7 +119,12 @@ func (a *app) newServeCmd() *cobra.Command {
 					defer wg.Done()
 					logger.Info(ctx, "channel listener starting", zap.String("channel", channel.Name()))
 					listenErr := channel.Listen(ctx, func(evCtx context.Context, ev sdk.Event) {
-						go handleServeChannelEvent(evCtx, deps.cfg.EventTimeoutDuration(), eng, channel, ev)
+						if subErr := dispatcher.Submit(evCtx, channel, ev); subErr != nil {
+							logger.Warn(evCtx, "failed submitting inbound channel event to dispatcher",
+								zap.String("channel", channel.Name()),
+								zap.String("error", logger.RedactSecrets(subErr.Error())),
+							)
+						}
 					})
 					if listenErr != nil && ctx.Err() == nil {
 						logger.Error(ctx, "channel listener exited with error",
@@ -116,6 +136,11 @@ func (a *app) newServeCmd() *cobra.Command {
 			}
 
 			wg.Wait()
+			drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultServeDrainTimeout)
+			if drainErr := dispatcher.Drain(drainCtx); drainErr != nil {
+				logger.Warn(ctx, "ingress dispatcher drain timed out", zap.Error(drainErr))
+			}
+			drainCancel()
 			logger.Info(ctx, "xtwin daemon stopped gracefully")
 			return nil
 		},
@@ -134,20 +159,26 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			)
 		}
 	}()
-	hCtx, cancel := context.WithTimeout(evCtx, eventTimeout)
+	baseCtx := evCtx
+	if !kernel.IsEventPreEnriched(evCtx) {
+		baseCtx = context.WithoutCancel(evCtx)
+	}
+	hCtx, cancel := context.WithTimeout(baseCtx, eventTimeout)
 	defer cancel()
 	ev.Metadata = sanitizeInboundActionMetadata(ev.Metadata)
 	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
 	}
-	if enricher, ok := channel.(sdk.EventEnricher); ok {
-		enriched, keep := enricher.EnrichEvent(hCtx, ev)
-		if !keep {
-			return
+	if !kernel.IsEventPreEnriched(evCtx) {
+		if enricher, ok := channel.(sdk.EventEnricher); ok {
+			enriched, keep := enricher.EnrichEvent(hCtx, ev)
+			if !keep {
+				return
+			}
+			enriched.Metadata = sanitizeInboundActionMetadata(enriched.Metadata)
+			ev = enriched
 		}
-		enriched.Metadata = sanitizeInboundActionMetadata(enriched.Metadata)
-		ev = enriched
 	}
 	chName := strings.TrimSpace(ev.Channel)
 	if chName == "" {
@@ -227,17 +258,7 @@ func replyMeta(ev sdk.Event) map[string]string {
 }
 
 func sanitizeInboundActionMetadata(raw map[string]string) map[string]string {
-	if len(raw) == 0 {
-		return nil
-	}
-	cp := make(map[string]string, len(raw))
-	for k, v := range raw {
-		if k == kernel.MetaTrustedControlPlane {
-			continue
-		}
-		cp[k] = v
-	}
-	return cp
+	return kernel.SanitizeInboundMetadata(raw)
 }
 
 func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {

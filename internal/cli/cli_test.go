@@ -612,3 +612,136 @@ executor:
 		t.Fatalf("expected decided_by=cli-operator, got %#v", listResp.Items)
 	}
 }
+
+func TestServeDispatcherDrainsInFlightEventBeforeStoreClose(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "drain-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+	evTimeout := cfg.EventTimeoutDuration()
+
+	disp := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+		Router:           eng.Router(),
+		DeferredStore:    st,
+		DeferredTTL:      cfg.Outbox.DeferredTTLDuration(),
+		DeferredMaxItems: cfg.Outbox.DeferredMaxItems,
+		EventTimeout:     evTimeout,
+		Handler: func(hCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
+			handleServeChannelEvent(hCtx, evTimeout, eng, channel, ev)
+			return nil
+		},
+	})
+
+	sigCtx, sigCancel := context.WithCancel(ctx)
+	ch := &mockServeProgressChannel{name: "telegram"}
+	if err := disp.Submit(sigCtx, ch, sdk.Event{
+		ID:       "srv-drain-ev-1",
+		Channel:  "telegram",
+		ActorID:  "u-100",
+		ThreadID: "chat-100",
+		Kind:     "message",
+		Text:     "verify graceful drain",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Cancel signal context immediately (simulating SIGTERM right as listener submitted the event).
+	sigCancel()
+
+	drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(sigCtx), 5*time.Second)
+	defer drainCancel()
+	if err := disp.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	hasDedup, err := st.HasInboundDedup(ctx, "telegram", "srv-drain-ev-1")
+	if err != nil || !hasDedup {
+		t.Fatalf("expected inbound dedup persisted after Drain, has=%v err=%v", hasDedup, err)
+	}
+	audits, err := st.ListAudits(ctx, 10)
+	if err != nil || len(audits) == 0 {
+		t.Fatalf("expected audit log persisted after Drain, got %v err=%v", audits, err)
+	}
+	if ch.startCalls != 1 || ch.finishCalls != 1 {
+		t.Fatalf("expected progress start=1 finish=1 after Drain, got %#v", ch)
+	}
+
+	// Verify Drain timeout cancels hCtx inside handleServeChannelEvent (not detached by WithoutCancel)!
+	blockExecStarted := make(chan struct{})
+	sawCtxCanceled := make(chan bool, 1)
+	slowHost, err := pluginhost.Load(cfg, sdk.NewRegistry(), &blockingTestExecutor{
+		name:    "echo",
+		started: blockExecStarted,
+		done:    sawCtxCanceled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowEng := kernel.NewEngine(cfg, st, slowHost)
+	slowDisp := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+		Router:       slowEng.Router(),
+		EventTimeout: 30 * time.Second,
+		Handler: func(hCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
+			handleServeChannelEvent(hCtx, 30*time.Second, slowEng, channel, ev)
+			return nil
+		},
+	})
+	if err := slowDisp.Submit(ctx, ch, sdk.Event{
+		ID:       "srv-drain-timeout-1",
+		Channel:  "telegram",
+		ActorID:  "u-100",
+		ThreadID: "chat-timeout",
+		Kind:     "message",
+		Text:     "wedged call",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-blockExecStarted
+
+	shortDrainCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer shortCancel()
+	if drainErr := slowDisp.Drain(shortDrainCtx); !errors.Is(drainErr, context.DeadlineExceeded) {
+		t.Fatalf("expected Drain DeadlineExceeded, got %v", drainErr)
+	}
+	select {
+	case canceled := <-sawCtxCanceled:
+		if !canceled {
+			t.Fatal("expected handleServeChannelEvent hCtx to be canceled when Drain timed out")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("handleServeChannelEvent ignored dispatcher abortCancel after Drain timeout (severed by context.WithoutCancel)")
+	}
+}
+
+type blockingTestExecutor struct {
+	name    string
+	started chan struct{}
+	done    chan bool
+}
+
+func (b *blockingTestExecutor) Name() string { return b.name }
+func (b *blockingTestExecutor) Health(context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: b.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+func (b *blockingTestExecutor) Execute(ctx context.Context, _ sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	close(b.started)
+	<-ctx.Done()
+	b.done <- true
+	return sdk.DispatchResult{}, ctx.Err()
+}
+

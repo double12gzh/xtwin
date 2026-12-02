@@ -1,0 +1,610 @@
+package kernel
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// IngressLane identifies the priority/isolation lane for an inbound channel event.
+type IngressLane string
+
+const (
+	// LaneControlRO executes read-only slash commands (/status, /help) without blocking behind agent work.
+	LaneControlRO IngressLane = "control_ro"
+	// LaneInteractive executes card action callbacks and state-mutating control commands (/pause, /resume, /gate, /engine, /executor, /radar).
+	LaneInteractive IngressLane = "interactive"
+	// LaneWork executes normal agent/chat dispatch events.
+	LaneWork IngressLane = "work"
+)
+
+const (
+	// DefaultControlWorkers is the default worker count for the control_ro lane.
+	DefaultControlWorkers = 2
+	// DefaultControlQueueSize is the default bounded queue capacity for the control_ro lane.
+	DefaultControlQueueSize = 32
+	// DefaultInteractiveWorkers is the default worker count for the interactive lane.
+	DefaultInteractiveWorkers = 2
+	// DefaultInteractiveQueue is the default bounded queue capacity for the interactive lane.
+	DefaultInteractiveQueue = 64
+	// DefaultWorkWorkers is the default worker count for the work lane.
+	DefaultWorkWorkers = 4
+	// DefaultWorkQueueSize is the default bounded queue capacity for the work lane.
+	DefaultWorkQueueSize = 64
+	// DefaultDispatcherSubmitTimeout is the fallback enqueue wait budget when no DeferredEventStore is configured.
+	DefaultDispatcherSubmitTimeout = 2 * time.Second
+	// DefaultDispatcherEventTimeout is the per-event execution timeout when EventTimeout <= 0.
+	DefaultDispatcherEventTimeout = 5 * time.Minute
+
+	defaultDeferredOverflowTTL      = 24 * time.Hour
+	defaultDeferredOverflowMaxItems = 200
+	deferReasonDispatcherQueueFull  = "dispatcher_queue_full"
+)
+
+var reExecutorControlAlias = regexp.MustCompile(`(?i)^/executor(?:\s+(\S+))?$`)
+
+type preEnrichedContextKey struct{}
+
+func withPreEnriched(ctx context.Context) context.Context {
+	return context.WithValue(ctx, preEnrichedContextKey{}, true)
+}
+
+// IsEventPreEnriched reports whether IngressDispatcher has already run sdk.EventEnricher for ctx.
+func IsEventPreEnriched(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(preEnrichedContextKey{}).(bool)
+	return v
+}
+
+// SanitizeInboundMetadata returns a shallow copy of raw with MetaTrustedControlPlane stripped.
+func SanitizeInboundMetadata(raw map[string]string) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if k == MetaTrustedControlPlane {
+			continue
+		}
+		cp[k] = v
+	}
+	if len(cp) == 0 {
+		return nil
+	}
+	return cp
+}
+
+// ClassifyEventLane deterministically assigns an inbound event to control_ro, interactive, or work.
+func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
+	if ev.Kind == "action" {
+		return LaneInteractive
+	}
+	r := router
+	if r == nil {
+		r = NewRouter(&config.Config{})
+	}
+	route := r.Parse(ev.Text)
+	if route.Mode == RouteModeControl {
+		if route.Action == ActionStatus || route.Action == ActionHelp {
+			return LaneControlRO
+		}
+		return LaneInteractive
+	}
+	if route.Mode == RouteModeDefault {
+		if m := reExecutorControlAlias.FindStringSubmatch(strings.TrimSpace(ev.Text)); len(m) > 0 {
+			sub := strings.ToLower(strings.TrimSpace(m[1]))
+			if isStatusSubcommand(sub) {
+				return LaneControlRO
+			}
+			return LaneInteractive
+		}
+	}
+	return LaneWork
+}
+
+// IngressHandlerFunc processes one sanitized (and optionally enriched) inbound channel event.
+type IngressHandlerFunc func(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error
+
+// IngressDispatcherOptions configures a bounded 3-lane IngressDispatcher.
+type IngressDispatcherOptions struct {
+	Router             *Router
+	DeferredStore      store.DeferredEventStore
+	DeferredTTL        time.Duration
+	DeferredMaxItems   int
+	ControlWorkers     int
+	ControlQueueSize   int
+	InteractiveWorkers int
+	InteractiveQueue   int
+	WorkWorkers        int
+	WorkQueueSize      int
+	SubmitTimeout      time.Duration
+	EventTimeout       time.Duration
+	Handler            IngressHandlerFunc
+}
+
+type ingressLanePool struct {
+	kind    IngressLane
+	workers int
+	sem     chan struct{}
+	queue   chan *ingressTask
+}
+
+type ingressTask struct {
+	ctx       context.Context
+	channel   sdk.ServeableChannel
+	ev        sdk.Event
+	lane      IngressLane
+	threadKey string
+	seq       uint64
+	hasSeq    bool
+	dropped   bool
+}
+
+type threadMailbox struct {
+	allocSeq uint64
+	nextSeq  uint64
+	active   bool
+	pending  int
+	ready    map[uint64]*ingressTask
+}
+
+// IngressDispatcher schedules inbound channel events across bounded control_ro, interactive, and work lanes
+// with pre-lock enrichment, per-(channel, threadID) FIFO serialization, overflow deferral, and graceful shutdown drain.
+type IngressDispatcher struct {
+	router           *Router
+	deferred         store.DeferredEventStore
+	deferredTTL      time.Duration
+	deferredMaxItems int
+	submitTimeout    time.Duration
+	eventTimeout     time.Duration
+	handler          IngressHandlerFunc
+
+	controlLane     *ingressLanePool
+	interactiveLane *ingressLanePool
+	workLane        *ingressLanePool
+
+	submitMu sync.Mutex
+	draining bool
+	drainCh  chan struct{}
+
+	threadMu sync.Mutex
+	threads  map[string]*threadMailbox
+
+	abortCtx    context.Context
+	abortCancel context.CancelFunc
+
+	workerWG   sync.WaitGroup
+	inFlight   sync.WaitGroup
+	fallbackID atomic.Uint64
+}
+
+// NewIngressDispatcher constructs and starts worker pools for all three ingress lanes.
+func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
+	ctrlWorkers := positiveOr(opts.ControlWorkers, DefaultControlWorkers)
+	ctrlQueue := positiveOr(opts.ControlQueueSize, DefaultControlQueueSize)
+	intWorkers := positiveOr(opts.InteractiveWorkers, DefaultInteractiveWorkers)
+	intQueue := positiveOr(opts.InteractiveQueue, DefaultInteractiveQueue)
+	workWorkers := positiveOr(opts.WorkWorkers, DefaultWorkWorkers)
+	workQueue := positiveOr(opts.WorkQueueSize, DefaultWorkQueueSize)
+
+	submitWait := opts.SubmitTimeout
+	if submitWait <= 0 {
+		submitWait = DefaultDispatcherSubmitTimeout
+	}
+	evTimeout := opts.EventTimeout
+	if evTimeout <= 0 {
+		evTimeout = DefaultDispatcherEventTimeout
+	}
+	defTTL := opts.DeferredTTL
+	if defTTL <= 0 {
+		defTTL = defaultDeferredOverflowTTL
+	}
+	defMax := opts.DeferredMaxItems
+	if defMax <= 0 {
+		defMax = defaultDeferredOverflowMaxItems
+	}
+	defStore := opts.DeferredStore
+	if store.IsNil(defStore) {
+		defStore = nil
+	}
+
+	abortCtx, abortCancel := context.WithCancel(context.Background())
+
+	d := &IngressDispatcher{
+		router:           opts.Router,
+		deferred:         defStore,
+		deferredTTL:      defTTL,
+		deferredMaxItems: defMax,
+		submitTimeout:    submitWait,
+		eventTimeout:     evTimeout,
+		handler:          opts.Handler,
+		controlLane:      newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
+		interactiveLane:  newIngressLanePool(LaneInteractive, intWorkers, intQueue),
+		workLane:         newIngressLanePool(LaneWork, workWorkers, workQueue),
+		drainCh:          make(chan struct{}),
+		threads:          make(map[string]*threadMailbox),
+		abortCtx:         abortCtx,
+		abortCancel:      abortCancel,
+	}
+
+	d.startLane(d.controlLane)
+	d.startLane(d.interactiveLane)
+	d.startLane(d.workLane)
+	return d
+}
+
+func newIngressLanePool(kind IngressLane, workers, queueSize int) *ingressLanePool {
+	return &ingressLanePool{
+		kind:    kind,
+		workers: workers,
+		sem:     make(chan struct{}, queueSize),
+		queue:   make(chan *ingressTask, queueSize),
+	}
+}
+
+func (d *IngressDispatcher) startLane(lp *ingressLanePool) {
+	for i := 0; i < lp.workers; i++ {
+		d.workerWG.Add(1)
+		go func() {
+			defer d.workerWG.Done()
+			for task := range lp.queue {
+				d.processTask(lp, task)
+			}
+		}()
+	}
+}
+
+// Submit enqueues an inbound event onto its classified lane, deferring to DeferredEventStore on overflow when configured.
+func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
+	if d == nil {
+		return errcode.ErrInternal.WithMsg("ingress dispatcher is nil")
+	}
+
+	ev.Metadata = SanitizeInboundMetadata(ev.Metadata)
+	chName := strings.TrimSpace(ev.Channel)
+	if chName == "" && channel != nil {
+		chName = strings.TrimSpace(channel.Name())
+	}
+	if chName == "" {
+		chName = "default"
+	}
+	ev.Channel = chName
+
+	if d.isDraining() {
+		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+	}
+
+	laneKind := ClassifyEventLane(d.router, ev)
+	lp := d.selectLane(laneKind)
+
+	select {
+	case lp.sem <- struct{}{}:
+	default:
+		if d.isDraining() {
+			return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+		}
+		if d.deferred != nil {
+			return d.deferOverflowEvent(ctx, chName, ev)
+		}
+		if err := d.waitForQueueSlot(ctx, lp); err != nil {
+			return err
+		}
+	}
+
+	d.submitMu.Lock()
+	if d.draining {
+		<-lp.sem
+		d.submitMu.Unlock()
+		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+	}
+
+	task := &ingressTask{
+		ctx:     ctx,
+		channel: channel,
+		ev:      ev,
+		lane:    laneKind,
+	}
+	if (laneKind == LaneInteractive || laneKind == LaneWork) && strings.TrimSpace(ev.ThreadID) != "" {
+		tKey := makeThreadKey(laneKind, chName, ev.ThreadID)
+		task.threadKey = tKey
+		task.seq = d.reserveThreadSeq(tKey)
+		task.hasSeq = true
+	}
+
+	d.inFlight.Add(1)
+	lp.queue <- task
+	d.submitMu.Unlock()
+	return nil
+}
+
+// Drain rejects new submissions, closes lane queues, and waits for all in-flight tasks to finish or ctx.Done().
+func (d *IngressDispatcher) Drain(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+
+	d.submitMu.Lock()
+	if !d.draining {
+		d.draining = true
+		close(d.drainCh)
+		close(d.controlLane.queue)
+		close(d.interactiveLane.queue)
+		close(d.workLane.queue)
+	}
+	d.submitMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		d.workerWG.Wait()
+		d.inFlight.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		d.abortCancel()
+		return nil
+	case <-ctx.Done():
+		d.abortCancel()
+		return ctx.Err()
+	}
+}
+
+// IsDraining reports whether Drain has been initiated on the dispatcher.
+func (d *IngressDispatcher) IsDraining() bool {
+	if d == nil {
+		return true
+	}
+	return d.isDraining()
+}
+
+func (d *IngressDispatcher) isDraining() bool {
+	select {
+	case <-d.drainCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *IngressDispatcher) selectLane(kind IngressLane) *ingressLanePool {
+	switch kind {
+	case LaneControlRO:
+		return d.controlLane
+	case LaneInteractive:
+		return d.interactiveLane
+	default:
+		return d.workLane
+	}
+}
+
+func (d *IngressDispatcher) waitForQueueSlot(ctx context.Context, lp *ingressLanePool) error {
+	timer := time.NewTimer(d.submitTimeout)
+	defer timer.Stop()
+
+	select {
+	case lp.sem <- struct{}{}:
+		return nil
+	case <-d.drainCh:
+		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+	case <-ctx.Done():
+		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher submit canceled").Wrap(ctx.Err())
+	case <-timer.C:
+		return errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("ingress lane %s queue is full", lp.kind))
+	}
+}
+
+func (d *IngressDispatcher) deferOverflowEvent(ctx context.Context, chName string, ev sdk.Event) error {
+	extID := strings.TrimSpace(ev.ID)
+	if extID == "" {
+		extID = strings.TrimSpace(ev.RequestID)
+	}
+	if extID == "" {
+		extID = fmt.Sprintf("disp-%d", d.fallbackID.Add(1))
+	}
+	ev.ID = extID
+	ev.Metadata = SanitizeInboundMetadata(ev.Metadata)
+
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	_, _, err = d.deferred.EnqueueDeferredEvent(
+		ctx,
+		chName,
+		extID,
+		string(raw),
+		deferReasonDispatcherQueueFull,
+		d.deferredTTL,
+		d.deferredMaxItems,
+	)
+	if err != nil {
+		return err
+	}
+	logger.Warn(ctx, "ingress lane full; persisted inbound event to deferred queue",
+		zap.String("channel", chName),
+		zap.String("event_id", extID),
+	)
+	return nil
+}
+
+func (d *IngressDispatcher) reserveThreadSeq(tKey string) uint64 {
+	d.threadMu.Lock()
+	defer d.threadMu.Unlock()
+	mb, ok := d.threads[tKey]
+	if !ok {
+		mb = &threadMailbox{ready: make(map[uint64]*ingressTask)}
+		d.threads[tKey] = mb
+	}
+	seq := mb.allocSeq
+	mb.allocSeq++
+	mb.pending++
+	return seq
+}
+
+func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) {
+	// Run sdk.EventEnricher BEFORE acquiring the per-(channel, threadID) write lock.
+	d.enrichTask(task)
+
+	if !task.hasSeq && (lp.kind == LaneInteractive || lp.kind == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
+		tKey := makeThreadKey(lp.kind, task.ev.Channel, task.ev.ThreadID)
+		task.threadKey = tKey
+		task.seq = d.reserveThreadSeq(tKey)
+		task.hasSeq = true
+	}
+
+	if !task.hasSeq {
+		<-lp.sem
+		if !task.dropped {
+			d.invokeHandler(lp.kind, task)
+		}
+		d.inFlight.Done()
+		return
+	}
+
+	d.completeEnrichAndDrainThread(lp, task)
+}
+
+func (d *IngressDispatcher) enrichTask(task *ingressTask) {
+	task.ev.Metadata = SanitizeInboundMetadata(task.ev.Metadata)
+	if task.ev.Kind == "action" && task.ev.Metadata["approval_id"] != "" {
+		return
+	}
+	if task.channel == nil {
+		return
+	}
+	enricher, ok := task.channel.(sdk.EventEnricher)
+	if !ok {
+		return
+	}
+
+	hCtx, cleanup := d.newTaskContext(task.ctx, task.lane)
+	defer cleanup()
+
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(hCtx, "panic recovered in channel event enricher",
+				zap.String("channel", task.ev.Channel),
+				zap.Any("panic", r),
+			)
+			task.dropped = true
+		}
+	}()
+
+	enriched, keep := enricher.EnrichEvent(hCtx, task.ev)
+	if !keep {
+		task.dropped = true
+		return
+	}
+	enriched.Metadata = SanitizeInboundMetadata(enriched.Metadata)
+	if strings.TrimSpace(enriched.Channel) == "" {
+		enriched.Channel = task.ev.Channel
+	}
+	if strings.TrimSpace(enriched.ThreadID) == "" {
+		enriched.ThreadID = task.ev.ThreadID
+	}
+	task.ev = enriched
+}
+
+func (d *IngressDispatcher) completeEnrichAndDrainThread(lp *ingressLanePool, task *ingressTask) {
+	d.threadMu.Lock()
+	mb := d.threads[task.threadKey]
+	mb.ready[task.seq] = task
+	if mb.active {
+		d.threadMu.Unlock()
+		return
+	}
+	if _, readyNow := mb.ready[mb.nextSeq]; !readyNow {
+		d.threadMu.Unlock()
+		return
+	}
+	mb.active = true
+	d.threadMu.Unlock()
+
+	for {
+		d.threadMu.Lock()
+		next, ok := mb.ready[mb.nextSeq]
+		if !ok {
+			mb.active = false
+			if mb.pending == 0 {
+				delete(d.threads, task.threadKey)
+			}
+			d.threadMu.Unlock()
+			return
+		}
+		delete(mb.ready, mb.nextSeq)
+		mb.nextSeq++
+		mb.pending--
+		d.threadMu.Unlock()
+
+		<-lp.sem
+		if !next.dropped {
+			d.invokeHandler(lp.kind, next)
+		}
+		d.inFlight.Done()
+	}
+}
+
+func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
+	if d.handler == nil {
+		return
+	}
+	hCtx, cleanup := d.newTaskContext(task.ctx, lane)
+	defer cleanup()
+	hCtx = withPreEnriched(hCtx)
+
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(hCtx, "panic recovered in ingress dispatcher handler",
+				zap.String("channel", task.ev.Channel),
+				zap.Any("panic", r),
+			)
+		}
+	}()
+
+	task.ev.Metadata = SanitizeInboundMetadata(task.ev.Metadata)
+	if err := d.handler(hCtx, task.channel, task.ev); err != nil {
+		logger.Warn(hCtx, "ingress dispatcher handler returned error",
+			zap.String("channel", task.ev.Channel),
+			zap.String("lane", string(lane)),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+	}
+}
+
+func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane) (context.Context, func()) {
+	base := context.WithoutCancel(parent)
+	base = WithInteractiveExecution(base, lane != LaneWork)
+	hCtx, cancel := context.WithTimeout(base, d.eventTimeout)
+	stopAbort := context.AfterFunc(d.abortCtx, cancel)
+	return hCtx, func() {
+		stopAbort()
+		cancel()
+	}
+}
+
+func makeThreadKey(lane IngressLane, channel, threadID string) string {
+	return string(lane) + "\x00" + strings.TrimSpace(channel) + "\x00" + strings.TrimSpace(threadID)
+}
+
+func positiveOr(val, fallback int) int {
+	if val > 0 {
+		return val
+	}
+	return fallback
+}
