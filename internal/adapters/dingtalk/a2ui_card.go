@@ -35,6 +35,7 @@ const (
 	maxActiveCards        = 20
 	maxCardHistoryEntries = 256
 	maxSideBySideWidth    = 17
+	menuSurfaceID         = "xtwin-menu"
 )
 
 // CardButtonSpec describes one interactive button rendered inside an A2UI v1.0 card.
@@ -435,16 +436,19 @@ func resolveOpenDingTalkDMTarget(target string) (string, bool) {
 
 // SendApprovalCard implements sdk.InteractiveChannel via `dws chat message send-a2ui-card`.
 func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	target := resolveCardTargetFromMeta(threadID, c.cfg.DefaultChatID, card.Metadata, "")
 	surfaceID := "xtwin-apr-" + sanitizeSurfaceID(nonEmpty(card.ApprovalID, "card"))
 	title := nonEmpty(card.Title, fmt.Sprintf("Approval Required | %s", card.ApprovalID))
-	md := buildApprovalMarkdown(card)
 	buttons := buildApprovalButtons(card)
-	if strings.EqualFold(card.Kind, "menu") && card.Metadata != nil {
-		if existingBiz := strings.TrimSpace(card.Metadata["existing_biz_id"]); existingBiz != "" {
-			return c.SendMenuCard(ctx, threadID, existingBiz, title, strings.TrimSpace(card.Summary), buttons)
+	if strings.EqualFold(card.Kind, "menu") {
+		existingBiz := ""
+		if card.Metadata != nil {
+			existingBiz = strings.TrimSpace(card.Metadata["existing_biz_id"])
 		}
+		return c.SendMenuCard(ctx, target, existingBiz, title, strings.TrimSpace(card.Summary), buttons)
 	}
-	return c.sendAndTrackA2UICard(ctx, threadID, surfaceID, card.ApprovalID, title, md, buttons)
+	md := buildApprovalMarkdown(card)
+	return c.sendAndTrackA2UICard(ctx, target, surfaceID, card.ApprovalID, title, md, buttons)
 }
 
 // UpdateCallbackCard implements sdk.InteractiveChannel via `dws chat message update-a2ui-card`.
@@ -531,11 +535,7 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 // SendMenuCard delivers or updates an in-chat `/menu` A2UI card with opaque server-side intent buttons.
 func (c *Channel) SendMenuCard(ctx context.Context, threadID, existingBizID, title, markdownBody string, buttons []CardButtonSpec) (string, error) {
 	if biz := strings.TrimSpace(existingBizID); biz != "" {
-		state, found := c.ensureCardPool().markFinished(biz, flowStatusProcessing)
-		surfaceID := state.SurfaceID
-		if !found || surfaceID == "" {
-			surfaceID = "xtwin-menu-" + sanitizeSurfaceID(biz)
-		}
+		surfaceID := c.ensureCardPool().lookupSurfaceID(biz, menuSurfaceID)
 		contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(surfaceID, title, markdownBody, buttons))
 		if err != nil {
 			return "", err
@@ -555,8 +555,7 @@ func (c *Channel) SendMenuCard(ctx context.Context, threadID, existingBizID, tit
 		})
 		return biz, nil
 	}
-	surfaceID := fmt.Sprintf("xtwin-menu-%d", c.now().UnixNano()%1_000_000_000)
-	return c.sendAndTrackA2UICard(ctx, threadID, surfaceID, "", title, markdownBody, buttons)
+	return c.sendAndTrackA2UICard(ctx, threadID, menuSurfaceID, "", title, markdownBody, buttons)
 }
 
 func (c *Channel) sendAndTrackA2UICard(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec) (string, error) {
@@ -619,20 +618,40 @@ func (c *Channel) ensureCardPool() *CardPool {
 	return c.cardPool
 }
 
-func resolveEventCardTarget(ev sdk.Event, defaultChatID string) string {
-	if ev.Metadata != nil {
-		if strings.EqualFold(ev.Metadata[sdk.MetaKeyChatType], sdk.ChatTypeDirect) {
-			if oid := strings.TrimSpace(ev.Metadata[metaKeySenderOpenID]); oid != "" && strings.TrimSpace(ev.ThreadID) == "" {
-				return "dm:" + oid
-			}
-		}
+func (p *CardPool) lookupSurfaceID(bizID, fallback string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.byBizID[strings.TrimSpace(bizID)]; ok && st.SurfaceID != "" {
+		return st.SurfaceID
 	}
-	if t := strings.TrimSpace(ev.ThreadID); t != "" {
+	return fallback
+}
+
+func resolveEventCardTarget(ev sdk.Event, defaultChatID string) string {
+	return resolveCardTargetFromMeta(ev.ThreadID, defaultChatID, ev.Metadata, ev.ActorID)
+}
+
+func resolveCardTargetFromMeta(threadID, defaultChatID string, meta map[string]string, actorID string) string {
+	t := strings.TrimSpace(threadID)
+	if strings.HasPrefix(t, "dm:") {
 		return t
 	}
-	if ev.Metadata != nil {
-		if oid := strings.TrimSpace(ev.Metadata[metaKeySenderOpenID]); oid != "" {
+	if meta != nil && (strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) || isDirectEventType(strings.TrimSpace(meta[metaKeyEventType]))) {
+		oid := strings.TrimSpace(meta[metaKeySenderOpenID])
+		if oid == "" {
+			oid = strings.TrimSpace(actorID)
+		}
+		oid = strings.TrimSpace(strings.TrimPrefix(oid, "dm:"))
+		if oid != "" && !strings.HasPrefix(oid, "cid") {
 			return "dm:" + oid
+		}
+	}
+	if t != "" {
+		return t
+	}
+	if meta != nil {
+		if oid := strings.TrimSpace(meta[metaKeySenderOpenID]); oid != "" {
+			return "dm:" + strings.TrimSpace(strings.TrimPrefix(oid, "dm:"))
 		}
 	}
 	return strings.TrimSpace(defaultChatID)
@@ -684,6 +703,9 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 				return custom
 			}
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") {
+		return nil
 	}
 	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
 		out := make([]CardButtonSpec, 0, 3)

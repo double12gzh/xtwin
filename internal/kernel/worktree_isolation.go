@@ -81,6 +81,11 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	if mkErr := os.MkdirAll(wtBaseDir, 0o750); mkErr != nil {
 		return "", noop, errcode.ErrInternal.WithMsg("failed creating workspace .worktrees directory").Wrap(mkErr)
 	}
+	evalBaseDir, evalBaseErr := filepath.EvalSymlinks(wtBaseDir)
+	if evalBaseErr != nil {
+		return "", noop, errcode.ErrSecurityHighRisk.WithMsg("failed resolving workspace .worktrees directory").Wrap(evalBaseErr)
+	}
+	evalBaseDir = filepath.Clean(evalBaseDir)
 
 	holder := nonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("wt"))
 	var slotter store.SlotStore
@@ -141,9 +146,33 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree path escaped .worktrees")
 	}
 
-	if _, existsErr := os.Lstat(wtPath); os.IsNotExist(existsErr) {
+	fi, existsErr := os.Lstat(wtPath)
+	switch {
+	case existsErr == nil:
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			releaseInitSlot()
+			return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree entry must be a non-symlink directory")
+		}
+		evalWT, evalErr := filepath.EvalSymlinks(wtPath)
+		if evalErr != nil || filepath.Dir(filepath.Clean(evalWT)) != evalBaseDir {
+			releaseInitSlot()
+			return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree directory escaped .worktrees")
+		}
+	case os.IsNotExist(existsErr):
 		branchName := "xtwin/" + seg
-		addCmd := exec.CommandContext(ctx, "git", "-C", absRepo, "worktree", "add", "-b", branchName, wtPath, "HEAD") // #nosec G204 -- validated confined worktree path and safe branch name
+		pruneCmd := exec.CommandContext(ctx, "git", "-C", absRepo, "worktree", "prune") // #nosec G204 -- local repo path from workspace config
+		pruneCmd.Env = cleanEnv
+		_ = pruneCmd.Run()
+
+		refCheck := exec.CommandContext(ctx, "git", "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName) // #nosec G204 -- validated branch name
+		refCheck.Env = cleanEnv
+		var addArgs []string
+		if refCheck.Run() == nil {
+			addArgs = []string{"-C", absRepo, "worktree", "add", wtPath, branchName}
+		} else {
+			addArgs = []string{"-C", absRepo, "worktree", "add", "-b", branchName, wtPath, "HEAD"}
+		}
+		addCmd := exec.CommandContext(ctx, "git", addArgs...) // #nosec G204 -- validated confined worktree path and safe branch name
 		addCmd.Env = cleanEnv
 		if out, addErr := addCmd.CombinedOutput(); addErr != nil {
 			releaseInitSlot()
@@ -151,6 +180,9 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 				WithMsg(fmt.Sprintf("failed creating isolated git worktree: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).
 				Wrap(addErr)
 		}
+	default:
+		releaseInitSlot()
+		return "", noop, errcode.ErrInternal.WithMsg("failed inspecting confined worktree path").Wrap(existsErr)
 	}
 	releaseInitSlot()
 

@@ -102,11 +102,11 @@ func (s *Store) DeleteSessionsByThread(ctx context.Context, channel, threadID st
 		return 0, nil
 	}
 	prefix := ch + ":" + th + ":"
-	n1, err := s.q().DeleteAgentSessionsByPrefix(ctx, prefix+"%")
+	n1, err := s.q().DeleteAgentSessionsByPrefix(ctx, prefix)
 	if err != nil {
 		return 0, errcode.ErrInternal.Wrap(err)
 	}
-	n2, err := s.q().DeleteAgentSessionsByPrefix(ctx, "pi:"+prefix+"%")
+	n2, err := s.q().DeleteAgentSessionsByPrefix(ctx, "pi:"+prefix)
 	if err != nil {
 		return n1, errcode.ErrInternal.Wrap(err)
 	}

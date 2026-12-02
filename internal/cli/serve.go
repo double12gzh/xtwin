@@ -152,11 +152,23 @@ func (a *app) newServeCmd() *cobra.Command {
 	return cmd
 }
 
+func safeServeChannelName(ch sdk.ServeableChannel, ev sdk.Event) string {
+	if s := strings.TrimSpace(ev.Channel); s != "" {
+		return s
+	}
+	if ch != nil {
+		if s := strings.TrimSpace(ch.Name()); s != "" {
+			return s
+		}
+	}
+	return "default"
+}
+
 func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, eng *kernel.Engine, channel sdk.ServeableChannel, ev sdk.Event) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error(evCtx, "panic recovered in channel event handler",
-				zap.String("channel", channel.Name()),
+				zap.String("channel", safeServeChannelName(channel, ev)),
 				zap.Any("panic", r),
 			)
 		}
@@ -173,7 +185,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
 	}
-	if !kernel.IsEventPreEnriched(evCtx) {
+	if !kernel.IsEventPreEnriched(evCtx) && channel != nil {
 		if enricher, ok := channel.(sdk.EventEnricher); ok {
 			enriched, keep := enricher.EnrichEvent(hCtx, ev)
 			if !keep {
@@ -183,13 +195,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			ev = enriched
 		}
 	}
-	chName := strings.TrimSpace(ev.Channel)
-	if chName == "" {
-		chName = strings.TrimSpace(channel.Name())
-	}
-	if chName == "" {
-		chName = "default"
-	}
+	chName := safeServeChannelName(channel, ev)
 	ev.Channel = chName
 
 	route := eng.RouteEvent(ev)
@@ -197,7 +203,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		progressCh sdk.ProgressChannel
 		cardRef    string
 	)
-	if !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
+	if channel != nil && !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
 		if pc, ok := channel.(sdk.ProgressChannel); ok {
 			progressCh = pc
 			if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {
@@ -216,6 +222,12 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	if cardRef != "" && progressCh != nil {
 		var disp sdk.DispatchResult
 		switch {
+		case res.Status == "coalesced":
+			if strings.TrimSpace(res.Reply) != "" {
+				disp.Output = res.Reply
+			} else {
+				disp.Output = "Coalesced into active incident response."
+			}
 		case res.SuppressSourceReply:
 			if res.Approval != nil {
 				disp.Output = "Escalated for owner review."
@@ -236,20 +248,27 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			zap.String("channel", chName),
 			zap.Error(handleErr),
 		)
-		if !res.SuppressSourceReply && res.Reply != "" {
+		if channel != nil && !res.SuppressSourceReply && res.Reply != "" {
 			_ = eng.SendChannelReply(hCtx, channel, ev, res.Reply, replyMeta(ev))
 		}
 		return
 	}
-	if res.SuppressSourceReply {
+	if channel == nil || res.SuppressSourceReply {
 		return
 	}
 	if res.MenuCard != nil {
 		if ic, ok := channel.(sdk.InteractiveChannel); ok && channel.Name() == "dingtalk" {
 			if buttonsJSON := res.MenuCard.ButtonsPayloadJSON(); buttonsJSON != "" {
 				menuMeta := map[string]string{"menu_buttons_json": buttonsJSON}
-				if ev.Metadata != nil && strings.TrimSpace(ev.Metadata["biz_id"]) != "" {
-					menuMeta["existing_biz_id"] = strings.TrimSpace(ev.Metadata["biz_id"])
+				if ev.Metadata != nil {
+					if strings.TrimSpace(ev.Metadata["biz_id"]) != "" {
+						menuMeta["existing_biz_id"] = strings.TrimSpace(ev.Metadata["biz_id"])
+					}
+					for _, k := range []string{sdk.MetaKeyChatType, "sender_open_dingtalk_id", "event_type"} {
+						if v := strings.TrimSpace(ev.Metadata[k]); v != "" {
+							menuMeta[k] = v
+						}
+					}
 				}
 				if _, menuErr := ic.SendApprovalCard(hCtx, ev.ThreadID, sdk.ApprovalCard{
 					ApprovalID: "MENU",

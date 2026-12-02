@@ -310,6 +310,62 @@ func TestActTokenTwoStepConfirmCrawlerSafeAndCSRFBound(t *testing.T) {
 	if len(capCh.sent) != 1 || !strings.Contains(capCh.sent[0].text, "Confirmed & edited reply via two-step /act page.") {
 		t.Fatalf("expected edited draft sent to cid_grp_act, got %+v", capCh.sent)
 	}
+
+	// Step 3: Unmodified textarea submit MUST NOT falsely record edited=true, and cleared textarea MUST be rejected (400)!
+	apr2, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "ops-bot", "Second draft confirm", kernel.ApprovalPayload{
+		SourceKind:      sdk.SourceKindIMGroup,
+		SourceChatID:    "cid_grp_act",
+		SourceMessageID: "msg_act_2",
+		DraftReply:      "Exact unedited draft text.",
+	}, "dingtalk", "cid_grp_act")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actPath2 := srv.MintActionConfirmPath(apr2, time.Hour)
+	getRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec2, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+actPath2, nil))
+	m2 := reCSRF.FindStringSubmatch(getRec2.Body.String())
+	if len(m2) != 2 {
+		t.Fatalf("missing csrf_token for apr2")
+	}
+
+	// Cleared textarea ("   ") on send_draft_reply must fail with 400 and keep apr2 pending!
+	emptyForm := url.Values{
+		"csrf_token":         {m2[1]},
+		"action":             {"send_draft_reply"},
+		"edited_draft_reply": {"   "},
+	}
+	emptyPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+actPath2, strings.NewReader(emptyForm.Encode()))
+	emptyPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	emptyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(emptyRec, emptyPost)
+	if emptyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request when operator clears draft_reply textarea, got %d", emptyRec.Code)
+	}
+	stillPending, _ := st.GetApproval(ctx, apr2.ID)
+	if stillPending.Status != store.ApprovalPending {
+		t.Fatalf("expected apr2 still pending after empty draft rejection, got %s", stillPending.Status)
+	}
+
+	// Unmodified textarea ("Exact unedited draft text.") must send and NOT log edited=true!
+	uneditedForm := url.Values{
+		"csrf_token":         {m2[1]},
+		"action":             {"send_draft_reply"},
+		"edited_draft_reply": {"Exact unedited draft text."},
+	}
+	uneditedPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+actPath2, strings.NewReader(uneditedForm.Encode()))
+	uneditedPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uneditedRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uneditedRec, uneditedPost)
+	if uneditedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on unedited draft confirm, got %d: %s", uneditedRec.Code, uneditedRec.Body.String())
+	}
+	audits2, _ := st.ListAudits(ctx, 20)
+	for _, a := range audits2 {
+		if a.Target == apr2.ID && a.Action == "approval.send_draft_reply" && strings.Contains(a.Summary, "edited=true") {
+			t.Fatalf("unmodified draft confirmation falsely recorded edited=true: %+v", a)
+		}
+	}
 }
 
 func TestMultiSourceWebhookIngressSecretsMaxBytesAndObserveMode(t *testing.T) {
@@ -442,5 +498,48 @@ func TestMultiSourceWebhookIngressSecretsMaxBytesAndObserveMode(t *testing.T) {
 	srv.Handler().ServeHTTP(hugeRec, hugeReq)
 	if hugeRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for >256KiB webhook payload, got %d", hugeRec.Code)
+	}
+
+	// 6. Webhook ingress WITH real IngressDispatcher (matching `xtwin serve --web` where channel == nil)!
+	disp := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+		Router:       eng.Router(),
+		WorkWorkers:  2,
+		EventTimeout: 5 * time.Second,
+		Handler: func(hCtx context.Context, ch sdk.ServeableChannel, ev sdk.Event) error {
+			if ch != nil {
+				t.Errorf("expected nil ServeableChannel for webhook trigger, got %v", ch)
+			}
+			_, hErr := eng.HandleEvent(hCtx, ev)
+			return hErr
+		},
+	})
+	srvDisp, err := New(Options{
+		Config:     cfg,
+		Store:      st,
+		Host:       host,
+		Engine:     eng,
+		Dispatcher: disp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghBody2 := []byte(`{"action":"opened","repository":{"full_name":"org/order-api"},"issue":{"number":77,"title":"Async webhook via dispatcher","html_url":"https://example.com/issues/77"}}`)
+	mac2 := hmac.New(sha256.New, []byte("gh-hmac-secret"))
+	mac2.Write(ghBody2)
+	sig2 := "sha256=" + hex.EncodeToString(mac2.Sum(nil))
+	ghReq2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/webhooks/github-ci", bytes.NewReader(ghBody2))
+	ghReq2.Header.Set("X-GitHub-Event", "issues")
+	ghReq2.Header.Set("X-GitHub-Delivery", "gh-deliv-disp-77")
+	ghReq2.Header.Set("X-Hub-Signature-256", sig2)
+	ghRec2 := httptest.NewRecorder()
+	srvDisp.Handler().ServeHTTP(ghRec2, ghReq2)
+	if ghRec2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted when Dispatcher is active, got %d: %s", ghRec2.Code, ghRec2.Body.String())
+	}
+	if err := disp.Drain(ctx); err != nil {
+		t.Fatalf("disp.Drain: %v", err)
+	}
+	if len(capExec.requests) != 3 {
+		t.Fatalf("expected 3rd executor call after Dispatcher drain, got %d", len(capExec.requests))
 	}
 }

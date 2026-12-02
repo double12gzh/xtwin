@@ -21,6 +21,7 @@ const (
 	eventTypeReceiveAt     = "user_im_message_receive_at"
 	eventTypeReceiveO2OAll = "user_im_message_receive_o2o_all"
 	defaultLeaseCheckTick  = 15 * time.Second
+	defaultLeaseTermGrace  = 3 * time.Second
 )
 
 // DefaultStreamEvents lists the 3 unified DingTalk stream topics consumed when ListenKind is empty or "at-me"
@@ -39,11 +40,12 @@ func (c *Channel) setLeaseTimingForTest(idle, maxAge, tick time.Duration) {
 	c.leaseTickOverride = tick
 }
 
-func (c *Channel) effectiveLeaseTiming() (idle, maxAge, tick time.Duration) {
+func (c *Channel) effectiveLeaseTiming() (idle, maxAge, tick, grace time.Duration) {
 	c.sentMu.Lock()
 	idle = c.leaseIdleOverride
 	maxAge = c.leaseMaxAgeOverride
 	tick = c.leaseTickOverride
+	grace = c.leaseGraceOverride
 	c.sentMu.Unlock()
 
 	if idle == 0 {
@@ -55,7 +57,30 @@ func (c *Channel) effectiveLeaseTiming() (idle, maxAge, tick time.Duration) {
 	if tick <= 0 {
 		tick = defaultLeaseCheckTick
 	}
-	return idle, maxAge, tick
+	if grace <= 0 {
+		grace = defaultLeaseTermGrace
+	}
+	return idle, maxAge, tick, grace
+}
+
+func (c *Channel) terminateOwnedChild(ctx context.Context, cmd *exec.Cmd, childPID int, doneCh <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil || childPID <= 0 || cmd.Process.Pid != childPID || int(c.activeChildPID.Load()) != childPID {
+		return
+	}
+	// Always send SIGTERM first so `dws event consume` can cleanly unsubscribe.
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	_, _, _, grace := c.effectiveLeaseTiming()
+	select {
+	case <-doneCh:
+		return
+	case <-time.After(grace):
+	}
+	if cmd.Process != nil && cmd.Process.Pid == childPID && int(c.activeChildPID.Load()) == childPID {
+		logger.Warn(ctx, "dingtalk dws event consumer did not exit after SIGTERM grace window; forcing termination",
+			zap.Int("child_pid", childPID),
+		)
+		_ = cmd.Process.Kill()
+	}
 }
 
 func (c *Channel) startLeaseMonitor(
@@ -67,7 +92,7 @@ func (c *Channel) startLeaseMonitor(
 	doneCh <-chan struct{},
 	rotated *atomic.Bool,
 ) {
-	idleTimeout, maxAge, tickInterval := c.effectiveLeaseTiming()
+	idleTimeout, maxAge, tickInterval, _ := c.effectiveLeaseTiming()
 	if idleTimeout <= 0 && maxAge <= 0 {
 		return
 	}
@@ -102,7 +127,7 @@ func (c *Channel) startLeaseMonitor(
 						zap.String("reason", reason),
 						zap.Int("child_pid", childPID),
 					)
-					_ = cmd.Process.Signal(syscall.SIGTERM)
+					c.terminateOwnedChild(ctx, cmd, childPID, doneCh)
 				}
 				return
 			}

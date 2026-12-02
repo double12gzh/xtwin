@@ -21,11 +21,11 @@ func (q *Queries) DeleteAgentSession(ctx context.Context, sessionKey string) err
 
 const deleteAgentSessionsByPrefix = `-- name: DeleteAgentSessionsByPrefix :execrows
 DELETE FROM agent_sessions
-WHERE session_key LIKE ?
+WHERE substr(session_key, 1, length(?1)) = ?1
 `
 
-func (q *Queries) DeleteAgentSessionsByPrefix(ctx context.Context, sessionKey string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteAgentSessionsByPrefix, sessionKey)
+func (q *Queries) DeleteAgentSessionsByPrefix(ctx context.Context, length interface{}) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteAgentSessionsByPrefix, length)
 	if err != nil {
 		return 0, err
 	}

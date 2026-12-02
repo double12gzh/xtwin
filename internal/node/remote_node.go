@@ -347,7 +347,15 @@ func (s *stdioServer) handleFSRead(rawParams json.RawMessage) (ReadFileResult, e
 	}
 	defer func() { _ = f.Close() }()
 
-	total := fi.Size()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return ReadFileResult{}, err
+	}
+	if !fInfo.Mode().IsRegular() {
+		return ReadFileResult{}, errcode.ErrParamInvalid.WithMsg("opened descriptor is not a regular file")
+	}
+
+	total := fInfo.Size()
 	if p.Offset >= total {
 		return ReadFileResult{
 			Path:      p.Path,
@@ -415,15 +423,104 @@ func (s *stdioServer) resolveSafeGitRepo(repoRel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := s.verifyConfinedDotGit(resolved); err != nil {
+		return "", err
+	}
 	if err := gitutil.ScanDangerousRepoConfig(resolved); err != nil {
 		return "", err
 	}
 	return resolved, nil
 }
 
+func (s *stdioServer) verifyConfinedDotGit(startDir string) error {
+	cur := filepath.Clean(startDir)
+	var repoRoot, dotGitPath string
+	var fi os.FileInfo
+	for isWithinRoot(s.allowedRoot, cur) {
+		cand := filepath.Join(cur, ".git")
+		info, lErr := os.Lstat(cand)
+		if lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return errcode.ErrSecurityHighRisk.WithMsg("repository .git entry must not be a symlink")
+			}
+			repoRoot = cur
+			dotGitPath = cand
+			fi = info
+			break
+		}
+		if cur == s.allowedRoot {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if dotGitPath == "" {
+		return errcode.ErrSecurityHighRisk.WithMsg("git repository root not found within allowed-root")
+	}
+	if fi.IsDir() {
+		evalGit, err := filepath.EvalSymlinks(dotGitPath)
+		if err != nil || !isWithinRoot(s.allowedRoot, filepath.Clean(evalGit)) {
+			return errcode.ErrSecurityHighRisk.WithMsg("repository .git directory escapes allowed-root")
+		}
+		return nil
+	}
+	if !fi.Mode().IsRegular() {
+		return errcode.ErrSecurityHighRisk.WithMsg("repository .git entry has unsupported file mode")
+	}
+	raw, err := os.ReadFile(dotGitPath) // #nosec G304 -- Lstat-verified regular .git pointer inside allowedRoot
+	if err != nil {
+		return err
+	}
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
+	firstLine = strings.TrimSpace(strings.TrimSuffix(firstLine, "\r"))
+	if !strings.HasPrefix(strings.ToLower(firstLine), "gitdir:") {
+		return errcode.ErrSecurityHighRisk.WithMsg("invalid .git worktree pointer file")
+	}
+	gitDirRef := strings.TrimSpace(firstLine[len("gitdir:"):])
+	if gitDirRef == "" {
+		return errcode.ErrSecurityHighRisk.WithMsg("empty gitdir target in .git file")
+	}
+	gitDir := gitDirRef
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoRoot, gitDir)
+	}
+	evalGitDir, err := filepath.EvalSymlinks(filepath.Clean(gitDir))
+	if err != nil || !isWithinRoot(s.allowedRoot, filepath.Clean(evalGitDir)) {
+		return errcode.ErrSecurityHighRisk.WithMsg("worktree gitdir escapes allowed-root")
+	}
+	commonFile := filepath.Join(filepath.Clean(evalGitDir), "commondir")
+	if cfi, cErr := os.Lstat(commonFile); cErr == nil {
+		if cfi.Mode()&os.ModeSymlink != 0 || !cfi.Mode().IsRegular() {
+			return errcode.ErrSecurityHighRisk.WithMsg("worktree commondir must be a regular non-symlink file")
+		}
+		cRaw, rErr := os.ReadFile(commonFile) // #nosec G304 -- Lstat-verified regular commondir file inside allowedRoot
+		if rErr != nil {
+			return rErr
+		}
+		if cRef := strings.TrimSpace(string(cRaw)); cRef != "" {
+			cDir := cRef
+			if !filepath.IsAbs(cDir) {
+				cDir = filepath.Join(filepath.Clean(evalGitDir), cDir)
+			}
+			evalCommon, ecErr := filepath.EvalSymlinks(filepath.Clean(cDir))
+			if ecErr != nil || !isWithinRoot(s.allowedRoot, filepath.Clean(evalCommon)) {
+				return errcode.ErrSecurityHighRisk.WithMsg("worktree commondir escapes allowed-root")
+			}
+		}
+	}
+	return nil
+}
+
 func (s *stdioServer) runGitParameterized(ctx context.Context, repoDir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repoDir}, args...)...) // #nosec G204 -- strictly parameterized git invocation without shell
-	cmd.Env = gitutil.CleanGitEnv(os.Environ())
+	env := gitutil.CleanGitEnv(os.Environ())
+	if ceiling := filepath.Dir(s.allowedRoot); ceiling != "" && ceiling != s.allowedRoot {
+		env = append(env, "GIT_CEILING_DIRECTORIES="+ceiling)
+	}
+	cmd.Env = env
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -480,7 +577,7 @@ func (s *stdioServer) handleGitDiff(ctx context.Context, rawParams json.RawMessa
 		args = append(args, base)
 	}
 	if subPath := strings.TrimSpace(p.Path); subPath != "" {
-		if strings.HasPrefix(subPath, "-") || strings.Contains(subPath, "..") {
+		if strings.HasPrefix(subPath, "-") || strings.HasPrefix(subPath, ":") || filepath.IsAbs(subPath) || strings.Contains(subPath, "..") {
 			return textOutputResult{}, errcode.ErrParamInvalid.WithMsg("invalid diff path parameter")
 		}
 		args = append(args, "--", subPath)
@@ -737,7 +834,12 @@ func (c *Client) call(ctx context.Context, method string, params any, dst any) e
 		}
 		var resp rpcResponse
 		if jErr := json.Unmarshal([]byte(strings.TrimSpace(out.line)), &resp); jErr != nil {
+			c.resetLocked()
 			return errcode.ErrExecutorFailed.WithMsg("invalid JSON-RPC response from remote node").Wrap(jErr)
+		}
+		if resp.ID != id {
+			c.resetLocked()
+			return errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("mismatched JSON-RPC response id %d (expected %d)", resp.ID, id))
 		}
 		if resp.Error != nil {
 			return errcode.ErrExecutorFailed.WithMsg(resp.Error.Message)

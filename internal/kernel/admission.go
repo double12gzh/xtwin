@@ -241,11 +241,11 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 			origRunes = utf8.RuneCountInString(rawText)
 		}
 	}
-	if trimmed == "" {
+	// Control commands (/status, /help, /menu, /digest, /gate, card menu_intent_id callbacks, etc.)
+	// always bypass Stage-1 filtering even when ev.Text is empty on an interactive card callback.
+	if route.Mode == RouteModeControl {
 		return AdmissionResult{
-			Decision:      AdmissionDecisionIgnore,
-			Reason:        "empty_message",
-			MatchedRule:   "empty_message",
+			Decision:      AdmissionDecisionAllow,
 			Text:          rawText,
 			OriginalChars: origRunes,
 			InlineChars:   origRunes,
@@ -253,10 +253,11 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
-	// Control commands (/status, /help, /digest, /gate, /pm status, etc.) always bypass Stage-1 filtering.
-	if route.Mode == RouteModeControl {
+	if trimmed == "" {
 		return AdmissionResult{
-			Decision:      AdmissionDecisionAllow,
+			Decision:      AdmissionDecisionIgnore,
+			Reason:        "empty_message",
+			MatchedRule:   "empty_message",
 			Text:          rawText,
 			OriginalChars: origRunes,
 			InlineChars:   origRunes,

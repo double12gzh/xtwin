@@ -472,4 +472,29 @@ func TestGroupTopicChainSessionKeyIsolationAndReset(t *testing.T) {
 	if _, found, _ := st.GetSession(ctx, "pi:dingtalk:cid_other:ops-bot"); !found {
 		t.Fatal("expected other thread session to remain untouched")
 	}
+
+	// Legacy `<channel>:<threadID>:<agentName>` row MUST NOT be deleted before subprocess succeeds.
+	if err := st.UpsertSession(ctx, store.AgentSession{
+		SessionKey: "feishu:oc_legacy_dm:ops-bot",
+		Executor:   "pi",
+		AgentName:  "ops-bot",
+		SessionID:  "sess-legacy-keep",
+		CWD:        wsDir,
+	}); err != nil {
+		t.Fatalf("UpsertSession legacy: %v", err)
+	}
+	failRunner := &stubRunner{err: errors.New("transient cli failure")}
+	ex.runner = failRunner
+	_, _ = ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-leg-fail",
+		AgentName:      "ops-bot",
+		Channel:        "feishu",
+		ThreadID:       "oc_legacy_dm",
+		CWD:            wsDir,
+		RenderedPrompt: "continue legacy session",
+		Metadata:       map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	})
+	if _, legacyStillThere, _ := st.GetSession(ctx, "feishu:oc_legacy_dm:ops-bot"); !legacyStillThere {
+		t.Fatal("legacy session row was prematurely deleted when upgraded subprocess execution failed")
+	}
 }

@@ -577,6 +577,13 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 	if err == nil && (preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow) {
 		return true
 	}
+	if e != nil && e.stormCoalescer != nil && e.stormCoalescer.Enabled() &&
+		ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		symptom := composeUntrustedWithQuoted(ev.UntrustedPayload, preview.Route.Body, ev.Metadata[sdk.MetaKeyQuotedText])
+		if e.stormCoalescer.MatchesActiveFlight(ev, preview.Route.AgentName, symptom, ev.Metadata) {
+			return true
+		}
+	}
 	return e.shouldSkipRadarGroupProgress(ctx, ev)
 }
 
@@ -1188,29 +1195,6 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 	}
-	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
-	if wtErr != nil {
-		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
-		return HandleResult{}, wtErr
-	}
-	defer releaseWT()
-
-	req := sdk.DispatchRequest{
-		RequestID:        ev.RequestID,
-		AgentName:        route.AgentName,
-		Channel:          ev.Channel,
-		ThreadID:         ev.ThreadID,
-		CWD:              resolvedCWD,
-		Model:            agentCfg.Model,
-		ToolsAllowlist:   agentCfg.Tools,
-		SystemPrompt:     systemPrompt,
-		Instruction:      instruction,
-		UntrustedContent: untrusted,
-		RenderedPrompt:   rendered,
-		RenderMode:       e.cfg.Executor.RenderMode,
-		Metadata:         meta,
-	}
-
 	var (
 		stormFlight *StormFlight
 		isLeader    bool
@@ -1220,7 +1204,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
 		!e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
 		var coalesced bool
-		stormFlight, isLeader, coalesced = e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, ev.Metadata)
+		stormFlight, isLeader, coalesced = e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, meta)
 		if coalesced && stormFlight != nil {
 			if waitErr := stormFlight.Wait(ctx); waitErr != nil {
 				return HandleResult{}, waitErr
@@ -1254,6 +1238,29 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 				e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
 			}()
 		}
+	}
+
+	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	if wtErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
+		return HandleResult{}, wtErr
+	}
+	defer releaseWT()
+
+	req := sdk.DispatchRequest{
+		RequestID:        ev.RequestID,
+		AgentName:        route.AgentName,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		CWD:              resolvedCWD,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   agentCfg.Tools,
+		SystemPrompt:     systemPrompt,
+		Instruction:      instruction,
+		UntrustedContent: untrusted,
+		RenderedPrompt:   rendered,
+		RenderMode:       e.cfg.Executor.RenderMode,
+		Metadata:         meta,
 	}
 
 	logger.Info(ctx, "dispatching event to executor",

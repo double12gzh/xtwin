@@ -86,6 +86,7 @@ type Channel struct {
 	leaseIdleOverride   time.Duration
 	leaseMaxAgeOverride time.Duration
 	leaseTickOverride   time.Duration
+	leaseGraceOverride  time.Duration
 	sentMu              sync.Mutex
 	sentMsgOrder        []string
 	sentMsgIDs          map[string]struct{}
@@ -470,9 +471,7 @@ func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
+			c.terminateOwnedChild(ctx, cmd, childPID, doneCh)
 		case <-doneCh:
 		}
 	}()

@@ -68,6 +68,7 @@ func TestMenuPaginationAndOpaqueIntentHandles(t *testing.T) {
 		Roles:     config.RolesConfig{Default: "assistant"},
 		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
 		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Admission: config.AdmissionConfig{Enabled: true},
 	}
 	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAllManual, "echo")
 	if err != nil {
