@@ -14,6 +14,7 @@ import (
 const (
 	expectedFingerprintFlag = "expected-fingerprint"
 	expectedFingerprintMeta = "expected_fingerprint"
+	metaValueTrue           = "true"
 )
 
 func (a *app) newApprovalCmd() *cobra.Command {
@@ -180,6 +181,13 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				if fp := strings.TrimSpace(expectedFP); fp != "" {
 					meta = map[string]string{expectedFingerprintMeta: fp}
 				}
+				if !cmd.Flags().Changed("actor") {
+					if meta == nil {
+						meta = make(map[string]string, 1)
+					}
+					meta[kernel.MetaTrustedControlPlane] = metaValueTrue
+					ctx = kernel.WithTrustedControlPlane(ctx)
+				}
 				eng := deps.newEngine()
 				out, err := eng.HandleAction(ctx, sdk.ActionEvent{
 					ApprovalID: args[0],
@@ -219,6 +227,13 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			var meta map[string]string
 			if fp := strings.TrimSpace(decideExpectedFP); fp != "" {
 				meta = map[string]string{expectedFingerprintMeta: fp}
+			}
+			if !cmd.Flags().Changed("actor") {
+				if meta == nil {
+					meta = make(map[string]string, 1)
+				}
+				meta[kernel.MetaTrustedControlPlane] = metaValueTrue
+				ctx = kernel.WithTrustedControlPlane(ctx)
 			}
 			eng := deps.newEngine()
 			out, err := eng.HandleAction(ctx, sdk.ActionEvent{

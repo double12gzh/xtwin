@@ -43,7 +43,8 @@ func (n *notifyingServerStore) ListenChanges(ctx context.Context, handler func(s
 }
 
 func TestEventsStreamSQLiteReturns501AndFanOutSharesSingleListener(t *testing.T) {
-	srv, st, eng, token := setupTestServer(t, "127.0.0.1:0", "XTWIN_TEST_WEB_TOKEN")
+	srv, st, eng, _ := setupTestServer(t, "127.0.0.1:0", "XTWIN_TEST_WEB_TOKEN")
+	token := ReadWorkspaceAuthToken(srv.opts.Config)
 
 	// Default SQLite backend reports realtime_events=false in /api/overview and 501 on /api/v1/events/stream.
 	ovReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/overview", nil)
