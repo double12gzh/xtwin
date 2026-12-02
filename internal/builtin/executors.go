@@ -185,7 +185,8 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", envName))
 	}
 
-	toolSpecs := o.discoverToolSpecs(ctx, req.Tools)
+	scopedTools := ScopeToolProvider(o.tools, req.ToolsAllowlist)
+	toolSpecs := discoverToolSpecs(ctx, scopedTools, req.Tools, req.ToolsAllowlist)
 	msgs := make([]chatMessage, 0, 4)
 	if sp := strings.TrimSpace(req.SystemPrompt); sp != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: sp})
@@ -226,7 +227,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		if o.cfg.ShouldStripThinkTags() {
 			assistantMsg.Content = StripThinkBlocks(assistantMsg.Content)
 		}
-		if len(assistantMsg.ToolCalls) == 0 || o.tools == nil {
+		if len(assistantMsg.ToolCalls) == 0 || scopedTools == nil {
 			meta := map[string]string{"model": model}
 			if toolCount > 0 {
 				meta["tool_calls_count"] = fmt.Sprintf("%d", toolCount)
@@ -249,7 +250,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		for _, tc := range assistantMsg.ToolCalls {
 			toolCount++
 			toolsUsed = append(toolsUsed, tc.Function.Name)
-			callRes, callErr := o.tools.CallTool(ctx, tc.Function.Name, tc.Function.Arguments)
+			callRes, callErr := scopedTools.CallTool(ctx, tc.Function.Name, tc.Function.Arguments)
 			toolOut := callRes.Content
 			if callErr != nil {
 				toolOut = "tool error: " + logger.RedactSecrets(callErr.Error())
@@ -273,10 +274,12 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		WithHint("refine the prompt or narrow exposed MCP tools to avoid recursive tool loops")
 }
 
-func (o *OpenAIExecutor) discoverToolSpecs(ctx context.Context, preloaded []sdk.ToolDefinition) []openAIToolSpec {
-	defs := preloaded
-	if len(defs) == 0 && o.tools != nil {
-		if listed, err := o.tools.ListTools(ctx); err == nil {
+func discoverToolSpecs(ctx context.Context, tools sdk.ToolProvider, preloaded []sdk.ToolDefinition, allowlist []string) []openAIToolSpec {
+	var defs []sdk.ToolDefinition
+	if len(preloaded) > 0 {
+		defs = FilterToolDefinitions(preloaded, allowlist)
+	} else if tools != nil {
+		if listed, err := tools.ListTools(ctx); err == nil {
 			defs = listed
 		}
 	}
@@ -407,7 +410,7 @@ func truncateUTF8Bytes(s string, maxBytes int, suffix string) string {
 		limit--
 	}
 	prefix := s[:limit]
-	for len(prefix) > 0 {
+	for prefix != "" {
 		r, size := utf8.DecodeLastRuneInString(prefix)
 		if r == utf8.RuneError && size == 1 {
 			prefix = prefix[:len(prefix)-1]

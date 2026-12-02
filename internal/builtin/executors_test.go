@@ -1,0 +1,385 @@
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+type recordingToolProvider struct {
+	mu    sync.Mutex
+	defs  []sdk.ToolDefinition
+	calls []string
+}
+
+func newRecordingToolProvider() *recordingToolProvider {
+	return &recordingToolProvider{
+		defs: []sdk.ToolDefinition{
+			{
+				Server:        "admin",
+				Name:          "delete",
+				QualifiedName: "admin__delete",
+				Description:   "Delete resource",
+				InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+			{
+				Server:        "kb",
+				Name:          "read",
+				QualifiedName: "kb__read",
+				Description:   "Read knowledge document",
+				InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+			{
+				Server:        "kb",
+				Name:          "search",
+				QualifiedName: "kb__search",
+				Description:   "Search knowledge base",
+				InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+			{
+				Server:        "kb_extra",
+				Name:          "list",
+				QualifiedName: "kb_extra__list",
+				Description:   "List extra entries",
+				InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		},
+	}
+}
+
+func (r *recordingToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinition, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]sdk.ToolDefinition, len(r.defs))
+	copy(out, r.defs)
+	return out, nil
+}
+
+func (r *recordingToolProvider) CallTool(_ context.Context, qualifiedName, argsJSON string) (sdk.ToolCallResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, qualifiedName)
+	return sdk.ToolCallResult{Content: "ok:" + qualifiedName + ":" + argsJSON}, nil
+}
+
+func (r *recordingToolProvider) Health(_ context.Context) []sdk.HealthReport { return nil }
+func (r *recordingToolProvider) Close() error                                { return nil }
+
+func (r *recordingToolProvider) recordedCalls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make([]string, len(r.calls))
+	copy(cp, r.calls)
+	return cp
+}
+
+func TestScopeToolProvider(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nil base or nil allowlist returns base unchanged", func(t *testing.T) {
+		if got := ScopeToolProvider(nil, []string{"kb__*"}); got != nil {
+			t.Fatalf("expected nil when base is nil, got %#v", got)
+		}
+		base := newRecordingToolProvider()
+		scoped := ScopeToolProvider(base, nil)
+		if scoped != base {
+			t.Fatalf("expected base returned unchanged when allowlist is nil")
+		}
+	})
+
+	t.Run("prefix and exact matching with whitespace trimming", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		scoped := ScopeToolProvider(base, []string{"  kb__* ", " admin__delete\t", ""})
+
+		listed, err := scoped.ListTools(ctx)
+		if err != nil {
+			t.Fatalf("ListTools failed: %v", err)
+		}
+		var names []string
+		for _, d := range listed {
+			names = append(names, d.QualifiedName)
+		}
+		want := []string{"admin__delete", "kb__read", "kb__search"}
+		if !reflect.DeepEqual(names, want) {
+			t.Fatalf("ListTools names = %v, want %v", names, want)
+		}
+
+		res, err := scoped.CallTool(ctx, "kb__search", `{"q":"runbook"}`)
+		if err != nil || !strings.HasPrefix(res.Content, "ok:kb__search:") {
+			t.Fatalf("expected kb__search allowed, got res=%#v err=%v", res, err)
+		}
+
+		_, err = scoped.CallTool(ctx, "kb_extra__list", `{}`)
+		if !errors.Is(err, errcode.ErrUnauthorized) {
+			t.Fatalf("expected ErrUnauthorized for kb_extra__list, got %v", err)
+		}
+		if !strings.Contains(err.Error(), `"kb_extra__list" is not permitted by agent tools allowlist`) {
+			t.Fatalf("unexpected error message: %v", err)
+		}
+		if gotCalls := base.recordedCalls(); !reflect.DeepEqual(gotCalls, []string{"kb__search"}) {
+			t.Fatalf("expected blocked call not to reach base provider, got calls=%v", gotCalls)
+		}
+	})
+
+	t.Run("star wildcard exposes and permits all tools", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		scoped := ScopeToolProvider(base, []string{" * "})
+		listed, err := scoped.ListTools(ctx)
+		if err != nil || len(listed) != 4 {
+			t.Fatalf("expected all 4 tools, got len=%d err=%v", len(listed), err)
+		}
+		if _, err := scoped.CallTool(ctx, "kb_extra__list", `{}`); err != nil {
+			t.Fatalf("expected CallTool allowed under '*', got %v", err)
+		}
+	})
+
+	t.Run("explicit empty slice exposes zero tools and blocks CallTool", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		scoped := ScopeToolProvider(base, []string{})
+		listed, err := scoped.ListTools(ctx)
+		if err != nil || listed != nil {
+			t.Fatalf("expected nil, nil from ListTools on empty allowlist, got listed=%#v err=%v", listed, err)
+		}
+		_, err = scoped.CallTool(ctx, "kb__read", `{}`)
+		if !errors.Is(err, errcode.ErrUnauthorized) {
+			t.Fatalf("expected ErrUnauthorized on empty allowlist, got %v", err)
+		}
+		if len(base.recordedCalls()) != 0 {
+			t.Fatalf("expected zero base calls, got %v", base.recordedCalls())
+		}
+	})
+
+	t.Run("boundary patterns reject empty prefix wildcard and bare double-underscore", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		scoped := ScopeToolProvider(base, []string{"__*", "kb__*"})
+		if _, err := scoped.CallTool(ctx, "admin__delete", `{}`); !errors.Is(err, errcode.ErrUnauthorized) {
+			t.Fatalf("expected bare __* pattern not to wildcard-match admin__delete, got %v", err)
+		}
+		if _, err := scoped.CallTool(ctx, "kb__", `{}`); !errors.Is(err, errcode.ErrUnauthorized) {
+			t.Fatalf("expected kb__ without tool suffix to be rejected, got %v", err)
+		}
+		if _, err := scoped.CallTool(ctx, "", `{}`); !errors.Is(err, errcode.ErrUnauthorized) {
+			t.Fatalf("expected empty tool name to be rejected, got %v", err)
+		}
+
+		preloaded, _ := base.ListTools(ctx)
+		filtered := FilterToolDefinitions(preloaded, []string{"kb__read"})
+		if len(filtered) != 1 || filtered[0].QualifiedName != "kb__read" {
+			t.Fatalf("unexpected FilterToolDefinitions result: %#v", filtered)
+		}
+	})
+}
+
+func TestOpenAIExecutorToolsAllowlistEnforcement(t *testing.T) {
+	t.Run("nil ToolsAllowlist exposes all tools", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		var exposed []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req chatCompletionReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			for _, spec := range req.Tools {
+				exposed = append(exposed, spec.Function.Name)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "cmpl-nil-allowlist",
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": "all tools visible"}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		ex := NewOpenAIExecutorWithTools(&config.Config{
+			Executor: config.ExecutorConfig{Type: "openai", Model: "gpt-4o-mini", BaseURL: srv.URL, Timeout: "5s"},
+		}, base)
+		res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+			RequestID:      "req-allow-nil",
+			AgentName:      "assistant",
+			ToolsAllowlist: nil,
+			RenderedPrompt: "hello",
+		})
+		if err != nil || res.Output != "all tools visible" {
+			t.Fatalf("Execute failed: res=%#v err=%v", res, err)
+		}
+		want := []string{"admin__delete", "kb__read", "kb__search", "kb_extra__list"}
+		if !reflect.DeepEqual(exposed, want) {
+			t.Fatalf("exposed tools = %v, want %v", exposed, want)
+		}
+	})
+
+	t.Run("prefix allowlist filters exposed specs and blocks unauthorized tool call from upstream LLM", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		round := 0
+		var round1Exposed []string
+		var round2ToolMessages []chatMessage
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			round++
+			var req chatCompletionReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			if round == 1 {
+				for _, spec := range req.Tools {
+					round1Exposed = append(round1Exposed, spec.Function.Name)
+				}
+				// Upstream LLM attempts both an allowed kb__read call and an unpermitted admin__delete call.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "cmpl-scoped-1",
+					"choices": []map[string]any{
+						{
+							"message": map[string]any{
+								"role": "assistant",
+								"tool_calls": []map[string]any{
+									{
+										"id":   "tc-allowed",
+										"type": "function",
+										"function": map[string]any{
+											"name":      "kb__read",
+											"arguments": `{"path":"guide.md"}`,
+										},
+									},
+									{
+										"id":   "tc-blocked",
+										"type": "function",
+										"function": map[string]any{
+											"name":      "admin__delete",
+											"arguments": `{"id":"prod-1"}`,
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			for _, m := range req.Messages {
+				if m.Role == "tool" {
+					round2ToolMessages = append(round2ToolMessages, m)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "cmpl-scoped-2",
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": "completed safely"}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		ex := NewOpenAIExecutorWithTools(&config.Config{
+			Executor: config.ExecutorConfig{Type: "openai", Model: "gpt-4o-mini", BaseURL: srv.URL, Timeout: "5s"},
+		}, base)
+		res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+			RequestID:      "req-allow-kb",
+			AgentName:      "readonly-agent",
+			ToolsAllowlist: []string{"kb__*"},
+			RenderedPrompt: "check guide",
+		})
+		if err != nil || res.Output != "completed safely" {
+			t.Fatalf("Execute failed: res=%#v err=%v", res, err)
+		}
+
+		wantExposed := []string{"kb__read", "kb__search"}
+		if !reflect.DeepEqual(round1Exposed, wantExposed) {
+			t.Fatalf("round 1 exposed tools = %v, want %v", round1Exposed, wantExposed)
+		}
+		if gotCalls := base.recordedCalls(); !reflect.DeepEqual(gotCalls, []string{"kb__read"}) {
+			t.Fatalf("expected only kb__read to reach underlying provider, got %v", gotCalls)
+		}
+		if len(round2ToolMessages) != 2 {
+			t.Fatalf("expected 2 tool messages in round 2, got %#v", round2ToolMessages)
+		}
+		if !strings.HasPrefix(round2ToolMessages[0].Content, "ok:kb__read:") {
+			t.Fatalf("unexpected allowed tool output: %q", round2ToolMessages[0].Content)
+		}
+		if !strings.HasPrefix(round2ToolMessages[1].Content, "tool error:") || !strings.Contains(round2ToolMessages[1].Content, "not permitted by agent tools allowlist") {
+			t.Fatalf("expected unauthorized tool error message, got %q", round2ToolMessages[1].Content)
+		}
+	})
+
+	t.Run("explicit empty ToolsAllowlist exposes zero tools, filters preloaded Tools, and blocks any tool call", func(t *testing.T) {
+		base := newRecordingToolProvider()
+		round := 0
+		var round1ExposedCount int
+		var round2ToolMsg string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			round++
+			var req chatCompletionReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			if round == 1 {
+				round1ExposedCount = len(req.Tools)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "cmpl-empty-1",
+					"choices": []map[string]any{
+						{
+							"message": map[string]any{
+								"role": "assistant",
+								"tool_calls": []map[string]any{
+									{
+										"id":   "tc-rogue",
+										"type": "function",
+										"function": map[string]any{
+											"name":      "kb__search",
+											"arguments": `{"q":"secret"}`,
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			for _, m := range req.Messages {
+				if m.Role == "tool" {
+					round2ToolMsg = m.Content
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "cmpl-empty-2",
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": "no tools permitted"}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		preloaded, _ := base.ListTools(context.Background())
+		ex := NewOpenAIExecutorWithTools(&config.Config{
+			Executor: config.ExecutorConfig{Type: "openai", Model: "gpt-4o-mini", BaseURL: srv.URL, Timeout: "5s"},
+		}, base)
+		res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+			RequestID:      "req-allow-empty",
+			AgentName:      "no-tools-agent",
+			ToolsAllowlist: []string{},
+			Tools:          preloaded,
+			RenderedPrompt: "answer directly",
+		})
+		if err != nil || res.Output != "no tools permitted" {
+			t.Fatalf("Execute failed: res=%#v err=%v", res, err)
+		}
+		if round1ExposedCount != 0 {
+			t.Fatalf("expected 0 exposed tools, got %d", round1ExposedCount)
+		}
+		if len(base.recordedCalls()) != 0 {
+			t.Fatalf("expected 0 underlying tool calls, got %v", base.recordedCalls())
+		}
+		if !strings.HasPrefix(round2ToolMsg, "tool error:") || !strings.Contains(round2ToolMsg, "not permitted by agent tools allowlist") {
+			t.Fatalf("expected tool error for blocked call, got %q", round2ToolMsg)
+		}
+	})
+}
