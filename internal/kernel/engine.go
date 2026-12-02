@@ -186,6 +186,8 @@ type Engine struct {
 	store               EngineStore
 	router              *Router
 	admission           *AdmissionFilter
+	classifierMu        sync.RWMutex
+	classifier          IntentClassifier
 	plugins             PluginResolver
 	dedup               *IdempotencyCache
 	outbox              *EffectRunner
@@ -212,13 +214,19 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	if dp, ok := plugins.(DeclarativeProvider); ok && dp != nil {
 		r.RegisterAgents(dp.DeclarativeAgents())
 	}
-	var admFilter *AdmissionFilter
+	var (
+		admFilter  *AdmissionFilter
+		classifier IntentClassifier
+	)
 	if cfg != nil {
 		var admErr error
 		admFilter, admErr = NewAdmissionFilter(cfg.Admission, r)
 		if admErr != nil {
 			logger.Warn(context.Background(), "failed to initialize admission filter; falling back to pass-through", zap.Error(admErr))
 			admFilter, _ = NewAdmissionFilter(config.AdmissionConfig{Enabled: false}, r)
+		}
+		if cfg.Admission.Classifier.Enabled {
+			classifier = NewHTTPIntentClassifier(cfg.Admission.Classifier)
 		}
 	}
 	var outbox *EffectRunner
@@ -234,6 +242,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		store:               st,
 		router:              r,
 		admission:           admFilter,
+		classifier:          classifier,
 		plugins:             plugins,
 		dedup:               NewIdempotencyCache(2000),
 		outbox:              outbox,
@@ -241,6 +250,26 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
 	}
+}
+
+// SetIntentClassifier attaches an optional Stage-2 IntentClassifier override to Engine.
+func (e *Engine) SetIntentClassifier(c IntentClassifier) {
+	if e == nil {
+		return
+	}
+	e.classifierMu.Lock()
+	e.classifier = c
+	e.classifierMu.Unlock()
+}
+
+func (e *Engine) intentClassifier() IntentClassifier {
+	if e == nil {
+		return nil
+	}
+	e.classifierMu.RLock()
+	c := e.classifier
+	e.classifierMu.RUnlock()
+	return c
 }
 
 // ResourceToolProvider returns the built-in resource__read_chunk ToolProvider when DataDir is configured.
@@ -404,7 +433,7 @@ func sanitizeMetricStatus(st string) string {
 
 func sanitizeAdmissionReason(reason string) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "empty_message", "pure_ack", "min_length", "ignore_pattern":
+	case "empty_message", "pure_ack", "pure_cc", "deferred_provide", "exclusive_thread", "stage2_ignore", "min_length", "ignore_pattern":
 		return strings.ToLower(strings.TrimSpace(reason))
 	default:
 		return metricOtherLabel
@@ -465,6 +494,14 @@ func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.E
 // ParseRoute exposes deterministic zero-token routing preview for channel progress hooks.
 func (e *Engine) ParseRoute(text string) RouteResult {
 	return e.router.Parse(text)
+}
+
+// RouteEvent exposes event-aware 6-layer deterministic routing.
+func (e *Engine) RouteEvent(ev sdk.Event) RouteMatch {
+	if e == nil || e.router == nil {
+		return (&Router{}).RouteEvent(ev)
+	}
+	return e.router.RouteEvent(ev)
 }
 
 // PreviewAdmission evaluates Stage-1 admission, routing, and observe mode without side effects.
@@ -721,9 +758,14 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
+	_, extractedQuote := SplitQuotedUtterance(ev)
+	if extractedQuote != "" && strings.TrimSpace(meta[sdk.MetaKeyQuotedText]) == "" {
+		meta[sdk.MetaKeyQuotedText] = extractedQuote
+	}
+
 	// Stage 1a: deterministic pure-Go RE2 admission filter (before any hooks or LLM execution).
 	if e.admission != nil {
-		adm := e.admission.Evaluate(text)
+		adm := e.admission.EvaluateEvent(ev)
 		if adm.Decision == AdmissionDecisionIgnore {
 			durationMS := time.Since(start).Milliseconds()
 			e.recordAdmissionDropMetric(adm.Reason)
@@ -807,8 +849,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
-	// Stage 2: deterministic zero-token routing.
-	route := e.router.Parse(text)
+	// Stage 2: deterministic zero-token event-aware routing.
+	evForRoute := ev
+	evForRoute.Text = text
+	evForRoute.Metadata = meta
+	route := e.router.RouteEvent(evForRoute)
 	if route.Mode == RouteModeIgnore {
 		return HandleResult{
 			RequestID:  ev.RequestID,
@@ -924,8 +969,50 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if gate.RadarMode != "" && meta["radar_mode"] == "" {
 		meta["radar_mode"] = gate.RadarMode
 	}
-	// Stage 5: before_dispatch governance hooks.
-	untrusted := nonEmpty(ev.UntrustedPayload, route.Body)
+	// Stage 5: optional Stage-2 lightweight intent gate (ambiguous non-command group messages, Fail-Open)
+	// followed by before_dispatch governance hooks.
+	utteranceOnly, _ := SplitQuotedUtterance(evForRoute)
+	if cls := e.intentClassifier(); cls != nil && cls.Enabled() &&
+		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
+		route.Prefix == "" {
+		hasClue := strings.TrimSpace(ev.UntrustedPayload) != ""
+		verdict := cls.Classify(ctx, utteranceOnly, hasClue)
+		if !verdict.FellOpen {
+			switch verdict.Intent {
+			case IntentIgnore:
+				durationMS := time.Since(start).Milliseconds()
+				e.recordAdmissionDropMetric("stage2_ignore")
+				e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
+					fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence), durationMS)
+				route.Action = "admission_stage2_ignore"
+				return HandleResult{
+					RequestID:           ev.RequestID,
+					Status:              "ignored",
+					Route:               route,
+					SuppressSourceReply: true,
+					GateState:           &gate,
+					DurationMS:          durationMS,
+				}, nil
+			case IntentMissingClue:
+				durationMS := time.Since(start).Milliseconds()
+				fastPrompt := fmt.Sprintf("%s Could you share the concrete error log, screenshot, or request ID so I can investigate?", e.cfg.Identity.ReplyPrefix)
+				e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
+					fmt.Sprintf("intent=missing_clue confidence=%.2f", verdict.Confidence), durationMS)
+				return HandleResult{
+					RequestID:  ev.RequestID,
+					Status:     defaultShortCircuitStatus,
+					Route:      route,
+					Reply:      fastPrompt,
+					GateState:  &gate,
+					DurationMS: durationMS,
+				}, nil
+			default:
+				meta["intent"] = verdict.Intent
+			}
+		}
+	}
+
+	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText])
 	if e.plugins != nil {
 		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
 			Stage:     sdk.HookStageBeforeDispatch,
@@ -985,19 +1072,33 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	var knowledgeCtx string
 	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
-		retrieved, kbErr := kr.RetrieveForDispatch(
-			ctx,
-			untrusted,
-			e.cfg.Knowledge.Inject.TopK,
-			e.cfg.Knowledge.Inject.MaxChars,
-			e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
-		)
-		if kbErr != nil {
-			logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
-				zap.String("error", logger.RedactSecrets(kbErr.Error())),
+		if meta["intent"] == IntentKBQA {
+			if pubHit, pubErr := kr.RetrieveForDispatch(
+				ctx,
+				untrusted,
+				e.cfg.Knowledge.Inject.TopK,
+				e.cfg.Knowledge.Inject.MaxChars,
+				false,
+			); pubErr == nil && strings.TrimSpace(pubHit) != "" {
+				knowledgeCtx = pubHit
+				meta["kb_published_hit"] = metaFlagTrue
+			}
+		}
+		if knowledgeCtx == "" {
+			retrieved, kbErr := kr.RetrieveForDispatch(
+				ctx,
+				untrusted,
+				e.cfg.Knowledge.Inject.TopK,
+				e.cfg.Knowledge.Inject.MaxChars,
+				e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
 			)
-		} else {
-			knowledgeCtx = retrieved
+			if kbErr != nil {
+				logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
+					zap.String("error", logger.RedactSecrets(kbErr.Error())),
+				)
+			} else {
+				knowledgeCtx = retrieved
+			}
 		}
 	}
 
@@ -1080,7 +1181,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
-	if e.shouldInterceptIntoDMDraft(ev, route, gate) {
+	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
 		return e.interceptRadarDMDraft(ctx, ev, route, gate, dispRes, output, meta, start)
 	}
 
@@ -1575,4 +1676,13 @@ func mergeMap(dst, extra map[string]string) {
 			dst[k] = v
 		}
 	}
+}
+
+func composeUntrustedWithQuoted(untrustedPayload, body, quoted string) string {
+	base := nonEmpty(untrustedPayload, body)
+	q := strings.TrimSpace(quoted)
+	if q == "" || strings.Contains(base, q) {
+		return base
+	}
+	return fmt.Sprintf("[Quoted Context]\n%s\n\n[Message]\n%s", q, base)
 }

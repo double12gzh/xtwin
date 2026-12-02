@@ -190,7 +190,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	}
 	ev.Channel = chName
 
-	route := eng.ParseRoute(ev.Text)
+	route := eng.RouteEvent(ev)
 	var (
 		progressCh sdk.ProgressChannel
 		cardRef    string

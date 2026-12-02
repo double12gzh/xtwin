@@ -473,7 +473,13 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		meta[sdk.MetaKeyReplyTo] = strings.TrimSpace(parentID)
 	}
 	if strings.TrimSpace(chatName) != "" {
-		meta["thread_name"] = strings.TrimSpace(chatName)
+		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(chatName)
+	}
+	if len(mentions) > 0 {
+		meta["mention_count"] = strconv.Itoa(len(mentions))
+	}
+	if quoted := extractFeishuQuotedText(envelope); quoted != "" {
+		meta[sdk.MetaKeyQuotedText] = quoted
 	}
 	return sdk.Event{
 		ID:        eventID,
@@ -496,6 +502,24 @@ func normalizeFeishuChatType(raw string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
+}
+
+func extractFeishuQuotedText(envelope map[string]any) string {
+	for _, key := range []string{sdk.MetaKeyQuotedText, "parent_content", "quote_content"} {
+		if s, ok := envelope[key].(string); ok && strings.TrimSpace(s) != "" {
+			return extractTextFromContent(s)
+		}
+	}
+	if evMap, ok := envelope["event"].(map[string]any); ok {
+		if msgMap, ok2 := evMap["message"].(map[string]any); ok2 {
+			for _, key := range []string{sdk.MetaKeyQuotedText, "parent_content", "quote_content"} {
+				if s, ok3 := msgMap[key].(string); ok3 && strings.TrimSpace(s) != "" {
+					return extractTextFromContent(s)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func mentionsContain(mentions []any, targetOpenID string) bool {

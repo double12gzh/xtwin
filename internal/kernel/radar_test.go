@@ -362,6 +362,50 @@ func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
 		t.Fatalf("expected solo workspace without owner_ids to reply normally, got res=%+v err=%v", soloRes, err)
 	}
 
+	// 1b. Solo workspace with owner_ids (RBAC only, no owner_dm_thread_id, untouched init radar state)
+	// replies directly in group by default, and activates DM_DRAFT once operator explicitly runs `/radar DM_DRAFT`.
+	soloRBACCfg := *soloCfg
+	soloRBACCfg.Workspace.DataDir = filepath.Join(ws, "solo-rbac-data")
+	soloRBACCfg.Gate = config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"odt-owner"}}
+	soloRBACSt, err := store.Open(ctx, soloRBACCfg.Workspace.DataDir, "SR", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = soloRBACSt.Close() }()
+	soloPlainCh := &mockRadarPlainChannel{name: "dingtalk"}
+	soloRBACEng := NewEngine(&soloRBACCfg, soloRBACSt, &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{soloPlainCh}})
+
+	directRes, err := soloRBACEng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_solo_rbac_direct",
+		Channel:  "dingtalk",
+		ActorID:  "odt-bob",
+		ThreadID: "cid-sc05",
+		Text:     "real incident: ingress 503 spike",
+		Metadata: map[string]string{"chat_type": "group", "bot_addressed": "true"},
+	})
+	if err != nil || directRes.SuppressSourceReply || directRes.Status != "ok" || directRes.Reply == "" {
+		t.Fatalf("expected solo workspace with RBAC-only owner_ids to reply directly before explicit /radar DM_DRAFT, got res=%+v err=%v", directRes, err)
+	}
+	if _, err := soloRBACEng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev_solo_enable_radar",
+		Channel: "dingtalk",
+		ActorID: "odt-owner",
+		Text:    "/radar DM_DRAFT",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	interceptedSoloRes, err := soloRBACEng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_solo_rbac_draft",
+		Channel:  "dingtalk",
+		ActorID:  "odt-bob",
+		ThreadID: "cid-sc05",
+		Text:     "second incident after /radar DM_DRAFT",
+		Metadata: map[string]string{"chat_type": "group", "bot_addressed": "true"},
+	})
+	if err != nil || !interceptedSoloRes.SuppressSourceReply || interceptedSoloRes.Approval == nil {
+		t.Fatalf("expected solo workspace to intercept after explicit /radar DM_DRAFT, got res=%+v err=%v", interceptedSoloRes, err)
+	}
+
 	// 2. Plain non-interactive channel (e.g. dingtalk) falls back to Channel.Send to dm:<ownerID> and /digest works on LaneControlRO.
 	teamCfg := &config.Config{
 		Version: "1",

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -33,6 +34,10 @@ const (
 
 var (
 	reExplicitMention = regexp.MustCompile(`(?m)(?:^|\s)@([a-zA-Z0-9_-]+)`)
+	reAnyAtMention    = regexp.MustCompile(`(?:^|[\s,;:([{"'，、])@([^\s@,;:)}"'，。！？、]+)`)
+	rePureCCPhrase    = regexp.MustCompile(`(?i)(?:\bcc\b|\bfyi\b|抄送|请知悉|知悉|同步一下|周知)`)
+	reRequestOrAsk    = regexp.MustCompile(`(?i)(?:\?|？|\b(?:please\s+(?:check|fix|help|review|investigate|look)|can\s+you|could\s+you|why\s+is|how\s+to|what\s+is)\b|请问|帮忙|请协助|排查|看看|看下|为什么|怎么|修复|处理一下)`)
+	reDeferredProvide = regexp.MustCompile(`(?i)(?:^(?:wait(?:\s+a\s+(?:sec|second|min|minute|moment))?|hold\s+on|one\s+(?:sec|moment)|give\s+me\s+a\s+(?:sec|moment|minute))\b.*\b(?:grab|get|collect|fetch|pull|send|share|prepare)\b.*\b(?:log|logs|trace|screenshot|info|details)\b|(?:稍等|等下|等一下|稍后|马上).*(?:整理|捞|抓|发你|发出来|贴一下|提供|补充).*(?:日志|报错|截图|信息|堆栈)?)`)
 
 	pureAckSet = map[string]struct{}{
 		// English
@@ -141,12 +146,14 @@ type AdmissionPreview struct {
 
 // AdmissionFilter evaluates inbound event text using pure-Go RE2 rules before routing or LLM execution.
 type AdmissionFilter struct {
-	enabled        bool
-	filterPureAck  bool
-	minLength      int
-	maxInlineChars int
-	ignorePatterns []*regexp.Regexp
-	router         *Router
+	enabled               bool
+	filterPureAck         bool
+	filterPureCC          bool
+	filterDeferredProvide bool
+	minLength             int
+	maxInlineChars        int
+	ignorePatterns        []*regexp.Regexp
+	router                *Router
 }
 
 // NewAdmissionFilter compiles AdmissionConfig patterns using Go's RE2 engine.
@@ -173,25 +180,48 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 	}
 
 	return &AdmissionFilter{
-		enabled:        cfg.Enabled,
-		filterPureAck:  cfg.PureAckEnabled(),
-		minLength:      minLen,
-		maxInlineChars: maxInline,
-		ignorePatterns: compiled,
-		router:         router,
+		enabled:               cfg.Enabled,
+		filterPureAck:         cfg.PureAckEnabled(),
+		filterPureCC:          cfg.FilterPureCC,
+		filterDeferredProvide: cfg.FilterDeferredProvide,
+		minLength:             minLen,
+		maxInlineChars:        maxInline,
+		ignorePatterns:        compiled,
+		router:                router,
 	}, nil
 }
 
 // Evaluate applies Stage-1 deterministic filtering purely in-memory with zero side effects.
 func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
+	return f.EvaluateEvent(sdk.Event{Text: rawText})
+}
+
+// EvaluateEvent applies Stage-1 deterministic filtering and event-aware routing purely in-memory,
+// isolating the user's new utterance from any quoted reply history.
+func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
+	rawText := ev.Text
+	utteranceRaw, _ := SplitQuotedUtterance(ev)
+
 	var route RouteResult
 	if f != nil && f.router != nil {
-		route = f.router.Parse(rawText)
+		route = f.router.routeEvent(ev, false)
 	} else {
-		route = (&Router{}).Parse(rawText)
+		route = (&Router{}).routeEvent(ev, false)
 	}
 
 	origRunes := utf8.RuneCountInString(rawText)
+	if route.BlockedExclusive {
+		return AdmissionResult{
+			Decision:      AdmissionDecisionIgnore,
+			Reason:        "exclusive_thread",
+			MatchedRule:   "exclusive_thread",
+			Text:          rawText,
+			OriginalChars: origRunes,
+			InlineChars:   origRunes,
+			Route:         route,
+		}
+	}
+
 	if f == nil || !f.enabled {
 		return AdmissionResult{
 			Decision:      AdmissionDecisionAllow,
@@ -202,7 +232,7 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 		}
 	}
 
-	trimmed := strings.TrimSpace(rawText)
+	trimmed := strings.TrimSpace(utteranceRaw)
 	if trimmed == "" {
 		return AdmissionResult{
 			Decision:      AdmissionDecisionIgnore,
@@ -215,7 +245,7 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 		}
 	}
 
-	// Control commands (/status, /help, /gate, /pm status, etc.) always bypass Stage-1 filtering.
+	// Control commands (/status, /help, /digest, /gate, /pm status, etc.) always bypass Stage-1 filtering.
 	if route.Mode == RouteModeControl {
 		return AdmissionResult{
 			Decision:      AdmissionDecisionAllow,
@@ -226,9 +256,10 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 		}
 	}
 
-	explicitAddressed := route.Mode == RouteModeDirect || f.hasExplicitAgentMention(rawText)
+	isPrefixCommand := route.Prefix != ""
+	explicitAddressed := isPrefixCommand || route.MatchedLayer == "mention_alias" || f.hasExplicitAgentMention(utteranceRaw)
 
-	if f.filterPureAck && route.Mode != RouteModeDirect {
+	if f.filterPureAck && !isPrefixCommand {
 		if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {
 			return AdmissionResult{
 				Decision:          AdmissionDecisionIgnore,
@@ -240,6 +271,32 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 				ExplicitAddressed: explicitAddressed,
 				Route:             route,
 			}
+		}
+	}
+
+	if f.filterPureCC && !isPrefixCommand && isPureCCNoise(ev, trimmed) {
+		return AdmissionResult{
+			Decision:          AdmissionDecisionIgnore,
+			Reason:            "pure_cc",
+			MatchedRule:       "filter_pure_cc",
+			Text:              rawText,
+			OriginalChars:     origRunes,
+			InlineChars:       origRunes,
+			ExplicitAddressed: explicitAddressed,
+			Route:             route,
+		}
+	}
+
+	if f.filterDeferredProvide && !isPrefixCommand && isDeferredProvideAck(trimmed) {
+		return AdmissionResult{
+			Decision:          AdmissionDecisionIgnore,
+			Reason:            "deferred_provide",
+			MatchedRule:       "filter_deferred_provide",
+			Text:              rawText,
+			OriginalChars:     origRunes,
+			InlineChars:       origRunes,
+			ExplicitAddressed: explicitAddressed,
+			Route:             route,
 		}
 	}
 
@@ -280,7 +337,7 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 		inlineRunes := origRunes
 		truncated := false
 
-		if route.Mode == RouteModeDirect && route.Prefix != "" {
+		if isPrefixCommand {
 			prefix := route.Prefix + " "
 			prefixRunes := utf8.RuneCountInString(prefix)
 			if f.maxInlineChars > prefixRunes {
@@ -296,10 +353,12 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 			outText, truncated, _, inlineRunes = TruncateInlineText(rawText, f.maxInlineChars)
 		}
 		if truncated {
+			evCopy := ev
+			evCopy.Text = outText
 			if f.router != nil {
-				route = f.router.Parse(outText)
+				route = f.router.routeEvent(evCopy, false)
 			} else {
-				route = (&Router{}).Parse(outText)
+				route = (&Router{}).routeEvent(evCopy, false)
 			}
 			return AdmissionResult{
 				Decision:          AdmissionDecisionAllow,
@@ -322,6 +381,35 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 		ExplicitAddressed: explicitAddressed,
 		Route:             route,
 	}
+}
+
+func isPureCCNoise(ev sdk.Event, utterance string) bool {
+	if ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+		return false
+	}
+	mentionCount := len(reAnyAtMention.FindAllStringSubmatch(utterance, -1))
+	if ev.Metadata != nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(ev.Metadata["mention_count"])); err == nil && n > mentionCount {
+			mentionCount = n
+		}
+	}
+	if mentionCount < 3 {
+		return false
+	}
+	if !rePureCCPhrase.MatchString(utterance) {
+		return false
+	}
+	return !reRequestOrAsk.MatchString(utterance)
+}
+
+func isDeferredProvideAck(utterance string) bool {
+	if utf8.RuneCountInString(utterance) > 80 {
+		return false
+	}
+	if strings.Contains(utterance, "```") || strings.Contains(utterance, "\n") || strings.ContainsAny(utterance, "?？") {
+		return false
+	}
+	return reDeferredProvide.MatchString(strings.TrimSpace(utterance))
 }
 
 func (f *AdmissionFilter) hasExplicitAgentMention(text string) bool {
@@ -443,7 +531,7 @@ func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins Declara
 		return AdmissionPreview{}, err
 	}
 
-	adm := filter.Evaluate(ev.Text)
+	adm := filter.EvaluateEvent(ev)
 	route := adm.Route
 	channel := nonEmpty(strings.TrimSpace(ev.Channel), "cli")
 	actor := strings.TrimSpace(ev.ActorID)

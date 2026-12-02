@@ -530,9 +530,16 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 	}
 	if msg.ReplyToMessage != nil && msg.ReplyToMessage.MessageID > 0 {
 		meta[sdk.MetaKeyReplyTo] = strconv.FormatInt(msg.ReplyToMessage.MessageID, 10)
+		quoted := strings.TrimSpace(msg.ReplyToMessage.Text)
+		if quoted == "" {
+			quoted = strings.TrimSpace(msg.ReplyToMessage.Caption)
+		}
+		if quoted != "" {
+			meta[sdk.MetaKeyQuotedText] = quoted
+		}
 	}
 	if strings.TrimSpace(msg.Chat.Title) != "" {
-		meta["thread_name"] = strings.TrimSpace(msg.Chat.Title)
+		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(msg.Chat.Title)
 	}
 
 	return sdk.Event{

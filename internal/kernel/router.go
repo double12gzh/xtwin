@@ -3,13 +3,17 @@
 package kernel
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 // RouteMode enumerates deterministic router classifications.
@@ -36,34 +40,60 @@ const (
 	ActionInvalid   = "invalid"
 )
 
-// RouteResult is the deterministic output of Router.Parse.
+// RouteResult is the deterministic output of Router.RouteEvent / Router.Parse.
 type RouteResult struct {
-	Mode         string `json:"mode"`
-	Action       string `json:"action,omitempty"`
-	Arg          string `json:"arg,omitempty"`
-	GateMode     string `json:"gate_mode,omitempty"`
-	ExecutorType string `json:"executor_type,omitempty"`
-	RadarMode    string `json:"radar_mode,omitempty"`
-	Prefix       string `json:"prefix,omitempty"`
-	AgentName    string `json:"agent_name,omitempty"`
-	Label        string `json:"label,omitempty"`
-	Body         string `json:"body,omitempty"`
-	Cleaned      string `json:"cleaned,omitempty"`
+	Mode             string `json:"mode"`
+	Action           string `json:"action,omitempty"`
+	Arg              string `json:"arg,omitempty"`
+	GateMode         string `json:"gate_mode,omitempty"`
+	ExecutorType     string `json:"executor_type,omitempty"`
+	RadarMode        string `json:"radar_mode,omitempty"`
+	Prefix           string `json:"prefix,omitempty"`
+	AgentName        string `json:"agent_name,omitempty"`
+	Label            string `json:"label,omitempty"`
+	Body             string `json:"body,omitempty"`
+	Cleaned          string `json:"cleaned,omitempty"`
+	MatchedLayer     string `json:"matched_layer,omitempty"`
+	BlockedExclusive bool   `json:"blocked_exclusive,omitempty"`
 }
+
+// RouteMatch aliases RouteResult for event-aware layered routing.
+type RouteMatch = RouteResult
 
 type prefixRoute struct {
 	AgentName string
 	Label     string
 }
 
-// Router parses incoming event text deterministically using workspace-configured agent routes.
-type Router struct {
+type compiledAgentMatcher struct {
+	AgentName        string
+	Label            string
+	MentionPatterns  []*regexp.Regexp
+	MatchChannels    map[string]struct{}
+	MatchThreads     map[string]struct{}
+	MatchThreadNames []string
+	MatchKeywords    []*regexp.Regexp
+	ExclusiveThread  bool
+}
+
+type routerTable struct {
 	defaultAgent      string
 	coordinatorPrefix string
 	routes            map[string]prefixRoute
 	agents            map[string]prefixRoute
 	agentsLower       map[string]prefixRoute
 	ownerSet          map[string]struct{}
+	matchers          []compiledAgentMatcher
+}
+
+// Router classifies incoming events deterministically across 6 priority layers
+// with Last-Known-Good (LKG) atomic reload safety and a persistent group directory cache.
+type Router struct {
+	mu          sync.Mutex
+	baseCfg     *config.Config
+	extraAgents map[string]config.AgentConfig
+	dirCache    *DirectoryCache
+	table       atomic.Pointer[routerTable]
 }
 
 var (
@@ -71,7 +101,7 @@ var (
 	reHelp     = regexp.MustCompile(`(?i)^/help$`)
 	reDigest   = regexp.MustCompile(`(?i)^/digest$`)
 	reGate     = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine   = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
+	reEngine   = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
 	reRadar    = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
 	rePause    = regexp.MustCompile(`(?i)^/pause$`)
 	reResume   = regexp.MustCompile(`(?i)^/resume$`)
@@ -103,39 +133,171 @@ var (
 
 // NewRouter builds a dynamic Router directly from workspace configuration.
 func NewRouter(cfg *config.Config) *Router {
-	routes := make(map[string]prefixRoute, len(cfg.Agents))
-	agents := make(map[string]prefixRoute, len(cfg.Agents)+1)
-	agentsLower := make(map[string]prefixRoute, len(cfg.Agents)+1)
-
-	agentNames := make([]string, 0, len(cfg.Agents))
-	for name := range cfg.Agents {
-		agentNames = append(agentNames, name)
+	if cfg == nil {
+		cfg = &config.Config{}
 	}
-	sort.Strings(agentNames)
+	r := &Router{
+		baseCfg:     cfg,
+		extraAgents: make(map[string]config.AgentConfig),
+		dirCache:    NewDirectoryCache(cfg.Workspace.DataDir),
+	}
+	tbl, err := buildRouterTable(cfg, nil, false)
+	if err != nil {
+		tbl = &routerTable{
+			defaultAgent: cfg.Roles.Default,
+			routes:       make(map[string]prefixRoute),
+			agents:       make(map[string]prefixRoute),
+			agentsLower:  make(map[string]prefixRoute),
+			ownerSet:     make(map[string]struct{}),
+		}
+	}
+	r.table.Store(tbl)
+	return r
+}
 
-	for _, name := range agentNames {
-		agent := cfg.Agents[name]
+// DirectoryCache returns the Router's persistent group directory cache.
+func (r *Router) DirectoryCache() *DirectoryCache {
+	if r == nil {
+		return nil
+	}
+	return r.dirCache
+}
+
+func (r *Router) currentTable() *routerTable {
+	if r == nil {
+		return &routerTable{}
+	}
+	if tbl := r.table.Load(); tbl != nil {
+		return tbl
+	}
+	return &routerTable{}
+}
+
+// Reload atomically compiles and swaps in an updated routing table from cfg and optional decl.
+// If any MatchKeywords regex or route constraint is invalid, the Last-Known-Good table is retained
+// and ErrConfigInvalid is returned.
+func (r *Router) Reload(cfg *config.Config, decl DeclarativeProvider) error {
+	if r == nil {
+		return errcode.ErrInternal.WithMsg("router is nil")
+	}
+	if cfg == nil {
+		return errcode.ErrConfigInvalid.WithMsg("config is nil")
+	}
+	var extra map[string]config.AgentConfig
+	if decl != nil {
+		extra = decl.DeclarativeAgents()
+	}
+	nextTbl, err := buildRouterTable(cfg, extra, true)
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	r.baseCfg = cfg
+	r.extraAgents = make(map[string]config.AgentConfig, len(extra))
+	for k, v := range extra {
+		r.extraAgents[k] = v
+	}
+	if strings.TrimSpace(cfg.Workspace.DataDir) != "" && r.dirCache == nil {
+		r.dirCache = NewDirectoryCache(cfg.Workspace.DataDir)
+	}
+	r.table.Store(nextTbl)
+	r.mu.Unlock()
+	return nil
+}
+
+// RegisterAgents dynamically merges additional agents/routes (e.g. from L1 declarative plugin packs)
+// without overriding explicit routes already configured in config.yaml.
+func (r *Router) RegisterAgents(extra map[string]config.AgentConfig) {
+	if r == nil || len(extra) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.extraAgents == nil {
+		r.extraAgents = make(map[string]config.AgentConfig, len(extra))
+	}
+	for k, v := range extra {
+		r.extraAgents[k] = v
+	}
+	base := r.baseCfg
+	if base == nil {
+		base = &config.Config{}
+	}
+	if tbl, err := buildRouterTable(base, r.extraAgents, false); err == nil {
+		r.table.Store(tbl)
+	}
+}
+
+func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, strictRegex bool) (*routerTable, error) {
+	routes := make(map[string]prefixRoute, len(cfg.Agents)+len(extra))
+	agents := make(map[string]prefixRoute, len(cfg.Agents)+len(extra)+1)
+	agentsLower := make(map[string]prefixRoute, len(cfg.Agents)+len(extra)+1)
+	matchers := make([]compiledAgentMatcher, 0, len(cfg.Agents)+len(extra))
+
+	addAgent := func(name string, agent cfgAgentSource) error {
 		trimmedName := strings.TrimSpace(name)
 		if trimmedName == "" {
-			continue
+			return nil
 		}
-		label := strings.TrimSpace(agent.RouteLabel)
-		if label == "" {
-			label = trimmedName
+		lowerName := strings.ToLower(trimmedName)
+		if agent.isExtra {
+			if _, exists := agentsLower[lowerName]; exists {
+				if pfx := normalizePrefix(agent.cfg.RoutePrefix); pfx != "" {
+					if _, pfxExists := routes[pfx]; !pfxExists {
+						label := nonEmpty(agent.cfg.RouteLabel, trimmedName)
+						routes[pfx] = prefixRoute{AgentName: trimmedName, Label: label}
+					}
+				}
+				return nil
+			}
 		}
+
+		label := nonEmpty(agent.cfg.RouteLabel, trimmedName)
 		pr := prefixRoute{AgentName: trimmedName, Label: label}
 		agents[trimmedName] = pr
-		agentsLower[strings.ToLower(trimmedName)] = pr
+		agentsLower[lowerName] = pr
 
-		pfx := strings.ToLower(strings.TrimSpace(agent.RoutePrefix))
-		if pfx == "" {
-			continue
+		if pfx := normalizePrefix(agent.cfg.RoutePrefix); pfx != "" {
+			if !agent.isExtra {
+				routes[pfx] = pr
+			} else if _, exists := routes[pfx]; !exists {
+				routes[pfx] = pr
+			}
 		}
-		if !strings.HasPrefix(pfx, "/") {
-			pfx = "/" + pfx
+
+		cm, err := compileAgentMatcher(trimmedName, label, agent.cfg, strictRegex)
+		if err != nil {
+			return err
 		}
-		routes[pfx] = pr
+		if cm.hasRules() {
+			matchers = append(matchers, cm)
+		}
+		return nil
 	}
+
+	baseNames := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		baseNames = append(baseNames, name)
+	}
+	sort.Strings(baseNames)
+	for _, name := range baseNames {
+		if err := addAgent(name, cfgAgentSource{cfg: cfg.Agents[name], isExtra: false}); err != nil {
+			return nil, err
+		}
+	}
+
+	extraNames := make([]string, 0, len(extra))
+	for name := range extra {
+		extraNames = append(extraNames, name)
+	}
+	sort.Strings(extraNames)
+	for _, name := range extraNames {
+		if err := addAgent(name, cfgAgentSource{cfg: extra[name], isExtra: true}); err != nil {
+			return nil, err
+		}
+	}
+
 	if def := strings.TrimSpace(cfg.Roles.Default); def != "" {
 		if _, exists := agentsLower[strings.ToLower(def)]; !exists {
 			pr := prefixRoute{AgentName: def, Label: def}
@@ -152,71 +314,119 @@ func NewRouter(cfg *config.Config) *Router {
 	coordPrefix := ""
 	if cfg.Roles.Coordinator != "" {
 		if coord, ok := cfg.Agents[cfg.Roles.Coordinator]; ok {
-			p := strings.ToLower(strings.TrimSpace(coord.RoutePrefix))
-			if p != "" {
-				if !strings.HasPrefix(p, "/") {
-					p = "/" + p
-				}
-				coordPrefix = p
-			}
+			coordPrefix = normalizePrefix(coord.RoutePrefix)
 		}
 	}
-	return &Router{
+
+	return &routerTable{
 		defaultAgent:      cfg.Roles.Default,
 		coordinatorPrefix: coordPrefix,
 		routes:            routes,
 		agents:            agents,
 		agentsLower:       agentsLower,
 		ownerSet:          owners,
-	}
+		matchers:          matchers,
+	}, nil
 }
 
-// RegisterAgents dynamically merges additional agents/routes (e.g. from L1 declarative plugin packs)
-// without overriding explicit routes already configured in config.yaml.
-func (r *Router) RegisterAgents(extra map[string]config.AgentConfig) {
-	if r.routes == nil {
-		r.routes = make(map[string]prefixRoute)
-	}
-	if r.agents == nil {
-		r.agents = make(map[string]prefixRoute)
-	}
-	if r.agentsLower == nil {
-		r.agentsLower = make(map[string]prefixRoute)
-	}
-	names := make([]string, 0, len(extra))
-	for name := range extra {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+type cfgAgentSource struct {
+	cfg     config.AgentConfig
+	isExtra bool
+}
 
-	for _, name := range names {
-		agent := extra[name]
-		trimmedName := strings.TrimSpace(name)
-		if trimmedName == "" {
-			continue
-		}
-		label := strings.TrimSpace(agent.RouteLabel)
-		if label == "" {
-			label = trimmedName
-		}
-		pr := prefixRoute{AgentName: trimmedName, Label: label}
-		if _, exists := r.agentsLower[strings.ToLower(trimmedName)]; !exists {
-			r.agents[trimmedName] = pr
-			r.agentsLower[strings.ToLower(trimmedName)] = pr
-		}
-
-		pfx := strings.ToLower(strings.TrimSpace(agent.RoutePrefix))
-		if pfx == "" {
-			continue
-		}
-		if !strings.HasPrefix(pfx, "/") {
-			pfx = "/" + pfx
-		}
-		if _, exists := r.routes[pfx]; exists {
-			continue
-		}
-		r.routes[pfx] = pr
+func normalizePrefix(raw string) string {
+	pfx := strings.ToLower(strings.TrimSpace(raw))
+	if pfx == "" {
+		return ""
 	}
+	if !strings.HasPrefix(pfx, "/") {
+		pfx = "/" + pfx
+	}
+	return pfx
+}
+
+func (m compiledAgentMatcher) hasRules() bool {
+	return len(m.MentionPatterns) > 0 ||
+		len(m.MatchThreads) > 0 ||
+		len(m.MatchThreadNames) > 0 ||
+		len(m.MatchKeywords) > 0
+}
+
+func (m compiledAgentMatcher) allowsChannel(channel string) bool {
+	if len(m.MatchChannels) == 0 {
+		return true
+	}
+	_, ok := m.MatchChannels[strings.ToLower(strings.TrimSpace(channel))]
+	return ok
+}
+
+func (m compiledAgentMatcher) hasThreadConstraint() bool {
+	return len(m.MatchThreads) > 0 || len(m.MatchThreadNames) > 0
+}
+
+func (m compiledAgentMatcher) matchesKeyword(utterance string) bool {
+	for _, re := range m.MatchKeywords {
+		if re.MatchString(utterance) {
+			return true
+		}
+	}
+	return false
+}
+
+func compileAgentMatcher(agentName, label string, cfg config.AgentConfig, strictRegex bool) (compiledAgentMatcher, error) {
+	out := compiledAgentMatcher{
+		AgentName:       agentName,
+		Label:           label,
+		ExclusiveThread: cfg.ExclusiveThread,
+	}
+	if len(cfg.MatchChannels) > 0 {
+		out.MatchChannels = make(map[string]struct{}, len(cfg.MatchChannels))
+		for _, ch := range cfg.MatchChannels {
+			if t := strings.ToLower(strings.TrimSpace(ch)); t != "" {
+				out.MatchChannels[t] = struct{}{}
+			}
+		}
+	}
+	if len(cfg.MatchThreads) > 0 {
+		out.MatchThreads = make(map[string]struct{}, len(cfg.MatchThreads))
+		for _, tid := range cfg.MatchThreads {
+			if t := strings.TrimSpace(tid); t != "" {
+				out.MatchThreads[t] = struct{}{}
+			}
+		}
+	}
+	for _, tn := range cfg.MatchThreadNames {
+		if t := strings.TrimSpace(tn); t != "" {
+			out.MatchThreadNames = append(out.MatchThreadNames, t)
+		}
+	}
+	for _, alias := range cfg.MentionAliases {
+		cleanAlias := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(alias), "@"))
+		if cleanAlias == "" {
+			continue
+		}
+		pat := `(?i)(?:^|[\s([{"'，。！？、])@` + regexp.QuoteMeta(cleanAlias) + `(?:$|[\s)\]}"'，。！？、,:;!?])`
+		if re, err := regexp.Compile(pat); err == nil {
+			out.MentionPatterns = append(out.MentionPatterns, re)
+		}
+	}
+	for i, kw := range cfg.MatchKeywords {
+		trimmed := strings.TrimSpace(kw)
+		if trimmed == "" {
+			continue
+		}
+		re, err := regexp.Compile(trimmed)
+		if err != nil {
+			if strictRegex {
+				return compiledAgentMatcher{}, errcode.ErrConfigInvalid.
+					WithMsg(fmt.Sprintf("agents.%s.match_keywords[%d] invalid RE2 regex %q: %v", agentName, i, kw, err)).
+					Wrap(err)
+			}
+			continue
+		}
+		out.MatchKeywords = append(out.MatchKeywords, re)
+	}
+	return out, nil
 }
 
 // ResolveAgent resolves an agent name (exact match first, then case-insensitive) to its
@@ -229,10 +439,11 @@ func (r *Router) ResolveAgent(name string) (agentName, label string, ok bool) {
 	if trimmed == "" {
 		return "", "", false
 	}
-	if pr, exists := r.agents[trimmed]; exists {
+	tbl := r.currentTable()
+	if pr, exists := tbl.agents[trimmed]; exists {
 		return pr.AgentName, pr.Label, true
 	}
-	if pr, exists := r.agentsLower[strings.ToLower(trimmed)]; exists {
+	if pr, exists := tbl.agentsLower[strings.ToLower(trimmed)]; exists {
 		return pr.AgentName, pr.Label, true
 	}
 	return "", "", false
@@ -254,54 +465,221 @@ func (r *Router) AgentLabel(name string) string {
 
 // IsOwnerAllowed returns true when no owner whitelist is configured or actorID is explicitly allowed.
 func (r *Router) IsOwnerAllowed(actorID string) bool {
-	if len(r.ownerSet) == 0 {
+	tbl := r.currentTable()
+	if len(tbl.ownerSet) == 0 {
 		return true
 	}
-	_, ok := r.ownerSet[strings.TrimSpace(actorID)]
+	_, ok := tbl.ownerSet[strings.TrimSpace(actorID)]
 	return ok
 }
 
-// Parse deterministically classifies an incoming text payload.
+// SplitQuotedUtterance separates the user's new utterance from any quoted reply context
+// carried in ev.Metadata["quoted_text"] or leading Markdown `> ` quote lines.
+func SplitQuotedUtterance(ev sdk.Event) (utterance, quoted string) {
+	if ev.Metadata != nil {
+		quoted = strings.TrimSpace(ev.Metadata[sdk.MetaKeyQuotedText])
+	}
+	raw := ev.Text
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return raw, quoted
+	}
+
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	var quoteLines []string
+	idx := 0
+	for idx < len(lines) {
+		lt := strings.TrimSpace(lines[idx])
+		if lt == "" && len(quoteLines) > 0 {
+			idx++
+			break
+		}
+		if strings.HasPrefix(lt, ">") {
+			quoteLines = append(quoteLines, strings.TrimSpace(strings.TrimPrefix(lt, ">")))
+			idx++
+			continue
+		}
+		break
+	}
+	if len(quoteLines) > 0 && idx < len(lines) {
+		rest := strings.TrimSpace(strings.Join(lines[idx:], "\n"))
+		if rest != "" {
+			extractedQuote := strings.Join(quoteLines, "\n")
+			if quoted == "" {
+				quoted = extractedQuote
+			}
+			return rest, quoted
+		}
+	}
+	return raw, quoted
+}
+
+// Parse deterministically classifies an incoming text payload (delegating to RouteEvent).
 func (r *Router) Parse(rawText string) RouteResult {
-	cleaned := strings.TrimSpace(rawText)
+	return r.routeEvent(sdk.Event{Text: rawText}, false)
+}
+
+// RouteEvent deterministically classifies an incoming sdk.Event across 6 strict priority layers:
+//  1. Built-in Control Slash Commands (/status, /help, /digest, /pause, /resume, /gate, /engine, /executor, /radar, /remember, /reset)
+//  2. Explicit /prefix route command
+//  3. @MentionAliases in the user's new utterance (excluding quoted_text)
+//  4. MatchThreads / MatchThreadNames binding (honoring ExclusiveThread + MatchKeywords)
+//  5. MatchKeywords RE2 regex match in the user's new utterance (excluding quoted_text)
+//  6. Roles.Default fallback
+func (r *Router) RouteEvent(ev sdk.Event) RouteMatch {
+	return r.routeEvent(ev, true)
+}
+
+func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
+	var threadTitle string
+	if r != nil && r.dirCache != nil {
+		if observeDirectory {
+			threadTitle = r.dirCache.ObserveEvent(ev)
+		} else {
+			threadTitle = r.dirCache.ResolveEventTitle(ev)
+		}
+	} else {
+		threadTitle = extractEventThreadTitle(ev)
+	}
+
+	cleaned := strings.TrimSpace(ev.Text)
 	if cleaned == "" {
 		return RouteResult{Mode: RouteModeIgnore, Action: "empty_message"}
 	}
-	if ctrl, ok := r.parseControl(cleaned); ok {
+
+	tbl := r.currentTable()
+
+	// Layer 1: Built-in control slash commands.
+	if ctrl, ok := parseControlWithTable(cleaned); ok {
+		ctrl.MatchedLayer = RouteModeControl
 		return ctrl
 	}
+
+	// Layer 2: Explicit /prefix route command (plus coordinator /pm <control> aliases).
 	if m := rePrefix.FindStringSubmatch(cleaned); len(m) > 0 {
 		pfx := strings.ToLower(m[1])
 		body := strings.TrimSpace(m[2])
-		// Support coordinator-prefixed control aliases (e.g. "/pm status", "/pm gate on", "/pm engine multica")
-		// so operators never accidentally dispatch a control check as an agent task.
-		if body != "" && (pfx == r.coordinatorPrefix || pfx == "/pm") {
-			if ctrl, ok := r.parseControl("/" + body); ok {
+		if body != "" && (pfx == tbl.coordinatorPrefix || pfx == "/pm") {
+			if ctrl, ok := parseControlWithTable("/" + body); ok {
 				ctrl.Cleaned = cleaned
+				ctrl.MatchedLayer = RouteModeControl
 				return ctrl
 			}
 		}
-		if route, ok := r.routes[pfx]; ok {
+		if route, ok := tbl.routes[pfx]; ok {
 			return RouteResult{
-				Mode:      RouteModeDirect,
-				Prefix:    pfx,
-				AgentName: route.AgentName,
-				Label:     route.Label,
-				Body:      body,
-				Cleaned:   cleaned,
+				Mode:         RouteModeDirect,
+				Prefix:       pfx,
+				AgentName:    route.AgentName,
+				Label:        route.Label,
+				Body:         body,
+				Cleaned:      cleaned,
+				MatchedLayer: "prefix",
 			}
 		}
 	}
+
+	utteranceRaw, _ := SplitQuotedUtterance(ev)
+	utterance := strings.TrimSpace(utteranceRaw)
+	if utterance == "" {
+		utterance = cleaned
+	}
+
+	// Layer 3: @MentionAliases match against new utterance (excluding quoted_text), respecting MatchChannels.
+	for _, matcher := range tbl.matchers {
+		if len(matcher.MentionPatterns) == 0 || !matcher.allowsChannel(ev.Channel) {
+			continue
+		}
+		for _, re := range matcher.MentionPatterns {
+			if re.MatchString(utterance) {
+				return RouteResult{
+					Mode:         RouteModeDirect,
+					AgentName:    matcher.AgentName,
+					Label:        matcher.Label,
+					Body:         utterance,
+					Cleaned:      cleaned,
+					MatchedLayer: "mention_alias",
+				}
+			}
+		}
+	}
+
+	// Layer 4: MatchThreads / MatchThreadNames binding (exact threadID matchers evaluated before title matchers).
+	for pass := 0; pass < 2; pass++ {
+		for _, matcher := range tbl.matchers {
+			if !matcher.hasThreadConstraint() || !matcher.allowsChannel(ev.Channel) {
+				continue
+			}
+			var matched bool
+			if pass == 0 {
+				if tid := strings.TrimSpace(ev.ThreadID); tid != "" && len(matcher.MatchThreads) > 0 {
+					_, matched = matcher.MatchThreads[tid]
+				}
+			} else if threadTitle != "" && len(matcher.MatchThreadNames) > 0 {
+				for _, pat := range matcher.MatchThreadNames {
+					if MatchesThreadName(threadTitle, pat) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+			if len(matcher.MatchKeywords) == 0 || matcher.matchesKeyword(utterance) {
+				return RouteResult{
+					Mode:         RouteModeDirect,
+					AgentName:    matcher.AgentName,
+					Label:        matcher.Label,
+					Body:         utterance,
+					Cleaned:      cleaned,
+					MatchedLayer: "thread_binding",
+				}
+			}
+			if matcher.ExclusiveThread {
+				return RouteResult{
+					Mode:             RouteModeIgnore,
+					Action:           "exclusive_thread_filtered",
+					AgentName:        matcher.AgentName,
+					Label:            matcher.Label,
+					Cleaned:          cleaned,
+					MatchedLayer:     "exclusive_thread",
+					BlockedExclusive: true,
+				}
+			}
+		}
+	}
+
+	// Layer 5: Global MatchKeywords regex match against new utterance (excluding quoted_text).
+	for _, matcher := range tbl.matchers {
+		if len(matcher.MatchKeywords) == 0 || matcher.hasThreadConstraint() || !matcher.allowsChannel(ev.Channel) {
+			continue
+		}
+		if matcher.matchesKeyword(utterance) {
+			return RouteResult{
+				Mode:         RouteModeDirect,
+				AgentName:    matcher.AgentName,
+				Label:        matcher.Label,
+				Body:         utterance,
+				Cleaned:      cleaned,
+				MatchedLayer: "keyword",
+			}
+		}
+	}
+
+	// Layer 6: Roles.Default fallback.
 	return RouteResult{
-		Mode:      RouteModeDefault,
-		AgentName: r.defaultAgent,
-		Label:     r.defaultAgent,
-		Body:      cleaned,
-		Cleaned:   cleaned,
+		Mode:         RouteModeDefault,
+		AgentName:    tbl.defaultAgent,
+		Label:        tbl.defaultAgent,
+		Body:         utterance,
+		Cleaned:      cleaned,
+		MatchedLayer: RouteModeDefault,
 	}
 }
 
-func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
+func parseControlWithTable(cleaned string) (RouteResult, bool) {
 	if reStatus.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionStatus, Cleaned: cleaned}, true
 	}
