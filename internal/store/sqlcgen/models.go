@@ -56,6 +56,8 @@ type DeferredEvent struct {
 	ExternalEventID string
 	EventJson       string
 	DeferReason     string
+	Status          string
+	MaxAttempts     int64
 	Attempts        int64
 	ExpiresAt       string
 	ReplayedAt      string

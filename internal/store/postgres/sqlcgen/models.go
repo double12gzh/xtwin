@@ -61,6 +61,8 @@ type DeferredEvent struct {
 	ReplayedAt      string
 	CreatedAt       string
 	LeaseUntil      string
+	MaxAttempts     int32
+	Status          string
 }
 
 type Effect struct {

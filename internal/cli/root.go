@@ -216,11 +216,15 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	mcpMgr := mcp.NewManager(cfg.MCPServers)
 	var (
 		tools           sdk.ToolProvider = mcpMgr
+		toolProviders                    = []sdk.ToolProvider{mcpMgr}
 		kbVaults        []knowledge.VaultProvider
 		kbRetriever     kernel.KnowledgeRetriever
 		kbPromoter      kernel.KBPromoter
 		kbDraftProposer kernel.KBDraftProposer
 	)
+	if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+		toolProviders = append(toolProviders, kernel.NewResourceToolProvider(cfg.Workspace.DataDir))
+	}
 	if cfg.Knowledge.Enabled {
 		vaults, _, kbErr := knowledge.BuildVaults(cfg.Knowledge, buildGitVaultOptions(cfg, st)...)
 		if kbErr != nil {
@@ -234,10 +238,13 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbTools := knowledge.NewToolProvider(cfg.Knowledge, st, searcher, vaults...)
 		gov := knowledge.NewGovernor(cfg.Knowledge, st, searcher, syncer, vaults...)
 		kbTools.SetDraftProposer(gov.ProposeDraft)
-		tools = mcp.NewCompositeToolProvider(mcpMgr, kbTools)
+		toolProviders = append(toolProviders, kbTools)
 		kbRetriever = knowledge.NewPreDispatchRetriever(searcher, st)
 		kbPromoter = &promptAwareKBPromoterAdapter{inner: &kernelKBPromoterAdapter{gov: gov}}
 		kbDraftProposer = &kernelKBDraftProposerAdapter{gov: gov}
+	}
+	if len(toolProviders) > 1 {
+		tools = mcp.NewCompositeToolProvider(toolProviders...)
 	}
 
 	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, tools)...)

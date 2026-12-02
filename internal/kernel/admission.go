@@ -337,10 +337,36 @@ func (f *AdmissionFilter) hasExplicitAgentMention(text string) bool {
 	return false
 }
 
-// TruncateInlineText performs UTF-8 rune-safe truncation and appends a concise summary suffix.
-// When raw exceeds maxInline runes, the returned string is guaranteed valid UTF-8 and strictly
-// shorter in rune count than raw (and <= maxInline whenever maxInline >= 1).
+// TruncateWithResource formats raw using the filter's max_inline_chars budget and Head 65% + Tail 35%
+// truncation while preserving any direct agent route prefix and embedding resourceID in the middle marker.
+func (f *AdmissionFilter) TruncateWithResource(raw string, route RouteResult, resourceID string) string {
+	maxInline := defaultAdmissionMaxInlineChars
+	if f != nil && f.maxInlineChars > 0 {
+		maxInline = f.maxInlineChars
+	}
+	if route.Mode == RouteModeDirect && route.Prefix != "" {
+		prefix := route.Prefix + " "
+		prefixRunes := utf8.RuneCountInString(prefix)
+		if maxInline > prefixRunes {
+			bodyTruncated, didTrunc, _, _ := TruncateInlineTextWithResource(route.Body, maxInline-prefixRunes, resourceID)
+			if didTrunc {
+				return prefix + bodyTruncated
+			}
+		}
+	}
+	out, _, _, _ := TruncateInlineTextWithResource(raw, maxInline, resourceID)
+	return out
+}
+
+// TruncateInlineText performs UTF-8 rune-safe Head (65%) + Tail (35%) truncation so stack-bottom
+// panic and root-cause lines are preserved alongside leading context.
 func TruncateInlineText(raw string, maxInline int) (truncatedText string, truncated bool, origRunes int, inlineRunes int) {
+	return TruncateInlineTextWithResource(raw, maxInline, "")
+}
+
+// TruncateInlineTextWithResource performs UTF-8 rune-safe Head (65%) + Tail (35%) truncation,
+// embedding resourceID in the middle marker when non-empty.
+func TruncateInlineTextWithResource(raw string, maxInline int, resourceID string) (truncatedText string, truncated bool, origRunes int, inlineRunes int) {
 	if maxInline <= 0 {
 		maxInline = defaultAdmissionMaxInlineChars
 	}
@@ -350,22 +376,53 @@ func TruncateInlineText(raw string, maxInline int) (truncatedText string, trunca
 		return raw, false, origRunes, origRunes
 	}
 
-	suffix := fmt.Sprintf("\n\n[truncated: kept %d/%d chars]", maxInline, origRunes)
-	suffixRunes := utf8.RuneCountInString(suffix)
-	if maxInline > suffixRunes {
-		keep := maxInline - suffixRunes
-		suffix = fmt.Sprintf("\n\n[truncated: kept %d/%d chars]", keep, origRunes)
-		actualSuffixRunes := utf8.RuneCountInString(suffix)
-		if keep+actualSuffixRunes > maxInline && keep > (keep+actualSuffixRunes-maxInline) {
-			keep -= keep + actualSuffixRunes - maxInline
-			suffix = fmt.Sprintf("\n\n[truncated: kept %d/%d chars]", keep, origRunes)
+	resID := strings.TrimSpace(resourceID)
+	buildMarker := func(omitted int) string {
+		if resID != "" {
+			return fmt.Sprintf("\n...[truncated %d chars; resource_id=%s]...\n", omitted, resID)
 		}
-		out := string(runes[:keep]) + suffix
+		return fmt.Sprintf("\n...[truncated %d/%d chars]...\n", omitted, origRunes)
+	}
+
+	worstMarker := buildMarker(origRunes)
+	worstMarkerRunes := utf8.RuneCountInString(worstMarker)
+	if maxInline > worstMarkerRunes+4 {
+		keep := maxInline - worstMarkerRunes
+		marker := buildMarker(origRunes - keep)
+		actualMarkerRunes := utf8.RuneCountInString(marker)
+		if keep+actualMarkerRunes > maxInline {
+			keep = maxInline - actualMarkerRunes
+			marker = buildMarker(origRunes - keep)
+		}
+		headKeep := (keep * 65) / 100
+		if headKeep < 1 {
+			headKeep = 1
+		}
+		tailKeep := keep - headKeep
+		if tailKeep < 1 {
+			tailKeep = 1
+			headKeep = keep - 1
+		}
+		out := string(runes[:headKeep]) + marker + string(runes[origRunes-tailKeep:])
 		return out, true, origRunes, utf8.RuneCountInString(out)
 	}
 
-	if maxInline > 3 {
-		out := string(runes[:maxInline-3]) + "..."
+	if maxInline > 4 {
+		avail := maxInline - 3
+		headKeep := (avail * 65) / 100
+		if headKeep < 1 {
+			headKeep = 1
+		}
+		tailKeep := avail - headKeep
+		if tailKeep < 1 {
+			tailKeep = 1
+			headKeep = avail - 1
+		}
+		out := string(runes[:headKeep]) + "..." + string(runes[origRunes-tailKeep:])
+		return out, true, origRunes, utf8.RuneCountInString(out)
+	}
+	if maxInline == 4 {
+		out := string(runes[:1]) + "..."
 		return out, true, origRunes, utf8.RuneCountInString(out)
 	}
 	out := string(runes[:maxInline])

@@ -4,30 +4,45 @@ SET lease_until = sqlc.arg(lease_until)::text
 WHERE id IN (
 	SELECT id
 	FROM deferred_events
-	WHERE replayed_at = ''
+	WHERE status = 'pending'
+	  AND replayed_at = ''
 	  AND expires_at > sqlc.arg(now_time)::text
 	  AND (lease_until = '' OR lease_until <= sqlc.arg(now_time)::text)
 	ORDER BY created_at ASC, id ASC
 	LIMIT sqlc.arg(batch_limit)::integer
 	FOR UPDATE SKIP LOCKED
 )
-RETURNING id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at;
+RETURNING id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at;
 
 -- name: ListPendingDeferredEvents :many
-SELECT id, source, external_event_id, event_json, defer_reason, attempts, expires_at, replayed_at, created_at
+SELECT id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at
 FROM deferred_events
-WHERE replayed_at = '' AND expires_at > $1
+WHERE status = 'pending' AND replayed_at = '' AND expires_at > $1
+ORDER BY created_at ASC, id ASC
+LIMIT $2;
+
+-- name: ListDeadLetterDeferredEvents :many
+SELECT id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at
+FROM deferred_events
+WHERE status = 'dead_letter' AND expires_at > $1
 ORDER BY created_at ASC, id ASC
 LIMIT $2;
 
 -- name: MarkDeferredReplayed :exec
 UPDATE deferred_events
-SET replayed_at = $1, lease_until = ''
+SET replayed_at = $1, status = 'replayed', lease_until = ''
 WHERE id = $2;
 
 -- name: IncrementDeferredAttempt :exec
 UPDATE deferred_events
-SET attempts = attempts + 1, defer_reason = $1, lease_until = ''
+SET attempts = attempts + 1,
+    defer_reason = $1,
+    lease_until = '',
+    status = CASE
+        WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN 12 ELSE max_attempts END)
+        THEN 'dead_letter'
+        ELSE status
+    END
 WHERE id = $2;
 
 -- name: PruneExpiredDeferredEvents :execrows

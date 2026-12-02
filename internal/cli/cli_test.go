@@ -745,3 +745,38 @@ func (b *blockingTestExecutor) Execute(ctx context.Context, _ sdk.DispatchReques
 	return sdk.DispatchResult{}, ctx.Err()
 }
 
+func TestDeferredListStatusDeadLetterCLI(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "dl-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poison, _, err := st.EnqueueDeferredEvent(ctx, "telegram", "cli-poison-1", `{"text":"bad"}`, "poison", time.Hour, 10)
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	for i := 0; i < store.DefaultDeferredMaxAttempts; i++ {
+		if err := st.IncrementDeferredAttempt(ctx, poison.ID, "boom"); err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = st.Close()
+
+	dlOut, err := runCLIForTest(t, "deferred", "list", "--workspace", ws, "--status", "dead_letter")
+	if err != nil {
+		t.Fatalf("deferred list --status dead_letter failed: %v\nout=%s", err, dlOut)
+	}
+	if !strings.Contains(dlOut, `"cli-poison-1"`) || !strings.Contains(dlOut, `"dead_letter"`) {
+		t.Fatalf("expected dead-letter event in CLI output, got %s", dlOut)
+	}
+}

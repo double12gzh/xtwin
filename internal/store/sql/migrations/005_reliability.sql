@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS deferred_events (
 	external_event_id TEXT NOT NULL,
 	event_json TEXT NOT NULL,
 	defer_reason TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'pending',
+	max_attempts INTEGER NOT NULL DEFAULT 12,
 	attempts INTEGER NOT NULL DEFAULT 0,
 	expires_at TEXT NOT NULL,
 	replayed_at TEXT NOT NULL DEFAULT '',

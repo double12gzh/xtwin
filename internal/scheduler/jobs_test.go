@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
@@ -209,5 +210,68 @@ func TestForgePRReconcilerProtectsDirtyWorktreeAndRemovesCleanWorktree(t *testin
 	}
 	if !sawEvilAlert {
 		t.Fatalf("expected dirty_worktree alert for dangerous worktree %s, got %+v", evilTask.ID, resEvil.Alerts)
+	}
+}
+
+func TestDataRetentionPrunerPrunesAgedResourcesAndSkipsSymlinks(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, dataDir, "PR", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	resDir := filepath.Join(dataDir, "resources")
+	if err := os.MkdirAll(resDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	agedTxt := filepath.Join(resDir, "old-trace.txt")
+	freshTxt := filepath.Join(resDir, "fresh-trace.txt")
+	nonTxt := filepath.Join(resDir, "keep.json")
+	outsideTarget := filepath.Join(t.TempDir(), "outside.txt")
+	symLink := filepath.Join(resDir, "sym-old.txt")
+
+	for _, p := range []string{agedTxt, freshTxt, nonTxt, outsideTarget} {
+		if err := os.WriteFile(p, []byte("payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().UTC().Add(-45 * 24 * time.Hour)
+	if err := os.Chtimes(agedTxt, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(nonTxt, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(outsideTarget, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, symLink); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: dataDir},
+		Outbox:    config.OutboxConfig{RetentionDays: 30},
+	}
+	pruner := NewDataRetentionPrunerJob(cfg, st)
+	res, err := pruner.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("DataRetentionPrunerJob.Run failed: %v", err)
+	}
+	if res.Changed != 1 {
+		t.Fatalf("expected exactly 1 aged .txt resource pruned, got %+v", res)
+	}
+	if _, err := os.Stat(agedTxt); !os.IsNotExist(err) {
+		t.Fatalf("expected aged .txt deleted, statErr=%v", err)
+	}
+	for _, survive := range []string{freshTxt, nonTxt, outsideTarget} {
+		if _, err := os.Stat(survive); err != nil {
+			t.Fatalf("expected %s to survive resource pruning, statErr=%v", survive, err)
+		}
+	}
+	if _, err := os.Lstat(symLink); err != nil {
+		t.Fatalf("expected symlink entry itself skipped (never followed or unlinked as .txt regular), err=%v", err)
 	}
 }

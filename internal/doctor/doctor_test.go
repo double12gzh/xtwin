@@ -187,6 +187,30 @@ func TestDoctorOutboxUncertainAndDeferredQueue(t *testing.T) {
 	if defChk.State != sdk.HealthWarning || !strings.Contains(defChk.Detail, "2") || !strings.Contains(defChk.Detail, "capacity=2") {
 		t.Fatalf("unexpected deferred_queue check: %#v", defChk)
 	}
+
+	// 4. Mark d2 replayed and exhaust d1 to dead_letter -> pending=0, dead_letter=1 STILL warns in doctor!
+	pendingAll, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range pendingAll {
+		if item.ID == d1.ID {
+			for i := 0; i < 12; i++ {
+				if incErr := st.IncrementDeferredAttempt(ctx, d1.ID, "poison"); incErr != nil {
+					t.Fatal(incErr)
+				}
+			}
+		} else {
+			if mErr := st.MarkDeferredReplayed(ctx, item.ID); mErr != nil {
+				t.Fatal(mErr)
+			}
+		}
+	}
+	sumDL := Run(ctx, cfg, st, host)
+	dlChk := findDoctorCheck(t, sumDL, "deferred_queue")
+	if dlChk.State != sdk.HealthWarning || !strings.Contains(dlChk.Detail, "dead-letter") {
+		t.Fatalf("expected HealthWarning for dead-letter deferred event when pending=0, got %#v", dlChk)
+	}
 }
 
 func TestDoctorDisabledKnowledgeOmitsKBCards(t *testing.T) {

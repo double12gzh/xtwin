@@ -7,6 +7,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -22,11 +23,12 @@ const (
 	// DraftVerificationBanner flags draft or unverified notes in search results.
 	DraftVerificationBanner = "[Draft - 待人工核验]"
 
-	defaultSearchTopK = 5
-	maxSearchTopK     = 50
-	minCandidateLimit = 50
-	rrfK              = 60.0
-	maxSnippetRunes   = 240
+	defaultSearchTopK      = 5
+	maxSearchTopK          = 50
+	minCandidateLimit      = 50
+	rrfK                   = 60.0
+	maxSnippetRunes        = 240
+	hitSnippetWindowRadius = 120
 
 	exactBonusMax  = 0.015
 	exactBonusHalf = 25.0
@@ -117,6 +119,7 @@ func WithSearchNow(nowFn func() time.Time) SearchOption {
 // exact identifier/path/tag matching, and optional Fail-Open cosine similarity.
 type Searcher struct {
 	store    store.KnowledgeStore
+	vaultsMu sync.RWMutex
 	vaults   map[string]VaultProvider
 	embedder *Embedder
 	nowFn    func() time.Time
@@ -138,6 +141,33 @@ func NewSearcher(st store.KnowledgeStore, opts ...SearchOption) *Searcher {
 		}
 	}
 	return s
+}
+
+// SetVaults registers or updates VaultProvider instances used for deep links and full-body hit snippets.
+func (s *Searcher) SetVaults(vaults ...VaultProvider) {
+	if s == nil {
+		return
+	}
+	s.vaultsMu.Lock()
+	defer s.vaultsMu.Unlock()
+	if s.vaults == nil {
+		s.vaults = make(map[string]VaultProvider)
+	}
+	for _, v := range vaults {
+		if v != nil && strings.TrimSpace(v.ID()) != "" {
+			s.vaults[v.ID()] = v
+		}
+	}
+}
+
+func (s *Searcher) lookupVault(vaultID string) VaultProvider {
+	if s == nil {
+		return nil
+	}
+	s.vaultsMu.RLock()
+	v := s.vaults[vaultID]
+	s.vaultsMu.RUnlock()
+	return v
 }
 
 // Search executes 3-way hybrid RRF retrieval with hard SQL filters, governance scoring,
@@ -227,7 +257,7 @@ func (s *Searcher) Search(ctx context.Context, req SearchRequest) (SearchResult,
 
 	hits := make([]SearchHit, 0, len(ranked))
 	for _, c := range ranked {
-		hits = append(hits, s.buildSearchHit(c))
+		hits = append(hits, s.buildSearchHit(ctx, trimmedQuery, c))
 	}
 	result.Hits = hits
 	result.Total = len(hits)
@@ -466,10 +496,10 @@ func governanceBoost(note store.KBNote) float64 {
 	return 0
 }
 
-func (s *Searcher) buildSearchHit(c *rrfCandidate) SearchHit {
+func (s *Searcher) buildSearchHit(ctx context.Context, query string, c *rrfCandidate) SearchHit {
 	note := c.note
 	deepLink := note.RelPath
-	if v, ok := s.vaults[note.VaultID]; ok && v != nil {
+	if v := s.lookupVault(note.VaultID); v != nil {
 		deepLink = v.DeepLink(note.RelPath)
 	}
 
@@ -480,7 +510,7 @@ func (s *Searcher) buildSearchHit(c *rrfCandidate) SearchHit {
 		draftBanner = DraftVerificationBanner
 	}
 
-	snippet := buildSearchSnippet(note)
+	snippet := s.extractHitSnippet(ctx, query, note)
 	return SearchHit{
 		NoteID:       note.ID,
 		VaultID:      note.VaultID,
@@ -779,4 +809,162 @@ func buildSearchSnippet(note store.KBNote) string {
 	}
 	collapsed := strings.Join(strings.Fields(src), " ")
 	return truncateRunes(collapsed, maxSnippetRunes)
+}
+
+func (s *Searcher) extractHitSnippet(ctx context.Context, query string, note store.KBNote) string {
+	if v := s.lookupVault(note.VaultID); v != nil {
+		if vf, err := v.ReadFile(ctx, note.RelPath); err == nil && len(vf.Content) > 0 {
+			var bodyText string
+			if doc, fmErr := ParseDocument(vf.Content); fmErr == nil {
+				bodyText = doc.Body
+			} else {
+				bodyText = stripBrokenFrontmatter(string(vf.Content))
+			}
+			if collapsed := strings.Join(strings.Fields(bodyText), " "); collapsed != "" {
+				if win, ok := extractQueryMatchWindow(collapsed, query, hitSnippetWindowRadius); ok {
+					return win
+				}
+				return truncateRunes(collapsed, maxSnippetRunes)
+			}
+		}
+	}
+	fallback := buildSearchSnippet(note)
+	if win, ok := extractQueryMatchWindow(fallback, query, hitSnippetWindowRadius); ok {
+		return win
+	}
+	return fallback
+}
+
+func extractQueryMatchWindow(collapsed, query string, radius int) (string, bool) {
+	bodyRunes := []rune(collapsed)
+	if len(bodyRunes) == 0 {
+		return "", false
+	}
+	primaryTerms, fallbackNGrams := collectSnippetMatchTerms(query)
+	if len(primaryTerms) == 0 && len(fallbackNGrams) == 0 {
+		return "", false
+	}
+
+	lowerBody := make([]rune, len(bodyRunes))
+	for i, r := range bodyRunes {
+		lowerBody[i] = unicode.ToLower(r)
+	}
+
+	bestStart, bestLen := findBestTermMatch(lowerBody, primaryTerms, false)
+	if bestStart < 0 && len(fallbackNGrams) > 0 {
+		bestStart, bestLen = findBestTermMatch(lowerBody, fallbackNGrams, true)
+	}
+	if bestStart < 0 {
+		return "", false
+	}
+
+	winStart := max(0, bestStart-radius)
+	winEnd := min(len(bodyRunes), bestStart+bestLen+radius)
+	excerpt := strings.TrimSpace(string(bodyRunes[winStart:winEnd]))
+	prefix := ""
+	if winStart > 0 {
+		prefix = "..."
+	}
+	suffix := ""
+	if winEnd < len(bodyRunes) {
+		suffix = "..."
+	}
+	return prefix + excerpt + suffix, true
+}
+
+func findBestTermMatch(lowerBody []rune, terms []string, preferLonger bool) (int, int) {
+	bestStart := -1
+	bestLen := 0
+	for _, term := range terms {
+		termRunes := []rune(term)
+		if len(termRunes) == 0 || len(termRunes) > len(lowerBody) {
+			continue
+		}
+		if preferLonger && bestStart >= 0 && len(termRunes) < bestLen {
+			break
+		}
+		lowerTerm := make([]rune, len(termRunes))
+		for i, r := range termRunes {
+			lowerTerm[i] = unicode.ToLower(r)
+		}
+		idx := indexRuneSlice(lowerBody, lowerTerm)
+		if idx < 0 {
+			continue
+		}
+		if preferLonger {
+			if bestStart < 0 || len(lowerTerm) > bestLen || (len(lowerTerm) == bestLen && idx < bestStart) {
+				bestStart = idx
+				bestLen = len(lowerTerm)
+			}
+		} else if bestStart < 0 || idx < bestStart || (idx == bestStart && len(lowerTerm) > bestLen) {
+			bestStart = idx
+			bestLen = len(lowerTerm)
+		}
+	}
+	return bestStart, bestLen
+}
+
+func collectSnippetMatchTerms(query string) (primary []string, fallback []string) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	add := func(dst *[]string, s string) {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return
+		}
+		if utf8.RuneCountInString(t) < 2 && !containsHanRune(t) {
+			return
+		}
+		key := strings.ToLower(t)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		*dst = append(*dst, t)
+	}
+	add(&primary, trimmed)
+	for _, id := range ExtractQueryIdentifiers(trimmed) {
+		add(&primary, id)
+	}
+	for _, tok := range strings.Fields(trimmed) {
+		cleaned := strings.TrimFunc(tok, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' && r != '/' && r != '.'
+		})
+		add(&primary, cleaned)
+	}
+	for _, tok := range TokenizeQuery(trimmed) {
+		add(&fallback, tok)
+	}
+	sort.SliceStable(fallback, func(i, j int) bool {
+		return utf8.RuneCountInString(fallback[i]) > utf8.RuneCountInString(fallback[j])
+	})
+	return primary, fallback
+}
+
+func indexRuneSlice(haystack, needle []rune) int {
+	n := len(needle)
+	if n == 0 || n > len(haystack) {
+		return -1
+	}
+	limit := len(haystack) - n
+	first := needle[0]
+	for i := 0; i <= limit; i++ {
+		if haystack[i] != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if haystack[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }

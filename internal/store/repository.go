@@ -118,6 +118,7 @@ type EffectStore interface {
 type DeferredEventStore interface {
 	EnqueueDeferredEvent(ctx context.Context, source, externalEventID, eventJSON, deferReason string, ttl time.Duration, maxItems int) (DeferredEvent, bool, error)
 	ListPendingDeferredEvents(ctx context.Context, limit int) ([]DeferredEvent, error)
+	ListDeadLetterDeferredEvents(ctx context.Context, limit int) ([]DeferredEvent, error)
 	MarkDeferredReplayed(ctx context.Context, id string) error
 	IncrementDeferredAttempt(ctx context.Context, id, reason string) error
 	PruneExpiredDeferredEvents(ctx context.Context) (int64, error)
