@@ -113,7 +113,7 @@ func (r *EffectRunner) RunWithOptions(ctx context.Context, kind, idempotencyKey 
 	}
 
 	errJSON := marshalEffectErrorJSON(execErr.Error())
-	if errors.Is(execErr, errcode.ErrEffectRejected) {
+	if isDeterministicEffectRejection(execErr) {
 		fin, finErr := r.store.FinalizeEffect(finCtx, eff.ID, store.EffectStatusDropped, errJSON)
 		if finErr != nil {
 			logger.Warn(ctx, "failed finalizing dropped outbox effect",
@@ -125,7 +125,7 @@ func (r *EffectRunner) RunWithOptions(ctx context.Context, kind, idempotencyKey 
 				WithMsg(logger.RedactSecrets(finErr.Error())).
 				Wrap(redactCauseError(finErr))
 		}
-		return EffectOutcome{Effect: fin, ResultJSON: fin.ResultJSON}, execErr
+		return EffectOutcome{Effect: fin, ResultJSON: fin.ResultJSON}, redactDeterministicError(execErr)
 	}
 
 	fin, finErr := r.store.FinalizeEffect(finCtx, eff.ID, store.EffectStatusUnknown, errJSON)
@@ -177,6 +177,33 @@ func (e *redactedSentinelError) Is(target error) bool {
 		}
 	}
 	return false
+}
+
+func isDeterministicEffectRejection(err error) bool {
+	return errors.Is(err, errcode.ErrEffectRejected) ||
+		errors.Is(err, errcode.ErrConfigInvalid) ||
+		errors.Is(err, errcode.ErrParamMissing) ||
+		errors.Is(err, errcode.ErrParamInvalid) ||
+		errors.Is(err, errcode.ErrUnauthorized)
+}
+
+func redactDeterministicError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ec *errcode.ErrCode
+	if errors.As(err, &ec) && ec != nil {
+		cp := *ec
+		cp.Msg = logger.RedactSecrets(err.Error())
+		if ec.ActionHint != "" {
+			cp.ActionHint = logger.RedactSecrets(ec.ActionHint)
+		}
+		if ec.Cause != nil {
+			cp.Cause = redactCauseError(ec.Cause)
+		}
+		return &cp
+	}
+	return redactCauseError(err)
 }
 
 func redactCauseError(err error) error {

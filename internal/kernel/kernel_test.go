@@ -2910,3 +2910,157 @@ func TestHookAndEventTrustedControlPlaneMetadataSanitized(t *testing.T) {
 		t.Fatalf("unexpected hook/event metadata after sanitization: %#v", capExec.reqs[1].Metadata)
 	}
 }
+
+type flakyApprovalExec struct {
+	calls int
+	err   error
+}
+
+func (f *flakyApprovalExec) Name() string { return "flaky" }
+func (f *flakyApprovalExec) Execute(_ context.Context, _ sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	f.calls++
+	if f.err != nil {
+		return sdk.DispatchResult{}, f.err
+	}
+	return sdk.DispatchResult{Executor: "flaky", Output: "completed", ExternalID: "ext-42"}, nil
+}
+func (f *flakyApprovalExec) Health(context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "flaky", Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+
+func TestApprovalExecutionGuardsTaskConsistencyAndUncertainReconciliation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "G", config.GateAllManual, "flaky")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	exec := &flakyApprovalExec{}
+	ch := &fakeDraftChannel{}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant":    {RoutePrefix: "/ask"},
+			"shadow-agent": {RoutePrefix: "/shadow", AdmissionMode: config.AdmissionModeObserve},
+		},
+		Executor: config.ExecutorConfig{Type: "flaky", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"flaky": exec},
+		channels:  []sdk.Channel{ch},
+	})
+
+	task, err := st.CreateTask(ctx, "Deploy example-service", "assistant", store.TaskStatusPending, "feishu", "", "req-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Deploy example-service", ApprovalPayload{
+		TaskID: task.ID,
+		Prompt: "deploy v1.2",
+	}, "feishu", "chat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftApr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Draft reply", ApprovalPayload{
+		SourceKind:   "im_group",
+		SourceChatID: "chat-1",
+		DraftReply:   "ack",
+	}, "feishu", "chat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Paused gate MUST block both executeApprovedAction and executeDraftReply while keeping approvals pending!
+	if _, err := st.SetPaused(ctx, true, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when gate is paused, got %v", err)
+	}
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: draftApr.ID, Action: "send_draft_reply", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked on draft reply when gate is paused, got %v", err)
+	}
+	if gotApr, _ := st.GetApproval(ctx, apr.ID); gotApr.Status != store.ApprovalPending {
+		t.Fatalf("expected approval to stay pending while paused, got %q", gotApr.Status)
+	}
+	if gotDraft, _ := st.GetApproval(ctx, draftApr.ID); gotDraft.Status != store.ApprovalPending {
+		t.Fatalf("expected draft approval to stay pending while paused, got %q", gotDraft.Status)
+	}
+	if _, err := st.SetPaused(ctx, false, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Observe-mode agent MUST block approval execution before any external side effect!
+	obsApr, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "shadow-agent", "Shadow task", ApprovalPayload{
+		Prompt: "do not execute externally",
+	}, "feishu", "chat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: obsApr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for observe-mode agent approval, got %v", err)
+	}
+	if gotObs, _ := st.GetApproval(ctx, obsApr.ID); gotObs.Status != store.ApprovalPending {
+		t.Fatalf("expected observe-mode approval to stay pending, got %q", gotObs.Status)
+	}
+
+	// 3. Uncertain executor failure MUST NOT mark task in_progress, and MUST mark approval uncertain!
+	exec.err = errors.New("upstream gateway 504 timeout")
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrEffectUncertain) {
+		t.Fatalf("expected ErrEffectUncertain on timeout, got %v", err)
+	}
+	if gotTask, _ := st.GetTask(ctx, task.ID); gotTask.Status != store.TaskStatusPending {
+		t.Fatalf("expected task status to remain %q when outbox fails, got %q", store.TaskStatusPending, gotTask.Status)
+	}
+	if gotApr, _ := st.GetApproval(ctx, apr.ID); gotApr.Status != store.ApprovalUncertain {
+		t.Fatalf("expected approval status %q after uncertain outbox failure, got %q", store.ApprovalUncertain, gotApr.Status)
+	}
+
+	// Double-click while uncertain MUST be rejected with ErrEffectUncertain and 0 new executor calls.
+	exec.err = nil
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"}); !errors.Is(err, errcode.ErrEffectUncertain) {
+		t.Fatalf("expected ErrEffectUncertain on double-click while uncertain, got %v", err)
+	}
+	if exec.calls != 1 {
+		t.Fatalf("expected 1 total executor call (no double execution), got %d", exec.calls)
+	}
+
+	// 4. Reconciling effect to succeeded transitions approval to approved in the same transaction!
+	uncEffs, err := st.ListEffects(ctx, store.EffectFilterUncertain, 10)
+	if err != nil || len(uncEffs) != 1 {
+		t.Fatalf("expected 1 uncertain effect, got %+v err=%v", uncEffs, err)
+	}
+	if _, err := st.ReconcileEffect(ctx, uncEffs[0].ID, store.EffectStatusSucceeded, "verified downstream job running", "ops-lead"); err != nil {
+		t.Fatalf("ReconcileEffect failed: %v", err)
+	}
+	if gotApr, _ := st.GetApproval(ctx, apr.ID); gotApr.Status != store.ApprovalApproved {
+		t.Fatalf("expected approval status approved after ReconcileEffect(succeeded), got %q", gotApr.Status)
+	}
+	dupOut, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr.ID, Action: "approve", ActorID: "owner-1"})
+	if err != nil || dupOut.Status != "already_decided" || exec.calls != 1 {
+		t.Fatalf("expected already_decided after reconciliation to succeeded, got %+v calls=%d err=%v", dupOut, exec.calls, err)
+	}
+
+	// 5. Successful dispatch updates task status to in_progress AFTER executor succeeds!
+	task2, err := st.CreateTask(ctx, "Deploy order-api", "assistant", store.TaskStatusPending, "feishu", "", "req-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr2, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Deploy order-api", ApprovalPayload{
+		TaskID: task2.ID,
+		Prompt: "deploy v2",
+	}, "feishu", "chat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := eng.HandleAction(ctx, sdk.ActionEvent{ApprovalID: apr2.ID, Action: "approve", ActorID: "owner-1"})
+	if err != nil || out2.Status != store.ApprovalApproved {
+		t.Fatalf("expected apr2 approval to succeed, got %+v err=%v", out2, err)
+	}
+	if gotTask2, _ := st.GetTask(ctx, task2.ID); gotTask2.Status != store.TaskStatusInProgress {
+		t.Fatalf("expected task2 status %q after successful dispatch, got %q", store.TaskStatusInProgress, gotTask2.Status)
+	}
+}

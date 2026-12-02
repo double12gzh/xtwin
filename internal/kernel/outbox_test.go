@@ -395,3 +395,76 @@ func TestOutboxErrorsUnwrapRedactsSecretsAndPreservesSentinels(t *testing.T) {
 		assertNoSecrets(t, "errcode errors.Unwrap(err)", u.Error())
 	}
 }
+
+func TestOutboxPreFlightDeterministicErrorsFinalizeDroppedAndRedactSecrets(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	runner := NewEffectRunner(st)
+	sentinels := []*errcode.ErrCode{
+		errcode.ErrEffectRejected,
+		errcode.ErrConfigInvalid,
+		errcode.ErrParamMissing,
+		errcode.ErrParamInvalid,
+		errcode.ErrUnauthorized,
+	}
+
+	for i, sentinel := range sentinels {
+		key := fmt.Sprintf("det-drop-%d", i)
+		secretToken := "sk-proj-detsecret1234567890abcdef"
+		out, runErr := runner.RunWithOptions(ctx, "channel.send", key, `{"n":1}`, EffectRunOptions{
+			MaxAttempts:       2,
+			AllowRetryDropped: true,
+		}, func(context.Context) (string, error) {
+			return "", sentinel.WithMsg("validation failed with " + secretToken)
+		})
+		if !errors.Is(runErr, sentinel) {
+			t.Fatalf("case %d (%s): expected errors.Is(%v), got %v", i, sentinel.Category, sentinel, runErr)
+		}
+		if errors.Is(runErr, errcode.ErrEffectUncertain) {
+			t.Fatalf("case %d (%s): deterministic error must NOT wrap as ErrEffectUncertain: %v", i, sentinel.Category, runErr)
+		}
+		if strings.Contains(runErr.Error(), secretToken) {
+			t.Fatalf("case %d (%s): leaked secret in returned error: %q", i, sentinel.Category, runErr.Error())
+		}
+		if out.Effect.Status != store.EffectStatusDropped {
+			t.Fatalf("case %d (%s): expected dropped status, got %q", i, sentinel.Category, out.Effect.Status)
+		}
+		if strings.Contains(out.Effect.ResultJSON, secretToken) {
+			t.Fatalf("case %d (%s): leaked secret in ResultJSON: %q", i, sentinel.Category, out.Effect.ResultJSON)
+		}
+
+		// Verify retry immediately works without manual reconciliation because status is dropped!
+		out2, retryErr := runner.RunWithOptions(ctx, "channel.send", key, `{"n":1}`, EffectRunOptions{
+			MaxAttempts:       2,
+			AllowRetryDropped: true,
+		}, func(context.Context) (string, error) {
+			return `{"recovered":true}`, nil
+		})
+		if retryErr != nil || out2.Effect.Status != store.EffectStatusSucceeded {
+			t.Fatalf("case %d (%s): expected retry after deterministic drop to succeed, got %+v err=%v", i, sentinel.Category, out2, retryErr)
+		}
+	}
+
+	// Wrapped deterministic error + secret in ActionHint must redact BOTH outer wrapper and ActionHint!
+	hintSecret := "sk-proj-hintsecret1234567890abcdef"
+	outerSecret := "tok_outer_bearer_999"
+	_, wrapErr := runner.Run(ctx, "channel.send", "det-wrapped-hint", `{}`, func(context.Context) (string, error) {
+		inner := errcode.ErrConfigInvalid.WithMsg("invalid token").WithHint("export KEY=" + hintSecret)
+		return "", fmt.Errorf("preflight Bearer %s: %w", outerSecret, inner)
+	})
+	if !errors.Is(wrapErr, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected wrapped ErrConfigInvalid, got %v", wrapErr)
+	}
+	if strings.Contains(wrapErr.Error(), outerSecret) || !strings.Contains(wrapErr.Error(), "preflight") {
+		t.Fatalf("expected outer context preserved and outer secret redacted, got %q", wrapErr.Error())
+	}
+	var gotEC *errcode.ErrCode
+	if !errors.As(wrapErr, &gotEC) || strings.Contains(gotEC.ActionHint, hintSecret) {
+		t.Fatalf("expected ActionHint redacted on returned *errcode.ErrCode, got %+v", gotEC)
+	}
+}

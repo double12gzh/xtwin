@@ -69,6 +69,7 @@ type ApprovalStore interface {
 	ListApprovals(ctx context.Context, status string, limit int) ([]Approval, error)
 	TransitionApproval(ctx context.Context, id, newStatus, actor string) (Approval, bool, error)
 	SetApprovalExternalRef(ctx context.Context, id, externalRef string) error
+	MarkApprovalUncertain(ctx context.Context, id, actor, externalRef string) (Approval, error)
 	ReopenApproval(ctx context.Context, id string) error
 }
 

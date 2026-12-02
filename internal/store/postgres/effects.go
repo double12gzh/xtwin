@@ -278,9 +278,13 @@ func (s *Store) ReserveEffect(ctx context.Context, effectKind, idempotencyKey, p
 				fmt.Sprintf("effect %s (%s:%s) was dropped (attempts=%d/%d)", existing.ID, kind, key, existing.AttemptCount, existing.MaxAttempts),
 			)
 		}
+		dropReason := existing.ResultJSON
+		if strings.TrimSpace(dropReason) == "" {
+			dropReason = existing.ReconcileEvidence
+		}
 		auditList := appendPriorDroppedEntry(existing.PriorDroppedAudit, store.PriorDroppedEntry{
 			Attempt:   existing.AttemptCount,
-			Reason:    logger.RedactSecrets(existing.ResultJSON),
+			Reason:    logger.RedactSecrets(dropReason),
 			DroppedAt: existing.UpdatedAt,
 		})
 		existing.Status = store.EffectStatusRunning
@@ -475,10 +479,74 @@ func (s *Store) ReconcileEffect(ctx context.Context, id, targetStatus, evidence,
 	); updErr != nil {
 		return store.Effect{}, errcode.ErrInternal.Wrap(updErr)
 	}
+
+	linkedApprovalID := store.ExtractLinkedApprovalID(eff.IdempotencyKey, eff.PayloadJSON)
+	var aprChanged bool
+	if linkedApprovalID != "" {
+		var aprKind, aprPayload string
+		scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT kind, payload_json FROM approvals WHERE id = $1 AND status = $2 FOR UPDATE`,
+			linkedApprovalID, store.ApprovalUncertain,
+		).Scan(&aprKind, &aprPayload)
+		if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+			return store.Effect{}, errcode.ErrInternal.Wrap(scanErr)
+		}
+		if scanErr == nil {
+			var aprRes sql.Result
+			var aprErr error
+			if target == store.EffectStatusSucceeded {
+				aprRes, aprErr = tx.ExecContext(
+					ctx,
+					`UPDATE approvals
+					 SET status = $1,
+					     decided_by = CASE WHEN BTRIM(decided_by) = '' THEN $2::text ELSE decided_by END,
+					     decided_at = CASE WHEN BTRIM(decided_at) = '' THEN $3::text ELSE decided_at END,
+					     updated_at = $4
+					 WHERE id = $5 AND status = $6`,
+					store.ApprovalApproved, actor, eff.UpdatedAt, eff.UpdatedAt, linkedApprovalID, store.ApprovalUncertain,
+				)
+				if aprErr == nil && !strings.EqualFold(strings.TrimSpace(aprKind), store.ApprovalKindKBPromote) {
+					var parsed store.ApprovalPayload
+					if json.Unmarshal([]byte(aprPayload), &parsed) == nil && strings.TrimSpace(parsed.TaskID) != "" {
+						if _, tErr := tx.ExecContext(
+							ctx,
+							`UPDATE tasks SET status = $1, updated_at = $2 WHERE id = $3 AND status = $4`,
+							store.TaskStatusInProgress, eff.UpdatedAt, strings.TrimSpace(parsed.TaskID), store.TaskStatusPending,
+						); tErr != nil {
+							return store.Effect{}, errcode.ErrInternal.Wrap(tErr)
+						}
+					}
+				}
+			} else {
+				aprRes, aprErr = tx.ExecContext(
+					ctx,
+					`UPDATE approvals
+					 SET status = $1, decided_by = '', decided_at = '', updated_at = $2
+					 WHERE id = $3 AND status = $4`,
+					store.ApprovalPending, eff.UpdatedAt, linkedApprovalID, store.ApprovalUncertain,
+				)
+			}
+			if aprErr != nil {
+				return store.Effect{}, errcode.ErrInternal.Wrap(aprErr)
+			}
+			if n, rowsErr := aprRes.RowsAffected(); rowsErr == nil && n > 0 {
+				aprChanged = true
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return store.Effect{}, errcode.ErrInternal.Wrap(err)
 	}
 	_ = s.NotifyChange(ctx, store.ChangeEventEffectReconciled, eff.ID, actor)
+	if aprChanged {
+		aprEvent := store.ChangeEventApprovalTransitioned
+		if target == store.EffectStatusDropped {
+			aprEvent = store.ChangeEventApprovalReopened
+		}
+		_ = s.NotifyChange(ctx, aprEvent, linkedApprovalID, actor)
+	}
 	return eff, nil
 }
 
