@@ -11,8 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -361,9 +365,15 @@ func TestDingTalkCommandFreshnessAndAudit(t *testing.T) {
 		t.Fatal("expected stale card action to be rejected")
 	}
 
+	// Flattened card action event with stale createAt inside raw["body"] (without raw["payload"]) must also be rejected!
+	staleFlatBodyCard := fmt.Sprintf(`{"type":"user_card_action_triggered","event_id":"e_card_flat_stale","body":{"createAt":%d,"a2uiEvent":{"action":{"context":{"action":"approve","approval_id":"APR-2B"}}},"bizInfoDTO":{"bizId":"b2b","openConversationId":"cid_1"},"operatorDTO":{"openDingTalkId":"odt_alice"}}}`, now.Add(-5*time.Minute).UnixMilli())
+	if _, ok := ch.AcceptInboundEvent(ctx, staleFlatBodyCard); ok {
+		t.Fatal("expected stale flattened raw.body card action to be rejected")
+	}
+
 	entries := audit.list()
-	if len(entries) != 3 {
-		t.Fatalf("expected 3 audit rejection entries, got %d: %#v", len(entries), entries)
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 audit rejection entries, got %d: %#v", len(entries), entries)
 	}
 	for i, e := range entries {
 		if e.Status != "rejected" || e.Actor != "odt_alice" || e.RequestID == "" {
@@ -491,5 +501,395 @@ func TestDingTalkSelfEchoAndReplyPrefixFiltering(t *testing.T) {
 	humanMsg := `{"type":"user_im_message_receive_at_me","event_id":"e10","message_id":"m10","conversation_id":"c1","sender":"Alice","sender_open_dingtalk_id":"u_alice","robotCode":"bot_code_123","content":"@XTwin help"}`
 	if ev, ok := ch.AcceptInboundEvent(ctx, humanMsg); !ok || ev.Text != "help" {
 		t.Fatalf("expected human message mentioning bot to be accepted, ok=%v ev=%#v", ok, ev)
+	}
+}
+
+func TestDingTalkA2UICardCallbacksAndEnvelopeUnwrapping(t *testing.T) {
+	cases := []struct {
+		name           string
+		rawLine        string
+		wantID         string
+		wantKind       string
+		wantActorID    string
+		wantActorName  string
+		wantThreadID   string
+		wantText       string
+		wantApprovalID string
+		wantAction     string
+		wantBizID      string
+		wantOpenID     string
+		wantUserID     string
+		wantSubID      string
+	}{
+		{
+			name: "a2uiEvent_action_context_with_openDingTalkId_and_openConversationId",
+			rawLine: `{
+				"type": "user_card_action_triggered",
+				"subscribe_id": "sub_a2ui_1",
+				"payload": {
+					"body": {
+						"callbackId": "cb_a2ui_101",
+						"a2uiEvent": {
+							"action": {
+								"name": "approve_btn",
+								"context": {
+									"approval_id": "APR-101",
+									"action": "approve"
+								}
+							}
+						},
+						"bizInfoDTO": {
+							"bizId": "biz_card_101",
+							"openConversationId": "cid_open_grp_1"
+						},
+						"operatorDTO": {
+							"openDingTalkId": "DdOwnerOpenID01",
+							"userId": "staff_001",
+							"uid": 90001,
+							"nick": "Ops Lead"
+						}
+					}
+				}
+			}`,
+			wantID:         "cb_a2ui_101",
+			wantKind:       "action",
+			wantActorID:    "DdOwnerOpenID01",
+			wantActorName:  "Ops Lead",
+			wantThreadID:   "cid_open_grp_1",
+			wantText:       "approve",
+			wantApprovalID: "APR-101",
+			wantAction:     "approve",
+			wantBizID:      "biz_card_101",
+			wantOpenID:     "DdOwnerOpenID01",
+			wantUserID:     "staff_001",
+			wantSubID:      "sub_a2ui_1",
+		},
+		{
+			name: "a2uiEvent_direct_action_fields_and_nested_string_data_envelope",
+			rawLine: `{
+				"event_id": "evt_outer_202",
+				"subscribe_id": "sub_outer_202",
+				"data": "{\"event_type\":\"user_card_action_triggered\",\"payload\":{\"body\":{\"a2uiEvent\":{\"action\":{\"approval_id\":\"APR-202\",\"action\":\"reject\"}},\"bizInfoDTO\":{\"bizId\":\"biz_202\",\"conversationId\":\"cid_conv_202\"},\"operatorDTO\":{\"open_dingtalk_id\":\"DdOwnerOpenID02\",\"staffId\":\"emp_202\",\"name\":\"Reviewer\"}}}}"
+			}`,
+			wantID:         "evt_outer_202",
+			wantKind:       "action",
+			wantActorID:    "DdOwnerOpenID02",
+			wantActorName:  "Reviewer",
+			wantThreadID:   "cid_conv_202",
+			wantText:       "reject",
+			wantApprovalID: "APR-202",
+			wantAction:     "reject",
+			wantBizID:      "biz_202",
+			wantOpenID:     "DdOwnerOpenID02",
+			wantUserID:     "emp_202",
+			wantSubID:      "sub_outer_202",
+		},
+		{
+			name: "legacy_actionData_context_fallback_and_deterministic_id",
+			rawLine: `{
+				"type": "user_card_action_triggered",
+				"payload": {
+					"body": {
+						"actionData": {
+							"context": {
+								"approval_id": "APR-303",
+								"action": "defer"
+							}
+						},
+						"bizInfoDTO": {
+							"bizId": "biz_303"
+						},
+						"conversationContextDTO": {
+							"cid": "cid_legacy_303"
+						},
+						"operatorDTO": {
+							"uid": 30303
+						}
+					}
+				}
+			}`,
+			wantID:         "dt:card:biz_303:APR-303:defer",
+			wantKind:       "action",
+			wantActorID:    "30303",
+			wantActorName:  "",
+			wantThreadID:   "cid_legacy_303",
+			wantText:       "defer",
+			wantApprovalID: "APR-303",
+			wantAction:     "defer",
+			wantBizID:      "biz_303",
+			wantOpenID:     "",
+			wantUserID:     "30303",
+			wantSubID:      "",
+		},
+		{
+			name: "nested_string_data_envelope_for_im_message",
+			rawLine: `{
+				"event_id": "evt_im_wrap_1",
+				"subscribe_id": "sub_im_wrap_1",
+				"data": "{\"event_type\":\"user_im_message_receive_at_me\",\"message_id\":\"m_wrap_1\",\"conversation_id\":\"cid_wrap_1\",\"sender\":\"Ops Lead\",\"sender_open_dingtalk_id\":\"DdOwnerOpenID01\",\"content\":\"@XTwin /status\"}"
+			}`,
+			wantID:        "evt_im_wrap_1",
+			wantKind:      "user_im_message_receive_at_me",
+			wantActorID:   "DdOwnerOpenID01",
+			wantActorName: "Ops Lead",
+			wantThreadID:  "cid_wrap_1",
+			wantText:      "/status",
+			wantOpenID:    "DdOwnerOpenID01",
+			wantSubID:     "sub_im_wrap_1",
+		},
+		{
+			name: "a2uiEvent_outcome_only_card_and_empty_inner_event_id_preserves_outer",
+			rawLine: `{
+				"event_id": "evt_outer_keep",
+				"data": "{\"type\":\"user_card_action_triggered\",\"event_id\":\"\",\"payload\":{\"body\":{\"a2uiEvent\":{\"action\":{\"context\":{\"outcome\":\"acknowledged\"}}},\"bizInfoDTO\":{\"bizId\":\"biz_out_1\",\"openConversationId\":\"cid_out_1\"},\"operatorDTO\":{\"openDingTalkId\":\"DdUserOut1\"}}}}"
+			}`,
+			wantID:       "evt_outer_keep",
+			wantKind:     "card",
+			wantActorID:  "DdUserOut1",
+			wantThreadID: "cid_out_1",
+			wantText:     "acknowledged",
+			wantBizID:    "biz_out_1",
+			wantOpenID:   "DdUserOut1",
+		},
+		{
+			name: "non_approval_a2uiEvent_with_action_field_and_outcome_stays_card_not_action",
+			rawLine: `{
+				"type": "user_card_action_triggered",
+				"event_id": "evt_non_apr_out",
+				"payload": {
+					"body": {
+						"a2uiEvent": {
+							"action": {
+								"action": "ack_btn",
+								"context": {
+									"outcome": "acknowledged"
+								}
+							}
+						},
+						"bizInfoDTO": {
+							"bizId": "biz_out_2",
+							"openConversationId": "cid_out_2"
+						},
+						"operatorDTO": {
+							"openDingTalkId": "DdUserOut2"
+						}
+					}
+				}
+			}`,
+			wantID:       "evt_non_apr_out",
+			wantKind:     "card",
+			wantActorID:  "DdUserOut2",
+			wantThreadID: "cid_out_2",
+			wantText:     "acknowledged",
+			wantBizID:    "biz_out_2",
+			wantOpenID:   "DdUserOut2",
+		},
+		{
+			name: "a2uiEvent_string_action_with_top_level_context_and_map_data_envelope",
+			rawLine: `{
+				"event_id": "evt_map_env_404",
+				"subscribe_id": "sub_map_404",
+				"data": {
+					"event_type": "user_card_action_triggered",
+					"payload": {
+						"body": {
+							"a2uiEvent": {
+								"action": "approve",
+								"context": {
+									"approval_id": "APR-404"
+								}
+							},
+							"bizInfoDTO": {
+								"bizId": "biz_404",
+								"openConversationId": "cid_404"
+							},
+							"operatorDTO": {
+								"openDingTalkId": "DdOwner404",
+								"nick": "Approver 404"
+							}
+						}
+					}
+				}
+			}`,
+			wantID:         "evt_map_env_404",
+			wantKind:       "action",
+			wantActorID:    "DdOwner404",
+			wantActorName:  "Approver 404",
+			wantThreadID:   "cid_404",
+			wantText:       "approve",
+			wantApprovalID: "APR-404",
+			wantAction:     "approve",
+			wantBizID:      "biz_404",
+			wantOpenID:     "DdOwner404",
+			wantSubID:      "sub_map_404",
+		},
+		{
+			name: "a2uiEvent_action_name_fallback_when_approval_id_present",
+			rawLine: `{
+				"type": "user_card_action_triggered",
+				"event_id": "evt_name_405",
+				"payload": {
+					"body": {
+						"a2uiEvent": {
+							"action": {
+								"name": "approve",
+								"context": {
+									"approval_id": "APR-405"
+								}
+							}
+						},
+						"bizInfoDTO": {
+							"bizId": "biz_405",
+							"openConversationId": "cid_405"
+						},
+						"operatorDTO": {
+							"openDingTalkId": "DdOwner405"
+						}
+					}
+				}
+			}`,
+			wantID:         "evt_name_405",
+			wantKind:       "action",
+			wantActorID:    "DdOwner405",
+			wantThreadID:   "cid_405",
+			wantText:       "approve",
+			wantApprovalID: "APR-405",
+			wantAction:     "approve",
+			wantBizID:      "biz_405",
+			wantOpenID:     "DdOwner405",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev, ok := ParseInboundEvent(tc.rawLine)
+			if !ok {
+				t.Fatalf("expected ParseInboundEvent to succeed for %s", tc.name)
+			}
+			if ev.ID != tc.wantID || ev.Kind != tc.wantKind || ev.ActorID != tc.wantActorID ||
+				ev.ActorName != tc.wantActorName || ev.ThreadID != tc.wantThreadID || ev.Text != tc.wantText {
+				t.Fatalf("unexpected parsed Event: %#v", ev)
+			}
+			if tc.wantApprovalID != "" && ev.Metadata["approval_id"] != tc.wantApprovalID {
+				t.Fatalf("approval_id = %q, want %q", ev.Metadata["approval_id"], tc.wantApprovalID)
+			}
+			if tc.wantAction != "" && ev.Metadata["action"] != tc.wantAction {
+				t.Fatalf("action = %q, want %q", ev.Metadata["action"], tc.wantAction)
+			}
+			if tc.wantBizID != "" && (ev.Metadata["biz_id"] != tc.wantBizID || ev.Metadata["callback_token"] != tc.wantBizID) {
+				t.Fatalf("biz_id/callback_token = %q/%q, want %q", ev.Metadata["biz_id"], ev.Metadata["callback_token"], tc.wantBizID)
+			}
+			if ev.Metadata["sender_open_dingtalk_id"] != tc.wantOpenID {
+				t.Fatalf("sender_open_dingtalk_id = %q, want %q", ev.Metadata["sender_open_dingtalk_id"], tc.wantOpenID)
+			}
+			if ev.Metadata["sender_user_id"] != tc.wantUserID {
+				t.Fatalf("sender_user_id = %q, want %q", ev.Metadata["sender_user_id"], tc.wantUserID)
+			}
+			if tc.wantSubID != "" && ev.Metadata["subscribe_id"] != tc.wantSubID {
+				t.Fatalf("subscribe_id = %q, want %q", ev.Metadata["subscribe_id"], tc.wantSubID)
+			}
+		})
+	}
+
+	// Malformed or non-object data strings must not panic and must reject empty/incomplete action context cleanly.
+	for _, bad := range []string{
+		`{"type":"user_card_action_triggered","data":"not-json"}`,
+		`{"type":"user_card_action_triggered","data":"[1,2,3]"}`,
+		`{"type":"user_card_action_triggered","payload":{"body":{"a2uiEvent":{"action":{"context":{}}}}}}`,
+		`{"type":"user_card_action_triggered","payload":{"body":{"a2uiEvent":{"action":{"action":"open_url","context":{}}}}}}`,
+		`{"type":"user_card_action_triggered","payload":{"body":{"a2uiEvent":{"action":{"context":{"approval_id":"APR-MISSING-ACTION"}}}}}}`,
+	} {
+		if _, ok := ParseInboundEvent(bad); ok {
+			t.Fatalf("expected invalid/incomplete card payload to return ok=false: %s", bad)
+		}
+	}
+}
+
+func TestDingTalkA2UICardOwnerAlignmentEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetSolo,
+		Workspace: config.WorkspaceConfig{
+			Name:         "dt-e2e-align",
+			TaskIDPrefix: "D",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"DdOwnerOpenID01"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+
+	apr, err := eng.RequestApproval(ctx, "task_dispatch", "assistant", "Run check", kernel.ApprovalPayload{Prompt: "echo aligned"}, "dingtalk", "cid_open_grp_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Intruder A2UI card callback inside stringified `data` envelope is rejected by gate.owner_ids.
+	intruderRaw := fmt.Sprintf(`{"event_id":"evt_dt_bad","data":%q}`, fmt.Sprintf(
+		`{"type":"user_card_action_triggered","payload":{"body":{"a2uiEvent":{"action":{"context":{"approval_id":%q,"action":"approve"}}},"bizInfoDTO":{"bizId":"biz_intruder","openConversationId":"cid_open_grp_1"},"operatorDTO":{"openDingTalkId":"DdIntruder99","uid":88888,"nick":"Intruder"}}}}`,
+		apr.ID,
+	))
+	badEv, ok := ch.AcceptInboundEvent(ctx, intruderRaw)
+	if !ok {
+		t.Fatal("expected intruder card event to parse")
+	}
+	_, badErr := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:    badEv.Metadata["approval_id"],
+		Action:        badEv.Metadata["action"],
+		ActorID:       badEv.ActorID,
+		CallbackToken: badEv.Metadata["callback_token"],
+		Channel:       ch.Name(),
+		ThreadID:      badEv.ThreadID,
+		Metadata:      badEv.Metadata,
+	})
+	if !errors.Is(badErr, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner openDingTalkId, got %v", badErr)
+	}
+
+	// 2. Owner A2UI card callback with matching openDingTalkId (even though uid differs!) authorizes cleanly.
+	ownerRaw := fmt.Sprintf(`{"event_id":"evt_dt_ok","data":%q}`, fmt.Sprintf(
+		`{"type":"user_card_action_triggered","payload":{"body":{"a2uiEvent":{"action":{"context":{"approval_id":%q,"action":"approve"}}},"bizInfoDTO":{"bizId":"biz_owner","openConversationId":"cid_open_grp_1"},"operatorDTO":{"openDingTalkId":"DdOwnerOpenID01","uid":12345,"nick":"Ops Lead"}}}}`,
+		apr.ID,
+	))
+	okEv, ok := ch.AcceptInboundEvent(ctx, ownerRaw)
+	if !ok {
+		t.Fatal("expected owner card event to parse")
+	}
+	outcome, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:    okEv.Metadata["approval_id"],
+		Action:        okEv.Metadata["action"],
+		ActorID:       okEv.ActorID,
+		CallbackToken: okEv.Metadata["callback_token"],
+		Channel:       ch.Name(),
+		ThreadID:      okEv.ThreadID,
+		Metadata:      okEv.Metadata,
+	})
+	if err != nil || outcome.Status != store.ApprovalApproved {
+		t.Fatalf("expected owner A2UI card approval to succeed, outcome=%#v err=%v", outcome, err)
+	}
+	storedApr, err := st.GetApproval(ctx, apr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedApr.DecidedBy != "DdOwnerOpenID01" {
+		t.Fatalf("expected decided_by='DdOwnerOpenID01', got %q", storedApr.DecidedBy)
 	}
 }
