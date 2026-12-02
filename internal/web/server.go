@@ -55,6 +55,8 @@ const (
 	csrfCookieName      = "xtwin_csrf"
 	csrfHeaderName      = "X-XTwin-CSRF"
 	sessionMaxAgeSec    = 8 * 3600
+	healthzCacheTTL     = 60 * time.Second
+	httpLatencyRingSize = 512
 	metricOtherValue    = "other"
 	routeHealthz        = "/healthz"
 	routeConsoleLogin   = "/console/login"
@@ -127,16 +129,22 @@ type Options struct {
 
 // Server exposes the embedded Web UI and structured JSON control-plane API.
 type Server struct {
-	opts          Options
-	addr          string
-	authToken     string
-	isLoopback    bool
-	expectedHosts []allowedHostRule
-	sessionKey    []byte
-	handler       http.Handler
-	eventsHub     *changeHub
-	metricsMu     sync.Mutex
-	httpRequests  map[httpMetricKey]int64
+	opts             Options
+	addr             string
+	authToken        string
+	isLoopback       bool
+	expectedHosts    []allowedHostRule
+	sessionKey       []byte
+	handler          http.Handler
+	eventsHub        *changeHub
+	healthMu         sync.Mutex
+	healthCheckedAt  time.Time
+	healthOK         bool
+	metricsMu        sync.Mutex
+	httpRequests     map[httpMetricKey]int64
+	httpLatencies    [httpLatencyRingSize]float64
+	httpLatencyIdx   int
+	httpLatencyCount int
 }
 
 // New constructs a validated Web Console Server.
@@ -266,8 +274,15 @@ func (s *Server) buildRouter() http.Handler {
 		mux.Handle("/", fileServer)
 	}
 
-	// Unauthenticated health probe (minimal metadata only).
+	// Unauthenticated health probe (60s cached lightweight store check, minimal metadata only, zero PII).
 	mux.HandleFunc("GET "+routeHealthz, func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkStoreHealthCached(r.Context()) {
+			writeJSON(r.Context(), w, http.StatusServiceUnavailable, map[string]any{
+				"status":        "degraded",
+				"auth_required": s.authToken != "",
+			})
+			return
+		}
 		writeJSON(r.Context(), w, http.StatusOK, map[string]any{
 			"status":        "ok",
 			"auth_required": s.authToken != "",
@@ -503,26 +518,29 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	p50MS, p95MS := s.snapshotHTTPLatencyQuantiles()
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"workspace":           cfg.Workspace.Name,
-		"preset":              cfg.Preset,
-		"display_name":        cfg.Identity.DisplayName,
-		"executor_type":       activeExec,
-		"executor_model":      cfg.Executor.Model,
-		"available_executors": executors,
-		"gate":                gate,
-		"agents":              agents,
-		"channels":            channels,
-		"plugin_count":        pluginCount,
-		"mcp_count":           len(cfg.MCPServers),
-		"pending_approvals":   len(pending),
-		"plugins_dir":         cfg.Workspace.PluginsDir,
-		"agents_dir":          agentsDir,
-		"workspace_root":      cfg.WorkspaceRoot,
-		"budget_limit_usd":    cfg.Budget.MonthlyLimitUSD,
-		"store_backend":       s.opts.Store.BackendName(),
-		"realtime_events":     s.eventsHub != nil,
-		"version":             version.Get(),
+		"workspace":                    cfg.Workspace.Name,
+		"preset":                       cfg.Preset,
+		"display_name":                 cfg.Identity.DisplayName,
+		"executor_type":                activeExec,
+		"executor_model":               cfg.Executor.Model,
+		"available_executors":          executors,
+		"gate":                         gate,
+		"agents":                       agents,
+		"channels":                     channels,
+		"plugin_count":                 pluginCount,
+		"mcp_count":                    len(cfg.MCPServers),
+		"pending_approvals":            len(pending),
+		"plugins_dir":                  cfg.Workspace.PluginsDir,
+		"agents_dir":                   agentsDir,
+		"workspace_root":               cfg.WorkspaceRoot,
+		"budget_limit_usd":             cfg.Budget.MonthlyLimitUSD,
+		"store_backend":                s.opts.Store.BackendName(),
+		"realtime_events":              s.eventsHub != nil,
+		"http_request_duration_p50_ms": p50MS,
+		"http_request_duration_p95_ms": p95MS,
+		"version":                      version.Get(),
 	})
 }
 
@@ -1571,10 +1589,40 @@ func (w *statusCaptureWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+func (s *Server) checkStoreHealthCached(ctx context.Context) bool {
+	now := time.Now()
+	s.healthMu.Lock()
+	if !s.healthCheckedAt.IsZero() && now.Sub(s.healthCheckedAt) < healthzCacheTTL {
+		ok := s.healthOK
+		s.healthMu.Unlock()
+		return ok
+	}
+	s.healthMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := s.opts.Store.GetGateState(probeCtx)
+	healthy := err == nil
+
+	s.healthMu.Lock()
+	s.healthCheckedAt = time.Now()
+	s.healthOK = healthy
+	s.healthMu.Unlock()
+	return healthy
+}
+
+func (s *Server) expireHealthCacheForTest() {
+	s.healthMu.Lock()
+	s.healthCheckedAt = time.Time{}
+	s.healthMu.Unlock()
+}
+
 func (s *Server) httpMetricsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
+		durMS := float64(time.Since(start).Microseconds()) / 1000.0
 		key := httpMetricKey{
 			Method: sanitizeHTTPMethod(r.Method),
 			Route:  classifyMetricRoute(r.URL.Path),
@@ -1582,6 +1630,11 @@ func (s *Server) httpMetricsMiddleware(next http.Handler) http.Handler {
 		}
 		s.metricsMu.Lock()
 		s.httpRequests[key]++
+		s.httpLatencies[s.httpLatencyIdx] = durMS
+		s.httpLatencyIdx = (s.httpLatencyIdx + 1) % httpLatencyRingSize
+		if s.httpLatencyCount < httpLatencyRingSize {
+			s.httpLatencyCount++
+		}
 		s.metricsMu.Unlock()
 	})
 }
@@ -1594,6 +1647,29 @@ func (s *Server) snapshotHTTPMetrics() map[httpMetricKey]int64 {
 		out[k] = v
 	}
 	return out
+}
+
+func (s *Server) snapshotHTTPLatencyQuantiles() (p50MS, p95MS float64) {
+	s.metricsMu.Lock()
+	n := s.httpLatencyCount
+	if n == 0 {
+		s.metricsMu.Unlock()
+		return 0, 0
+	}
+	samples := make([]float64, n)
+	copy(samples, s.httpLatencies[:n])
+	s.metricsMu.Unlock()
+
+	sort.Float64s(samples)
+	idx50 := (50*n + 99) / 100
+	if idx50 < 1 {
+		idx50 = 1
+	}
+	idx95 := (95*n + 99) / 100
+	if idx95 < 1 {
+		idx95 = 1
+	}
+	return samples[idx50-1], samples[idx95-1]
 }
 
 func sanitizeHTTPMethod(m string) string {
@@ -1764,6 +1840,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("# HELP xtwin_kb_search_hits_total Total knowledge base note hits recorded in telemetry.\n")
 	b.WriteString("# TYPE xtwin_kb_search_hits_total counter\n")
 	fmt.Fprintf(&b, "xtwin_kb_search_hits_total %d\n", snap.KBSearchHitsTotal)
+
+	p50MS, p95MS := s.snapshotHTTPLatencyQuantiles()
+	b.WriteString("# HELP http_request_duration_p50_ms Median (p50) HTTP request duration in milliseconds over the recent ring buffer.\n")
+	b.WriteString("# TYPE http_request_duration_p50_ms gauge\n")
+	fmt.Fprintf(&b, "http_request_duration_p50_ms %.3f\n", p50MS)
+
+	b.WriteString("# HELP http_request_duration_p95_ms 95th percentile (p95) HTTP request duration in milliseconds over the recent ring buffer.\n")
+	b.WriteString("# TYPE http_request_duration_p95_ms gauge\n")
+	fmt.Fprintf(&b, "http_request_duration_p95_ms %.3f\n", p95MS)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

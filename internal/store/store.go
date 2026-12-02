@@ -188,6 +188,10 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 	unlock := acquireOpenLock(dbPath)
 	defer unlock()
 
+	if err := inspectExistingSQLiteHeader(dbPath); err != nil {
+		return nil, err
+	}
+
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -204,9 +208,20 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 	}
 	if err := retryOnSQLiteBusy(ctx, 3*time.Second, func() error {
 		if pingErr := db.PingContext(ctx); pingErr != nil {
+			if IsSQLiteCorruptError(pingErr) {
+				_, _ = snapshotCorruptSQLiteFile(dbPath)
+				return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite database corrupt at %s", dbPath)).Wrap(pingErr)
+			}
 			return errcode.ErrInternal.WithMsg("sqlite ping failed").Wrap(pingErr)
 		}
-		return st.migrate(ctx, defaultGateMode, defaultExecutor)
+		if migErr := st.migrate(ctx, defaultGateMode, defaultExecutor); migErr != nil {
+			if IsSQLiteCorruptError(migErr) {
+				_, _ = snapshotCorruptSQLiteFile(dbPath)
+				return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite database corrupt at %s", dbPath)).Wrap(migErr)
+			}
+			return migErr
+		}
+		return nil
 	}); err != nil {
 		_ = db.Close()
 		return nil, err
