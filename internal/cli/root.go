@@ -23,6 +23,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/mcp"
+	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	pgstore "github.com/double12gzh/xtwin/internal/store/postgres"
@@ -184,6 +185,7 @@ func NewRootCmd() *cobra.Command {
 		a.newTaskCmd(),
 		a.newForgeCmd(),
 		a.newKBCmd(),
+		a.newNodeCmd(),
 	)
 	return root
 }
@@ -227,6 +229,11 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	}
 	if hbTools := kernel.NewTaskHandbackToolProvider(st, cfg.Roles.Default, st); hbTools != nil {
 		toolProviders = append(toolProviders, hbTools)
+	}
+	if len(cfg.RemoteNodes) > 0 {
+		if nodeTools := node.NewToolProvider(cfg.RemoteNodes); nodeTools != nil {
+			toolProviders = append(toolProviders, nodeTools)
+		}
 	}
 	if cfg.Knowledge.Enabled {
 		vaults, _, kbErr := knowledge.BuildVaults(cfg.Knowledge, buildGitVaultOptions(cfg, st)...)

@@ -68,6 +68,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 		sourceURL       string
 		originalText    string
 		draftReply      string
+		question        string
+		options         []string
 	)
 	createCmd := &cobra.Command{
 		Use:   "create",
@@ -97,6 +99,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				SourceURL:       sourceURL,
 				OriginalText:    originalText,
 				DraftReply:      effectiveDraft,
+				Question:        question,
+				Options:         options,
 			}, channel, threadID)
 			if err != nil {
 				return err
@@ -158,6 +162,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&sourceURL, "source-url", "", "Clickable link to the origin document or thread")
 	createCmd.Flags().StringVar(&originalText, "original-text", "", "Original question or mention excerpt")
 	createCmd.Flags().StringVar(&draftReply, "draft-reply", "", "Proposed reply body for draft_reply cards")
+	createCmd.Flags().StringVar(&question, "question", "", "Optional structured decision question")
+	createCmd.Flags().StringSliceVar(&options, "options", nil, "Optional structured decision options")
 	_ = createCmd.MarkFlagRequired("subject")
 
 	makeDecisionCmd := func(verb, short string) *cobra.Command {
@@ -211,6 +217,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 		decideAction     string
 		decideActor      string
 		decideExpectedFP string
+		decideEditReply  string
+		decideOption     string
 	)
 	decideCmd := &cobra.Command{
 		Use:   "decide <APR-NNN>",
@@ -237,11 +245,13 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			}
 			eng := deps.newEngine()
 			out, err := eng.HandleAction(ctx, sdk.ActionEvent{
-				ApprovalID: args[0],
-				Action:     decideAction,
-				ActorID:    decideActor,
-				Channel:    "cli",
-				Metadata:   meta,
+				ApprovalID:       args[0],
+				Action:           decideAction,
+				ActorID:          decideActor,
+				Channel:          "cli",
+				EditedDraftReply: decideEditReply,
+				SelectedOption:   decideOption,
+				Metadata:         meta,
 			})
 			if err != nil {
 				return err
@@ -252,6 +262,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 	decideCmd.Flags().StringVar(&decideAction, "action", "approve", "Action: approve | defer | reject | send_draft_reply | convert_draft_to_task | ignore_draft")
 	decideCmd.Flags().StringVar(&decideActor, "actor", "cli-operator", "Operator ID checked against owner_ids whitelist")
 	decideCmd.Flags().StringVar(&decideExpectedFP, expectedFingerprintFlag, "", "Optional expected target_fingerprint to guard against target drift")
+	decideCmd.Flags().StringVar(&decideEditReply, "edit-reply", "", "Inline edited reply text (honored ONLY for draft_reply approvals)")
+	decideCmd.Flags().StringVar(&decideOption, "selected-option", "", "Selected structured option value when approval defines options")
 
 	approvalCmd.AddCommand(
 		listCmd,

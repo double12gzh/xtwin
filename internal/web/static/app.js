@@ -179,8 +179,8 @@
 
   function pillClass(state) {
     const s = String(state || "").toLowerCase();
-    if (["healthy", "safe", "passed", "ok", "approved", "succeeded", "published", "promoted"].includes(s)) return "pill pill-ok";
-    if (["warning", "attention_required", "pending", "pending_approval", "pending_review", "deferred", "unknown", "running", "draft", "stale"].includes(s)) return "pill pill-warn";
+    if (["healthy", "safe", "passed", "ok", "approved", "resolved_by_owner", "succeeded", "published", "promoted"].includes(s)) return "pill pill-ok";
+    if (["warning", "attention_required", "pending", "pending_approval", "pending_review", "deferred", "uncertain", "unknown", "running", "draft", "stale"].includes(s)) return "pill pill-warn";
     if (["danger", "high_risk", "critical", "high", "rejected", "denied", "blocked", "error", "dropped", "expired_note", "broken_wikilink"].includes(s)) return "pill pill-danger";
     return "pill";
   }
@@ -369,6 +369,35 @@
       left.appendChild(head);
       left.appendChild(el("div", "", apr.subject || "(no subject)"));
       left.appendChild(el("div", "muted mono", `${apr.kind} · ${formatLocalTime(apr.created_at)}`));
+      let draftEditor = null;
+      let optionSelect = null;
+      let origDraft = "";
+      if (apr.status === "pending" && apr.payload_json) {
+        try {
+          const parsed = JSON.parse(apr.payload_json);
+          if (parsed && parsed.question) {
+            left.appendChild(el("div", "muted", parsed.question));
+          }
+          if (parsed && Array.isArray(parsed.options) && parsed.options.length > 0) {
+            optionSelect = el("select", "input");
+            parsed.options.forEach((opt) => {
+              const o = el("option", "", String(opt));
+              o.value = String(opt);
+              optionSelect.appendChild(o);
+            });
+            left.appendChild(optionSelect);
+          }
+          if (apr.kind === "draft_reply" && parsed && typeof parsed.draft_reply === "string") {
+            origDraft = parsed.draft_reply;
+            draftEditor = el("textarea", "input", "");
+            draftEditor.rows = 3;
+            draftEditor.value = origDraft;
+            left.appendChild(draftEditor);
+          }
+        } catch (_) {
+          // Ignore malformed payload_json in UI list rendering.
+        }
+      }
       box.appendChild(left);
 
       if (apr.status === "pending") {
@@ -391,12 +420,20 @@
             btn.disabled = true;
             try {
               showError("");
+              const body = { action: spec.act };
+              if (spec.act === "send_draft_reply" && draftEditor && draftEditor.value !== origDraft) {
+                body.edited_draft_reply = draftEditor.value;
+              }
+              if (optionSelect && optionSelect.value) {
+                body.selected_option = optionSelect.value;
+              }
               await api(`/api/approvals/${encodeURIComponent(apr.id)}/decide`, {
                 method: "POST",
-                body: JSON.stringify({ action: spec.act }),
+                body: JSON.stringify(body),
               });
               await Promise.all([loadApprovals(), loadOverview(), loadAudit()]);
             } catch (e) {
+              btn.disabled = false;
               showError(e.message);
             }
           };

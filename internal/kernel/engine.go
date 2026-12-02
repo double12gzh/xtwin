@@ -446,6 +446,11 @@ func (e *Engine) recordAdmissionDropMetric(reason string) {
 	e.metricsMu.Unlock()
 }
 
+// RecordObserveShadow increments Engine's observe-shadow runtime counter for external ingress shadow rollouts.
+func (e *Engine) RecordObserveShadow() {
+	e.recordObserveShadowMetric()
+}
+
 func (e *Engine) recordObserveShadowMetric() {
 	if e == nil {
 		return
@@ -1183,12 +1188,19 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 	}
+	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	if wtErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
+		return HandleResult{}, wtErr
+	}
+	defer releaseWT()
+
 	req := sdk.DispatchRequest{
 		RequestID:        ev.RequestID,
 		AgentName:        route.AgentName,
 		Channel:          ev.Channel,
 		ThreadID:         ev.ThreadID,
-		CWD:              agentCfg.CWD,
+		CWD:              resolvedCWD,
 		Model:            agentCfg.Model,
 		ToolsAllowlist:   agentCfg.Tools,
 		SystemPrompt:     systemPrompt,

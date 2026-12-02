@@ -72,13 +72,14 @@ func (a *app) newServeCmd() *cobra.Command {
 			var webSrv *web.Server
 			if webEnabled {
 				webSrv, err = web.New(web.Options{
-					Addr:      strings.TrimSpace(webAddr),
-					Config:    deps.cfg,
-					Store:     deps.store,
-					Host:      deps.host,
-					Engine:    eng,
-					Tools:     deps.tools,
-					Scheduler: runner,
+					Addr:       strings.TrimSpace(webAddr),
+					Config:     deps.cfg,
+					Store:      deps.store,
+					Host:       deps.host,
+					Engine:     eng,
+					Dispatcher: dispatcher,
+					Tools:      deps.tools,
+					Scheduler:  runner,
 				})
 				if err != nil {
 					return err

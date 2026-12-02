@@ -195,13 +195,15 @@ const (
 
 // ActionEvent represents a channel-agnostic human decision (card click, button press, or CLI approval).
 type ActionEvent struct {
-	ApprovalID    string            `json:"approval_id"`
-	Action        string            `json:"action"` // approve | defer | reject
-	ActorID       string            `json:"actor_id"`
-	CallbackToken string            `json:"callback_token,omitempty"`
-	Channel       string            `json:"channel,omitempty"`
-	ThreadID      string            `json:"thread_id,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
+	ApprovalID       string            `json:"approval_id"`
+	Action           string            `json:"action"` // approve | defer | reject
+	ActorID          string            `json:"actor_id"`
+	CallbackToken    string            `json:"callback_token,omitempty"`
+	Channel          string            `json:"channel,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	EditedDraftReply string            `json:"edited_draft_reply,omitempty"`
+	SelectedOption   string            `json:"selected_option,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 
 // ApprovalCard describes a pending human-in-the-loop approval rendered by an InteractiveChannel.

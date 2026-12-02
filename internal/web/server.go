@@ -119,6 +119,7 @@ type Options struct {
 	Store        ServerStore
 	Host         *pluginhost.Host
 	Engine       *kernel.Engine
+	Dispatcher   *kernel.IngressDispatcher
 	Tools        sdk.ToolProvider
 	Scheduler    *scheduler.Runner
 }
@@ -274,6 +275,13 @@ func (s *Server) buildRouter() http.Handler {
 
 	// Single-use 30s ticket exchange -> HttpOnly SameSite=Strict session + readable CSRF cookies.
 	mux.HandleFunc("GET "+routeConsoleLogin, s.handleConsoleLogin)
+
+	// Link-preview-safe HMAC-signed two-step approval confirmation routes.
+	mux.HandleFunc("GET /act/{token}", s.handleActionConfirmGet)
+	mux.HandleFunc("POST /act/{token}", s.handleActionConfirmPost)
+
+	// Multi-source secret-authenticated webhook ingress (outside console cookie/bearer auth).
+	mux.HandleFunc("POST /api/v1/webhooks/{source}", s.handleWebhookIngress)
 
 	// Zero-PII Prometheus metrics endpoint (protected by authMiddleware).
 	mux.Handle("GET "+routeMetrics, s.authMiddleware(http.HandlerFunc(s.handleMetrics)))
@@ -668,6 +676,8 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action              string `json:"action"`
 		ExpectedFingerprint string `json:"expected_fingerprint"`
+		EditedDraftReply    string `json:"edited_draft_reply"`
+		SelectedOption      string `json:"selected_option"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
@@ -686,11 +696,13 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		ctx = kernel.WithTrustedControlPlane(ctx)
 	}
 	outcome, err := s.opts.Engine.HandleAction(ctx, sdk.ActionEvent{
-		ApprovalID: approvalID,
-		Action:     strings.TrimSpace(req.Action),
-		ActorID:    actor,
-		Channel:    "web",
-		Metadata:   meta,
+		ApprovalID:       approvalID,
+		Action:           strings.TrimSpace(req.Action),
+		ActorID:          actor,
+		Channel:          "web",
+		EditedDraftReply: req.EditedDraftReply,
+		SelectedOption:   strings.TrimSpace(req.SelectedOption),
+		Metadata:         meta,
 	})
 	if err != nil {
 		writeFail(ctx, w, httpStatusForError(err), err)
@@ -1600,6 +1612,10 @@ func classifyMetricRoute(rawPath string) string {
 		return rawPath
 	}
 	switch {
+	case strings.HasPrefix(rawPath, "/act/"):
+		return "/act/{token}"
+	case strings.HasPrefix(rawPath, "/api/v1/webhooks/"):
+		return "/api/v1/webhooks/{source}"
 	case strings.HasPrefix(rawPath, "/api/approvals/") && strings.HasSuffix(rawPath, "/decide"):
 		return "/api/approvals/decide"
 	case strings.HasPrefix(rawPath, "/api/jobs/") && strings.HasSuffix(rawPath, "/run"):
