@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,6 +30,8 @@ import (
 
 // ExecFunc allows unit tests to stub out lark-cli invocations cleanly.
 type ExecFunc func(ctx context.Context, bin string, args []string, stdin string) (stdout, stderr string, err error)
+
+const identityBot = "bot"
 
 var (
 	reAtPlaceholder = regexp.MustCompile(`@_user_\d+`)
@@ -48,6 +51,8 @@ type Channel struct {
 	isNative    bool
 	replyPrefix string
 	execFn      ExecFunc
+	ownerMu     sync.RWMutex
+	ownerSet    map[string]struct{}
 }
 
 // NewChannel creates a Feishu Channel bound to cfg.
@@ -61,6 +66,38 @@ func NewChannel(cfg config.FeishuChannelConfig) *Channel {
 		bin:      bin,
 		isNative: native,
 	}
+}
+
+// SetOwnerIDs configures workspace owner OpenIDs for passive group reply auto-resolution.
+func (c *Channel) SetOwnerIDs(ids []string) {
+	if c == nil {
+		return
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	c.ownerMu.Lock()
+	c.ownerSet = set
+	c.ownerMu.Unlock()
+}
+
+func (c *Channel) ownerIDSet() map[string]struct{} {
+	if c == nil {
+		return nil
+	}
+	c.ownerMu.RLock()
+	defer c.ownerMu.RUnlock()
+	if len(c.ownerSet) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(c.ownerSet))
+	for k := range c.ownerSet {
+		cp[k] = struct{}{}
+	}
+	return cp
 }
 
 // Name returns "feishu".
@@ -133,7 +170,7 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 		if key == "" {
 			continue
 		}
-		identity := "bot"
+		identity := identityBot
 		if strings.HasPrefix(key, "drive.") {
 			identity = "user"
 		}
@@ -271,7 +308,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string
 			readyMu.Unlock()
 			continue
 		}
-		if ev, ok := ParseInboundEventWithBot(eventKey, line, c.cfg.BotOpenID); ok && onEvent != nil {
+		if ev, ok := ParseInboundEventWithBotAndOwners(eventKey, line, c.cfg.BotOpenID, c.ownerIDSet()); ok && onEvent != nil {
 			evCtx, _ := logger.EnsureRequestID(ctx, "feishu")
 			ev.RequestID = logger.RequestIDFromContext(evCtx)
 			onEvent(evCtx, ev)
@@ -295,6 +332,13 @@ func ParseInboundEvent(eventKey, rawLine string) (sdk.Event, bool) {
 // ParseInboundEventWithBot converts either flattened lark-cli NDJSON or nested Feishu Event v2 JSON
 // into a canonical sdk.Event, filtering bot self-messages and unmentioned group chatter.
 func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, bool) {
+	return ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID, nil)
+}
+
+// ParseInboundEventWithBotAndOwners converts Feishu IM events into sdk.Event while allowing
+// unmentioned group replies from configured workspace owners to pass with bot_addressed=false
+// for passive draft auto-resolution.
+func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, ownerIDs map[string]struct{}) (sdk.Event, bool) {
 	if eventKey == "drive.notice.comment_add_v1" {
 		return ParseCommentNoticeEvent(rawLine)
 	}
@@ -330,7 +374,9 @@ func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, b
 		senderType string
 		chatID     string
 		chatType   string
+		chatName   string
 		msgID      string
+		parentID   string
 		rawContent string
 		mentions   []any
 	)
@@ -346,7 +392,9 @@ func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, b
 		senderType, _ = senderMap["sender_type"].(string)
 		chatID, _ = msgMap["chat_id"].(string)
 		chatType, _ = msgMap["chat_type"].(string)
+		chatName, _ = msgMap["chat_name"].(string)
 		msgID, _ = msgMap["message_id"].(string)
+		parentID, _ = msgMap["parent_id"].(string)
 		rawContent, _ = msgMap["content"].(string)
 		mentions, _ = msgMap["mentions"].([]any)
 	} else {
@@ -356,17 +404,19 @@ func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, b
 		senderType, _ = envelope["sender_type"].(string)
 		chatID, _ = envelope["chat_id"].(string)
 		chatType, _ = envelope["chat_type"].(string)
+		chatName, _ = envelope["chat_name"].(string)
 		msgID, _ = envelope["message_id"].(string)
 		if msgID == "" {
 			msgID, _ = envelope["id"].(string)
 		}
+		parentID, _ = envelope["parent_id"].(string)
 		rawContent, _ = envelope["content"].(string)
 		mentions, _ = envelope["mentions"].([]any)
 	}
 
 	// Ignore bot self-messages to prevent reply loops.
 	stLower := strings.ToLower(strings.TrimSpace(senderType))
-	if stLower == "bot" || stLower == "app" {
+	if stLower == identityBot || stLower == "app" {
 		return sdk.Event{}, false
 	}
 	botID := strings.TrimSpace(botOpenID)
@@ -374,10 +424,23 @@ func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, b
 		return sdk.Event{}, false
 	}
 
-	// In group chats with a known botOpenID, only respond when the bot is explicitly mentioned.
-	if strings.EqualFold(strings.TrimSpace(chatType), "group") && botID != "" {
-		if !mentionsContain(mentions, botID) {
-			return sdk.Event{}, false
+	normChatType := normalizeFeishuChatType(chatType)
+	isGroup := normChatType == sdk.ChatTypeGroup
+	botAddressed := !isGroup
+
+	// In group chats with a known botOpenID, only respond when the bot is explicitly mentioned,
+	// except allow unmentioned owner replies through with bot_addressed=false for passive auto-resolve.
+	if isGroup {
+		if botID != "" {
+			if mentionsContain(mentions, botID) {
+				botAddressed = true
+			} else if _, isOwner := ownerIDs[strings.TrimSpace(actorID)]; isOwner {
+				botAddressed = false
+			} else {
+				return sdk.Event{}, false
+			}
+		} else {
+			botAddressed = len(mentions) > 0
 		}
 	}
 
@@ -386,24 +449,53 @@ func ParseInboundEventWithBot(eventKey, rawLine, botOpenID string) (sdk.Event, b
 	if text == "" {
 		return sdk.Event{}, false
 	}
+	if isGroup && strings.HasPrefix(text, "/") {
+		botAddressed = true
+	}
 	if eventID == "" {
 		eventID = msgID
 	}
+	meta := map[string]string{
+		"chat_id":           chatID,
+		sdk.MetaKeyChatType: normChatType,
+		"message_id":        msgID,
+		"event_key":         eventKey,
+	}
+	if isGroup {
+		if botAddressed {
+			meta[sdk.MetaKeyBotAddressed] = "true"
+		} else {
+			meta[sdk.MetaKeyBotAddressed] = "false"
+		}
+	}
+	if strings.TrimSpace(parentID) != "" {
+		meta["parent_id"] = strings.TrimSpace(parentID)
+		meta[sdk.MetaKeyReplyTo] = strings.TrimSpace(parentID)
+	}
+	if strings.TrimSpace(chatName) != "" {
+		meta["thread_name"] = strings.TrimSpace(chatName)
+	}
 	return sdk.Event{
-		ID:       eventID,
-		Channel:  "feishu",
-		ActorID:  actorID,
-		ThreadID: chatID,
-		Kind:     eventKey,
-		Text:     text,
-		Metadata: map[string]string{
-			"chat_id":    chatID,
-			"chat_type":  chatType,
-			"message_id": msgID,
-			"event_key":  eventKey,
-		},
+		ID:        eventID,
+		Channel:   "feishu",
+		ActorID:   actorID,
+		ThreadID:  chatID,
+		Kind:      eventKey,
+		Text:      text,
+		Metadata:  meta,
 		Timestamp: time.Now().UTC(),
 	}, true
+}
+
+func normalizeFeishuChatType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case sdk.ChatTypeGroup:
+		return sdk.ChatTypeGroup
+	case "p2p", sdk.ChatTypeDirect, "private":
+		return sdk.ChatTypeDirect
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
 }
 
 func mentionsContain(mentions []any, targetOpenID string) bool {
@@ -502,6 +594,7 @@ func DynamicSlashCommands(cfg *config.Config) []SlashCommand {
 	cmds := []SlashCommand{
 		{Command: "status", Description: "Inspect XTwin gate, executor, and health status (0-Token)"},
 		{Command: "help", Description: "List available XTwin commands"},
+		{Command: "digest", Description: "Summarize pending draft replies and approvals (0-Token)"},
 		{Command: "gate", Description: "Inspect or switch approval gate (AUTO|AUTO_LOW_RISK|ALL_MANUAL)"},
 		{Command: "engine", Description: "Inspect or switch active executor backend (0-Token)"},
 		{Command: "radar", Description: "Inspect or switch mention radar policy (DM_DRAFT|AUTO_LOW_RISK|OFF)"},
@@ -528,6 +621,154 @@ func DynamicSlashCommands(cfg *config.Config) []SlashCommand {
 
 func (c *Channel) runJSON(ctx context.Context, args []string, stdin string) (map[string]any, error) {
 	return runLarkJSON(ctx, c.bin, c.execFn, args, stdin)
+}
+
+// HasActorActivitySince implements sdk.ThreadActivityReader via read-only `lark-cli im +chat-messages-list`
+// when channels.feishu.radar_poll_history is enabled.
+func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMessageID string, afterTime time.Time, actorIDs []string) (bool, string, error) {
+	if c == nil || !c.cfg.RadarPollHistory {
+		return false, "", nil
+	}
+	chatID := strings.TrimSpace(threadID)
+	if chatID == "" || len(actorIDs) == 0 {
+		return false, "", nil
+	}
+	actors := make(map[string]struct{}, len(actorIDs))
+	for _, id := range actorIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			actors[trimmed] = struct{}{}
+		}
+	}
+	if len(actors) == 0 {
+		return false, "", nil
+	}
+
+	args := []string{
+		"im", "+chat-messages-list",
+		"--as", identityBot,
+		"--chat-id", chatID,
+		"--no-reactions",
+		"--page-size", "20",
+	}
+	if !afterTime.IsZero() {
+		args = append(args, "--start", afterTime.UTC().Format(time.RFC3339))
+	}
+	args = append(args, "--json")
+
+	res, err := c.runJSON(ctx, args, "")
+	if err != nil {
+		return false, "", err
+	}
+	items := extractFeishuHistoryItems(res)
+	refMsgID := strings.TrimSpace(afterMessageID)
+	floor := afterTime.UTC().Truncate(time.Second)
+	botID := strings.TrimSpace(c.cfg.BotOpenID)
+
+	for _, item := range items {
+		msgID, _ := item["message_id"].(string)
+		if msgID == "" {
+			msgID, _ = item["id"].(string)
+		}
+		if msgID != "" && msgID == refMsgID {
+			continue
+		}
+		senderID, senderType := extractFeishuHistorySender(item)
+		stLower := strings.ToLower(strings.TrimSpace(senderType))
+		if stLower == identityBot || stLower == "app" || (botID != "" && senderID == botID) {
+			continue
+		}
+		if _, match := actors[senderID]; !match {
+			continue
+		}
+		parentID, _ := item["parent_id"].(string)
+		if refMsgID != "" && strings.TrimSpace(parentID) == refMsgID {
+			return true, senderID, nil
+		}
+		if !floor.IsZero() {
+			if ts, ok := parseFeishuMessageTime(item); ok && ts.UTC().Truncate(time.Second).Before(floor) {
+				continue
+			}
+		}
+		return true, senderID, nil
+	}
+	return false, "", nil
+}
+
+func extractFeishuHistoryItems(res map[string]any) []map[string]any {
+	containers := []map[string]any{res}
+	if data, ok := res["data"].(map[string]any); ok && len(data) > 0 {
+		containers = append(containers, data)
+	}
+	for _, m := range containers {
+		for _, key := range []string{"items", "messages", "list"} {
+			arr, ok := m[key].([]any)
+			if !ok {
+				continue
+			}
+			out := make([]map[string]any, 0, len(arr))
+			for _, v := range arr {
+				if row, ok2 := v.(map[string]any); ok2 && len(row) > 0 {
+					out = append(out, row)
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func extractFeishuHistorySender(item map[string]any) (senderID, senderType string) {
+	if senderMap, ok := item["sender"].(map[string]any); ok {
+		senderType, _ = senderMap["sender_type"].(string)
+		if id, ok2 := senderMap["id"].(string); ok2 && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id), senderType
+		}
+		if openID, ok2 := senderMap["open_id"].(string); ok2 && strings.TrimSpace(openID) != "" {
+			return strings.TrimSpace(openID), senderType
+		}
+		if idMap, ok2 := senderMap["sender_id"].(map[string]any); ok2 {
+			if openID, ok3 := idMap["open_id"].(string); ok3 && strings.TrimSpace(openID) != "" {
+				return strings.TrimSpace(openID), senderType
+			}
+		}
+	}
+	senderID, _ = item["sender_id"].(string)
+	senderType, _ = item["sender_type"].(string)
+	return strings.TrimSpace(senderID), senderType
+}
+
+func parseFeishuMessageTime(item map[string]any) (time.Time, bool) {
+	for _, key := range []string{"create_time", "created_at", "timestamp"} {
+		raw, exists := item[key]
+		if !exists || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			s := strings.TrimSpace(v)
+			if s == "" {
+				continue
+			}
+			if ts, ok := parseTimestamp(s); ok {
+				return ts, true
+			}
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+				if n >= 1e11 {
+					return time.UnixMilli(n).UTC(), true
+				}
+				return time.Unix(n, 0).UTC(), true
+			}
+		case float64:
+			n := int64(v)
+			if n >= 1e11 {
+				return time.UnixMilli(n).UTC(), true
+			}
+			if n > 0 {
+				return time.Unix(n, 0).UTC(), true
+			}
+		}
+	}
+	return time.Time{}, false
 }
 
 // BaseTracker implements sdk.Tracker for Feishu Bitable / Smart Table via lark-cli.

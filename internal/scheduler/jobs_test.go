@@ -275,3 +275,80 @@ func TestDataRetentionPrunerPrunesAgedResourcesAndSkipsSymlinks(t *testing.T) {
 		t.Fatalf("expected symlink entry itself skipped (never followed or unlinked as .txt regular), err=%v", err)
 	}
 }
+
+type mockActivityReaderChannel struct {
+	name    string
+	active  bool
+	actor   string
+	updated []sdk.ActionOutcome
+}
+
+func (m *mockActivityReaderChannel) Name() string { return m.name }
+
+func (m *mockActivityReaderChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: m.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+
+func (m *mockActivityReaderChannel) Send(_ context.Context, _, _ string, _ map[string]string) error {
+	return nil
+}
+
+func (m *mockActivityReaderChannel) SendApprovalCard(_ context.Context, _ string, _ sdk.ApprovalCard) (string, error) {
+	return "card_1", nil
+}
+
+func (m *mockActivityReaderChannel) UpdateCallbackCard(_ context.Context, _ string, outcome sdk.ActionOutcome, _ string) error {
+	m.updated = append(m.updated, outcome)
+	return nil
+}
+
+func (m *mockActivityReaderChannel) HasActorActivitySince(_ context.Context, threadID, _ string, _ time.Time, _ []string) (bool, string, error) {
+	if m.active && threadID == "oc_support" {
+		return true, m.actor, nil
+	}
+	return false, "", nil
+}
+
+func TestRadarAutoResolveJobResolvesOwnerAnsweredDrafts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "RA", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindDraftReply,
+		TargetAgent: "assistant",
+		Subject:     "Answer support question",
+		Channel:     "feishu",
+		ThreadID:    "ou_owner",
+		ExternalRef: "om_card_1",
+		PayloadJSON: `{"source_kind":"im_group","source_chat_id":"oc_support","source_message_id":"om_q1","draft_reply":"checking now"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{OwnerIDs: []string{"ou_owner"}},
+	}
+	mockCh := &mockActivityReaderChannel{name: "feishu", active: true, actor: "ou_owner"}
+	job := NewRadarAutoResolveJob(cfg, st, []sdk.Channel{mockCh})
+
+	res, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("RadarAutoResolveJob.Run failed: %v", err)
+	}
+	if res.Changed != 1 {
+		t.Fatalf("expected 1 draft_reply auto-resolved, got %+v", res)
+	}
+	got, err := st.GetApproval(ctx, apr.ID)
+	if err != nil || got.Status != store.ApprovalResolvedByOwner || got.DecidedBy != "ou_owner" {
+		t.Fatalf("expected approval resolved_by_owner by ou_owner, got %+v err=%v", got, err)
+	}
+	if len(mockCh.updated) != 1 || mockCh.updated[0].Status != store.ApprovalResolvedByOwner {
+		t.Fatalf("expected DM callback card updated to resolved_by_owner, got %+v", mockCh.updated)
+	}
+}

@@ -452,6 +452,8 @@ const (
 	JobDataRetentionPruner = "data_retention_pruner"
 	// JobKBVaultSync is the registered name of the 0-Token incremental knowledge vault sync job.
 	JobKBVaultSync = "kb_vault_sync"
+	// JobRadarAutoResolve is the registered name of the 0-Token mention-radar owner auto-resolve job.
+	JobRadarAutoResolve = "radar_auto_resolve"
 
 	defaultRetentionDays       = 30
 	defaultDeferredBatchLimit  = 200
@@ -460,6 +462,8 @@ const (
 	defaultRetentionPruneEvery = 30 * time.Minute
 	// Keep <= 60m so sync_cursors["job:kb_vault_sync"] does not trip doctor's >60m freshness check.
 	defaultKBVaultSyncEvery = 5 * time.Minute
+	// Keep <= 60m so sync_cursors["job:radar_auto_resolve"] does not trip doctor's >60m freshness check.
+	defaultRadarAutoResolveEvery = 3 * time.Minute
 )
 
 // SourceHealthFunc overrides dependency health probing for a deferred event source in tests.
@@ -878,5 +882,154 @@ func (j *KBVaultSyncJob) previewDryRun(ctx context.Context, vaults []knowledge.V
 		}
 	}
 	res.Summary = fmt.Sprintf("dry-run: checked %d vault(s), %d file(s), %d pending change(s)", len(vaults), res.Checked, res.Changed)
+	return res, nil
+}
+
+// RadarAutoResolveStore defines the persistence contract required by RadarAutoResolveJob.
+type RadarAutoResolveStore interface {
+	store.ApprovalStore
+	store.AuditStore
+	store.AlertCooldownStore
+}
+
+// RadarAutoResolveJob polls optional sdk.ThreadActivityReader channels for owner group replies
+// to auto-resolve pending draft_reply approvals, and optionally dispatches 8h-cooldown digests.
+type RadarAutoResolveJob struct {
+	cfg      *config.Config
+	store    RadarAutoResolveStore
+	channels []sdk.Channel
+	interval time.Duration
+}
+
+// NewRadarAutoResolveJob builds the 0-Token mention-radar owner auto-resolve job.
+func NewRadarAutoResolveJob(cfg *config.Config, st RadarAutoResolveStore, channels []sdk.Channel) *RadarAutoResolveJob {
+	if store.IsNil(st) {
+		st = nil
+	}
+	var rawInterval string
+	if cfg != nil {
+		rawInterval = cfg.Scheduler.RadarAutoResolveInterval
+	}
+	return &RadarAutoResolveJob{
+		cfg:      cfg,
+		store:    st,
+		channels: channels,
+		interval: config.ParseDurationOr(rawInterval, defaultRadarAutoResolveEvery),
+	}
+}
+
+// Name returns "radar_auto_resolve".
+func (j *RadarAutoResolveJob) Name() string { return JobRadarAutoResolve }
+
+// Interval returns the polling period.
+func (j *RadarAutoResolveJob) Interval() time.Duration { return j.interval }
+
+// Run inspects pending draft_reply approvals on channels supporting ThreadActivityReader
+// and transitions answered items to resolved_by_owner.
+func (j *RadarAutoResolveJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if j.store == nil {
+		return sdk.JobResult{Summary: "store not configured"}, nil
+	}
+	if j.cfg == nil || len(j.cfg.Gate.OwnerIDs) == 0 {
+		return sdk.JobResult{Summary: "owner_ids not configured; skipped"}, nil
+	}
+
+	pending, err := j.store.ListApprovals(ctx, store.ApprovalPending, 100)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+
+	chByName := make(map[string]sdk.Channel, len(j.channels))
+	for _, ch := range j.channels {
+		if ch != nil {
+			chByName[strings.ToLower(strings.TrimSpace(ch.Name()))] = ch
+		}
+	}
+
+	res := sdk.JobResult{}
+	for _, apr := range pending {
+		if !strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply) {
+			continue
+		}
+		var payload store.ApprovalPayload
+		if json.Unmarshal([]byte(apr.PayloadJSON), &payload) != nil {
+			continue
+		}
+		sourceChatID := strings.TrimSpace(payload.SourceChatID)
+		if sourceChatID == "" {
+			continue
+		}
+		ch := chByName[strings.ToLower(strings.TrimSpace(apr.Channel))]
+		if ch == nil && len(j.channels) == 1 {
+			ch = j.channels[0]
+		}
+		reader, ok := ch.(sdk.ThreadActivityReader)
+		if !ok {
+			continue
+		}
+		res.Checked++
+		createdAt, _ := time.Parse(time.RFC3339, strings.TrimSpace(apr.CreatedAt))
+		active, matchedActor, pollErr := reader.HasActorActivitySince(ctx, sourceChatID, payload.SourceMessageID, createdAt, j.cfg.Gate.OwnerIDs)
+		if pollErr != nil {
+			logger.Warn(ctx, "failed polling thread activity for radar auto-resolve",
+				zap.String("approval_id", apr.ID),
+				zap.String("channel", ch.Name()),
+				zap.String("error", logger.RedactSecrets(pollErr.Error())),
+			)
+			continue
+		}
+		if !active {
+			continue
+		}
+		res.Changed++
+		if dryRun {
+			continue
+		}
+		actor := strings.TrimSpace(matchedActor)
+		if actor == "" {
+			actor = strings.TrimSpace(j.cfg.Gate.OwnerIDs[0])
+		}
+		updated, transitioned, trErr := j.store.TransitionApproval(ctx, apr.ID, store.ApprovalResolvedByOwner, actor)
+		if trErr != nil || !transitioned {
+			continue
+		}
+		_ = j.store.RecordAudit(ctx, store.AuditEntry{
+			RequestID: logger.RequestIDFromContext(ctx),
+			Actor:     actor,
+			Action:    "approval.auto_resolve_owner",
+			Target:    updated.ID,
+			Status:    store.ApprovalResolvedByOwner,
+			Summary:   fmt.Sprintf("history poll detected owner %s reply in %s", actor, sourceChatID),
+		})
+		kernel.NotifyAutoResolvedCard(ctx, ch, updated, actor)
+	}
+
+	if !dryRun && j.cfg.Scheduler.RadarDigestEnabled && len(j.channels) > 0 {
+		prefix := j.cfg.Identity.ReplyPrefix
+		ownerTarget := strings.TrimSpace(j.cfg.Gate.OwnerDMThreadID)
+		if ownerTarget == "" {
+			ownerTarget = strings.TrimSpace(j.cfg.Gate.OwnerIDs[0])
+		}
+		if ownerTarget != "" {
+			_, _, _ = kernel.MaybeSendProactiveDigest(ctx, prefix, j.store, func(sendCtx context.Context, body string) error {
+				for _, ch := range j.channels {
+					target := ownerTarget
+					if strings.EqualFold(ch.Name(), "dingtalk") && !strings.HasPrefix(target, "dm:") && !strings.HasPrefix(target, "cid") {
+						target = "dm:" + target
+					}
+					if sendErr := ch.Send(sendCtx, target, body, nil); sendErr == nil {
+						return nil
+					}
+				}
+				return errcode.ErrExecutorFailed.WithMsg("no channel succeeded delivering radar digest")
+			}, kernel.DefaultRadarDigestCooldown)
+		}
+	}
+
+	if dryRun {
+		res.Summary = fmt.Sprintf("dry-run: checked %d pending draft(s), would auto-resolve %d", res.Checked, res.Changed)
+	} else {
+		res.Summary = fmt.Sprintf("checked %d pending draft(s), auto-resolved %d", res.Checked, res.Changed)
+	}
 	return res, nil
 }

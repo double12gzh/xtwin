@@ -368,7 +368,7 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 			if err := deliver(runCtx); err != nil {
 				return "", err
 			}
-			return `{"sent":true}`, nil
+			return outboxSentOKJSON, nil
 		})
 		outEffID = out.Effect.ID
 	} else {

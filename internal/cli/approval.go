@@ -48,7 +48,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			})
 		},
 	}
-	listCmd.Flags().StringVar(&listStatus, "status", "", "Filter by status: pending | approved | deferred | rejected | uncertain")
+	listCmd.Flags().StringVar(&listStatus, "status", "", "Filter by status: pending | approved | deferred | rejected | uncertain | resolved_by_owner")
 	listCmd.Flags().IntVar(&listLimit, "limit", 50, "Maximum approvals to return")
 
 	var (

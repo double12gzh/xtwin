@@ -310,10 +310,13 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
 		fc := feishu.NewChannel(*cfg.Channels.Feishu)
 		fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+		fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
 		host.MountChannel(fc, "adapter")
 	}
 	if cfg.Channels.Telegram != nil && cfg.Channels.Telegram.Enabled {
-		host.MountChannel(telegram.NewChannel(*cfg.Channels.Telegram), "adapter")
+		tc := telegram.NewChannel(*cfg.Channels.Telegram)
+		tc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+		host.MountChannel(tc, "adapter")
 	}
 	if cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled {
 		dc := dingtalk.NewChannel(*cfg.Channels.DingTalk)

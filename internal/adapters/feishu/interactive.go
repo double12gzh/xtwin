@@ -191,9 +191,11 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	return "", nil
 }
 
-// UpdateCallbackCard implements sdk.InteractiveChannel via Feishu delayed card update by callback token.
+// UpdateCallbackCard implements sdk.InteractiveChannel via Feishu delayed card update by callback token
+// (or in-place PATCH when callbackToken is a sent card message_id `om_...`).
 func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, outcome sdk.ActionOutcome, operatorID string) error {
-	if strings.TrimSpace(callbackToken) == "" {
+	tok := strings.TrimSpace(callbackToken)
+	if tok == "" {
 		return nil
 	}
 	tmpl := strings.TrimSpace(outcome.Theme)
@@ -213,11 +215,14 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 			},
 		},
 	}
+	if strings.HasPrefix(tok, "om_") {
+		return c.PatchCardMessage(ctx, tok, card)
+	}
 	if op := strings.TrimSpace(operatorID); op != "" {
 		card["open_ids"] = []string{op}
 	}
 	payload := map[string]any{
-		"token": callbackToken,
+		"token": tok,
 		"card":  card,
 	}
 	bodyBytes, err := json.Marshal(payload)

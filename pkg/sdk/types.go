@@ -17,8 +17,13 @@ const (
 
 // Shared channel event and outbound message metadata keys.
 const (
-	MetaKeyReplyTo   = "reply_to"
-	MetaKeySourceURL = "source_url"
+	MetaKeyReplyTo      = "reply_to"
+	MetaKeySourceURL    = "source_url"
+	MetaKeyChatType     = "chat_type"
+	MetaKeyBotAddressed = "bot_addressed"
+
+	ChatTypeGroup  = "group"
+	ChatTypeDirect = "direct"
 )
 
 // Canonical event source kinds carried in approval and radar payloads.

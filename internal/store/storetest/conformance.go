@@ -224,6 +224,24 @@ func testApprovalsAndCooldowns(ctx context.Context, t *testing.T, repo store.Rep
 		t.Fatalf("ListApprovals failed: %+v err=%v", listed, err)
 	}
 
+	draftApr, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindDraftReply,
+		TargetAgent: "assistant",
+		Subject:     "Draft group reply",
+		PayloadJSON: `{"source_kind":"im_group","source_chat_id":"oc_support","draft_reply":"checking logs"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval draft_reply failed: %v", err)
+	}
+	resolvedApr, resolvedOK, err := repo.TransitionApproval(ctx, draftApr.ID, store.ApprovalResolvedByOwner, "owner-1")
+	if err != nil || !resolvedOK || resolvedApr.Status != store.ApprovalResolvedByOwner || resolvedApr.DecidedBy != "owner-1" {
+		t.Fatalf("TransitionApproval to resolved_by_owner failed: apr=%+v ok=%v err=%v", resolvedApr, resolvedOK, err)
+	}
+	resolvedList, err := repo.ListApprovals(ctx, store.ApprovalResolvedByOwner, 10)
+	if err != nil || len(resolvedList) != 1 || resolvedList[0].ID != draftApr.ID {
+		t.Fatalf("ListApprovals(resolved_by_owner) failed: %+v err=%v", resolvedList, err)
+	}
+
 	should, err := repo.ShouldSendAlert(ctx, "alert:disk", time.Hour)
 	if err != nil || !should {
 		t.Fatalf("expected first ShouldSendAlert=true, got %v err=%v", should, err)

@@ -893,3 +893,55 @@ func TestDingTalkA2UICardOwnerAlignmentEndToEnd(t *testing.T) {
 		t.Fatalf("expected decided_by='DdOwnerOpenID01', got %q", storedApr.DecidedBy)
 	}
 }
+
+func TestDingTalkChatTypeNormalizationAndThreadActivityReader(t *testing.T) {
+	ctx := context.Background()
+
+	grpEv, ok := ParseInboundEvent(`{"event_id":"ev_grp_1","message_id":"msg_g1","conversation_id":"cid_support_01","conversation_type":"2","sender_open_dingtalk_id":"DdUser1","content":"@ops-bot check order-api"}`)
+	if !ok || grpEv.Metadata["chat_type"] != "group" || grpEv.Metadata["bot_addressed"] != "true" {
+		t.Fatalf("expected group chat_type and bot_addressed=true, got ok=%v meta=%#v", ok, grpEv.Metadata)
+	}
+
+	dmEv, ok := ParseInboundEvent(`{"event_id":"ev_dm_1","type":"im_o2o_message","message_id":"msg_d1","conversation_id":"cid_dm_01","sender_open_dingtalk_id":"DdUser1","content":"hello"}`)
+	if !ok || dmEv.Metadata["chat_type"] != "direct" {
+		t.Fatalf("expected direct chat_type for o2o event, got ok=%v meta=%#v", ok, dmEv.Metadata)
+	}
+
+	// Default RadarPollHistory=false must be a 0-call no-op.
+	disabledCh := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+	var reader sdk.ThreadActivityReader = disabledCh
+	called := 0
+	disabledCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		called++
+		return `{}`, "", nil
+	}
+	active, actor, err := reader.HasActorActivitySince(ctx, "cid_support_01", "msg_g1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"DdOwner01"})
+	if err != nil || active || actor != "" || called != 0 {
+		t.Fatalf("expected RadarPollHistory=false to skip CLI call, got active=%v actor=%q called=%d err=%v", active, actor, called, err)
+	}
+
+	// RadarPollHistory=true queries dws chat +chat-messages and matches owner activity after reference time.
+	pollCh := NewChannel(config.DingTalkChannelConfig{
+		Enabled:          true,
+		Profile:          "work",
+		RadarPollHistory: true,
+	})
+	var capturedArgs []string
+	pollCh.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		capturedArgs = append([]string(nil), args...)
+		return `{
+			"items": [
+				{"message_id":"msg_g1","sender_open_dingtalk_id":"DdUser1","created_at":"2026-12-01T10:00:00Z"},
+				{"message_id":"msg_g2","sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-01T10:02:00Z","reply_to_message_id":"msg_g1"}
+			]
+		}`, "", nil
+	}
+	active, actor, err = pollCh.HasActorActivitySince(ctx, "cid_support_01", "msg_g1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"DdOwner01"})
+	if err != nil || !active || actor != "DdOwner01" {
+		t.Fatalf("expected owner activity detected, got active=%v actor=%q err=%v", active, actor, err)
+	}
+	joined := strings.Join(capturedArgs, " ")
+	if !strings.Contains(joined, "chat +chat-messages") || !strings.Contains(joined, "--open-conversation-id cid_support_01") || !strings.Contains(joined, "--profile work") {
+		t.Fatalf("unexpected dws history poll args: %v", capturedArgs)
+	}
+}

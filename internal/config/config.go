@@ -89,9 +89,10 @@ type IdentityConfig struct {
 
 // GateConfig configures deterministic human-in-the-loop safety gates.
 type GateConfig struct {
-	Mode     string   `json:"mode" yaml:"mode"`
-	Paused   bool     `json:"paused" yaml:"paused"`
-	OwnerIDs []string `json:"owner_ids,omitempty" yaml:"owner_ids,omitempty"`
+	Mode            string   `json:"mode" yaml:"mode"`
+	Paused          bool     `json:"paused" yaml:"paused"`
+	OwnerIDs        []string `json:"owner_ids,omitempty" yaml:"owner_ids,omitempty"`
+	OwnerDMThreadID string   `json:"owner_dm_thread_id,omitempty" yaml:"owner_dm_thread_id,omitempty"`
 }
 
 // RolesConfig binds canonical framework roles to named agents in Agents.
@@ -154,14 +155,15 @@ type MCPServerConfig struct {
 
 // FeishuChannelConfig configures the optional built-in Feishu (`lark-cli`) Channel adapter.
 type FeishuChannelConfig struct {
-	Enabled       bool     `json:"enabled" yaml:"enabled"`
-	CLIBin        string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
-	TenantDomain  string   `json:"tenant_domain,omitempty" yaml:"tenant_domain,omitempty"`
-	AppID         string   `json:"app_id,omitempty" yaml:"app_id,omitempty"`
-	BotOpenID     string   `json:"bot_open_id,omitempty" yaml:"bot_open_id,omitempty"`
-	DefaultChatID string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
-	WarnHours     float64  `json:"warn_hours,omitempty" yaml:"warn_hours,omitempty"`
-	Events        []string `json:"events,omitempty" yaml:"events,omitempty"`
+	Enabled          bool     `json:"enabled" yaml:"enabled"`
+	CLIBin           string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	TenantDomain     string   `json:"tenant_domain,omitempty" yaml:"tenant_domain,omitempty"`
+	AppID            string   `json:"app_id,omitempty" yaml:"app_id,omitempty"`
+	BotOpenID        string   `json:"bot_open_id,omitempty" yaml:"bot_open_id,omitempty"`
+	DefaultChatID    string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	WarnHours        float64  `json:"warn_hours,omitempty" yaml:"warn_hours,omitempty"`
+	Events           []string `json:"events,omitempty" yaml:"events,omitempty"`
+	RadarPollHistory bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
 }
 
 // TelegramChannelConfig configures the optional built-in pure-Go Telegram Bot API Channel adapter.
@@ -177,19 +179,20 @@ type TelegramChannelConfig struct {
 
 // DingTalkChannelConfig configures the optional built-in DingTalk Channel backed strictly by `dws` CLI.
 type DingTalkChannelConfig struct {
-	Enabled       bool     `json:"enabled" yaml:"enabled"`
-	CLIBin        string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
-	Profile       string   `json:"profile,omitempty" yaml:"profile,omitempty"`
-	ListenKind    string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
-	Events        []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
-	TargetChatID  string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
-	TargetUserID  string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
-	DefaultChatID string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
-	SendAs        string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
-	RobotCode     string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
-	ReplyMode     string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
-	AITag         *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
-	MaxCommandAge string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
+	Enabled          bool     `json:"enabled" yaml:"enabled"`
+	CLIBin           string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Profile          string   `json:"profile,omitempty" yaml:"profile,omitempty"`
+	ListenKind       string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
+	Events           []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
+	TargetChatID     string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
+	TargetUserID     string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
+	DefaultChatID    string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	SendAs           string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
+	RobotCode        string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
+	ReplyMode        string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
+	AITag            *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
+	MaxCommandAge    string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
+	RadarPollHistory bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
 }
 
 const defaultDingTalkMaxCommandAge = 90 * time.Second
@@ -225,12 +228,14 @@ type TrackersConfig struct {
 
 // SchedulerConfig configures the unified 0-Token background job runner in `xtwin serve`.
 type SchedulerConfig struct {
-	Enabled              bool   `json:"enabled" yaml:"enabled"`
-	PRReconcileInterval  string `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
-	TrackerWatchInterval string `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
-	WatchdogInterval     string `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
-	AlertCooldown        string `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
-	CleanupWorktree      bool   `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
+	Enabled                  bool   `json:"enabled" yaml:"enabled"`
+	PRReconcileInterval      string `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
+	TrackerWatchInterval     string `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
+	WatchdogInterval         string `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
+	RadarAutoResolveInterval string `json:"radar_auto_resolve_interval,omitempty" yaml:"radar_auto_resolve_interval,omitempty"`
+	RadarDigestEnabled       bool   `json:"radar_digest_enabled,omitempty" yaml:"radar_digest_enabled,omitempty"`
+	AlertCooldown            string `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
+	CleanupWorktree          bool   `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
 }
 
 // ModelPricing defines USD pricing per 1,000,000 tokens for accurate cache-aware cost accounting.
@@ -824,6 +829,9 @@ func applyEnvOverrides(cfg *Config) {
 	if owners := strings.TrimSpace(os.Getenv("XTWIN_OWNER_IDS")); owners != "" {
 		cfg.Gate.OwnerIDs = ParseCSV(owners)
 	}
+	if dmThread := strings.TrimSpace(os.Getenv("XTWIN_OWNER_DM_THREAD_ID")); dmThread != "" && cfg.Gate.OwnerDMThreadID == "" {
+		cfg.Gate.OwnerDMThreadID = dmThread
+	}
 	if mode := strings.TrimSpace(os.Getenv("XTWIN_GATE_MODE")); mode != "" {
 		cfg.Gate.Mode = strings.ToUpper(mode)
 	}
@@ -990,6 +998,9 @@ func (c *Config) Validate() error {
 		if err := validatePositiveDuration("channels.dingtalk.max_command_age", c.Channels.DingTalk.MaxCommandAge); err != nil {
 			return err
 		}
+	}
+	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
+		return err
 	}
 	for i, h := range c.Web.ExpectedHosts {
 		if strings.Contains(h, "://") || strings.ContainsAny(h, "/?#@ \t\r\n") {

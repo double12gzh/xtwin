@@ -522,3 +522,57 @@ func TestBaseTrackerSyncTaskFieldMappingSelectFieldsAndRecordID(t *testing.T) {
 		}
 	}
 }
+
+func TestFeishuChatTypeOwnerPassiveParseAndThreadActivityReader(t *testing.T) {
+	ctx := context.Background()
+
+	// P2P message chat_type normalizes to "direct".
+	p2pRaw := `{"event_id":"ev_p2p_1","message_id":"om_p1","chat_id":"oc_p2p_1","chat_type":"p2p","sender_id":"ou_user1","sender_type":"user","content":"hello"}`
+	evP2P, ok := ParseInboundEventWithBot("im.message.receive_v1", p2pRaw, "ou_bot")
+	if !ok || evP2P.Metadata["chat_type"] != "direct" {
+		t.Fatalf("expected p2p chat_type normalized to direct, got ok=%v meta=%#v", ok, evP2P.Metadata)
+	}
+
+	// Owner unmentioned group reply is emitted with bot_addressed=false when ownerIDs is configured,
+	// whereas non-owner unmentioned group chatter remains ignored.
+	ownerReplyRaw := `{"event_id":"ev_own_1","message_id":"om_r2","parent_id":"om_q1","chat_id":"oc_grp_1","chat_type":"group","sender_id":"ou_owner","sender_type":"user","content":"handled in release v1.2","mentions":[]}`
+	evOwner, ok := ParseInboundEventWithBotAndOwners("im.message.receive_v1", ownerReplyRaw, "ou_bot", map[string]struct{}{"ou_owner": {}})
+	if !ok || evOwner.Metadata["chat_type"] != "group" || evOwner.Metadata["bot_addressed"] != "false" || evOwner.Metadata[sdk.MetaKeyReplyTo] != "om_q1" {
+		t.Fatalf("expected owner group reply emitted with bot_addressed=false and reply_to=om_q1, got ok=%v meta=%#v", ok, evOwner.Metadata)
+	}
+	nonOwnerRaw := `{"event_id":"ev_non_1","message_id":"om_r3","chat_id":"oc_grp_1","chat_type":"group","sender_id":"ou_colleague","sender_type":"user","content":"random chatter","mentions":[]}`
+	if _, ok := ParseInboundEventWithBotAndOwners("im.message.receive_v1", nonOwnerRaw, "ou_bot", map[string]struct{}{"ou_owner": {}}); ok {
+		t.Fatal("expected non-owner unmentioned group chatter to stay ignored")
+	}
+
+	// Default RadarPollHistory=false does zero CLI calls.
+	disabled := NewChannel(config.FeishuChannelConfig{Enabled: true})
+	var reader sdk.ThreadActivityReader = disabled
+	calls := 0
+	disabled.execFn = func(_ context.Context, _ string, _ []string, _ string) (string, string, error) {
+		calls++
+		return `{"ok":true}`, "", nil
+	}
+	active, actor, err := reader.HasActorActivitySince(ctx, "oc_grp_1", "om_q1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"ou_owner"})
+	if err != nil || active || actor != "" || calls != 0 {
+		t.Fatalf("expected RadarPollHistory=false to skip lark-cli call, got active=%v actor=%q calls=%d err=%v", active, actor, calls, err)
+	}
+
+	// RadarPollHistory=true invokes lark-cli im +chat-messages-list and detects owner activity.
+	pollCh := NewChannel(config.FeishuChannelConfig{
+		Enabled:          true,
+		RadarPollHistory: true,
+	})
+	var capturedArgs []string
+	pollCh.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		capturedArgs = append([]string(nil), args...)
+		return `{"ok":true,"data":{"items":[{"message_id":"om_r2","parent_id":"om_q1","create_time":"1796119320000","sender":{"id":"ou_owner","sender_type":"user"}}]}}`, "", nil
+	}
+	active, actor, err = pollCh.HasActorActivitySince(ctx, "oc_grp_1", "om_q1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"ou_owner"})
+	if err != nil || !active || actor != "ou_owner" {
+		t.Fatalf("expected Feishu owner activity detected, got active=%v actor=%q err=%v", active, actor, err)
+	}
+	if !strings.Contains(strings.Join(capturedArgs, " "), "im +chat-messages-list") {
+		t.Fatalf("unexpected Feishu history poll args: %v", capturedArgs)
+	}
+}
