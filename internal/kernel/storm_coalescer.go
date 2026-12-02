@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -55,10 +56,27 @@ var cjkSymptomMap = []struct {
 	{"不可用", "err:unavailable"},
 	{"宕机", "err:down"},
 	{"崩溃", "err:crash"},
-	{"异常", "err:exception"},
-	{"报错", "err:reported"},
-	{"告警", "err:alert"},
-	{"失败", "err:failed"},
+	{"限流", "err:rate_limit"},
+	{"过载", "err:overload"},
+}
+
+var cjkStopPhrases = []string{
+	"异常", "报错", "告警", "失败", "错误", "故障", "问题",
+	"麻烦", "帮看", "看看", "一下", "请问", "现在", "出现", "一直", "偶现",
+}
+
+var asciiComponentStopwords = map[string]struct{}{
+	"the": {}, "and": {}, "for": {}, "with": {}, "from": {}, "into": {}, "this": {}, "that": {},
+	"have": {}, "has": {}, "had": {}, "are": {}, "was": {}, "were": {}, "can": {}, "could": {},
+	"not": {}, "but": {}, "all": {}, "any": {}, "our": {}, "your": {}, "you": {}, "who": {},
+	"why": {}, "how": {}, "when": {}, "where": {}, "what": {},
+	"http": {}, "https": {}, "url": {}, "uri": {}, "tcp": {}, "udp": {},
+	"please": {}, "help": {}, "check": {}, "look": {}, "investigate": {}, "review": {},
+	"error": {}, "errors": {}, "err": {}, "fail": {}, "failed": {}, "failure": {}, "fault": {},
+	"alert": {}, "alerts": {}, "alarm": {}, "issue": {}, "problem": {}, "bug": {}, "incident": {},
+	"request": {}, "requests": {}, "req": {}, "response": {}, "status": {}, "code": {},
+	"msg": {}, "message": {}, "log": {}, "logs": {}, "line": {}, "time": {}, "now": {},
+	"ops": {}, "bot": {}, "dev": {}, "ask": {}, "pm": {}, "service": {}, "server": {}, "gateway": {},
 }
 
 var asciiErrorAliases = map[string]string{
@@ -87,9 +105,10 @@ var asciiErrorAliases = map[string]string{
 
 // IncidentSignature holds normalized symptom/service tokens and per-family instance IDs.
 type IncidentSignature struct {
-	Tokens         []string          `json:"tokens"`
-	InstanceIDs    map[string]string `json:"instance_ids,omitempty"`
-	HasErrorSignal bool              `json:"has_error_signal"`
+	Tokens           []string          `json:"tokens"`
+	InstanceIDs      map[string]string `json:"instance_ids,omitempty"`
+	HasErrorSignal   bool              `json:"has_error_signal"`
+	HasTargetContext bool              `json:"has_target_context,omitempty"`
 }
 
 // StormParticipant identifies an actor/message attached to an active StormFlight.
@@ -131,6 +150,7 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 	scrubbed := reInstanceKV.ReplaceAllString(text, " ")
 	tokenSet := make(map[string]struct{})
 	hasErr := false
+	hasTarget := len(instances) > 0
 	addTok := func(tok string, isErr bool) {
 		if tok == "" {
 			return
@@ -138,6 +158,8 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 		tokenSet[tok] = struct{}{}
 		if isErr {
 			hasErr = true
+		} else {
+			hasTarget = true
 		}
 	}
 
@@ -157,7 +179,18 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 		}
 	}
 
-	lowerText := strings.ToLower(scrubbed)
+	for _, m := range reSvcHyphen.FindAllStringSubmatch(scrubbed, -1) {
+		if len(m) >= 2 {
+			cand := strings.ToLower(m[1])
+			if strings.HasPrefix(cand, "x-") || strings.HasPrefix(cand, "utf-") || strings.HasPrefix(cand, "sha-") {
+				continue
+			}
+			addTok("svc:"+cand, false)
+		}
+	}
+
+	withoutHyphenSvcs := reSvcHyphen.ReplaceAllString(scrubbed, " ")
+	lowerText := strings.ToLower(withoutHyphenSvcs)
 	normalizedPhrases := strings.NewReplacer(
 		"nil pointer", "nil_pointer",
 		"connection refused", "connection_refused",
@@ -177,23 +210,32 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 	for _, w := range strings.FieldsFunc(normalizedPhrases, wordSplitter) {
 		if canon, ok := asciiErrorAliases[w]; ok {
 			addTok(canon, true)
+			continue
 		}
+		if len(w) < 3 || isDigitsOnly(w) {
+			continue
+		}
+		if _, stop := asciiComponentStopwords[w]; stop {
+			continue
+		}
+		if _, errIdent := tokenSet["err:"+w]; errIdent {
+			continue
+		}
+		addTok("id:"+w, false)
 	}
 
+	cjkWork := scrubbed
 	for _, item := range cjkSymptomMap {
-		if strings.Contains(scrubbed, item.phrase) {
+		if strings.Contains(cjkWork, item.phrase) {
 			addTok(item.canonical, true)
+			cjkWork = strings.ReplaceAll(cjkWork, item.phrase, " ")
 		}
 	}
-
-	for _, m := range reSvcHyphen.FindAllStringSubmatch(scrubbed, -1) {
-		if len(m) >= 2 {
-			cand := strings.ToLower(m[1])
-			if strings.HasPrefix(cand, "x-") || strings.HasPrefix(cand, "utf-") || strings.HasPrefix(cand, "sha-") {
-				continue
-			}
-			addTok("svc:"+cand, false)
-		}
+	for _, stop := range cjkStopPhrases {
+		cjkWork = strings.ReplaceAll(cjkWork, stop, " ")
+	}
+	for _, bg := range extractCJKBigrams(cjkWork) {
+		addTok("cjk:"+bg, false)
 	}
 
 	tokens := make([]string, 0, len(tokenSet))
@@ -207,10 +249,42 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 		outInst = instances
 	}
 	return IncidentSignature{
-		Tokens:         tokens,
-		InstanceIDs:    outInst,
-		HasErrorSignal: hasErr,
+		Tokens:           tokens,
+		InstanceIDs:      outInst,
+		HasErrorSignal:   hasErr,
+		HasTargetContext: hasTarget,
 	}
+}
+
+func isDigitsOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func extractCJKBigrams(text string) []string {
+	var run []rune
+	var out []string
+	flush := func() {
+		if len(run) >= 2 {
+			for i := 0; i+1 < len(run) && len(out) < 16; i++ {
+				out = append(out, string(run[i:i+2]))
+			}
+		}
+		run = run[:0]
+	}
+	for _, r := range text {
+		if unicode.Is(unicode.Han, r) {
+			run = append(run, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
 }
 
 func canonicalInstanceFamily(raw string) string {
@@ -245,7 +319,7 @@ func HasInstanceConflict(a, b map[string]string) bool {
 }
 
 // ShouldCoalesceSignatures evaluates error signal presence, zero instance-ID conflict,
-// >= 2 shared normalized tokens, and Jaccard similarity >= 0.5.
+// shared target/component overlap, >= 2 shared normalized tokens, and Jaccard similarity >= 0.5.
 func ShouldCoalesceSignatures(a, b IncidentSignature) bool {
 	if !a.HasErrorSignal || !b.HasErrorSignal {
 		return false
@@ -261,10 +335,14 @@ func ShouldCoalesceSignatures(a, b IncidentSignature) bool {
 		setA[t] = struct{}{}
 	}
 	shared := 0
+	sharedTarget := 0
 	union := len(setA)
 	for _, t := range b.Tokens {
 		if _, ok := setA[t]; ok {
 			shared++
+			if !strings.HasPrefix(t, "err:") {
+				sharedTarget++
+			}
 		} else {
 			union++
 		}
@@ -272,7 +350,22 @@ func ShouldCoalesceSignatures(a, b IncidentSignature) bool {
 	if shared < minSharedStormTokens || union == 0 {
 		return false
 	}
+	if (a.HasTargetContext || b.HasTargetContext) && sharedTarget == 0 && !hasSharedInstanceID(a.InstanceIDs, b.InstanceIDs) {
+		return false
+	}
 	return float64(shared)/float64(union) >= minStormJaccard
+}
+
+func hasSharedInstanceID(a, b map[string]string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for fam, valA := range a {
+		if valB, ok := b[fam]; ok && valA != "" && valA == valB {
+			return true
+		}
+	}
+	return false
 }
 
 // StormFlight tracks an active in-flight leader incident execution and its coalesced followers.
@@ -349,6 +442,31 @@ func (c *StormCoalescer) ActiveFollowerCount() int {
 		}
 	}
 	return total
+}
+
+// MatchesActiveFlight reports whether ev would coalesce onto a currently active leader flight without mutating state.
+func (c *StormCoalescer) MatchesActiveFlight(ev sdk.Event, agentName, symptomText string, rawMeta map[string]string) bool {
+	if !c.Enabled() {
+		return false
+	}
+	sig := ExtractIncidentSignature(symptomText, rawMeta)
+	if !sig.HasErrorSignal || len(sig.Tokens) < minSharedStormTokens {
+		return false
+	}
+	now := c.nowFn()
+	bucketKey := strings.ToLower(strings.TrimSpace(ev.Channel)) + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, cand := range c.flights[bucketKey] {
+		cand.mu.Lock()
+		matched := !cand.completed && now.Sub(cand.startedAt) <= c.window && ShouldCoalesceSignatures(cand.sig, sig)
+		cand.mu.Unlock()
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 // AcquireOrCoalesce checks if ev matches an active in-flight incident on (channel, agentName).

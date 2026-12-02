@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1281,4 +1282,121 @@ func TestDingTalkA2UICardOfflineLintWithRealDWSIfInstalled(t *testing.T) {
 
 func jsonMarshalForTest(v any) ([]byte, error) {
 	return json.Marshal(v)
+}
+
+func TestDingTalkDirectMessageCardTargetMenuSurfaceIDAndSIGTERMGraceEscalation(t *testing.T) {
+	ctx := context.Background()
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+
+	var recordedArgs [][]string
+	var mu sync.Mutex
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		mu.Lock()
+		cp := append([]string(nil), args...)
+		recordedArgs = append(recordedArgs, cp)
+		n := len(recordedArgs)
+		mu.Unlock()
+		return fmt.Sprintf(`{"success":true,"bizId":"biz_dm_%d","messageId":"m_dm_%d"}`, n, n), "", nil
+	}
+
+	// 1. O2O Direct message with non-empty 1:1 conversation_id MUST use --open-dingtalk-id (never --conversation-id)!
+	dmEv := sdk.Event{
+		ID:       "ev_dm_1",
+		Channel:  "dingtalk",
+		ActorID:  "DdUserDM1",
+		ThreadID: "cid_o2o_pair_1",
+		Kind:     "user_im_message_receive_o2o_all",
+		Text:     "hello",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: "direct",
+			"conversation_id":   "cid_o2o_pair_1",
+			metaKeySenderOpenID: "DdUserDM1",
+			metaKeyEventType:    "user_im_message_receive_o2o_all",
+		},
+	}
+	if _, err := ch.StartProgress(ctx, dmEv, "ops-bot", "running"); err != nil {
+		t.Fatalf("StartProgress on DM failed: %v", err)
+	}
+	if !slices.Contains(recordedArgs[0], "--open-dingtalk-id") || slices.Contains(recordedArgs[0], "--conversation-id") {
+		t.Fatalf("expected --open-dingtalk-id (not --conversation-id) for single-chat A2UI card, got %v", recordedArgs[0])
+	}
+
+	// 2. /menu initial SendApprovalCard(Kind="menu") and subsequent delta update MUST share deterministic surfaceId "xtwin-menu"
+	// even if evicted from CardPool, and must NOT prepend "**ID**: `MENU`"!
+	menuBiz, err := ch.SendApprovalCard(ctx, "cid_o2o_pair_1", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "XTwin Control Menu (1/2)",
+		Subject:    "Control Menu",
+		Summary:    "**Gate**: `AUTO`",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: "direct",
+			metaKeySenderOpenID: "DdUserDM1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendApprovalCard(menu) failed: %v", err)
+	}
+	initMenuCmd := strings.Join(recordedArgs[1], " ")
+	if !strings.Contains(initMenuCmd, "--open-dingtalk-id DdUserDM1") {
+		t.Fatalf("expected /menu DM card to target --open-dingtalk-id DdUserDM1, got %s", initMenuCmd)
+	}
+	if strings.Contains(initMenuCmd, "**ID**:") || !strings.Contains(initMenuCmd, "xtwin-menu") {
+		t.Fatalf("expected clean menu card with deterministic surfaceId xtwin-menu, got %s", initMenuCmd)
+	}
+
+	// Simulate daemon restart / fresh CardPool, then update existing_biz_id -> surfaceId must STILL match initial card!
+	ch.cardPool = NewCardPool(maxActiveCards)
+	if _, err := ch.SendApprovalCard(ctx, "cid_grp", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "XTwin Control Menu (2/2)",
+		Summary:    "**Page**: 2/2",
+		Metadata:   map[string]string{"existing_biz_id": menuBiz},
+	}); err != nil {
+		t.Fatalf("SendApprovalCard(menu update) failed: %v", err)
+	}
+	deltaCmd := strings.Join(recordedArgs[2], " ")
+	if !strings.Contains(deltaCmd, `\"surfaceId\":\"xtwin-menu\"`) || strings.Contains(deltaCmd, `"approval_id":"MENU"`) {
+		t.Fatalf("expected post-restart menu delta update to target surfaceId xtwin-menu without approval buttons, got %v", recordedArgs[2])
+	}
+
+	// 3. Wedged child ignoring SIGTERM (`trap '' TERM`) must receive SIGTERM first and still rotate cleanly after grace window!
+	dir := t.TempDir()
+	wedgedScript := filepath.Join(dir, "dws-wedged.sh")
+	body := `#!/bin/sh
+trap '' TERM
+echo '[event] ready event_count=3 bus_pid=22222' >&2
+echo '{"type":"user_im_message_receive_at","event_id":"evt_wedged_1","message_id":"msg_wedged_1","conversation_id":"cid_w","sender":"Bob","sender_open_dingtalk_id":"odt_2","content":"@ops-bot ping"}'
+while true; do
+  sleep 1
+done
+`
+	if err := os.WriteFile(wedgedScript, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	chWedged := NewChannel(config.DingTalkChannelConfig{Enabled: true, CLIBin: wedgedScript})
+	chWedged.setLeaseTimingForTest(50*time.Millisecond, 500*time.Millisecond, 15*time.Millisecond)
+	chWedged.leaseGraceOverride = 40 * time.Millisecond
+
+	wCtx, wCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer wCancel()
+	var wCount int
+	wDone := make(chan error, 1)
+	go func() {
+		wDone <- chWedged.Listen(wCtx, func(_ context.Context, _ sdk.Event) {
+			mu.Lock()
+			wCount++
+			cur := wCount
+			mu.Unlock()
+			if cur >= 2 {
+				wCancel()
+			}
+		})
+	}()
+	select {
+	case <-wDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Listen hung when wedged child ignored SIGTERM")
+	}
 }

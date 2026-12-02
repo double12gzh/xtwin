@@ -284,7 +284,25 @@ func (s *Server) handleActionConfirmPost(w http.ResponseWriter, r *http.Request)
 	if action == "" {
 		action = "approve"
 	}
-	editedDraft := r.PostFormValue("edited_draft_reply")
+	editedDraft := ""
+	if strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply) && strings.EqualFold(action, "send_draft_reply") {
+		if vals, hasField := r.PostForm["edited_draft_reply"]; hasField {
+			submitted := ""
+			if len(vals) > 0 {
+				submitted = vals[0]
+			}
+			if strings.TrimSpace(submitted) == "" {
+				s.renderActConfirmHTML(w, http.StatusBadRequest, rawToken, apr, nil, "proposed reply cannot be empty")
+				return
+			}
+			var storedPayload store.ApprovalPayload
+			_ = json.Unmarshal([]byte(apr.PayloadJSON), &storedPayload)
+			orig := firstNonEmptyStr(storedPayload.DraftReply, storedPayload.Prompt)
+			if strings.TrimSpace(submitted) != orig {
+				editedDraft = submitted
+			}
+		}
+	}
 	selectedOption := strings.TrimSpace(r.PostFormValue("selected_option"))
 
 	meta := map[string]string{
@@ -350,12 +368,9 @@ func (s *Server) renderActConfirmHTML(w http.ResponseWriter, status int, rawToke
 }
 
 func constantTimeEqualString(a, b string) bool {
-	ta := strings.TrimSpace(a)
-	tb := strings.TrimSpace(b)
-	if len(ta) != len(tb) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(ta), []byte(tb)) == 1
+	ha := sha256.Sum256([]byte(strings.TrimSpace(a)))
+	hb := sha256.Sum256([]byte(strings.TrimSpace(b)))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 func firstNonEmptyStr(a, b string) string {

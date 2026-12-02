@@ -122,14 +122,18 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		return sdk.DispatchResult{}, err
 	}
 	sessionKey := BuildSessionKey(req)
-	legacyKey := buildLegacySessionKey(req.Channel, req.ThreadID, req.AgentName)
+	isGroupTopic := strings.EqualFold(strings.TrimSpace(req.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup)
+	legacyKey := ""
+	if !isGroupTopic {
+		legacyKey = buildLegacySessionKey(req.Channel, req.ThreadID, req.AgentName)
+	}
 
 	if sessionKey != "" {
 		unlock := e.lockSession(sessionKey)
 		defer unlock()
 	}
 
-	resumeID, sessionDir, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, cwd)
+	resumeID, sessionDir, migratedLegacyKey, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, cwd)
 	if err != nil {
 		return sdk.DispatchResult{}, err
 	}
@@ -209,13 +213,15 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		activeSessionID = resumeID
 	}
 	if sessionKey != "" && activeSessionID != "" && e.sessions != nil {
-		_ = e.sessions.UpsertSession(ctx, store.AgentSession{
+		if upErr := e.sessions.UpsertSession(ctx, store.AgentSession{
 			SessionKey: sessionKey,
 			Executor:   e.Name(),
 			AgentName:  req.AgentName,
 			SessionID:  activeSessionID,
 			CWD:        cwd,
-		})
+		}); upErr == nil && migratedLegacyKey != "" && migratedLegacyKey != sessionKey {
+			_ = e.sessions.DeleteSession(ctx, migratedLegacyKey)
+		}
 	}
 
 	meta := map[string]string{
@@ -361,9 +367,9 @@ func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessi
 	return args
 }
 
-func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, agentName, cwd string) (resumeID, sessionDir string, err error) {
+func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, agentName, cwd string) (resumeID, sessionDir, migratedLegacyKey string, err error) {
 	if sessionKey == "" {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	baseDir := strings.TrimSpace(e.cfg.SessionDir)
 	if baseDir == "" {
@@ -371,27 +377,27 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, ag
 	}
 	sessionDir = filepath.Join(baseDir, sanitizeDirSegment(agentName))
 	if mkErr := os.MkdirAll(sessionDir, 0o750); mkErr != nil {
-		return "", "", errcode.ErrInternal.WithMsg("failed creating pi session directory").Wrap(mkErr)
+		return "", "", "", errcode.ErrInternal.WithMsg("failed creating pi session directory").Wrap(mkErr)
 	}
 	if e.sessions == nil {
-		return "", sessionDir, nil
+		return "", sessionDir, "", nil
 	}
 	lookupKey := sessionKey
 	existing, found, getErr := e.sessions.GetSession(ctx, sessionKey)
 	if getErr != nil {
-		return "", "", getErr
+		return "", "", "", getErr
 	}
-	if !found && legacyKey != "" && legacyKey != sessionKey && !strings.Contains(sessionKey, ":topic:") {
+	if !found && legacyKey != "" && legacyKey != sessionKey {
 		existing, found, getErr = e.sessions.GetSession(ctx, legacyKey)
 		if getErr != nil {
-			return "", "", getErr
+			return "", "", "", getErr
 		}
 		if found {
 			lookupKey = legacyKey
 		}
 	}
 	if !found {
-		return "", sessionDir, nil
+		return "", sessionDir, "", nil
 	}
 	ttl := e.cfg.SessionTTLDuration()
 	expired := false
@@ -402,12 +408,12 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, ag
 	}
 	if expired || (existing.CWD != "" && cwd != "" && existing.CWD != cwd) {
 		_ = e.sessions.DeleteSession(ctx, lookupKey)
-		return "", sessionDir, nil
+		return "", sessionDir, "", nil
 	}
 	if lookupKey != sessionKey {
-		_ = e.sessions.DeleteSession(ctx, lookupKey)
+		migratedLegacyKey = lookupKey
 	}
-	return existing.SessionID, sessionDir, nil
+	return existing.SessionID, sessionDir, migratedLegacyKey, nil
 }
 
 func (e *Executor) resolveCWD(reqCWD string) string {

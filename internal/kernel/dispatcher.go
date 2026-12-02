@@ -321,7 +321,7 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 		lane:    laneKind,
 	}
 	if (laneKind == LaneInteractive || laneKind == LaneWork) && strings.TrimSpace(ev.ThreadID) != "" {
-		tKey := makeThreadKey(laneKind, chName, ev.ThreadID)
+		tKey := makeEventMailboxKey(laneKind, chName, ev)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)
 		task.hasSeq = true
@@ -463,7 +463,7 @@ func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) 
 	d.enrichTask(task)
 
 	if !task.hasSeq && (lp.kind == LaneInteractive || lp.kind == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
-		tKey := makeThreadKey(lp.kind, task.ev.Channel, task.ev.ThreadID)
+		tKey := makeEventMailboxKey(lp.kind, task.ev.Channel, task.ev)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)
 		task.hasSeq = true
@@ -632,8 +632,22 @@ func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressL
 	}
 }
 
-func makeThreadKey(lane IngressLane, channel, threadID string) string {
-	return string(lane) + "\x00" + strings.TrimSpace(channel) + "\x00" + strings.TrimSpace(threadID)
+func makeEventMailboxKey(lane IngressLane, channel string, ev sdk.Event) string {
+	base := string(lane) + "\x00" + strings.TrimSpace(channel) + "\x00" + strings.TrimSpace(ev.ThreadID)
+	if lane == LaneWork && ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		for _, cand := range []string{
+			ev.Metadata[sdk.MetaKeyRootMessageID],
+			ev.Metadata[sdk.MetaKeyReplyTo],
+			ev.Metadata["message_id"],
+			ev.ID,
+			ev.RequestID,
+		} {
+			if topicRoot := strings.TrimSpace(cand); topicRoot != "" {
+				return base + "\x00topic\x00" + topicRoot
+			}
+		}
+	}
+	return base
 }
 
 func positiveOr(val, fallback int) int {

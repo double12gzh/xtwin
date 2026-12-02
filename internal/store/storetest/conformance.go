@@ -328,6 +328,38 @@ func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Reposito
 	if _, keepFound, keepErr := repo.GetSession(ctx, "pi:feishu:thread-3:dev"); keepErr != nil || !keepFound {
 		t.Fatalf("expected pi:feishu:thread-3:dev preserved, found=%v err=%v", keepFound, keepErr)
 	}
+
+	// Wildcard (`_`, `%`) and case-sensitive (`cidAbC` vs `cidabc`) thread IDs MUST NOT cross-delete.
+	for _, k := range []string{
+		"pi:feishu:oc_1:dev",
+		"pi:feishu:ocX1:dev",
+		"pi:dingtalk:cidAbC:dev",
+		"pi:dingtalk:cidabc:dev",
+	} {
+		if err := repo.UpsertSession(ctx, store.AgentSession{
+			SessionKey: k,
+			Executor:   "pi",
+			AgentName:  "dev",
+			SessionID:  "s-" + k,
+			CWD:        "/tmp/ws",
+		}); err != nil {
+			t.Fatalf("UpsertSession(%s) failed: %v", k, err)
+		}
+	}
+	delWildcard, err := repo.DeleteSessionsByThread(ctx, "feishu", "oc_1")
+	if err != nil || delWildcard != 1 {
+		t.Fatalf("expected DeleteSessionsByThread(oc_1) to delete 1 row, got deleted=%d err=%v", delWildcard, err)
+	}
+	if _, foundSibling, _ := repo.GetSession(ctx, "pi:feishu:ocX1:dev"); !foundSibling {
+		t.Fatal("DeleteSessionsByThread(oc_1) wrongly deleted ocX1 via SQL LIKE '_' wildcard")
+	}
+	delCase, err := repo.DeleteSessionsByThread(ctx, "dingtalk", "cidAbC")
+	if err != nil || delCase != 1 {
+		t.Fatalf("expected DeleteSessionsByThread(cidAbC) to delete 1 row, got deleted=%d err=%v", delCase, err)
+	}
+	if _, foundLower, _ := repo.GetSession(ctx, "pi:dingtalk:cidabc:dev"); !foundLower {
+		t.Fatal("DeleteSessionsByThread(cidAbC) wrongly deleted case-distinct cidabc session")
+	}
 }
 
 func testInboundDedupConcurrentClaim(ctx context.Context, t *testing.T, repo store.Repository) {

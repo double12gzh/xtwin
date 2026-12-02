@@ -228,4 +228,33 @@ func TestBuildSSHArgsAndNodeToolProvider(t *testing.T) {
 	if err != nil || !strings.Contains(resLog.Content, "second commit") {
 		t.Fatalf("node__git_log failed: res=%+v err=%v", resLog, err)
 	}
+
+	// Security boundary: if a parent directory OUTSIDE allowedRoot is a git repo while allowedRoot/subdir has NO .git,
+	// git.* MUST NOT walk upward and leak parent repository history/diffs!
+	parentRepo := t.TempDir()
+	initNodeTestGitRepo(t, parentRepo)
+	subAllowed := filepath.Join(parentRepo, "tenant-subdir")
+	if err := os.MkdirAll(subAllowed, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	subCli, err := NewClient("sub-ro", helperSubprocessConfig(t, subAllowed, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = subCli.Close() }()
+	if _, escapeErr := subCli.GitLog(ctx, ".", 5); escapeErr == nil {
+		t.Fatal("git.log escaped --allowed-root into parent directory's .git repository!")
+	}
+
+	// Security boundary 2: a crafted `.git` pointer file (`gitdir: ...`) inside allowedRoot pointing outside MUST be rejected!
+	evilGitFileRepo := filepath.Join(subAllowed, "pointer-escape")
+	if err := os.MkdirAll(evilGitFileRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilGitFileRepo, ".git"), []byte("gitdir: "+filepath.Join(parentRepo, ".git")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ptrErr := subCli.GitStatus(ctx, "pointer-escape"); ptrErr == nil {
+		t.Fatal("git.status followed .git gitdir pointer outside --allowed-root!")
+	}
 }

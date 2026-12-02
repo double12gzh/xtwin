@@ -156,7 +156,9 @@ func VerifyWebhookSignature(secret string, body []byte, h http.Header) bool {
 	}
 	for _, hdrName := range []string{headerGitLabToken, headerGitCodeToken, headerXTwinToken} {
 		if tok := strings.TrimSpace(h.Get(hdrName)); tok != "" {
-			return len(tok) == len(secret) && subtle.ConstantTimeCompare([]byte(tok), []byte(secret)) == 1
+			gotHash := sha256.Sum256([]byte(tok))
+			wantHash := sha256.Sum256([]byte(secret))
+			return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
 		}
 	}
 	return false

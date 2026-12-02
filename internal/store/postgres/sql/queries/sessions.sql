@@ -20,7 +20,7 @@ WHERE session_key = $1;
 
 -- name: DeleteAgentSessionsByPrefix :execrows
 DELETE FROM agent_sessions
-WHERE session_key LIKE $1;
+WHERE left(session_key, char_length($1::text)) = $1::text;
 
 -- name: ListAgentSessions :many
 SELECT session_key, executor, agent_name, session_id, cwd, turn_count, updated_at

@@ -330,10 +330,9 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 	edited := false
 	if strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply) && strings.TrimSpace(act.EditedDraftReply) != "" {
 		editedBody := strings.TrimSpace(act.EditedDraftReply)
-		edited = editedBody != draftBody
-		draftBody = editedBody
-		if !edited {
+		if editedBody != draftBody {
 			edited = true
+			draftBody = editedBody
 		}
 	}
 	if draftBody == "" {

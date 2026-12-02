@@ -75,6 +75,23 @@ func TestExtractIncidentSignatureAndConflictVeto(t *testing.T) {
 	if casualA.HasErrorSignal || ShouldCoalesceSignatures(casualA, casualB) {
 		t.Fatalf("expected casual discussion without error signal NOT to coalesce: %+v", casualA)
 	}
+
+	// Distinct non-hyphenated services (`mysql` vs `redis`) or distinct CJK subsystems (`用户登录` vs `报表导出`) MUST NOT coalesce!
+	sigMySQL := ExtractIncidentSignature("mysql 连接失败", nil)
+	sigRedis := ExtractIncidentSignature("redis 连接失败", nil)
+	if ShouldCoalesceSignatures(sigMySQL, sigRedis) {
+		t.Fatalf("unrelated mysql vs redis failures MUST NOT coalesce: %+v vs %+v", sigMySQL, sigRedis)
+	}
+	sigLogin := ExtractIncidentSignature("用户登录报错失败", nil)
+	sigExport := ExtractIncidentSignature("报表导出报错失败", nil)
+	if ShouldCoalesceSignatures(sigLogin, sigExport) {
+		t.Fatalf("unrelated CJK subsystem bugs MUST NOT coalesce: %+v vs %+v", sigLogin, sigExport)
+	}
+	sigLoginTimeout1 := ExtractIncidentSignature("用户登录连接超时", nil)
+	sigLoginTimeout2 := ExtractIncidentSignature("用户登录请求超时", nil)
+	if !ShouldCoalesceSignatures(sigLoginTimeout1, sigLoginTimeout2) {
+		t.Fatalf("expected identical CJK subsystem timeouts to coalesce: %+v vs %+v", sigLoginTimeout1, sigLoginTimeout2)
+	}
 }
 
 type blockingStormExecutor struct {
@@ -379,5 +396,113 @@ func TestTaskHandbackFollowupToolIdempotentSplit(t *testing.T) {
 	scDisabled := NewStormCoalescer(disabledCfg.StormWindowDuration())
 	if scDisabled.Enabled() {
 		t.Fatal("expected StormCoalescer disabled when window=0")
+	}
+}
+
+func TestIngressDispatcherSameGroupBurstCoalescesInFlight(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	dataDir := filepath.Join(wsDir, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "storm-exec")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	_, _ = st.SetRadarMode(ctx, store.RadarModeOff, "test")
+
+	exec := &blockingStormExecutor{
+		leaderIn:  make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAuto},
+		Roles:     config.RolesConfig{Default: "ops-bot"},
+		Agents:    map[string]config.AgentConfig{"ops-bot": {RoutePrefix: "/ops", Executor: "storm-exec"}},
+		Executor:  config.ExecutorConfig{Type: "storm-exec", RenderMode: "markdown"},
+		Admission: config.AdmissionConfig{Enabled: true, StormWindow: "300s"},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: exec})
+	ch := &fakeServeChannel{name: "dingtalk"}
+
+	var (
+		mu      sync.Mutex
+		results = make(map[string]HandleResult)
+	)
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:       eng.Router(),
+		WorkWorkers:  4,
+		EventTimeout: 5 * time.Second,
+		Handler: func(hCtx context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			res, hErr := eng.HandleEvent(hCtx, ev)
+			mu.Lock()
+			results[ev.ID] = res
+			mu.Unlock()
+			return hErr
+		},
+	})
+
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:        "disp-storm-1",
+		Channel:   "dingtalk",
+		ActorID:   "u_alice",
+		ActorName: "Alice",
+		ThreadID:  "cid_same_grp",
+		Kind:      "message",
+		Text:      "/ops order-api HTTP 502 gateway timeout trace_id=trace_main_111",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+			"message_id":            "msg_g1",
+		},
+	}); err != nil {
+		t.Fatalf("Submit 1: %v", err)
+	}
+
+	select {
+	case <-exec.leaderIn:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for leader to enter Execute via IngressDispatcher")
+	}
+
+	// Second colleague in the SAME group posts identical alert with its own message_id -> must NOT serialize behind leader!
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:        "disp-storm-2",
+		Channel:   "dingtalk",
+		ActorID:   "u_bob",
+		ActorName: "Bob",
+		ThreadID:  "cid_same_grp",
+		Kind:      "message",
+		Text:      "/ops order-api 502 gateway timeout!",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+			"message_id":            "msg_g2",
+		},
+	}); err != nil {
+		t.Fatalf("Submit 2: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if eng.StormCoalescer().ActiveFollowerCount() >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(exec.releaseCh)
+	if err := disp.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	if got := exec.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 LLM execution for same-group storm via IngressDispatcher, got %d", got)
+	}
+	mu.Lock()
+	r2 := results["disp-storm-2"]
+	mu.Unlock()
+	if r2.Status != "coalesced" {
+		t.Fatalf("expected follower status=coalesced via IngressDispatcher, got %+v", r2)
 	}
 }

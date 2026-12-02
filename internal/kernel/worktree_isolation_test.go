@@ -146,3 +146,81 @@ func TestAgentIsolateWorktreeCreatesConfinedBranchRecordsTaskAndSanitizesGit(t *
 		t.Fatalf("expected ErrSecurityHighRisk on poisoned .git/config, got %v", poisonErr)
 	}
 }
+
+func TestAgentIsolateWorktreeRejectsSymlinkAndReusesPreExistingBranch(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "repos", "payment-worker")
+	initCleanGitRepoForTest(t, repoDir)
+
+	dataDir := filepath.Join(wsRoot, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "wt-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wtExec := &wtCaptureExecutor{}
+	cfg := &config.Config{
+		WorkspaceRoot: wsRoot,
+		Workspace:     config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:      config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Roles:         config.RolesConfig{Default: "dev-bot"},
+		Agents: map[string]config.AgentConfig{
+			"dev-bot": {
+				RoutePrefix:     "/dev",
+				Executor:        "wt-exec",
+				CWD:             repoDir,
+				IsolateWorktree: true,
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "wt-exec", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: wtExec})
+
+	// 1. Pre-existing symlink at .worktrees/<task_id> MUST be rejected with ErrSecurityHighRisk!
+	taskSym, err := st.CreateTask(ctx, "Symlink attack", "dev-bot", store.TaskStatusPending, "cli", "", "req-sym")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtBase := filepath.Join(wsRoot, ".worktrees")
+	if err := os.MkdirAll(wtBase, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(wtBase, taskSym.ID)); err != nil {
+		t.Fatal(err)
+	}
+	_, symErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-wt-sym",
+		Channel:  "cli",
+		ActorID:  "u_dev",
+		Text:     "/dev run on symlink",
+		Metadata: map[string]string{"task_id": taskSym.ID},
+	})
+	if !errors.Is(symErr, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk on symlinked .worktrees/%s, got %v", taskSym.ID, symErr)
+	}
+
+	// 2. Pre-existing branch `xtwin/<task_id>` (e.g. from a crashed prior attempt whose directory was cleaned)
+	// MUST recover cleanly instead of failing with `branch already exists`!
+	taskRecover, err := st.CreateTask(ctx, "Recover branch", "dev-bot", store.TaskStatusPending, "cli", "", "req-rec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchCmd := exec.Command("git", "-C", repoDir, "branch", "xtwin/"+taskRecover.ID, "HEAD")
+	branchCmd.Env = gitutil.CleanGitEnv(os.Environ())
+	if out, bErr := branchCmd.CombinedOutput(); bErr != nil {
+		t.Fatalf("git branch setup failed: %v (%s)", bErr, string(out))
+	}
+	if _, recErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-wt-recover",
+		Channel:  "cli",
+		ActorID:  "u_dev",
+		Text:     "/dev retry task after crash",
+		Metadata: map[string]string{"task_id": taskRecover.ID},
+	}); recErr != nil {
+		t.Fatalf("expected pre-existing branch xtwin/%s to recover cleanly, got %v", taskRecover.ID, recErr)
+	}
+}
