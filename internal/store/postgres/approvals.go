@@ -263,6 +263,54 @@ func (s *Store) SetApprovalExternalRef(ctx context.Context, id, externalRef stri
 	})
 }
 
+// MarkApprovalUncertain moves an approval into uncertain status and broadcasts ChangeEventApprovalTransitioned.
+func (s *Store) MarkApprovalUncertain(ctx context.Context, id, actor, externalRef string) (store.Approval, error) {
+	aprID := strings.TrimSpace(id)
+	if aprID == "" {
+		return store.Approval{}, errcode.ErrParamMissing.WithMsg("approval id is required")
+	}
+	now := nowRFC3339()
+	trimmedActor := strings.TrimSpace(actor)
+	trimmedRef := strings.TrimSpace(externalRef)
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE approvals
+		 SET status = $1,
+		     decided_by = CASE WHEN $2::text != '' THEN $2::text ELSE decided_by END,
+		     decided_at = CASE WHEN BTRIM(decided_at) = '' THEN $3::text ELSE decided_at END,
+		     external_ref = CASE WHEN $4::text != '' THEN $4::text ELSE external_ref END,
+		     updated_at = $5
+		 WHERE id = $6`,
+		store.ApprovalUncertain,
+		trimmedActor,
+		now,
+		trimmedRef,
+		now,
+		aprID,
+	)
+	if err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return store.Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		return store.Approval{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("approval %q not found", aprID))
+	}
+	updated, err := s.GetApproval(ctx, aprID)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	notifyActor := trimmedActor
+	if notifyActor == "" {
+		notifyActor = defaultSystemActor
+	}
+	_ = s.NotifyChange(ctx, store.ChangeEventApprovalTransitioned, aprID, notifyActor)
+	return updated, nil
+}
+
 // ReopenApproval reverts an approval back to pending if external delivery fails transiently.
 func (s *Store) ReopenApproval(ctx context.Context, id string) error {
 	if err := s.queries.ReopenApproval(ctx, sqlcgen.ReopenApprovalParams{

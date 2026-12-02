@@ -12,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -26,14 +27,15 @@ const (
 	// when paired with an unforgeable trustedControlPlaneKey in context.Context.
 	MetaTrustedControlPlane = "trusted_control_plane"
 
-	defaultApprovalKind     = store.ApprovalKindTaskDispatch
-	approvalKeyPrefix       = "approval:"
-	metaExpectedFingerprint = "expected_fingerprint"
-	metaAllowOverwrite      = "allow_overwrite"
-	approvalAuditDenied     = "denied"
-	approvalAuditError      = "error"
-	controlChannelWeb       = "web"
-	controlChannelCLI       = "cli"
+	defaultApprovalKind      = store.ApprovalKindTaskDispatch
+	approvalKeyPrefix        = "approval:"
+	metaExpectedFingerprint  = "expected_fingerprint"
+	metaAllowOverwrite       = "allow_overwrite"
+	approvalAuditDenied      = "denied"
+	approvalAuditError       = "error"
+	controlChannelWeb        = "web"
+	controlChannelCLI        = "cli"
+	actionConvertDraftToTask = "convert_draft_to_task"
 )
 
 type trustedControlPlaneKey struct{}
@@ -118,7 +120,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	action := strings.ToLower(strings.TrimSpace(act.Action))
 	var targetStatus string
 	switch action {
-	case "approve", "approve_task", "send_draft_reply", "convert_draft_to_task":
+	case "approve", "approve_task", "send_draft_reply", actionConvertDraftToTask:
 		targetStatus = store.ApprovalApproved
 	case "defer", "defer_task":
 		targetStatus = store.ApprovalDeferred
@@ -132,7 +134,17 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	if getErr != nil {
 		return sdk.ActionOutcome{}, getErr
 	}
+	if current.Status == store.ApprovalUncertain {
+		return sdk.ActionOutcome{}, errcode.ErrEffectUncertain.WithMsg(
+			fmt.Sprintf("approval %s outcome is uncertain; reconcile outbox effect before acting", current.ID),
+		)
+	}
 	if current.Status == store.ApprovalPending {
+		if targetStatus == store.ApprovalApproved && action != actionConvertDraftToTask {
+			if err := e.verifyApprovalExecutionAllowed(ctx, current, act.ActorID, start); err != nil {
+				return sdk.ActionOutcome{}, err
+			}
+		}
 		if err := e.verifyPendingApprovalFingerprint(ctx, current, act, start); err != nil {
 			return sdk.ActionOutcome{}, err
 		}
@@ -174,7 +186,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	switch action {
 	case "send_draft_reply":
 		return e.executeDraftReply(ctx, apr, payload, act, start)
-	case "convert_draft_to_task":
+	case actionConvertDraftToTask:
 		return e.executeConvertDraftToTask(ctx, apr, payload, act, start)
 	case "ignore_draft":
 		e.recordAudit(ctx, act.ActorID, "approval.ignore_draft", apr.ID, "ok", apr.Subject, time.Since(start).Milliseconds())
@@ -263,7 +275,29 @@ func (e *Engine) resolveChannel(preferred string) sdk.Channel {
 	return nil
 }
 
+func (e *Engine) verifyApprovalExecutionAllowed(ctx context.Context, apr store.Approval, actorID string, start time.Time) error {
+	if e.store != nil {
+		gs, gsErr := e.store.GetGateState(ctx)
+		if gsErr != nil {
+			return gsErr
+		}
+		if gs.Paused {
+			e.recordAudit(ctx, actorID, "approval.gate_blocked", apr.ID, approvalAuditDenied, "workspace gate is paused", time.Since(start).Milliseconds())
+			return errcode.ErrGateBlocked.WithMsg("workspace gate is paused; resume before executing approvals")
+		}
+	}
+	if e.resolveAgentAdmissionMode(apr.TargetAgent) == config.AdmissionModeObserve {
+		e.recordAudit(ctx, actorID, "approval.gate_blocked", apr.ID, approvalAuditDenied, "agent admission_mode is observe", time.Since(start).Milliseconds())
+		return errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("agent %q is in observe mode; switch admission_mode to active before executing approvals", apr.TargetAgent))
+	}
+	return nil
+}
+
 func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
 	draftBody := strings.TrimSpace(nonEmpty(payload.DraftReply, payload.Prompt))
 	if draftBody == "" {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
@@ -303,7 +337,10 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		}
 	}
 
-	var deliveryErr error
+	var (
+		deliveryErr error
+		outEffID    string
+	)
 	deliver := func(runCtx context.Context) error {
 		if isComment {
 			return crc.ReplyComment(runCtx, payload.FileToken, nonEmpty(payload.FileType, "docx"), payload.CommentID, finalText)
@@ -323,7 +360,8 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 			"target_fingerprint": apr.TargetFingerprint,
 			"is_comment":         strconv.FormatBool(isComment),
 		}
-		_, deliveryErr = e.outbox.RunWithOptions(ctx, "approval.send_draft_reply", idemKey, effPayload, EffectRunOptions{
+		var out EffectOutcome
+		out, deliveryErr = e.outbox.RunWithOptions(ctx, "approval.send_draft_reply", idemKey, effPayload, EffectRunOptions{
 			MaxAttempts:       3,
 			AllowRetryDropped: true,
 		}, func(runCtx context.Context) (string, error) {
@@ -332,12 +370,17 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 			}
 			return `{"sent":true}`, nil
 		})
+		outEffID = out.Effect.ID
 	} else {
 		deliveryErr = deliver(ctx)
 	}
 
 	if deliveryErr != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
+		if errors.Is(deliveryErr, errcode.ErrEffectUncertain) {
+			_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, outEffID)
+		} else {
+			_ = e.store.ReopenApproval(ctx, apr.ID)
+		}
 		e.recordAudit(ctx, act.ActorID, "approval.send_draft_reply", apr.ID, approvalAuditError, logger.RedactSecrets(deliveryErr.Error()), time.Since(start).Milliseconds())
 		if e.outbox != nil {
 			return sdk.ActionOutcome{}, deliveryErr
@@ -437,6 +480,10 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 }
 
 func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
 	if err := e.checkBudget(ctx, act.ActorID, apr.TargetAgent, start); err != nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, err
@@ -491,10 +538,6 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			untrusted = dec.MutatedText
 		}
 		mergeMap(meta, dec.ExtraMeta)
-	}
-
-	if payload.TaskID != "" {
-		_ = e.store.UpdateTaskStatus(ctx, payload.TaskID, store.TaskStatusInProgress, "", 0, "", "")
 	}
 
 	instruction := fmt.Sprintf("Approved by operator %q (%s). Execute assigned work for agent %q following SOUL.md boundaries.", act.ActorID, apr.ID, apr.TargetAgent)
@@ -560,7 +603,11 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			return string(fallback), nil
 		})
 		if execErr != nil {
-			_ = e.store.ReopenApproval(ctx, apr.ID)
+			if errors.Is(execErr, errcode.ErrEffectUncertain) {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+			} else {
+				_ = e.store.ReopenApproval(ctx, apr.ID)
+			}
 			e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
 			return sdk.ActionOutcome{}, execErr
 		}
@@ -583,6 +630,10 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg(logger.RedactSecrets(execErr.Error())).Wrap(execErr)
 		}
 		e.recordUsage(ctx, act.ActorID, apr.TargetAgent, dispRes)
+	}
+
+	if payload.TaskID != "" {
+		_ = e.store.UpdateTaskStatus(ctx, payload.TaskID, store.TaskStatusInProgress, "", 0, "", "")
 	}
 
 	e.recordAudit(ctx, act.ActorID, "approval.approve", apr.ID, "ok", fmt.Sprintf("dispatched via %s to %s", dispRes.Executor, apr.TargetAgent), time.Since(start).Milliseconds())
@@ -642,6 +693,10 @@ func buildKBPromoteRequest(apr store.Approval, payload ApprovalPayload, actorID 
 }
 
 func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
 	promoter := e.getKBPromoter()
 	if promoter == nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
@@ -683,7 +738,11 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 			return string(fallback), nil
 		})
 		if execErr != nil {
-			_ = e.store.ReopenApproval(ctx, apr.ID)
+			if errors.Is(execErr, errcode.ErrEffectUncertain) {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+			} else {
+				_ = e.store.ReopenApproval(ctx, apr.ID)
+			}
 			e.recordAudit(ctx, act.ActorID, "approval.kb_promote", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
 			return sdk.ActionOutcome{}, execErr
 		}
@@ -694,7 +753,11 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 		var execErr error
 		promoteRes, execErr = promoter.Promote(ctx, req)
 		if execErr != nil {
-			_ = e.store.ReopenApproval(ctx, apr.ID)
+			if errors.Is(execErr, errcode.ErrEffectUncertain) {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, "")
+			} else {
+				_ = e.store.ReopenApproval(ctx, apr.ID)
+			}
 			e.recordAudit(ctx, act.ActorID, "approval.kb_promote", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
 			return sdk.ActionOutcome{}, execErr
 		}

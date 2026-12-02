@@ -371,6 +371,88 @@ func testOutboxEffectsLifecycle(ctx context.Context, t *testing.T, repo store.Re
 	if _, err := repo.FinalizeEffect(ctx, retried.ID, store.EffectStatusSucceeded, `{"ok":true}`); err != nil {
 		t.Fatalf("FinalizeEffect retried failed: %v", err)
 	}
+
+	// Linked uncertain approval + single-TX ReconcileEffect (both succeeded -> approved + task in_progress, and dropped -> pending).
+	linkedTask, err := repo.CreateTask(ctx, "Uncertain dispatch task", "dev", store.TaskStatusPending, "feishu", "", "req-unc-task")
+	if err != nil {
+		t.Fatalf("CreateTask linkedTask failed: %v", err)
+	}
+	aprSucc, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "dev",
+		Subject:     "Uncertain dispatch 1",
+		PayloadJSON: fmt.Sprintf(`{"task_id":%q,"prompt":"deploy example-service"}`, linkedTask.ID),
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval aprSucc failed: %v", err)
+	}
+	effSucc, _, err := repo.ReserveEffect(
+		ctx,
+		"approval.task_dispatch",
+		"approval:"+aprSucc.ID+":"+aprSucc.TargetFingerprint,
+		fmt.Sprintf(`{"approval_id":%q}`, aprSucc.ID),
+		3,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("ReserveEffect effSucc failed: %v", err)
+	}
+	if _, err := repo.FinalizeEffect(ctx, effSucc.ID, store.EffectStatusUnknown, `{"error":"i/o timeout"}`); err != nil {
+		t.Fatalf("FinalizeEffect effSucc unknown failed: %v", err)
+	}
+	markedUnc, err := repo.MarkApprovalUncertain(ctx, aprSucc.ID, "", effSucc.ID)
+	if err != nil || markedUnc.Status != store.ApprovalUncertain || markedUnc.ExternalRef != effSucc.ID {
+		t.Fatalf("MarkApprovalUncertain failed: %+v err=%v", markedUnc, err)
+	}
+	uncList, err := repo.ListApprovals(ctx, store.ApprovalUncertain, 10)
+	if err != nil || len(uncList) != 1 || uncList[0].ID != aprSucc.ID {
+		t.Fatalf("ListApprovals(uncertain) failed: %+v err=%v", uncList, err)
+	}
+	if _, err := repo.ReconcileEffect(ctx, effSucc.ID, store.EffectStatusSucceeded, "verified task created", "reconciler-1"); err != nil {
+		t.Fatalf("ReconcileEffect effSucc -> succeeded failed: %v", err)
+	}
+	afterSucc, err := repo.GetApproval(ctx, aprSucc.ID)
+	if err != nil || afterSucc.Status != store.ApprovalApproved || afterSucc.DecidedBy != "reconciler-1" {
+		t.Fatalf("expected ReconcileEffect(succeeded) to transition uncertain approval to approved by reconciler-1, got %+v err=%v", afterSucc, err)
+	}
+	afterTask, err := repo.GetTask(ctx, linkedTask.ID)
+	if err != nil || afterTask.Status != store.TaskStatusInProgress {
+		t.Fatalf("expected ReconcileEffect(succeeded) to advance linked pending_approval task to in_progress, got %+v err=%v", afterTask, err)
+	}
+
+	aprDrop, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "dev",
+		Subject:     "Uncertain dispatch 2",
+		PayloadJSON: `{"task_id":"T-UNC-2","prompt":"deploy order-api"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval aprDrop failed: %v", err)
+	}
+	effDrop, _, err := repo.ReserveEffect(
+		ctx,
+		"approval.task_dispatch",
+		"approval:"+aprDrop.ID+":"+aprDrop.TargetFingerprint,
+		`{}`,
+		3,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("ReserveEffect effDrop failed: %v", err)
+	}
+	if _, err := repo.FinalizeEffect(ctx, effDrop.ID, store.EffectStatusUnknown, `{"error":"connection reset"}`); err != nil {
+		t.Fatalf("FinalizeEffect effDrop unknown failed: %v", err)
+	}
+	if _, err := repo.MarkApprovalUncertain(ctx, aprDrop.ID, "owner-1", effDrop.ID); err != nil {
+		t.Fatalf("MarkApprovalUncertain aprDrop failed: %v", err)
+	}
+	if _, err := repo.ReconcileEffect(ctx, effDrop.ID, store.EffectStatusDropped, "verified nothing executed", "reconciler-2"); err != nil {
+		t.Fatalf("ReconcileEffect effDrop -> dropped failed: %v", err)
+	}
+	afterDrop, err := repo.GetApproval(ctx, aprDrop.ID)
+	if err != nil || afterDrop.Status != store.ApprovalPending {
+		t.Fatalf("expected ReconcileEffect(dropped) to reopen uncertain approval to pending for safe AllowRetryDropped retry, got %+v err=%v", afterDrop, err)
+	}
 }
 
 func testDeferredEventsAndLease(ctx context.Context, t *testing.T, repo store.Repository) {

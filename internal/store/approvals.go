@@ -31,10 +31,11 @@ const (
 
 // Canonical kernel approval status constants.
 const (
-	ApprovalPending  = "pending"
-	ApprovalApproved = "approved"
-	ApprovalDeferred = "deferred"
-	ApprovalRejected = "rejected"
+	ApprovalPending   = "pending"
+	ApprovalApproved  = "approved"
+	ApprovalDeferred  = "deferred"
+	ApprovalRejected  = "rejected"
+	ApprovalUncertain = "uncertain"
 )
 
 // Canonical approval kind constants (mirrored from pkg/sdk).
@@ -537,6 +538,46 @@ func (s *Store) SetApprovalExternalRef(ctx context.Context, id, externalRef stri
 		UpdatedAt:   nowRFC3339(),
 		ID:          id,
 	})
+}
+
+// MarkApprovalUncertain moves an approval into uncertain status so duplicate operator clicks cannot
+// re-execute an indeterminate external side effect before manual Outbox reconciliation.
+func (s *Store) MarkApprovalUncertain(ctx context.Context, id, actor, externalRef string) (Approval, error) {
+	aprID := strings.TrimSpace(id)
+	if aprID == "" {
+		return Approval{}, errcode.ErrParamMissing.WithMsg("approval id is required")
+	}
+	now := nowRFC3339()
+	trimmedActor := strings.TrimSpace(actor)
+	trimmedRef := strings.TrimSpace(externalRef)
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE approvals
+		 SET status = ?,
+		     decided_by = CASE WHEN ? != '' THEN ? ELSE decided_by END,
+		     decided_at = CASE WHEN TRIM(decided_at) = '' THEN ? ELSE decided_at END,
+		     external_ref = CASE WHEN ? != '' THEN ? ELSE external_ref END,
+		     updated_at = ?
+		 WHERE id = ?`,
+		ApprovalUncertain,
+		trimmedActor, trimmedActor,
+		now,
+		trimmedRef, trimmedRef,
+		now,
+		aprID,
+	)
+	if err != nil {
+		return Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Approval{}, errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		return Approval{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("approval %q not found", aprID))
+	}
+	return s.GetApproval(ctx, aprID)
 }
 
 // ReopenApproval reverts an approval back to pending if external delivery fails transiently,

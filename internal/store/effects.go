@@ -662,10 +662,118 @@ func (s *Store) reconcileEffectAt(ctx context.Context, id, targetStatus, evidenc
 	if err != nil {
 		return Effect{}, err
 	}
+	if linkedApprovalID := ExtractLinkedApprovalID(updated.IdempotencyKey, updated.PayloadJSON); linkedApprovalID != "" {
+		if err := reconcileUncertainApprovalTx(ctx, tx, linkedApprovalID, toStatus, actor, nowStr); err != nil {
+			return Effect{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return Effect{}, errcode.ErrInternal.Wrap(err)
 	}
 	return updated, nil
+}
+
+// ExtractLinkedApprovalID extracts an approval ID from an "approval:<APR-ID>[:<fp>]" idempotency key
+// or from payload_json["approval_id"].
+func ExtractLinkedApprovalID(idempotencyKey, payloadJSON string) string {
+	trimmedKey := strings.TrimSpace(idempotencyKey)
+	if strings.HasPrefix(trimmedKey, "approval:") {
+		rest := strings.TrimPrefix(trimmedKey, "approval:")
+		aprID, _, _ := strings.Cut(rest, ":")
+		if id := strings.TrimSpace(aprID); id != "" {
+			return id
+		}
+	}
+	if raw := strings.TrimSpace(payloadJSON); raw != "" && strings.HasPrefix(raw, "{") {
+		var meta struct {
+			ApprovalID string `json:"approval_id"`
+		}
+		if err := json.Unmarshal([]byte(raw), &meta); err == nil {
+			if id := strings.TrimSpace(meta.ApprovalID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func reconcileUncertainApprovalTx(ctx context.Context, tx *sql.Tx, approvalID, targetEffectStatus, actor, nowStr string) error {
+	var aprKind, aprPayload string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT kind, payload_json FROM approvals WHERE id = ? AND status = ?`,
+		approvalID,
+		ApprovalUncertain,
+	).Scan(&aprKind, &aprPayload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+
+	if targetEffectStatus == EffectStatusSucceeded {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE approvals
+			 SET status = ?,
+			     decided_by = CASE WHEN TRIM(decided_by) = '' THEN ? ELSE decided_by END,
+			     decided_at = CASE WHEN TRIM(decided_at) = '' THEN ? ELSE decided_at END,
+			     updated_at = ?
+			 WHERE id = ? AND status = ?`,
+			ApprovalApproved,
+			actor,
+			nowStr,
+			nowStr,
+			approvalID,
+			ApprovalUncertain,
+		); err != nil {
+			return errcode.ErrInternal.Wrap(err)
+		}
+		if taskID := extractLinkedApprovalTaskID(aprKind, aprPayload); taskID != "" {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+				TaskStatusInProgress,
+				nowStr,
+				taskID,
+				TaskStatusPending,
+			); err != nil {
+				return errcode.ErrInternal.Wrap(err)
+			}
+		}
+		return nil
+	}
+	// When verified not executed (dropped), reopen the uncertain approval back to pending inside the same TX
+	// so AllowRetryDropped retries (or explicit rejection) remain auditable and unblocked.
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE approvals
+		 SET status = ?, decided_by = '', decided_at = '', updated_at = ?
+		 WHERE id = ? AND status = ?`,
+		ApprovalPending,
+		nowStr,
+		approvalID,
+		ApprovalUncertain,
+	); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
+func extractLinkedApprovalTaskID(kind, payloadJSON string) string {
+	if strings.EqualFold(strings.TrimSpace(kind), ApprovalKindKBPromote) {
+		return ""
+	}
+	raw := strings.TrimSpace(payloadJSON)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return ""
+	}
+	var payload ApprovalPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.TaskID)
 }
 
 // PruneTerminalEffects deletes terminal (succeeded/dropped) effect rows older than olderThan.
