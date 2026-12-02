@@ -97,6 +97,8 @@ type ApprovalPayload struct {
 	Prompt          string            `json:"prompt,omitempty"`
 	Repo            string            `json:"repo,omitempty"`
 	Branch          string            `json:"branch,omitempty"`
+	Question        string            `json:"question,omitempty"`
+	Options         []string          `json:"options,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	SourceKind      string            `json:"source_kind,omitempty"` // im_group | doc_comment | comment_mention
 	SourceChatID    string            `json:"source_chat_id,omitempty"`

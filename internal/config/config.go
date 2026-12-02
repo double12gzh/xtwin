@@ -116,6 +116,7 @@ type AgentConfig struct {
 	ExclusiveThread  bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
 	Executor         string            `json:"executor,omitempty" yaml:"executor,omitempty"`
 	AdmissionMode    string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	IsolateWorktree  bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
 	CWD              string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
 	Model            string            `json:"model,omitempty" yaml:"model,omitempty"`
 	Tools            []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
@@ -300,13 +301,34 @@ type ModelPricing struct {
 	CacheWritePer1M float64 `json:"cache_write_per_1m,omitempty" yaml:"cache_write_per_1m,omitempty"`
 }
 
+// WebhookSourceConfig configures one named external webhook ingress source under web.webhooks.
+type WebhookSourceConfig struct {
+	SecretEnv     string `json:"secret_env,omitempty" yaml:"secret_env,omitempty"`
+	TargetAgent   string `json:"target_agent,omitempty" yaml:"target_agent,omitempty"`
+	AdmissionMode string `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	ChannelLabel  string `json:"channel_label,omitempty" yaml:"channel_label,omitempty"`
+}
+
+// RemoteNodeConfig configures a controlled SSH or subprocess `xtwin node --stdio` remote node.
+type RemoteNodeConfig struct {
+	Host         string   `json:"host,omitempty" yaml:"host,omitempty"`
+	User         string   `json:"user,omitempty" yaml:"user,omitempty"`
+	Port         int      `json:"port,omitempty" yaml:"port,omitempty"`
+	IdentityFile string   `json:"identity_file,omitempty" yaml:"identity_file,omitempty"`
+	AllowedRoot  string   `json:"allowed_root" yaml:"allowed_root"`
+	Readonly     bool     `json:"readonly,omitempty" yaml:"readonly,omitempty"`
+	XTwinBin     string   `json:"xtwin_bin,omitempty" yaml:"xtwin_bin,omitempty"`
+	Command      []string `json:"command,omitempty" yaml:"command,omitempty"`
+}
+
 // WebConfig configures the optional embedded single-binary Web Console (`xtwin serve --web`).
 type WebConfig struct {
-	Enabled                      bool     `json:"enabled" yaml:"enabled"`
-	Addr                         string   `json:"addr,omitempty" yaml:"addr,omitempty"`
-	AuthTokenEnv                 string   `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
-	AllowUnauthenticatedLoopback bool     `json:"allow_unauthenticated_loopback,omitempty" yaml:"allow_unauthenticated_loopback,omitempty"`
-	ExpectedHosts                []string `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
+	Enabled                      bool                           `json:"enabled" yaml:"enabled"`
+	Addr                         string                         `json:"addr,omitempty" yaml:"addr,omitempty"`
+	AuthTokenEnv                 string                         `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
+	AllowUnauthenticatedLoopback bool                           `json:"allow_unauthenticated_loopback,omitempty" yaml:"allow_unauthenticated_loopback,omitempty"`
+	ExpectedHosts                []string                       `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
+	Webhooks                     map[string]WebhookSourceConfig `json:"webhooks,omitempty" yaml:"webhooks,omitempty"`
 }
 
 // BudgetConfig controls monthly cost attribution, soft warnings, and optional hard-stop circuit breaking.
@@ -640,30 +662,31 @@ type KnowledgeConfig struct {
 
 // Config is the resolved runtime configuration for an XTwin workspace.
 type Config struct {
-	Version       string                 `json:"version" yaml:"version"`
-	Preset        string                 `json:"preset" yaml:"preset"`
-	Workspace     WorkspaceConfig        `json:"workspace" yaml:"workspace"`
-	Store         StoreConfig            `json:"store,omitempty" yaml:"store,omitempty"`
-	Identity      IdentityConfig         `json:"identity" yaml:"identity"`
-	Gate          GateConfig             `json:"gate" yaml:"gate"`
-	Roles         RolesConfig            `json:"roles" yaml:"roles"`
-	Agents        map[string]AgentConfig `json:"agents" yaml:"agents"`
-	Executor      ExecutorConfig         `json:"executor" yaml:"executor"`
-	Executors     ExecutorsConfig        `json:"executors,omitempty" yaml:"executors,omitempty"`
-	Channels      ChannelsConfig         `json:"channels,omitempty" yaml:"channels,omitempty"`
-	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
-	Scheduler     SchedulerConfig        `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
-	Admission     AdmissionConfig        `json:"admission,omitempty" yaml:"admission,omitempty"`
-	Vision        VisionConfig           `json:"vision,omitempty" yaml:"vision,omitempty"`
-	Outbox        OutboxConfig           `json:"outbox,omitempty" yaml:"outbox,omitempty"`
-	Knowledge     KnowledgeConfig        `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
-	Web           WebConfig              `json:"web,omitempty" yaml:"web,omitempty"`
-	Budget        BudgetConfig           `json:"budget,omitempty" yaml:"budget,omitempty"`
-	Repos         map[string]RepoConfig  `json:"repos,omitempty" yaml:"repos,omitempty"`
-	Plugins       []sdk.PluginManifest   `json:"plugins,omitempty" yaml:"plugins,omitempty"`
-	MCPServers    []MCPServerConfig      `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
-	WorkspaceRoot string                 `json:"workspace_root" yaml:"-"`
-	ConfigPath    string                 `json:"config_path" yaml:"-"`
+	Version       string                      `json:"version" yaml:"version"`
+	Preset        string                      `json:"preset" yaml:"preset"`
+	Workspace     WorkspaceConfig             `json:"workspace" yaml:"workspace"`
+	Store         StoreConfig                 `json:"store,omitempty" yaml:"store,omitempty"`
+	Identity      IdentityConfig              `json:"identity" yaml:"identity"`
+	Gate          GateConfig                  `json:"gate" yaml:"gate"`
+	Roles         RolesConfig                 `json:"roles" yaml:"roles"`
+	Agents        map[string]AgentConfig      `json:"agents" yaml:"agents"`
+	Executor      ExecutorConfig              `json:"executor" yaml:"executor"`
+	Executors     ExecutorsConfig             `json:"executors,omitempty" yaml:"executors,omitempty"`
+	Channels      ChannelsConfig              `json:"channels,omitempty" yaml:"channels,omitempty"`
+	Trackers      TrackersConfig              `json:"trackers,omitempty" yaml:"trackers,omitempty"`
+	Scheduler     SchedulerConfig             `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
+	Admission     AdmissionConfig             `json:"admission,omitempty" yaml:"admission,omitempty"`
+	Vision        VisionConfig                `json:"vision,omitempty" yaml:"vision,omitempty"`
+	Outbox        OutboxConfig                `json:"outbox,omitempty" yaml:"outbox,omitempty"`
+	Knowledge     KnowledgeConfig             `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
+	Web           WebConfig                   `json:"web,omitempty" yaml:"web,omitempty"`
+	Budget        BudgetConfig                `json:"budget,omitempty" yaml:"budget,omitempty"`
+	Repos         map[string]RepoConfig       `json:"repos,omitempty" yaml:"repos,omitempty"`
+	RemoteNodes   map[string]RemoteNodeConfig `json:"remote_nodes,omitempty" yaml:"remote_nodes,omitempty"`
+	Plugins       []sdk.PluginManifest        `json:"plugins,omitempty" yaml:"plugins,omitempty"`
+	MCPServers    []MCPServerConfig           `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
+	WorkspaceRoot string                      `json:"workspace_root" yaml:"-"`
+	ConfigPath    string                      `json:"config_path" yaml:"-"`
 }
 
 // EffectiveVision returns the active VisionConfig from top-level Vision or Admission.Vision.
@@ -1187,6 +1210,21 @@ func (c *Config) Validate() error {
 	for i, h := range c.Web.ExpectedHosts {
 		if strings.Contains(h, "://") || strings.ContainsAny(h, "/?#@ \t\r\n") {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.expected_hosts[%d] %q must be a host or host:port without URL scheme or path", i, h))
+		}
+	}
+	for srcName, wh := range c.Web.Webhooks {
+		switch strings.ToLower(strings.TrimSpace(wh.AdmissionMode)) {
+		case "", AdmissionModeAuto, AdmissionModeObserve:
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.webhooks.%s.admission_mode %q is invalid (expected auto or observe)", srcName, wh.AdmissionMode))
+		}
+	}
+	for nodeName, rn := range c.RemoteNodes {
+		if strings.TrimSpace(rn.AllowedRoot) == "" && len(rn.Command) == 0 {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.allowed_root must not be empty", nodeName))
+		}
+		if strings.HasPrefix(strings.TrimSpace(rn.Host), "-") || strings.HasPrefix(strings.TrimSpace(rn.User), "-") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not start with '-'", nodeName))
 		}
 	}
 	if err := c.validateStore(); err != nil {

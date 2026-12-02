@@ -1,0 +1,198 @@
+package kernel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+)
+
+func inspectGitMarker(absRepo string) (bool, error) {
+	fi, err := os.Lstat(filepath.Join(absRepo, ".git"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, errcode.ErrInternal.WithMsg("failed inspecting repository .git marker").Wrap(err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, errcode.ErrSecurityHighRisk.WithMsg("repository .git entry must not be a symlink")
+	}
+	return true, nil
+}
+
+func (e *Engine) prepareAgentIsolatedWorktree(
+	ctx context.Context,
+	agentName string,
+	agentCfg config.AgentConfig,
+	title, channel, reqID string,
+	meta map[string]string,
+) (string, func(), error) {
+	noop := func() {}
+	baseCWD := strings.TrimSpace(agentCfg.CWD)
+	if !agentCfg.IsolateWorktree || baseCWD == "" {
+		return baseCWD, noop, nil
+	}
+
+	absRepo, err := filepath.Abs(baseCWD)
+	if err != nil {
+		return baseCWD, noop, errcode.ErrParamInvalid.WithMsg("failed resolving agent cwd").Wrap(err)
+	}
+	absRepo = filepath.Clean(absRepo)
+
+	if err := gitutil.ScanDangerousRepoConfig(absRepo); err != nil {
+		return "", noop, err
+	}
+
+	isGitRepo, err := inspectGitMarker(absRepo)
+	if err != nil {
+		return "", noop, err
+	}
+	if !isGitRepo {
+		return absRepo, noop, nil
+	}
+
+	wsRoot := ""
+	if e.cfg != nil {
+		wsRoot = strings.TrimSpace(e.cfg.WorkspaceRoot)
+		if wsRoot == "" && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+			wsRoot = filepath.Dir(e.cfg.Workspace.DataDir)
+		}
+	}
+	if wsRoot == "" {
+		wsRoot = filepath.Dir(absRepo)
+	}
+
+	wtBaseDir := filepath.Join(wsRoot, ".worktrees")
+	if fi, lErr := os.Lstat(wtBaseDir); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", noop, errcode.ErrSecurityHighRisk.WithMsg("workspace .worktrees directory must not be a symlink")
+	}
+	if mkErr := os.MkdirAll(wtBaseDir, 0o750); mkErr != nil {
+		return "", noop, errcode.ErrInternal.WithMsg("failed creating workspace .worktrees directory").Wrap(mkErr)
+	}
+
+	holder := nonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("wt"))
+	var slotter store.SlotStore
+	if e.store != nil {
+		if sl, ok := e.store.(store.SlotStore); ok && !store.IsNil(sl) {
+			slotter = sl
+		}
+	}
+
+	initSlotKey := "repo-wt-init:" + absRepo
+	if slotter != nil {
+		if acqErr := slotter.AcquireSlot(ctx, initSlotKey, holder, agentName, "worktree_init"); acqErr != nil {
+			return "", noop, acqErr
+		}
+	}
+	releaseInitSlot := func() {
+		if slotter != nil {
+			_ = slotter.ReleaseSlot(context.WithoutCancel(ctx), initSlotKey, holder)
+		}
+	}
+
+	cleanEnv := gitutil.CleanGitEnv(os.Environ())
+	statusCmd := exec.CommandContext(ctx, "git", "-C", absRepo, "status", "--porcelain") // #nosec G204 -- local repo path from workspace config
+	statusCmd.Env = cleanEnv
+	statusOut, statusErr := statusCmd.Output()
+	if statusErr != nil {
+		releaseInitSlot()
+		logger.Warn(ctx, "skipping isolate_worktree; git status check failed",
+			zap.String("repo", absRepo),
+			zap.String("error", logger.RedactSecrets(statusErr.Error())),
+		)
+		return absRepo, noop, nil
+	}
+	if strings.TrimSpace(string(statusOut)) != "" {
+		releaseInitSlot()
+		logger.Warn(ctx, "skipping isolate_worktree; base repository has uncommitted changes",
+			zap.String("repo", absRepo),
+		)
+		return absRepo, noop, nil
+	}
+
+	taskID := ""
+	if meta != nil {
+		taskID = strings.TrimSpace(meta["task_id"])
+	}
+	if taskID == "" && e.store != nil {
+		taskTitle := truncateRunes(nonEmpty(title, "Isolated worktree task"), 96)
+		created, cErr := e.store.CreateTask(ctx, taskTitle, agentName, store.TaskStatusInProgress, nonEmpty(channel, "cli"), "", holder)
+		if cErr == nil {
+			taskID = created.ID
+		}
+	}
+
+	seg := sanitizeWorktreeSegment(nonEmpty(taskID, holder))
+	wtPath := filepath.Join(wtBaseDir, seg)
+	if filepath.Dir(wtPath) != filepath.Clean(wtBaseDir) {
+		releaseInitSlot()
+		return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree path escaped .worktrees")
+	}
+
+	if _, existsErr := os.Lstat(wtPath); os.IsNotExist(existsErr) {
+		branchName := "xtwin/" + seg
+		addCmd := exec.CommandContext(ctx, "git", "-C", absRepo, "worktree", "add", "-b", branchName, wtPath, "HEAD") // #nosec G204 -- validated confined worktree path and safe branch name
+		addCmd.Env = cleanEnv
+		if out, addErr := addCmd.CombinedOutput(); addErr != nil {
+			releaseInitSlot()
+			return "", noop, errcode.ErrExecutorFailed.
+				WithMsg(fmt.Sprintf("failed creating isolated git worktree: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).
+				Wrap(addErr)
+		}
+	}
+	releaseInitSlot()
+
+	if taskID != "" && e.store != nil {
+		_, _ = e.store.UpdateTask(ctx, taskID, store.TaskPatch{Worktree: wtPath})
+	}
+	if meta != nil {
+		meta["worktree"] = wtPath
+		if taskID != "" && meta["task_id"] == "" {
+			meta["task_id"] = taskID
+		}
+	}
+
+	wtSlotKey := "worktree:" + wtPath
+	if slotter != nil {
+		if acqErr := slotter.AcquireSlot(ctx, wtSlotKey, holder, agentName, "execute"); acqErr != nil {
+			return "", noop, acqErr
+		}
+	}
+	cleanup := func() {
+		if slotter != nil {
+			_ = slotter.ReleaseSlot(context.WithoutCancel(ctx), wtSlotKey, holder)
+		}
+	}
+	return wtPath, cleanup, nil
+}
+
+func sanitizeWorktreeSegment(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "task"
+	}
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
+}

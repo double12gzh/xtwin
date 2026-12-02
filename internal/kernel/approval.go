@@ -78,6 +78,23 @@ func constantTimeEqualHex(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(ta), []byte(tb)) == 1
 }
 
+func validateSelectedOption(selected string, allowed []string) (string, bool) {
+	sel := strings.TrimSpace(selected)
+	if sel == "" {
+		return "", true
+	}
+	if len(allowed) == 0 {
+		return sel, true
+	}
+	for _, opt := range allowed {
+		clean := strings.TrimSpace(opt)
+		if clean != "" && strings.EqualFold(clean, sel) {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
 // RequestApproval creates a pending human-in-the-loop approval record and records an audit entry.
 func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject string, payload ApprovalPayload, channel, threadID string) (store.Approval, error) {
 	ctx, reqID := logger.EnsureRequestID(ctx, "apr")
@@ -148,6 +165,13 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}
 		if err := e.verifyPendingApprovalFingerprint(ctx, current, act, start); err != nil {
 			return sdk.ActionOutcome{}, err
+		}
+		if targetStatus == store.ApprovalApproved && strings.TrimSpace(act.SelectedOption) != "" {
+			var pendingPayload ApprovalPayload
+			_ = json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload)
+			if _, ok := validateSelectedOption(act.SelectedOption, pendingPayload.Options); !ok {
+				return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("selected_option %q is not in allowed options", act.SelectedOption))
+			}
 		}
 		if strings.EqualFold(current.Kind, ApprovalKindKBPromote) && targetStatus == store.ApprovalApproved {
 			promoter := e.getKBPromoter()
@@ -303,6 +327,15 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		return sdk.ActionOutcome{}, err
 	}
 	draftBody := strings.TrimSpace(nonEmpty(payload.DraftReply, payload.Prompt))
+	edited := false
+	if strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply) && strings.TrimSpace(act.EditedDraftReply) != "" {
+		editedBody := strings.TrimSpace(act.EditedDraftReply)
+		edited = editedBody != draftBody
+		draftBody = editedBody
+		if !edited {
+			edited = true
+		}
+	}
 	if draftBody == "" {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("draft %q has empty draft_reply", apr.ID))
@@ -392,7 +425,11 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg(logger.RedactSecrets(deliveryErr.Error())).Wrap(deliveryErr)
 	}
 
-	e.recordAudit(ctx, act.ActorID, "approval.send_draft_reply", apr.ID, "ok", fmt.Sprintf("delivered reply via %s", ch.Name()), time.Since(start).Milliseconds())
+	auditSummary := fmt.Sprintf("delivered reply via %s", ch.Name())
+	if edited {
+		auditSummary = fmt.Sprintf("delivered reply via %s (edited=true)", ch.Name())
+	}
+	e.recordAudit(ctx, act.ActorID, "approval.send_draft_reply", apr.ID, "ok", auditSummary, time.Since(start).Milliseconds())
 	var bodyLines []string
 	bodyLines = append(bodyLines, fmt.Sprintf("Draft **%s** reply sent via `%s` by `%s`.", apr.ID, ch.Name(), act.ActorID))
 	if strings.TrimSpace(payload.SourceURL) != "" {
@@ -516,6 +553,12 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	if apr.Subject != "" {
 		meta["title"] = apr.Subject
 	}
+	if sel, ok := validateSelectedOption(act.SelectedOption, payload.Options); ok && sel != "" {
+		meta["selected_option"] = sel
+	} else if !ok {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("selected_option %q is not in allowed options", act.SelectedOption))
+	}
 
 	untrusted := nonEmpty(payload.Prompt, apr.Subject)
 	if e.plugins != nil {
@@ -563,12 +606,20 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		}
 	}
 
+	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, apr.TargetAgent, agentCfg, apr.Subject, apr.Channel, meta["request_id"], meta)
+	if wtErr != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		e.recordAudit(ctx, act.ActorID, "approval.worktree", apr.ID, approvalAuditError, logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
+		return sdk.ActionOutcome{}, wtErr
+	}
+	defer releaseWT()
+
 	dispReq := sdk.DispatchRequest{
 		RequestID:        meta["request_id"],
 		AgentName:        apr.TargetAgent,
 		Channel:          apr.Channel,
 		ThreadID:         apr.ThreadID,
-		CWD:              agentCfg.CWD,
+		CWD:              resolvedCWD,
 		Model:            agentCfg.Model,
 		ToolsAllowlist:   agentCfg.Tools,
 		SystemPrompt:     sysPrompt,

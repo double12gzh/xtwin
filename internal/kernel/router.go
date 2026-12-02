@@ -630,6 +630,21 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		}
 	}
 
+	if ev.Kind == "trigger" && ev.Metadata != nil {
+		if whTarget := strings.TrimSpace(ev.Metadata["webhook_target_agent"]); whTarget != "" {
+			if resolvedName, resolvedLabel, ok := r.ResolveAgent(whTarget); ok {
+				return RouteResult{
+					Mode:         RouteModeDirect,
+					AgentName:    resolvedName,
+					Label:        resolvedLabel,
+					Body:         utterance,
+					Cleaned:      cleaned,
+					MatchedLayer: "webhook_target",
+				}
+			}
+		}
+	}
+
 	mentionedNames := ""
 	if ev.Metadata != nil {
 		mentionedNames = strings.TrimSpace(ev.Metadata[sdk.MetaKeyMentionedNames])
