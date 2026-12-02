@@ -139,6 +139,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			}
 
 			searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
+			searcher.SetCodeRoots(deps.cfg.CodeRoots()...)
 			res, err := searcher.Search(ctx, knowledge.SearchRequest{
 				Query:           query,
 				VaultID:         strings.TrimSpace(searchVaultID),
@@ -201,6 +202,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				deps.store,
 				knowledge.WithLintVaults(selected...),
 				knowledge.WithLintStaleDays(staleDays),
+				knowledge.WithLintCodeRoots(deps.cfg.CodeRoots()...),
 			)
 			report, err := linter.Run(ctx, strings.TrimSpace(lintVaultID))
 			if err != nil {
@@ -437,7 +439,225 @@ func (a *app) newKBCmd() *cobra.Command {
 	archiveCmd.Flags().StringVar(&archiveVaultID, flagVault, "", "Optional vault ID (defaults when a single vault is configured)")
 	archiveCmd.Flags().StringVar(&archiveActor, "actor", defaultCLIKBActor, "Operator ID recorded in vault mutation metadata")
 
-	kbCmd.AddCommand(syncCmd, searchCmd, lintCmd, draftsCmd, promoteCmd, archiveCmd)
+	var (
+		indexVaultID string
+		indexActor   string
+	)
+	indexCmd := &cobra.Command{
+		Use:   "index",
+		Short: "Generate or update the compact _index.md catalog of active published notes",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+			vaults, err := resolveRuntimeKBVaults(deps)
+			if err != nil {
+				return err
+			}
+			selected, err := filterVaultProviders(vaults, indexVaultID)
+			if err != nil {
+				return err
+			}
+
+			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, nil, syncer, vaults...)
+			results := make([]knowledge.IndexResult, 0, len(selected))
+			totalEntries := 0
+			for _, v := range selected {
+				res, idxErr := gov.GenerateIndex(ctx, v.ID(), indexActor)
+				if idxErr != nil {
+					return idxErr
+				}
+				results = append(results, res)
+				totalEntries += res.EntryCount
+			}
+			payload := map[string]any{
+				"vault_count":    len(results),
+				"vaults":         results,
+				"index_rel_path": knowledge.CatalogIndexRelPath,
+				"entry_count":    totalEntries,
+			}
+			if len(results) == 1 {
+				payload[jsonKeyVaultID] = results[0].VaultID
+			}
+			return response.OK(ctx, payload)
+		},
+	}
+	indexCmd.Flags().StringVar(&indexVaultID, flagVault, "", "Optional vault ID (defaults to all configured vaults)")
+	indexCmd.Flags().StringVar(&indexActor, "actor", defaultCLIKBActor, "Operator ID recorded in vault mutation metadata")
+
+	var (
+		supersedeBy      string
+		supersedeVaultID string
+		supersedeActor   string
+	)
+	supersedeCmd := &cobra.Command{
+		Use:   "supersede <old-rel-path>",
+		Short: "Mark <old-rel-path> superseded by --by <new-rel-path> and rewrite active [[wikilinks]]",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(supersedeBy) == "" {
+				return errcode.ErrParamMissing.WithMsg("--by <new-rel-path> is required")
+			}
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+			vaults, err := resolveRuntimeKBVaults(deps)
+			if err != nil {
+				return err
+			}
+			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, nil, syncer, vaults...)
+			res, err := gov.SupersedeNote(ctx, supersedeVaultID, args[0], supersedeBy, supersedeActor)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				jsonKeyVaultID:    res.VaultID,
+				"old_rel_path":    res.OldRelPath,
+				"new_rel_path":    res.NewRelPath,
+				"status":          res.Status,
+				"superseded_by":   res.SupersededBy,
+				"rewritten_files": res.RewrittenFiles,
+				"ref":             res.Ref,
+				"mode":            res.Mode,
+				"deep_link":       res.DeepLink,
+				"writeback":       res.Writeback,
+			})
+		},
+	}
+	supersedeCmd.Flags().StringVar(&supersedeBy, "by", "", "Replacement note relative path")
+	supersedeCmd.Flags().StringVar(&supersedeVaultID, flagVault, "", "Optional vault ID (defaults when a single vault is configured)")
+	supersedeCmd.Flags().StringVar(&supersedeActor, "actor", defaultCLIKBActor, "Operator ID recorded in vault mutation metadata")
+
+	var (
+		dftSummary string
+		dftVaultID string
+	)
+	draftFromTaskCmd := &cobra.Command{
+		Use:   "draft-from-task <task-id>",
+		Short: "Curate a secret-redacted knowledge draft from a resolved task without auto-publishing",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+			task, err := deps.store.GetTask(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			vaults, err := resolveRuntimeKBVaults(deps)
+			if err != nil {
+				return err
+			}
+			selected, err := filterVaultProviders(vaults, dftVaultID)
+			if err != nil {
+				return err
+			}
+			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+			searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, selected...)
+			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, selected...)
+			res, err := gov.CurateFromResolvedTask(ctx, task, dftSummary)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"task_id":         task.ID,
+				"draft_id":        res.DraftID,
+				jsonKeyVaultID:    res.VaultID,
+				"draft_rel_path":  res.DraftRelPath,
+				"target_rel_path": res.TargetRelPath,
+				"approval_id":     res.ApprovalID,
+				"status":          res.Status,
+				"overlap":         res.Overlap,
+			})
+		},
+	}
+	draftFromTaskCmd.Flags().StringVar(&dftSummary, "summary", "", "Optional resolution summary redacted before writing draft")
+	draftFromTaskCmd.Flags().StringVar(&dftVaultID, flagVault, "", "Optional target vault ID")
+
+	var (
+		gradVaultID string
+		gradNote    string
+		gradMinHits int
+		gradActor   string
+	)
+	graduateCmd := &cobra.Command{
+		Use:   "graduate",
+		Short: "Queue Rule-of-Three published notes for human-approved graduation to L1 SKILL.md packs",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if gradMinHits <= 0 {
+				return errcode.ErrParamInvalid.WithMsg("--min-hits must be >= 1")
+			}
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if !deps.cfg.Knowledge.Enabled {
+				return knowledgeDisabledError()
+			}
+			vaults, err := resolveRuntimeKBVaults(deps)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(gradVaultID) != "" {
+				if _, filterErr := filterVaultProviders(vaults, gradVaultID); filterErr != nil {
+					return filterErr
+				}
+			}
+			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+			searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
+			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, vaults...)
+			plan, err := gov.QueueGraduations(ctx, knowledge.GraduateRequest{
+				VaultID:     gradVaultID,
+				NoteRelPath: gradNote,
+				MinHits:     gradMinHits,
+				ActorID:     gradActor,
+			})
+			if err != nil {
+				return err
+			}
+			payload := map[string]any{
+				"min_hits": plan.MinHits,
+				"count":    len(plan.Queued),
+				"queued":   plan.Queued,
+			}
+			if plan.VaultID != "" {
+				payload[jsonKeyVaultID] = plan.VaultID
+			}
+			return response.OK(ctx, payload)
+		},
+	}
+	graduateCmd.Flags().StringVar(&gradVaultID, flagVault, "", "Optional vault ID filter")
+	graduateCmd.Flags().StringVar(&gradNote, "note", "", "Optional explicit published note relative path to graduate")
+	graduateCmd.Flags().IntVar(&gradMinHits, "min-hits", knowledge.DefaultGraduateMinHits, "Minimum distinct request_id hit threshold (Rule-of-Three default 3)")
+	graduateCmd.Flags().StringVar(&gradActor, "actor", defaultCLIKBActor, "Operator ID recorded on queued approval audit")
+
+	kbCmd.AddCommand(syncCmd, searchCmd, lintCmd, draftsCmd, promoteCmd, archiveCmd, indexCmd, supersedeCmd, draftFromTaskCmd, graduateCmd)
 	return kbCmd
 }
 

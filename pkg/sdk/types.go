@@ -42,6 +42,7 @@ const (
 	ApprovalKindTaskDispatch = "task_dispatch"
 	ApprovalKindDraftReply   = "draft_reply"
 	ApprovalKindKBPromote    = "kb_promote"
+	ApprovalKindKBGraduate   = "kb_graduate"
 	ApprovalKindToolApproval = "tool_approval"
 )
 

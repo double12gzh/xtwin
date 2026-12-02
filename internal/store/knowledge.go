@@ -742,7 +742,7 @@ func (s *Store) RecordKBTelemetry(ctx context.Context, entries ...KBTelemetryEnt
 		if e.VaultID == "" || e.RelPath == "" {
 			return errcode.ErrParamMissing.WithMsg("vault_id and rel_path are required for telemetry")
 		}
-		e.RequestID = firstNonEmpty(e.RequestID, firstNonEmpty(ctxReqID, "kb"))
+		e.RequestID = strings.TrimSpace(firstNonEmpty(e.RequestID, ctxReqID))
 		e.Source = firstNonEmpty(e.Source, KBTelemetrySourceInject)
 		e.CreatedAt = firstNonEmpty(e.CreatedAt, now)
 		normalized = append(normalized, e)
@@ -804,6 +804,41 @@ func (s *Store) ListKBTelemetryCounts(ctx context.Context, vaultID string, since
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}
 		counts[relPath] = cnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return counts, nil
+}
+
+// ListKBNoteDistinctRequestHits returns distinct non-empty request_id hit counts keyed by note_id.
+func (s *Store) ListKBNoteDistinctRequestHits(ctx context.Context, vaultID string) (map[string]int64, error) {
+	v := strings.TrimSpace(vaultID)
+	query := `SELECT n.id, COUNT(DISTINCT TRIM(t.request_id))
+		FROM kb_telemetry t
+		JOIN kb_notes n ON n.vault_id = t.vault_id AND n.rel_path = t.rel_path
+		WHERE TRIM(t.request_id) != ''`
+	var args []any
+	if v != "" {
+		query += ` AND n.vault_id = ?`
+		args = append(args, v)
+	}
+	query += ` GROUP BY n.id`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var noteID string
+		var cnt int64
+		if scanErr := rows.Scan(&noteID, &cnt); scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		counts[noteID] = cnt
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)

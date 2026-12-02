@@ -473,6 +473,50 @@ func (s *Store) ListKBTelemetryCounts(ctx context.Context, vaultID string, since
 	return counts, rows.Err()
 }
 
+// ListKBNoteDistinctRequestHits returns distinct non-empty request_id hit counts keyed by note_id.
+func (s *Store) ListKBNoteDistinctRequestHits(ctx context.Context, vaultID string) (map[string]int64, error) {
+	v := strings.TrimSpace(vaultID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if v != "" {
+		rows, err = s.db.QueryContext(
+			ctx,
+			`SELECT n.id, COUNT(DISTINCT BTRIM(t.request_id))
+			 FROM kb_telemetry t
+			 JOIN kb_notes n ON n.vault_id = t.vault_id AND n.rel_path = t.rel_path
+			 WHERE BTRIM(t.request_id) != '' AND n.vault_id = $1
+			 GROUP BY n.id`,
+			v,
+		)
+	} else {
+		rows, err = s.db.QueryContext(
+			ctx,
+			`SELECT n.id, COUNT(DISTINCT BTRIM(t.request_id))
+			 FROM kb_telemetry t
+			 JOIN kb_notes n ON n.vault_id = t.vault_id AND n.rel_path = t.rel_path
+			 WHERE BTRIM(t.request_id) != ''
+			 GROUP BY n.id`,
+		)
+	}
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var noteID string
+		var cnt int64
+		if scanErr := rows.Scan(&noteID, &cnt); scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		counts[noteID] = cnt
+	}
+	return counts, rows.Err()
+}
+
 // InsertKBDraft persists a new knowledge curation draft record.
 func (s *Store) InsertKBDraft(ctx context.Context, draft store.KBDraft) (store.KBDraft, error) {
 	draft.VaultID = strings.TrimSpace(draft.VaultID)

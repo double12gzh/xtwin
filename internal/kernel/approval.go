@@ -1,16 +1,23 @@
 package kernel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -22,6 +29,8 @@ import (
 const (
 	// ApprovalKindKBPromote identifies human-in-the-loop approvals for promoting a knowledge draft.
 	ApprovalKindKBPromote = store.ApprovalKindKBPromote
+	// ApprovalKindKBGraduate identifies human-in-the-loop approvals for graduating a knowledge note to an L1 SKILL.md pack.
+	ApprovalKindKBGraduate = store.ApprovalKindKBGraduate
 
 	// MetaTrustedControlPlane marks an internal authenticated control-plane action (Web/CLI)
 	// when paired with an unforgeable trustedControlPlaneKey in context.Context.
@@ -189,6 +198,18 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 				return sdk.ActionOutcome{}, verifyErr
 			}
 		}
+		if strings.EqualFold(current.Kind, ApprovalKindKBGraduate) && targetStatus == store.ApprovalApproved {
+			var pendingPayload ApprovalPayload
+			_ = json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload)
+			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
+			gradReq := e.buildKBGraduateRequest(current, pendingPayload, act.ActorID, allowOverwrite)
+			if verifyErr := e.verifyKBGraduate(ctx, gradReq); verifyErr != nil {
+				if errors.Is(verifyErr, errcode.ErrFingerprintMismatch) {
+					e.recordAudit(ctx, act.ActorID, "approval.fingerprint_mismatch", current.ID, approvalAuditDenied, logger.RedactSecrets(verifyErr.Error()), time.Since(start).Milliseconds())
+				}
+				return sdk.ActionOutcome{}, verifyErr
+			}
+		}
 	}
 
 	apr, transitioned, err := e.store.TransitionApproval(ctx, act.ApprovalID, targetStatus, act.ActorID)
@@ -262,6 +283,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	default:
 		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
 			return e.executeKBPromote(ctx, apr, payload, act, start)
+		}
+		if strings.EqualFold(apr.Kind, ApprovalKindKBGraduate) {
+			return e.executeKBGraduate(ctx, apr, payload, act, start)
 		}
 		if strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply) {
 			return e.executeDraftReply(ctx, apr, payload, act, start)
@@ -840,5 +864,244 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 			act.ActorID,
 			promoteRes.RewrittenFiles,
 		),
+	}, nil
+}
+
+var reKernelPackSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)
+
+func (e *Engine) buildKBGraduateRequest(apr store.Approval, payload ApprovalPayload, actorID string, allowOverwrite bool) KBGraduateRequest {
+	pluginsDir := ""
+	if e != nil && e.cfg != nil {
+		pluginsDir = strings.TrimSpace(e.cfg.Workspace.PluginsDir)
+	}
+	return KBGraduateRequest{
+		ApprovalID:     apr.ID,
+		ActorID:        strings.TrimSpace(actorID),
+		VaultID:        nonEmpty(payload.Metadata[store.ApprovalMetaVaultID], nonEmpty(payload.Repo, apr.TargetAgent)),
+		NoteID:         strings.TrimSpace(payload.Metadata[store.ApprovalMetaNoteID]),
+		RelPath:        strings.TrimSpace(payload.Metadata[store.ApprovalMetaNoteRelPath]),
+		NoteSHA256:     strings.TrimSpace(payload.Metadata[store.ApprovalMetaNoteSHA256]),
+		PackSlug:       strings.TrimSpace(payload.Metadata[store.ApprovalMetaPackSlug]),
+		PluginsDir:     pluginsDir,
+		Prompt:         payload.Prompt,
+		AllowOverwrite: allowOverwrite,
+	}
+}
+
+func (e *Engine) verifyKBGraduate(ctx context.Context, req KBGraduateRequest) error {
+	if g := e.getKBGraduator(); g != nil {
+		return g.VerifyGraduation(ctx, req)
+	}
+	_, err := validateKernelPackDir(req.PluginsDir, req.PackSlug, req.AllowOverwrite, false)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return errcode.ErrParamMissing.WithMsg("kb_graduate approval payload is missing note content")
+	}
+	if req.NoteSHA256 != "" {
+		sum := sha256.Sum256([]byte(req.Prompt))
+		actual := hex.EncodeToString(sum[:])
+		if !constantTimeEqualHex(req.NoteSHA256, actual) {
+			return errcode.ErrFingerprintMismatch.WithMsg("kb_graduate payload content sha256 mismatch")
+		}
+	}
+	return nil
+}
+
+func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
+	allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
+	req := e.buildKBGraduateRequest(apr, payload, act.ActorID, allowOverwrite)
+
+	runGrad := func(runCtx context.Context) (KBGraduateResult, error) {
+		if g := e.getKBGraduator(); g != nil {
+			return g.Graduate(runCtx, req)
+		}
+		return writeFallbackGraduatedPack(req, apr.Subject)
+	}
+
+	var gradRes KBGraduateResult
+	if e.outbox != nil {
+		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
+		effPayload := map[string]string{
+			"approval_id":                 apr.ID,
+			"kind":                        apr.Kind,
+			store.ApprovalMetaVaultID:     req.VaultID,
+			store.ApprovalMetaNoteID:      req.NoteID,
+			store.ApprovalMetaNoteRelPath: req.RelPath,
+			store.ApprovalMetaPackSlug:    req.PackSlug,
+			"target_fingerprint":          apr.TargetFingerprint,
+		}
+		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_graduate", idemKey, effPayload, EffectRunOptions{
+			MaxAttempts:       3,
+			AllowRetryDropped: true,
+		}, func(runCtx context.Context) (string, error) {
+			res, callErr := runGrad(runCtx)
+			if callErr != nil {
+				return "", callErr
+			}
+			gradRes = res
+			raw, mErr := json.Marshal(res)
+			if mErr == nil {
+				return string(raw), nil
+			}
+			fallback, _ := json.Marshal(map[string]string{"pack_slug": res.PackSlug, "pack_dir": res.PackDir})
+			return string(fallback), nil
+		})
+		if execErr != nil {
+			if errors.Is(execErr, errcode.ErrEffectUncertain) {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+			} else {
+				_ = e.store.ReopenApproval(ctx, apr.ID)
+			}
+			e.recordAudit(ctx, act.ActorID, "kb.graduate", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, execErr
+		}
+		if out.Cached && out.ResultJSON != "" {
+			_ = json.Unmarshal([]byte(out.ResultJSON), &gradRes)
+		}
+	} else {
+		var execErr error
+		gradRes, execErr = runGrad(ctx)
+		if execErr != nil {
+			_ = e.store.ReopenApproval(ctx, apr.ID)
+			e.recordAudit(ctx, act.ActorID, "kb.graduate", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, execErr
+		}
+	}
+
+	summary := fmt.Sprintf("graduated note %s to L1 skill pack %s", nonEmpty(gradRes.RelPath, req.NoteID), nonEmpty(gradRes.PackSlug, req.PackSlug))
+	e.recordAudit(ctx, act.ActorID, "kb.graduate", apr.ID, "ok", summary, time.Since(start).Milliseconds())
+	return sdk.ActionOutcome{
+		ApprovalID: apr.ID,
+		Status:     store.ApprovalApproved,
+		Title:      fmt.Sprintf("KB Skill Graduated | %s", apr.ID),
+		Theme:      "green",
+		Body: fmt.Sprintf(
+			"Knowledge note `%s` graduated to L1 declarative pack `%s` (`%s`) by `%s`.",
+			nonEmpty(gradRes.RelPath, req.NoteID),
+			nonEmpty(gradRes.PackSlug, req.PackSlug),
+			gradRes.PackDir,
+			act.ActorID,
+		),
+	}, nil
+}
+
+func validateKernelPackDir(pluginsDir, packSlug string, allowOverwrite, createDirs bool) (string, error) {
+	slug := strings.TrimSpace(packSlug)
+	if !reKernelPackSlug.MatchString(slug) {
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("invalid L1 skill pack slug %q", slug))
+	}
+	rawPlugins := strings.TrimSpace(pluginsDir)
+	if rawPlugins == "" {
+		return "", errcode.ErrConfigInvalid.WithMsg("workspace.plugins_dir is required for L1 skill graduation")
+	}
+	absPlugins, err := filepath.Abs(rawPlugins)
+	if err != nil {
+		return "", errcode.ErrConfigInvalid.Wrap(err)
+	}
+	if info, lstatErr := os.Lstat(absPlugins); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", errcode.ErrPluginInvalid.WithMsg("workspace plugins_dir must be a real directory, not a symlink")
+		}
+	} else if errors.Is(lstatErr, os.ErrNotExist) {
+		if pInfo, pErr := os.Lstat(filepath.Dir(absPlugins)); pErr == nil && pInfo.Mode()&os.ModeSymlink != 0 {
+			return "", errcode.ErrPluginInvalid.WithMsg("workspace plugins_dir parent must not be a symlink")
+		}
+		if createDirs {
+			if mkErr := os.MkdirAll(absPlugins, 0o750); mkErr != nil {
+				return "", errcode.ErrInternal.Wrap(mkErr)
+			}
+		}
+	} else {
+		return "", errcode.ErrInternal.Wrap(lstatErr)
+	}
+
+	packDir := filepath.Clean(filepath.Join(absPlugins, slug))
+	rel, relErr := filepath.Rel(absPlugins, packDir)
+	if relErr != nil || rel != slug || strings.Contains(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("pack_slug %q escapes plugins_dir", slug))
+	}
+	if pInfo, lstatErr := os.Lstat(packDir); lstatErr == nil {
+		if pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() {
+			return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("target pack directory %q must not be a symlink", slug))
+		}
+	} else if errors.Is(lstatErr, os.ErrNotExist) {
+		if createDirs {
+			if mkErr := os.Mkdir(packDir, 0o750); mkErr != nil {
+				return "", errcode.ErrInternal.Wrap(mkErr)
+			}
+		}
+	} else {
+		return "", errcode.ErrInternal.Wrap(lstatErr)
+	}
+
+	for _, fileName := range []string{"plugin.yaml", "SKILL.md"} {
+		fp := filepath.Join(packDir, fileName)
+		if fInfo, fErr := os.Lstat(fp); fErr == nil {
+			if fInfo.Mode()&os.ModeSymlink != 0 || fInfo.IsDir() {
+				return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("pack file %q must be a regular file", fileName))
+			}
+			if !allowOverwrite {
+				return "", errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("L1 skill pack %q already exists (%s)", slug, fileName))
+			}
+		} else if !errors.Is(fErr, os.ErrNotExist) {
+			return "", errcode.ErrInternal.Wrap(fErr)
+		}
+	}
+	return packDir, nil
+}
+
+func writeFallbackGraduatedPack(req KBGraduateRequest, fallbackTitle string) (KBGraduateResult, error) {
+	if req.NoteSHA256 != "" {
+		sum := sha256.Sum256([]byte(req.Prompt))
+		if !constantTimeEqualHex(req.NoteSHA256, hex.EncodeToString(sum[:])) {
+			return KBGraduateResult{}, errcode.ErrFingerprintMismatch.WithMsg("kb_graduate payload content sha256 mismatch")
+		}
+	}
+	packDir, err := validateKernelPackDir(req.PluginsDir, req.PackSlug, req.AllowOverwrite, true)
+	if err != nil {
+		return KBGraduateResult{}, err
+	}
+	manifest := sdk.PluginManifest{
+		APIVersion:  "xtwin.io/v1alpha1",
+		Name:        req.PackSlug,
+		Version:     "0.1.0",
+		Kind:        sdk.PluginKindPack,
+		Transport:   sdk.TransportDeclarative,
+		Description: logger.RedactSecrets(nonEmpty(fallbackTitle, fmt.Sprintf("Graduated skill pack %s", req.PackSlug))),
+		SkillFiles:  []string{"SKILL.md"},
+		AttachTo:    []string{"*"},
+	}
+	var mfBuf bytes.Buffer
+	enc := yaml.NewEncoder(&mfBuf)
+	enc.SetIndent(2)
+	if encErr := enc.Encode(manifest); encErr != nil {
+		_ = enc.Close()
+		return KBGraduateResult{}, errcode.ErrInternal.Wrap(encErr)
+	}
+	_ = enc.Close()
+
+	manifestPath := filepath.Join(packDir, "plugin.yaml")
+	skillPath := filepath.Join(packDir, "SKILL.md")
+	skillContent := strings.TrimSpace(logger.RedactSecrets(req.Prompt)) + "\n"
+	if err := os.WriteFile(manifestPath, mfBuf.Bytes(), 0o600); err != nil {
+		return KBGraduateResult{}, errcode.ErrInternal.Wrap(err)
+	}
+	if err := os.WriteFile(skillPath, []byte(skillContent), 0o600); err != nil {
+		return KBGraduateResult{}, errcode.ErrInternal.Wrap(err)
+	}
+	return KBGraduateResult{
+		VaultID:      req.VaultID,
+		NoteID:       req.NoteID,
+		RelPath:      req.RelPath,
+		PackSlug:     req.PackSlug,
+		PackDir:      packDir,
+		ManifestPath: manifestPath,
+		SkillPath:    skillPath,
 	}, nil
 }

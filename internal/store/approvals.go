@@ -44,6 +44,7 @@ const (
 	ApprovalKindTaskDispatch = sdk.ApprovalKindTaskDispatch
 	ApprovalKindDraftReply   = sdk.ApprovalKindDraftReply
 	ApprovalKindKBPromote    = sdk.ApprovalKindKBPromote
+	ApprovalKindKBGraduate   = sdk.ApprovalKindKBGraduate
 	ApprovalKindToolApproval = sdk.ApprovalKindToolApproval
 )
 
@@ -61,6 +62,10 @@ const (
 	ApprovalMetaDraftRelPath  = "draft_rel_path"
 	ApprovalMetaTargetRelPath = "target_rel_path"
 	ApprovalMetaDraftSHA256   = "draft_sha256"
+	ApprovalMetaNoteID        = "note_id"
+	ApprovalMetaNoteRelPath   = "note_rel_path"
+	ApprovalMetaNoteSHA256    = "note_sha256"
+	ApprovalMetaPackSlug      = "pack_slug"
 	ApprovalMetaRepo          = "repo"
 	ApprovalMetaBranch        = "branch"
 )
@@ -147,6 +152,15 @@ func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload Approval
 	}
 	if draftID := strings.TrimSpace(payload.Metadata[ApprovalMetaDraftID]); draftID != "" {
 		parts = append(parts, "draft_id:"+draftID)
+	}
+	if noteID := strings.TrimSpace(payload.Metadata[ApprovalMetaNoteID]); noteID != "" {
+		parts = append(parts, "note_id:"+noteID)
+	}
+	if noteSHA := strings.TrimSpace(payload.Metadata[ApprovalMetaNoteSHA256]); noteSHA != "" {
+		parts = append(parts, "content_sha256:"+noteSHA)
+	}
+	if packSlug := strings.TrimSpace(payload.Metadata[ApprovalMetaPackSlug]); packSlug != "" {
+		parts = append(parts, "pack_slug:"+packSlug)
 	}
 	canonical := strings.Join(parts, "\x00")
 
