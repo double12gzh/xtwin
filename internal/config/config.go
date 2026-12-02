@@ -413,7 +413,42 @@ const (
 	defaultClassifierTimeout             = 5 * time.Second
 	maxClassifierTimeout                 = 10 * time.Second
 	defaultClassifierConfidenceThreshold = 0.75
+	defaultVisionMaxImages               = 3
+	defaultVisionMaxImageBytes           = int64(6 * 1024 * 1024)
+	defaultVisionTimeout                 = 15 * time.Second
 )
+
+// VisionConfig configures the optional pre-write cached Vision OCR enricher.
+type VisionConfig struct {
+	Enabled       bool   `json:"enabled" yaml:"enabled"`
+	BaseURL       string `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv     string `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Model         string `json:"model,omitempty" yaml:"model,omitempty"`
+	MaxImages     int    `json:"max_images,omitempty" yaml:"max_images,omitempty"`
+	MaxImageBytes int64  `json:"max_image_bytes,omitempty" yaml:"max_image_bytes,omitempty"`
+	Timeout       string `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+}
+
+// EffectiveMaxImages returns MaxImages with a 3-image default.
+func (v VisionConfig) EffectiveMaxImages() int {
+	if v.MaxImages <= 0 {
+		return defaultVisionMaxImages
+	}
+	return v.MaxImages
+}
+
+// EffectiveMaxImageBytes returns MaxImageBytes with a 6 MiB default.
+func (v VisionConfig) EffectiveMaxImageBytes() int64 {
+	if v.MaxImageBytes <= 0 {
+		return defaultVisionMaxImageBytes
+	}
+	return v.MaxImageBytes
+}
+
+// TimeoutDuration parses VisionConfig.Timeout with a 15s fallback.
+func (v VisionConfig) TimeoutDuration() time.Duration {
+	return ParseDurationOr(v.Timeout, defaultVisionTimeout)
+}
 
 // IntentClassifierConfig configures the optional Stage-2 lightweight intent gate.
 type IntentClassifierConfig struct {
@@ -452,6 +487,7 @@ type AdmissionConfig struct {
 	MaxInlineChars        int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
 	IgnorePatterns        []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
 	Classifier            IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
+	Vision                *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
 }
 
 // PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).
@@ -549,6 +585,7 @@ type Config struct {
 	Trackers      TrackersConfig         `json:"trackers,omitempty" yaml:"trackers,omitempty"`
 	Scheduler     SchedulerConfig        `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
 	Admission     AdmissionConfig        `json:"admission,omitempty" yaml:"admission,omitempty"`
+	Vision        VisionConfig           `json:"vision,omitempty" yaml:"vision,omitempty"`
 	Outbox        OutboxConfig           `json:"outbox,omitempty" yaml:"outbox,omitempty"`
 	Knowledge     KnowledgeConfig        `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
 	Web           WebConfig              `json:"web,omitempty" yaml:"web,omitempty"`
@@ -558,6 +595,20 @@ type Config struct {
 	MCPServers    []MCPServerConfig      `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
 	WorkspaceRoot string                 `json:"workspace_root" yaml:"-"`
 	ConfigPath    string                 `json:"config_path" yaml:"-"`
+}
+
+// EffectiveVision returns the active VisionConfig from top-level Vision or Admission.Vision.
+func (c *Config) EffectiveVision() VisionConfig {
+	if c == nil {
+		return VisionConfig{}
+	}
+	if c.Vision.Enabled {
+		return c.Vision
+	}
+	if c.Admission.Vision != nil {
+		return *c.Admission.Vision
+	}
+	return c.Vision
 }
 
 // Load resolves workspaceRoot/configPath, loads .env without overwriting existing process env vars,
@@ -773,6 +824,9 @@ func applyReliabilityAndKnowledgeDefaults(cfg *Config) {
 	}
 	if cfg.Admission.MaxInlineChars == 0 {
 		cfg.Admission.MaxInlineChars = 16384
+	}
+	if !cfg.Vision.Enabled && cfg.Admission.Vision != nil {
+		cfg.Vision = *cfg.Admission.Vision
 	}
 
 	if strings.TrimSpace(cfg.Outbox.DedupTTL) == "" {
@@ -1104,7 +1158,17 @@ func (c *Config) validateAdmission() error {
 	if c.Admission.Classifier.ConfidenceThreshold < 0 || c.Admission.Classifier.ConfidenceThreshold > 1 {
 		return errcode.ErrConfigInvalid.WithMsg("admission.classifier.confidence_threshold must be between 0 and 1")
 	}
-	return nil
+	effVis := c.Vision
+	if !effVis.Enabled && c.Admission.Vision != nil {
+		effVis = *c.Admission.Vision
+	}
+	if effVis.MaxImages < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("vision.max_images must be >= 0")
+	}
+	if effVis.MaxImageBytes < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("vision.max_image_bytes must be >= 0")
+	}
+	return validatePositiveDuration("vision.timeout", effVis.Timeout)
 }
 
 func (c *Config) validateOutbox() error {

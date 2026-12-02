@@ -52,6 +52,23 @@ type HealthReport struct {
 	ActionHint string      `json:"action_hint,omitempty"`
 }
 
+// Canonical event attachment kinds and fallback placeholders.
+const (
+	AttachmentKindImage        = "image"
+	AttachmentKindFile         = "file"
+	PlaceholderImageAttachment = "[image attachment]"
+)
+
+// AttachmentRef describes an inbound media or file attachment carried on an Event.
+type AttachmentRef struct {
+	Kind      string `json:"kind"` // image | file
+	FileID    string `json:"file_id,omitempty"`
+	URL       string `json:"url,omitempty"`
+	MimeType  string `json:"mime_type,omitempty"`
+	Name      string `json:"name,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+}
+
 // Event is the unified incoming message or trigger envelope entering the microkernel.
 type Event struct {
 	ID               string            `json:"id"`
@@ -63,6 +80,7 @@ type Event struct {
 	Kind             string            `json:"kind"` // message | card | comment | trigger | cli
 	Text             string            `json:"text"`
 	UntrustedPayload string            `json:"untrusted_payload,omitempty"`
+	Attachments      []AttachmentRef   `json:"attachments,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 	Timestamp        time.Time         `json:"timestamp"`
 }

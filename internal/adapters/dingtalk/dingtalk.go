@@ -8,9 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -512,6 +515,11 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	if !c.checkCommandFreshness(ctx, ev, hasTimestamp, now) {
 		return sdk.Event{}, false
 	}
+	if strings.EqualFold(strings.TrimSpace(c.cfg.ListenKind), kindAtMe) &&
+		ev.Metadata != nil &&
+		ev.Metadata[sdk.MetaKeyChatType] == sdk.ChatTypeGroup {
+		ev.Metadata[sdk.MetaKeyBotAddressed] = strTrue
+	}
 	if reqID := logger.RequestIDFromContext(ctx); reqID != "" && ev.RequestID == "" {
 		ev.RequestID = reqID
 	}
@@ -636,8 +644,11 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
 	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
 	senderOpenID := firstNonEmptyString(raw[metaKeySenderOpenID], raw["senderOpenDingtalkId"], raw["openDingTalkId"])
-	rawText := extractRawMessageText(raw["content"])
+	rawText, attachments, richAt := extractDingTalkMessageAndAttachments(raw)
 	text := cleanMentionText(rawText)
+	if text == "" && len(attachments) > 0 {
+		text = sdk.PlaceholderImageAttachment
+	}
 	if text == "" {
 		return sdk.Event{}, false, false
 	}
@@ -668,7 +679,8 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 		meta[sdk.MetaKeyThreadName] = title
 	}
 	if chatType == sdk.ChatTypeGroup {
-		addressed := reLeadingAt.MatchString(strings.TrimSpace(rawText)) ||
+		addressed := richAt ||
+			reLeadingAt.MatchString(strings.TrimSpace(rawText)) ||
 			strings.HasPrefix(text, "/") ||
 			isTruthyBool(raw["is_in_at_list"]) ||
 			isTruthyBool(raw["isInAtList"]) ||
@@ -681,15 +693,16 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	}
 
 	return sdk.Event{
-		ID:        eventID,
-		Channel:   channelName,
-		ActorID:   senderOpenID,
-		ActorName: senderName,
-		ThreadID:  convID,
-		Kind:      nonEmpty(evType, "message"),
-		Text:      text,
-		Metadata:  meta,
-		Timestamp: ts,
+		ID:          eventID,
+		Channel:     channelName,
+		ActorID:     senderOpenID,
+		ActorName:   senderName,
+		ThreadID:    convID,
+		Kind:        nonEmpty(evType, "message"),
+		Text:        text,
+		Attachments: attachments,
+		Metadata:    meta,
+		Timestamp:   ts,
 	}, true, hasTS
 }
 
@@ -807,6 +820,74 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		Metadata:  meta,
 		Timestamp: ts,
 	}, true
+}
+
+func extractDingTalkMessageAndAttachments(raw map[string]any) (rawText string, attachments []sdk.AttachmentRef, sawAt bool) {
+	content := raw["content"]
+	rawText = extractRawMessageText(content)
+
+	addImage := func(fileID, picURL, name string) {
+		fid := strings.TrimSpace(fileID)
+		u := strings.TrimSpace(picURL)
+		if fid == "" && u == "" {
+			return
+		}
+		for _, ex := range attachments {
+			if (fid != "" && ex.FileID == fid) || (u != "" && ex.URL == u) {
+				return
+			}
+		}
+		attachments = append(attachments, sdk.AttachmentRef{
+			Kind:   sdk.AttachmentKindImage,
+			FileID: fid,
+			URL:    u,
+			Name:   strings.TrimSpace(name),
+		})
+	}
+
+	inspectMap := func(m map[string]any) {
+		if len(m) == 0 {
+			return
+		}
+		dlCode := firstNonEmptyString(m["downloadCode"], m["download_code"], m["mediaId"], m["media_id"])
+		picURL := firstNonEmptyString(m["picURL"], m["pic_url"], m["pictureDownloadCode"])
+		msgType := strings.ToLower(strings.TrimSpace(firstNonEmptyString(m["msgtype"], m["msgType"], m["type"])))
+		if dlCode != "" || picURL != "" {
+			if msgType == "" || msgType == "picture" || msgType == sdk.AttachmentKindImage || picURL != "" || m["downloadCode"] != nil || m["download_code"] != nil || m["mediaId"] != nil || m["media_id"] != nil {
+				addImage(dlCode, picURL, firstNonEmptyString(m["fileName"], m["name"]))
+			}
+		}
+		if richArr, ok := m["richText"].([]any); ok {
+			var parts []string
+			for _, elem := range richArr {
+				em := asJSONMap(elem)
+				if len(em) == 0 {
+					continue
+				}
+				if em["at"] != nil || firstNonEmptyString(em["openDingTalkId"], em["userId"]) != "" {
+					sawAt = true
+				}
+				if t := firstNonEmptyString(em["text"]); t != "" {
+					parts = append(parts, t)
+				}
+				elemDL := firstNonEmptyString(em["downloadCode"], em["download_code"], em["mediaId"], em["media_id"])
+				elemURL := firstNonEmptyString(em["picURL"], em["pic_url"], em["url"])
+				elemType := strings.ToLower(strings.TrimSpace(firstNonEmptyString(em["type"])))
+				if elemDL != "" || elemURL != "" || elemType == "picture" || elemType == sdk.AttachmentKindImage {
+					addImage(elemDL, elemURL, firstNonEmptyString(em["fileName"], em["name"]))
+				}
+			}
+			if rawText == "" && len(parts) > 0 {
+				rawText = strings.Join(parts, " ")
+			}
+		}
+	}
+
+	inspectMap(raw)
+	if cm := asJSONMap(content); len(cm) > 0 {
+		inspectMap(cm)
+	}
+	return rawText, attachments, sawAt
 }
 
 func extractRawMessageText(content any) string {
@@ -1421,4 +1502,111 @@ func extractHistoryItems(res map[string]any) []map[string]any {
 		}
 	}
 	return nil
+}
+
+// DownloadAttachment implements sdk.AttachmentDownloader for DingTalk image attachments
+// via direct URL or `dws chat +messages-resource-download` inside an isolated temporary directory.
+func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.AttachmentRef, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 6 * 1024 * 1024
+	}
+	if u := strings.TrimSpace(att.URL); u != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+		if err == nil {
+			cli := &http.Client{Timeout: 20 * time.Second}
+			resp, doErr := cli.Do(req) // #nosec G704 -- DingTalk attachment URL extracted from inbound event
+			if doErr == nil {
+				data, rErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+				ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+				_ = resp.Body.Close()
+				if rErr == nil && resp.StatusCode < http.StatusBadRequest && len(data) > 0 {
+					return data, nonEmpty(ct, att.MimeType), nil
+				}
+			}
+		}
+	}
+
+	resID := strings.TrimSpace(att.FileID)
+	if resID == "" {
+		return nil, "", errcode.ErrParamMissing.WithMsg("dingtalk attachment requires file_id or url")
+	}
+	msgID := ""
+	convID := strings.TrimSpace(ev.ThreadID)
+	if ev.Metadata != nil {
+		msgID = strings.TrimSpace(ev.Metadata[metaKeyMessageID])
+		if convID == "" {
+			convID = strings.TrimSpace(ev.Metadata[metaKeyConversationID])
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "xtwin-dt-att-*")
+	if err != nil {
+		return nil, "", errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	relOut := "attachment.bin"
+	resType := sdk.AttachmentKindImage
+	if strings.EqualFold(strings.TrimSpace(att.Kind), sdk.AttachmentKindFile) {
+		resType = sdk.AttachmentKindFile
+	}
+	args := []string{
+		"chat", "+messages-resource-download",
+		"--type", resType,
+		"--resource-id", resID,
+		"--output", relOut,
+		"-f", "json",
+	}
+	if msgID != "" {
+		args = append(args, "--message-id", msgID)
+	}
+	if convID != "" && !strings.HasPrefix(convID, "dm:") {
+		args = append(args, "--open-conversation-id", convID)
+	}
+	args = appendProfileFlag(args, c.cfg.Profile)
+
+	if c.execFn != nil {
+		if _, _, runErr := c.execFn(ctx, c.bin, args); runErr != nil {
+			return nil, "", errcode.ErrExecutorFailed.WithMsg(logger.RedactSecrets(runErr.Error())).Wrap(runErr)
+		}
+	} else {
+		cmd := exec.CommandContext(ctx, c.bin, args...) // #nosec G204 -- configured dws binary
+		cmd.Dir = tmpDir
+		cmd.Env = dwsEnv()
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if runErr := cmd.Run(); runErr != nil {
+			raw := nonEmpty(outBuf.String(), errBuf.String())
+			return nil, "", errcode.ErrExecutorFailed.WithMsg(logger.RedactSecrets(raw)).Wrap(runErr)
+		}
+	}
+
+	target := resolveDownloadedAttachmentFile(tmpDir, relOut)
+	f, err := os.Open(target) // #nosec G304 -- file written inside dedicated temporary directory
+	if err != nil {
+		return nil, "", errcode.ErrExecutorFailed.Wrap(err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, "", errcode.ErrExecutorFailed.Wrap(err)
+	}
+	return data, nonEmpty(att.MimeType, http.DetectContentType(data)), nil
+}
+
+func resolveDownloadedAttachmentFile(tmpDir, preferredRel string) string {
+	direct := filepath.Join(tmpDir, preferredRel)
+	if fi, err := os.Lstat(direct); err == nil && fi.Mode().IsRegular() {
+		return direct
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && ent.Type().IsRegular() {
+				return filepath.Join(tmpDir, ent.Name())
+			}
+		}
+	}
+	return direct
 }

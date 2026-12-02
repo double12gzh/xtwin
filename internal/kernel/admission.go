@@ -232,7 +232,15 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
+	hasAttachments := len(ev.Attachments) > 0
 	trimmed := strings.TrimSpace(utteranceRaw)
+	if trimmed == "" && hasAttachments {
+		trimmed = sdk.PlaceholderImageAttachment
+		if strings.TrimSpace(rawText) == "" {
+			rawText = sdk.PlaceholderImageAttachment
+			origRunes = utf8.RuneCountInString(rawText)
+		}
+	}
 	if trimmed == "" {
 		return AdmissionResult{
 			Decision:      AdmissionDecisionIgnore,
@@ -259,7 +267,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 	isPrefixCommand := route.Prefix != ""
 	explicitAddressed := isPrefixCommand || route.MatchedLayer == "mention_alias" || f.hasExplicitAgentMention(utteranceRaw)
 
-	if f.filterPureAck && !isPrefixCommand {
+	if !hasAttachments && f.filterPureAck && !isPrefixCommand {
 		if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {
 			return AdmissionResult{
 				Decision:          AdmissionDecisionIgnore,
@@ -274,7 +282,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
-	if f.filterPureCC && !isPrefixCommand && isPureCCNoise(ev, trimmed) {
+	if !hasAttachments && f.filterPureCC && !isPrefixCommand && isPureCCNoise(ev, trimmed) {
 		return AdmissionResult{
 			Decision:          AdmissionDecisionIgnore,
 			Reason:            "pure_cc",
@@ -287,7 +295,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
-	if f.filterDeferredProvide && !isPrefixCommand && isDeferredProvideAck(trimmed) {
+	if !hasAttachments && f.filterDeferredProvide && !isPrefixCommand && isDeferredProvideAck(trimmed) {
 		return AdmissionResult{
 			Decision:          AdmissionDecisionIgnore,
 			Reason:            "deferred_provide",
@@ -300,7 +308,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
-	if f.minLength > 0 && !explicitAddressed {
+	if !hasAttachments && f.minLength > 0 && !explicitAddressed {
 		if utf8.RuneCountInString(trimmed) < f.minLength {
 			return AdmissionResult{
 				Decision:          AdmissionDecisionIgnore,

@@ -47,6 +47,12 @@ type EventEnricher interface {
 	EnrichEvent(ctx context.Context, ev Event) (Event, bool)
 }
 
+// AttachmentDownloader is an optional Channel extension for fetching raw attachment bytes
+// (such as Feishu image_key, DingTalk downloadCode/mediaId, or Telegram file_id) bounded by maxBytes.
+type AttachmentDownloader interface {
+	DownloadAttachment(ctx context.Context, ev Event, att AttachmentRef, maxBytes int64) (data []byte, mimeType string, err error)
+}
+
 // ProgressChannel is an optional Channel extension for live in-place progress cards
 // during long-running agent dispatches.
 type ProgressChannel interface {

@@ -140,6 +140,40 @@ func TestTelegramParseUpdateGroupMentionSlashAndCallback(t *testing.T) {
 		t.Fatalf("expected owner group reply emitted with bot_addressed=false and reply_to=10, got ok=%v meta=%#v", ok, evOwnerGrp.Metadata)
 	}
 
+	// Photo message selects largest PhotoSize and preserves Caption (or sets "[image attachment]" when caption only mentions @bot!).
+	evPhotoCaption, _, ok := ParseUpdate(tgUpdate{
+		UpdateID: 12,
+		Message: &tgMessage{
+			MessageID: 106,
+			From:      &tgUser{ID: 55, Username: "alice"},
+			Chat:      tgChat{ID: -100, Type: "supergroup"},
+			Caption:   "@xtwin_bot stack trace attached",
+			Photo: []tgPhotoSize{
+				{FileID: "small_id", Width: 90, Height: 90, FileSize: 1200},
+				{FileID: "large_id", Width: 1280, Height: 720, FileSize: 84000},
+			},
+		},
+	}, "xtwin_bot", nil)
+	if !ok || evPhotoCaption.Text != "stack trace attached" || len(evPhotoCaption.Attachments) != 1 || evPhotoCaption.Attachments[0].FileID != "large_id" {
+		t.Fatalf("expected largest Telegram PhotoSize + caption, got ok=%v text=%q atts=%#v", ok, evPhotoCaption.Text, evPhotoCaption.Attachments)
+	}
+
+	evPhotoOnlyMention, _, ok := ParseUpdate(tgUpdate{
+		UpdateID: 13,
+		Message: &tgMessage{
+			MessageID: 107,
+			From:      &tgUser{ID: 55, Username: "alice"},
+			Chat:      tgChat{ID: -100, Type: "supergroup"},
+			Caption:   "@xtwin_bot",
+			Photo: []tgPhotoSize{
+				{FileID: "only_img_id", Width: 800, Height: 600, FileSize: 32000},
+			},
+		},
+	}, "xtwin_bot", nil)
+	if !ok || evPhotoOnlyMention.Text != "[image attachment]" || len(evPhotoOnlyMention.Attachments) != 1 {
+		t.Fatalf("expected @bot-only photo message to set '[image attachment]', got ok=%v text=%q atts=%#v", ok, evPhotoOnlyMention.Text, evPhotoOnlyMention.Attachments)
+	}
+
 	// Group slash command directed at our bot should normalize `/status@xtwin_bot` -> `/status`.
 	evCmd, _, ok := ParseUpdate(tgUpdate{
 		UpdateID: 2,
@@ -271,5 +305,48 @@ func TestTelegramListenOffsetCommitAfterOnEventAndCancelMidBatch(t *testing.T) {
 	}
 	if len(seenTexts) != 3 || seenTexts[0] != "msg-100" || seenTexts[1] != "msg-101" || seenTexts[2] != "msg-200" {
 		t.Fatalf("expected msg-201 NOT to run after ctx cancel during msg-200, got seenTexts=%v", seenTexts)
+	}
+}
+
+func TestTelegramDownloadAttachmentAndSizeCap(t *testing.T) {
+	t.Setenv("TEST_TG_TOKEN", "123456:mock-token")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if body["file_id"] == "oversized_id" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":     true,
+					"result": map[string]any{"file_id": "oversized_id", "file_path": "photos/huge.png", "file_size": 99999},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"file_id": "ok_id", "file_path": "photos/shot.png", "file_size": 22},
+			})
+		case strings.HasSuffix(r.URL.Path, "/file/bot123456:mock-token/photos/shot.png"):
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\ntelegram-shot"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ch := NewChannel(config.TelegramChannelConfig{
+		Enabled:  true,
+		TokenEnv: "TEST_TG_TOKEN",
+		APIBase:  srv.URL,
+	})
+	data, mime, err := ch.DownloadAttachment(context.Background(), sdk.Event{}, sdk.AttachmentRef{Kind: "image", FileID: "ok_id"}, 1024)
+	if err != nil || mime != "image/png" || !strings.Contains(string(data), "telegram-shot") {
+		t.Fatalf("expected Telegram DownloadAttachment success, got len=%d mime=%q err=%v", len(data), mime, err)
+	}
+	if _, _, err := ch.DownloadAttachment(context.Background(), sdk.Event{}, sdk.AttachmentRef{Kind: "image", FileID: "oversized_id"}, 1024); err == nil {
+		t.Fatal("expected oversized Telegram file_size rejected before streaming")
 	}
 }

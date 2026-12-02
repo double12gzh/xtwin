@@ -150,14 +150,29 @@ type tgChat struct {
 	Title string `json:"title,omitempty"`
 }
 
+type tgPhotoSize struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id,omitempty"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	FileSize     int64  `json:"file_size,omitempty"`
+}
+
+type tgFile struct {
+	FileID   string `json:"file_id"`
+	FileSize int64  `json:"file_size,omitempty"`
+	FilePath string `json:"file_path,omitempty"`
+}
+
 type tgMessage struct {
-	MessageID      int64      `json:"message_id"`
-	From           *tgUser    `json:"from,omitempty"`
-	Chat           tgChat     `json:"chat"`
-	Date           int64      `json:"date"`
-	ReplyToMessage *tgMessage `json:"reply_to_message,omitempty"`
-	Text           string     `json:"text,omitempty"`
-	Caption        string     `json:"caption,omitempty"`
+	MessageID      int64         `json:"message_id"`
+	From           *tgUser       `json:"from,omitempty"`
+	Chat           tgChat        `json:"chat"`
+	Date           int64         `json:"date"`
+	ReplyToMessage *tgMessage    `json:"reply_to_message,omitempty"`
+	Text           string        `json:"text,omitempty"`
+	Caption        string        `json:"caption,omitempty"`
+	Photo          []tgPhotoSize `json:"photo,omitempty"`
 }
 
 type tgCallbackQuery struct {
@@ -494,7 +509,8 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 	if rawText == "" {
 		rawText = strings.TrimSpace(msg.Caption)
 	}
-	if rawText == "" {
+	attachments := extractTelegramPhotoAttachments(msg.Photo)
+	if rawText == "" && len(attachments) == 0 {
 		return sdk.Event{}, "", false
 	}
 
@@ -510,6 +526,9 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 				botAddressed = false
 			}
 		}
+	}
+	if directed && cleanText == "" && len(attachments) > 0 {
+		cleanText = sdk.PlaceholderImageAttachment
 	}
 	if !directed || cleanText == "" {
 		return sdk.Event{}, "", false
@@ -543,16 +562,51 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 	}
 
 	return sdk.Event{
-		ID:        fmt.Sprintf("tg:msg:%d:%d", msg.Chat.ID, msg.MessageID),
-		Channel:   "telegram",
-		ActorID:   actorID,
-		ActorName: formatUserName(*msg.From),
-		ThreadID:  chatID,
-		Kind:      "message",
-		Text:      cleanText,
-		Metadata:  meta,
-		Timestamp: time.Now().UTC(),
+		ID:          fmt.Sprintf("tg:msg:%d:%d", msg.Chat.ID, msg.MessageID),
+		Channel:     "telegram",
+		ActorID:     actorID,
+		ActorName:   formatUserName(*msg.From),
+		ThreadID:    chatID,
+		Kind:        "message",
+		Text:        cleanText,
+		Attachments: attachments,
+		Metadata:    meta,
+		Timestamp:   time.Now().UTC(),
 	}, "", true
+}
+
+func extractTelegramPhotoAttachments(photos []tgPhotoSize) []sdk.AttachmentRef {
+	if len(photos) == 0 {
+		return nil
+	}
+	bestIdx := -1
+	var bestSize int64
+	var bestPixels int64
+	for i, p := range photos {
+		if strings.TrimSpace(p.FileID) == "" {
+			continue
+		}
+		pixels := int64(p.Width) * int64(p.Height)
+		if bestIdx < 0 ||
+			(p.FileSize > 0 && p.FileSize > bestSize) ||
+			(p.FileSize == bestSize && pixels > bestPixels) {
+			bestIdx = i
+			bestSize = p.FileSize
+			bestPixels = pixels
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	best := photos[bestIdx]
+	return []sdk.AttachmentRef{
+		{
+			Kind:      sdk.AttachmentKindImage,
+			FileID:    strings.TrimSpace(best.FileID),
+			MimeType:  "image/jpeg",
+			SizeBytes: best.FileSize,
+		},
+	}
 }
 
 func normalizeTelegramChatType(raw string) string {
@@ -660,6 +714,58 @@ func (c *Channel) answerCallbackQuery(ctx context.Context, queryID string) error
 		"callback_query_id": queryID,
 	})
 	return err
+}
+
+// DownloadAttachment implements sdk.AttachmentDownloader for Telegram Bot API attachments
+// via getFile followed by bounded streaming from /file/bot<token>/<file_path>.
+func (c *Channel) DownloadAttachment(ctx context.Context, _ sdk.Event, att sdk.AttachmentRef, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 6 * 1024 * 1024
+	}
+	token := c.resolveToken()
+	if token == "" {
+		return nil, "", errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("missing Telegram bot token in env %s", c.cfg.TokenEnv))
+	}
+	fileID := strings.TrimSpace(att.FileID)
+	if fileID == "" {
+		return nil, "", errcode.ErrParamMissing.WithMsg("telegram attachment requires file_id")
+	}
+	rawFile, err := c.callAPI(ctx, c.client, "getFile", map[string]any{"file_id": fileID})
+	if err != nil {
+		return nil, "", err
+	}
+	var info tgFile
+	if err := json.Unmarshal(rawFile, &info); err != nil || strings.TrimSpace(info.FilePath) == "" {
+		return nil, "", errcode.ErrExecutorFailed.WithMsg("telegram getFile returned empty file_path")
+	}
+	if info.FileSize > maxBytes {
+		return nil, "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("telegram attachment exceeds %d bytes", maxBytes))
+	}
+	downloadURL := fmt.Sprintf("%s/file/bot%s/%s", c.cfg.APIBase, token, strings.TrimLeft(info.FilePath, "/"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, http.NoBody)
+	if err != nil {
+		return nil, "", errcode.ErrInternal.WithMsg(logger.RedactSecrets(err.Error()))
+	}
+	resp, err := c.client.Do(req) // #nosec G704 -- configured Telegram Bot API file endpoint
+	if err != nil {
+		return nil, "", errcode.ErrExecutorFailed.WithMsg(logger.RedactSecrets(err.Error()))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, "", errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("telegram file download HTTP %d", resp.StatusCode))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, "", errcode.ErrExecutorFailed.Wrap(err)
+	}
+	mimeType := strings.TrimSpace(att.MimeType)
+	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" && ct != "application/octet-stream" {
+		mimeType = ct
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	return data, mimeType, nil
 }
 
 func (c *Channel) callAPI(ctx context.Context, cli *http.Client, method string, body map[string]any) (json.RawMessage, error) {
