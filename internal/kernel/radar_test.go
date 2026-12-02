@@ -1,0 +1,452 @@
+package kernel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+type mockRadarInteractiveChannel struct {
+	name string
+	mu   sync.Mutex
+
+	sentMsgs []struct {
+		ThreadID string
+		Text     string
+	}
+	sentCards []struct {
+		ThreadID string
+		Card     sdk.ApprovalCard
+	}
+	updatedCards []struct {
+		Token    string
+		Outcome  sdk.ActionOutcome
+		Operator string
+	}
+}
+
+func (m *mockRadarInteractiveChannel) Name() string { return m.name }
+
+func (m *mockRadarInteractiveChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: m.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+
+func (m *mockRadarInteractiveChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sentMsgs = append(m.sentMsgs, struct {
+		ThreadID string
+		Text     string
+	}{ThreadID: threadID, Text: text})
+	return nil
+}
+
+func (m *mockRadarInteractiveChannel) SendApprovalCard(_ context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sentCards = append(m.sentCards, struct {
+		ThreadID string
+		Card     sdk.ApprovalCard
+	}{ThreadID: threadID, Card: card})
+	return "card_ref_" + card.ApprovalID, nil
+}
+
+func (m *mockRadarInteractiveChannel) UpdateCallbackCard(_ context.Context, token string, outcome sdk.ActionOutcome, operatorID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updatedCards = append(m.updatedCards, struct {
+		Token    string
+		Outcome  sdk.ActionOutcome
+		Operator string
+	}{Token: token, Outcome: outcome, Operator: operatorID})
+	return nil
+}
+
+type mockRadarPlainChannel struct {
+	name     string
+	mu       sync.Mutex
+	sentMsgs []struct {
+		ThreadID string
+		Text     string
+	}
+}
+
+func (m *mockRadarPlainChannel) Name() string { return m.name }
+
+func (m *mockRadarPlainChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: m.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+
+func (m *mockRadarPlainChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sentMsgs = append(m.sentMsgs, struct {
+		ThreadID string
+		Text     string
+	}{ThreadID: threadID, Text: text})
+	return nil
+}
+
+type mockRadarHost struct {
+	exec     sdk.Executor
+	channels []sdk.Channel
+}
+
+func (h *mockRadarHost) ResolveExecutor(name string) (sdk.Executor, bool) {
+	if h.exec != nil && (name == "" || strings.EqualFold(name, h.exec.Name())) {
+		return h.exec, true
+	}
+	return nil, false
+}
+
+func (h *mockRadarHost) EvaluateHooks(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+	return sdk.HookDecision{Allow: true}, nil
+}
+
+func (h *mockRadarHost) Channels() []sdk.Channel {
+	return h.channels
+}
+
+type staticEchoExec struct{}
+
+func (s *staticEchoExec) Name() string { return "echo" }
+
+func (s *staticEchoExec) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	return sdk.DispatchResult{
+		Executor:  "echo",
+		AgentName: req.AgentName,
+		Output:    "drafted answer for: " + strings.TrimSpace(req.UntrustedContent),
+	}, nil
+}
+
+func (s *staticEchoExec) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "echo", Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+
+func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "radar-ws",
+			TaskIDPrefix: "R",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate: config.GateConfig{
+			Mode:            config.GateAuto,
+			OwnerIDs:        []string{"ou_owner_1"},
+			OwnerDMThreadID: "ou_owner_dm_override",
+		},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mockCh := &mockRadarInteractiveChannel{name: "feishu"}
+	host := &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{mockCh}}
+	eng := NewEngine(cfg, st, host)
+
+	// 1. Group @mention from non-owner under RadarMode=DM_DRAFT must NOT reply in group,
+	// must skip public progress cards, and must route a draft_reply card to OwnerDMThreadID.
+	colleagueEv1 := sdk.Event{
+		ID:       "ev_grp_q1",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague_a",
+		ThreadID: "oc_support_group",
+		Kind:     "message",
+		Text:     "why is order-api returning 502?",
+		Metadata: map[string]string{
+			"chat_type":     "group",
+			"message_id":    "om_q1",
+			"bot_addressed": "true",
+		},
+	}
+	if !eng.ShouldSkipProgress(colleagueEv1) {
+		t.Fatal("expected ShouldSkipProgress=true for group DM_DRAFT event so progress card never leaks into group")
+	}
+	res1, err := eng.HandleEvent(ctx, colleagueEv1)
+	if err != nil {
+		t.Fatalf("HandleEvent colleagueEv1 failed: %v", err)
+	}
+	if !res1.SuppressSourceReply || res1.Reply != "" || res1.Approval == nil {
+		t.Fatalf("expected suppressed group reply and pending draft_reply approval, got %+v", res1)
+	}
+	if len(mockCh.sentMsgs) != 0 {
+		t.Fatalf("expected 0 messages sent to source group, got %+v", mockCh.sentMsgs)
+	}
+	if len(mockCh.sentCards) != 1 || mockCh.sentCards[0].ThreadID != "ou_owner_dm_override" || mockCh.sentCards[0].Card.Kind != store.ApprovalKindDraftReply {
+		t.Fatalf("expected 1 draft_reply card sent to owner DM thread, got %+v", mockCh.sentCards)
+	}
+	apr1, err := st.GetApproval(ctx, res1.Approval.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apr1.ExternalRef != "card_ref_"+apr1.ID || apr1.ThreadID != "ou_owner_dm_override" {
+		t.Fatalf("expected ExternalRef and owner DM ThreadID persisted, got %+v", apr1)
+	}
+	var p1 ApprovalPayload
+	_ = json.Unmarshal([]byte(apr1.PayloadJSON), &p1)
+	if p1.SourceKind != sdk.SourceKindIMGroup || p1.SourceChatID != "oc_support_group" || p1.SourceMessageID != "om_q1" || !strings.Contains(p1.DraftReply, "order-api") {
+		t.Fatalf("unexpected draft_reply payload: %+v", p1)
+	}
+
+	// Create a second pending draft_reply in the same group for a second question.
+	colleagueEv2 := sdk.Event{
+		ID:       "ev_grp_q2",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague_b",
+		ThreadID: "oc_support_group",
+		Kind:     "message",
+		Text:     "is example-service healthy?",
+		Metadata: map[string]string{
+			"chat_type":     "group",
+			"message_id":    "om_q2",
+			"bot_addressed": "true",
+		},
+	}
+	res2, err := eng.HandleEvent(ctx, colleagueEv2)
+	if err != nil || res2.Approval == nil {
+		t.Fatalf("HandleEvent colleagueEv2 failed: res=%+v err=%v", res2, err)
+	}
+
+	// 2. Owner issues an explicit /ask command in the group -> NOT intercepted into DM draft; replies directly!
+	ownerCmdEv := sdk.Event{
+		ID:       "ev_owner_cmd",
+		Channel:  "feishu",
+		ActorID:  "ou_owner_1",
+		ThreadID: "oc_other_group",
+		Kind:     "message",
+		Text:     "/ask summarize deployment status",
+		Metadata: map[string]string{
+			"chat_type":     "group",
+			"message_id":    "om_cmd_1",
+			"bot_addressed": "true",
+		},
+	}
+	cmdRes, err := eng.HandleEvent(ctx, ownerCmdEv)
+	if err != nil || cmdRes.SuppressSourceReply || cmdRes.Status != "ok" || cmdRes.Reply == "" {
+		t.Fatalf("expected owner explicit /prefix command to reply directly, got res=%+v err=%v", cmdRes, err)
+	}
+
+	// 3. Track A (Quoted reply): Owner replies directly to om_q1 in oc_support_group (without @bot).
+	// Must resolve ONLY apr1 to resolved_by_owner, update apr1's DM card, and suppress any bot reply!
+	ownerQuoteReply := sdk.Event{
+		ID:        "ev_owner_reply_1",
+		Channel:   "feishu",
+		ActorID:   "ou_owner_1",
+		ThreadID:  "oc_support_group",
+		Kind:      "message",
+		Text:      "upstream timeout fixed, retry now",
+		Timestamp: time.Now().UTC().Add(2 * time.Second),
+		Metadata: map[string]string{
+			"chat_type":     "group",
+			"message_id":    "om_r1",
+			"reply_to":      "om_q1",
+			"bot_addressed": "false",
+		},
+	}
+	rReply1, err := eng.HandleEvent(ctx, ownerQuoteReply)
+	if err != nil {
+		t.Fatalf("HandleEvent ownerQuoteReply failed: %v", err)
+	}
+	if !rReply1.SuppressSourceReply || rReply1.Reply != "" {
+		t.Fatalf("expected normal owner reply in group NOT to dispatch bot reply, got %+v", rReply1)
+	}
+	gotApr1, _ := st.GetApproval(ctx, apr1.ID)
+	gotApr2, _ := st.GetApproval(ctx, res2.Approval.ID)
+	if gotApr1.Status != store.ApprovalResolvedByOwner || gotApr1.DecidedBy != "ou_owner_1" {
+		t.Fatalf("expected apr1 resolved_by_owner by ou_owner_1, got %+v", gotApr1)
+	}
+	if gotApr2.Status != store.ApprovalPending {
+		t.Fatalf("expected apr2 to remain pending when owner quoted om_q1 specifically, got %+v", gotApr2)
+	}
+	if len(mockCh.updatedCards) != 1 || mockCh.updatedCards[0].Token != "card_ref_"+apr1.ID || mockCh.updatedCards[0].Outcome.Status != store.ApprovalResolvedByOwner || mockCh.updatedCards[0].Outcome.Theme != "grey" || !strings.Contains(mockCh.updatedCards[0].Outcome.Title, "Resolved in Group") {
+		t.Fatalf("expected apr1 DM card updated with resolved_by_owner / Resolved in Group / grey, got %+v", mockCh.updatedCards)
+	}
+
+	// 4. Track A (General group message): Owner posts a general message in oc_support_group -> resolves apr2!
+	ownerGeneralMsg := sdk.Event{
+		ID:        "ev_owner_reply_2",
+		Channel:   "feishu",
+		ActorID:   "ou_owner_1",
+		ThreadID:  "oc_support_group",
+		Kind:      "message",
+		Text:      "example-service is green as well",
+		Timestamp: time.Now().UTC().Add(5 * time.Second),
+		Metadata: map[string]string{
+			"chat_type":     "group",
+			"message_id":    "om_r2",
+			"bot_addressed": "false",
+		},
+	}
+	rReply2, err := eng.HandleEvent(ctx, ownerGeneralMsg)
+	if err != nil || !rReply2.SuppressSourceReply || rReply2.Reply != "" {
+		t.Fatalf("expected owner general group message to auto-resolve apr2 quietly, got res=%+v err=%v", rReply2, err)
+	}
+	gotApr2After, _ := st.GetApproval(ctx, res2.Approval.ID)
+	if gotApr2After.Status != store.ApprovalResolvedByOwner {
+		t.Fatalf("expected apr2 resolved_by_owner after general owner message in group, got %+v", gotApr2After)
+	}
+
+	audits, err := st.ListAudits(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoResolveAudits := 0
+	for _, a := range audits {
+		if a.Action == "approval.auto_resolve_owner" {
+			autoResolveAudits++
+		}
+	}
+	if autoResolveAudits != 2 {
+		t.Fatalf("expected 2 approval.auto_resolve_owner audit entries, got %d", autoResolveAudits)
+	}
+}
+
+func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	// 1. Solo config without owner_ids must NOT intercept group messages into DM drafts.
+	soloCfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetSolo,
+		Workspace: config.WorkspaceConfig{
+			Name:         "solo-ws",
+			TaskIDPrefix: "S",
+			DataDir:      filepath.Join(ws, "solo-data"),
+			LogDir:       filepath.Join(ws, "solo-logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	soloSt, err := store.Open(ctx, soloCfg.Workspace.DataDir, soloCfg.Workspace.TaskIDPrefix, soloCfg.Gate.Mode, soloCfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = soloSt.Close() }()
+
+	soloEng := NewEngine(soloCfg, soloSt, &mockRadarHost{exec: &staticEchoExec{}})
+	soloRes, err := soloEng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_solo_grp",
+		Channel:  "telegram",
+		ActorID:  "user_1",
+		ThreadID: "-1001",
+		Text:     "hello from solo group",
+		Metadata: map[string]string{"chat_type": "group", "bot_addressed": "true"},
+	})
+	if err != nil || soloRes.SuppressSourceReply || soloRes.Status != "ok" || soloRes.Reply == "" {
+		t.Fatalf("expected solo workspace without owner_ids to reply normally, got res=%+v err=%v", soloRes, err)
+	}
+
+	// 2. Plain non-interactive channel (e.g. dingtalk) falls back to Channel.Send to dm:<ownerID> and /digest works on LaneControlRO.
+	teamCfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "dt-radar-ws",
+			TaskIDPrefix: "D",
+			DataDir:      filepath.Join(ws, "dt-data"),
+			LogDir:       filepath.Join(ws, "dt-logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"DdOwner01"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	teamSt, err := store.Open(ctx, teamCfg.Workspace.DataDir, teamCfg.Workspace.TaskIDPrefix, teamCfg.Gate.Mode, teamCfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = teamSt.Close() }()
+
+	plainCh := &mockRadarPlainChannel{name: "dingtalk"}
+	teamEng := NewEngine(teamCfg, teamSt, &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{plainCh}})
+
+	if lane := ClassifyEventLane(teamEng.Router(), sdk.Event{Text: "/digest"}); lane != LaneControlRO {
+		t.Fatalf("expected /digest classified to %s, got %s", LaneControlRO, lane)
+	}
+
+	dtRes, err := teamEng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_dt_grp_1",
+		Channel:  "dingtalk",
+		ActorID:  "DdColleague01",
+		ThreadID: "cid_ops_group",
+		Text:     "please check gateway latency",
+		Metadata: map[string]string{"chat_type": "group", "message_id": "dt_m1", "bot_addressed": "true"},
+	})
+	if err != nil || !dtRes.SuppressSourceReply || dtRes.Approval == nil {
+		t.Fatalf("expected dingtalk group message intercepted to draft_reply, got res=%+v err=%v", dtRes, err)
+	}
+	if len(plainCh.sentMsgs) != 1 || plainCh.sentMsgs[0].ThreadID != "dm:DdOwner01" || !strings.Contains(plainCh.sentMsgs[0].Text, dtRes.Approval.ID) {
+		t.Fatalf("expected plain channel fallback DM sent to dm:DdOwner01, got %+v", plainCh.sentMsgs)
+	}
+
+	// Add a pending task_dispatch approval and verify /digest output & owner authorization.
+	taskApr, err := teamEng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Deploy example-service", ApprovalPayload{Prompt: "deploy"}, "dingtalk", "dm:DdOwner01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, unauthErr := teamEng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev_digest_unauth",
+		Channel: "dingtalk",
+		ActorID: "DdStranger",
+		Text:    "/digest",
+	}); !errors.Is(unauthErr, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner /digest, got %v", unauthErr)
+	}
+
+	digestRes, err := teamEng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev_digest_owner",
+		Channel: "dingtalk",
+		ActorID: "DdOwner01",
+		Text:    "/digest",
+	})
+	if err != nil || digestRes.Status != "control" || digestRes.Route.Action != ControlDigest {
+		t.Fatalf("unexpected /digest result: %+v err=%v", digestRes, err)
+	}
+	if !strings.Contains(digestRes.Reply, dtRes.Approval.ID) || !strings.Contains(digestRes.Reply, taskApr.ID) || !strings.Contains(digestRes.Reply, "draft_reply=1") || !strings.Contains(digestRes.Reply, "task_dispatch=1") {
+		t.Fatalf("expected /digest summary to list both approvals and counts, got %q", digestRes.Reply)
+	}
+
+	// Verify 8h proactive digest cooldown ("radar:digest") prevents notification spam.
+	proactiveSent := 0
+	sent1, _, err := MaybeSendProactiveDigest(ctx, "[XTwin]", teamSt, func(_ context.Context, _ string) error {
+		proactiveSent++
+		return nil
+	}, 0)
+	if err != nil || !sent1 || proactiveSent != 1 {
+		t.Fatalf("expected first proactive digest to send, got sent=%v count=%d err=%v", sent1, proactiveSent, err)
+	}
+	sent2, _, err := MaybeSendProactiveDigest(ctx, "[XTwin]", teamSt, func(_ context.Context, _ string) error {
+		proactiveSent++
+		return nil
+	}, 0)
+	if err != nil || sent2 || proactiveSent != 1 {
+		t.Fatalf("expected second proactive digest within 8h cooldown to be suppressed, got sent=%v count=%d err=%v", sent2, proactiveSent, err)
+	}
+}

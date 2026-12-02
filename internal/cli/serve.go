@@ -165,6 +165,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	}
 	hCtx, cancel := context.WithTimeout(baseCtx, eventTimeout)
 	defer cancel()
+	hCtx = kernel.WithSourceChannel(hCtx, channel)
 	ev.Metadata = sanitizeInboundActionMetadata(ev.Metadata)
 	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" {
 		handleInboundAction(hCtx, eng, channel, ev)
@@ -194,7 +195,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		progressCh sdk.ProgressChannel
 		cardRef    string
 	)
-	if !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgress(ev) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
+	if !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
 		if pc, ok := channel.(sdk.ProgressChannel); ok {
 			progressCh = pc
 			if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {
@@ -226,9 +227,12 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			zap.String("channel", chName),
 			zap.Error(handleErr),
 		)
-		if res.Reply != "" {
+		if !res.SuppressSourceReply && res.Reply != "" {
 			_ = eng.SendChannelReply(hCtx, channel, ev, res.Reply, replyMeta(ev))
 		}
+		return
+	}
+	if res.SuppressSourceReply {
 		return
 	}
 	if res.Reply != "" {

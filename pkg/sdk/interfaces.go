@@ -83,6 +83,12 @@ type CommentReplyChannel interface {
 	ReplyComment(ctx context.Context, fileToken, fileType, commentID, text string) error
 }
 
+// ThreadActivityReader is an optional Channel extension for 0-Token read-only history polling
+// to detect whether specified actors have posted in a conversation thread since a reference point.
+type ThreadActivityReader interface {
+	HasActorActivitySince(ctx context.Context, threadID, afterMessageID string, afterTime time.Time, actorIDs []string) (bool, string, error)
+}
+
 // Tracker synchronizes XTwin tasks with an external ledger (Feishu Base, Linear, Jira, Notion).
 type Tracker interface {
 	Name() string

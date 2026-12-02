@@ -24,6 +24,8 @@ const (
 const (
 	ActionStatus    = "status"
 	ActionHelp      = "help"
+	ActionDigest    = "digest"
+	ControlDigest   = ActionDigest
 	ActionGateSet   = "gate_set"
 	ActionEngineSet = "engine_set"
 	ActionRadarSet  = "radar_set"
@@ -67,6 +69,7 @@ type Router struct {
 var (
 	reStatus   = regexp.MustCompile(`(?i)^/status$`)
 	reHelp     = regexp.MustCompile(`(?i)^/help$`)
+	reDigest   = regexp.MustCompile(`(?i)^/digest$`)
 	reGate     = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
 	reEngine   = regexp.MustCompile(`(?i)^/engine(?:\s+(\S+))?$`)
 	reRadar    = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
@@ -304,6 +307,9 @@ func (r *Router) parseControl(cleaned string) (RouteResult, bool) {
 	}
 	if reHelp.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionHelp, Cleaned: cleaned}, true
+	}
+	if reDigest.MatchString(cleaned) {
+		return RouteResult{Mode: RouteModeControl, Action: ActionDigest, Cleaned: cleaned}, true
 	}
 	if rePause.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionPause, Cleaned: cleaned}, true

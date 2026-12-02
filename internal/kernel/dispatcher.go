@@ -100,7 +100,7 @@ func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
 	}
 	route := r.Parse(ev.Text)
 	if route.Mode == RouteModeControl {
-		if route.Action == ActionStatus || route.Action == ActionHelp {
+		if route.Action == ActionStatus || route.Action == ActionHelp || route.Action == ActionDigest {
 			return LaneControlRO
 		}
 		return LaneInteractive

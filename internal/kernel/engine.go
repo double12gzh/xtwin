@@ -115,6 +115,7 @@ const (
 	metricStatusPendingApproval = "pending_approval"
 	metricStatusGateBlocked     = "gate_blocked"
 	metricStatusInFlight        = "in_flight"
+	outboxSentOKJSON            = `{"sent":true}`
 )
 
 type deferredReplayContextKey struct{}
@@ -154,14 +155,15 @@ type EngineMetricsSnapshot struct {
 
 // HandleResult summarizes the outcome of processing one Event through the microkernel.
 type HandleResult struct {
-	RequestID  string              `json:"request_id"`
-	Status     string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate | fast_reply | observe_shadow
-	Route      RouteResult         `json:"route"`
-	Reply      string              `json:"reply"`
-	Dispatch   *sdk.DispatchResult `json:"dispatch,omitempty"`
-	GateState  *store.GateState    `json:"gate_state,omitempty"`
-	Approval   *store.Approval     `json:"approval,omitempty"`
-	DurationMS int64               `json:"duration_ms"`
+	RequestID           string              `json:"request_id"`
+	Status              string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate | fast_reply | observe_shadow
+	Route               RouteResult         `json:"route"`
+	Reply               string              `json:"reply"`
+	SuppressSourceReply bool                `json:"suppress_source_reply,omitempty"`
+	Dispatch            *sdk.DispatchResult `json:"dispatch,omitempty"`
+	GateState           *store.GateState    `json:"gate_state,omitempty"`
+	Approval            *store.Approval     `json:"approval,omitempty"`
+	DurationMS          int64               `json:"duration_ms"`
 }
 
 // EngineStore defines the minimal persistence contract required by the microkernel Engine.
@@ -477,14 +479,19 @@ func (e *Engine) PreviewAdmission(ev sdk.Event) (AdmissionPreview, error) {
 	return EvaluateAdmissionPreview(*e.cfg, e.router, dp, ev)
 }
 
-// ShouldSkipProgress returns true when Stage-1 AdmissionFilter or observe shadow mode
-// will swallow the event without producing an external reply or executor dispatch.
+// ShouldSkipProgress returns true when Stage-1 AdmissionFilter, observe shadow mode,
+// or mention-radar DM_DRAFT / passive owner activity will not post a reply in the source thread.
 func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
+	return e.ShouldSkipProgressContext(context.Background(), ev)
+}
+
+// ShouldSkipProgressContext evaluates ShouldSkipProgress using the caller's context.
+func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bool {
 	preview, err := e.PreviewAdmission(ev)
-	if err != nil {
-		return false
+	if err == nil && (preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow) {
+		return true
 	}
-	return preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow
+	return e.shouldSkipRadarGroupProgress(ctx, ev)
 }
 
 // HasSeenEvent returns true if an event ID has already been recorded in persistent inbound_dedup (or fallback cache).
@@ -572,7 +579,7 @@ func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Ev
 		if sendErr := ch.Send(runCtx, ev.ThreadID, text, meta); sendErr != nil {
 			return "", sendErr
 		}
-		return `{"sent":true}`, nil
+		return outboxSentOKJSON, nil
 	})
 	return err
 }
@@ -685,6 +692,13 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	text := ev.Text
 	meta := cloneMap(ev.Metadata)
 	delete(meta, MetaTrustedControlPlane)
+
+	// Track A passive stream observation: auto-resolve pending group draft_reply items when owner replies in group.
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) {
+		if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
+			logger.Warn(ctx, "failed observing owner group activity for radar auto-resolve", zap.Error(obsErr))
+		}
+	}
 	meta["request_id"] = ev.RequestID
 	if ev.Channel != "" {
 		meta["channel"] = ev.Channel
@@ -804,9 +818,21 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}, nil
 	}
 
-	// Stage 3: deterministic control commands (/status, /help, /gate, /pause, /resume).
+	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume).
 	if route.Mode == RouteModeControl {
 		return e.handleControl(ctx, ev, route, start)
+	}
+
+	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) && !e.isBotAddressedInGroup(ev, route) {
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              "ignored",
+			Route:               route,
+			Reply:               "",
+			SuppressSourceReply: true,
+			DurationMS:          time.Since(start).Milliseconds(),
+		}, nil
 	}
 
 	if overrideAgent != "" {
@@ -1054,6 +1080,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
+	if e.shouldInterceptIntoDMDraft(ev, route, gate) {
+		return e.interceptRadarDMDraft(ctx, ev, route, gate, dispRes, output, meta, start)
+	}
+
 	durationMS := time.Since(start).Milliseconds()
 	e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "ok", fmt.Sprintf("executor=%s", dispRes.Executor), durationMS)
 
@@ -1092,8 +1122,16 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /digest, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
 			e.cfg.Identity.ReplyPrefix, routes)
+	case ActionDigest:
+		if e.store != nil {
+			gate, _ = e.store.GetGateState(ctx)
+		}
+		reply, _, err = BuildApprovalDigest(ctx, e.cfg.Identity.ReplyPrefix, e.store)
+		if err != nil {
+			return HandleResult{}, err
+		}
 	case ActionGateSet:
 		gate, err = e.store.SetGateMode(ctx, route.GateMode, ev.ActorID)
 		if err != nil {

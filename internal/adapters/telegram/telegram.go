@@ -42,6 +42,7 @@ type Channel struct {
 
 	mu          sync.RWMutex
 	botUsername string
+	ownerSet    map[string]struct{}
 }
 
 // NewChannel constructs a Telegram Channel bound to cfg.
@@ -96,6 +97,38 @@ func (c *Channel) setBotUsername(u string) {
 	c.mu.Unlock()
 }
 
+// SetOwnerIDs configures workspace owner user IDs for passive group reply auto-resolution.
+func (c *Channel) SetOwnerIDs(ids []string) {
+	if c == nil {
+		return
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	c.mu.Lock()
+	c.ownerSet = set
+	c.mu.Unlock()
+}
+
+func (c *Channel) ownerIDSet() map[string]struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.ownerSet) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(c.ownerSet))
+	for k := range c.ownerSet {
+		cp[k] = struct{}{}
+	}
+	return cp
+}
+
 type apiResponse struct {
 	OK          bool            `json:"ok"`
 	Result      json.RawMessage `json:"result,omitempty"`
@@ -118,12 +151,13 @@ type tgChat struct {
 }
 
 type tgMessage struct {
-	MessageID int64   `json:"message_id"`
-	From      *tgUser `json:"from,omitempty"`
-	Chat      tgChat  `json:"chat"`
-	Date      int64   `json:"date"`
-	Text      string  `json:"text,omitempty"`
-	Caption   string  `json:"caption,omitempty"`
+	MessageID      int64      `json:"message_id"`
+	From           *tgUser    `json:"from,omitempty"`
+	Chat           tgChat     `json:"chat"`
+	Date           int64      `json:"date"`
+	ReplyToMessage *tgMessage `json:"reply_to_message,omitempty"`
+	Text           string     `json:"text,omitempty"`
+	Caption        string     `json:"caption,omitempty"`
 }
 
 type tgCallbackQuery struct {
@@ -253,6 +287,17 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 			},
 		},
 	}
+	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
+		row := make([]tgInlineButton, 0, 3)
+		if strings.TrimSpace(card.Summary) != "" {
+			row = append(row, tgInlineButton{Text: "Send Reply", CallbackData: callbackPrefix + "send_draft_reply:" + card.ApprovalID})
+		}
+		row = append(row,
+			tgInlineButton{Text: "Convert to Task", CallbackData: callbackPrefix + "convert_draft_to_task:" + card.ApprovalID},
+			tgInlineButton{Text: "Ignore", CallbackData: callbackPrefix + "ignore_draft:" + card.ApprovalID},
+		)
+		markup = tgInlineMarkup{InlineKeyboard: [][]tgInlineButton{row}}
+	}
 	rawRes, err := c.callAPI(ctx, c.client, "sendMessage", map[string]any{
 		"chat_id":      target,
 		"text":         strings.Join(lines, "\n"),
@@ -270,7 +315,11 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 
 // UpdateCallbackCard implements sdk.InteractiveChannel by replacing the inline keyboard message with the outcome.
 func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, outcome sdk.ActionOutcome, _ string) error {
-	chatID, msgID, ok := parseCallbackToken(callbackToken)
+	tok := strings.TrimSpace(callbackToken)
+	if tok != "" && !strings.Contains(tok, ":") && strings.TrimSpace(c.cfg.DefaultChatID) != "" {
+		tok = strings.TrimSpace(c.cfg.DefaultChatID) + ":" + tok
+	}
+	chatID, msgID, ok := parseCallbackToken(tok)
 	if !ok {
 		return nil
 	}
@@ -333,7 +382,7 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			ev, callbackQueryID, ok := ParseUpdate(upd, c.currentBotUsername(), c.allowed)
+			ev, callbackQueryID, ok := ParseUpdateWithOwners(upd, c.currentBotUsername(), c.allowed, c.ownerIDSet())
 			if callbackQueryID != "" {
 				_ = c.answerCallbackQuery(ctx, callbackQueryID)
 			}
@@ -360,6 +409,7 @@ func (c *Channel) SyncBotCommands(ctx context.Context, cfg *config.Config) error
 	cmds := []tgBotCommand{
 		{Command: "status", Description: "Inspect XTwin gate and executor status"},
 		{Command: "help", Description: "List available XTwin commands"},
+		{Command: "digest", Description: "Summarize pending draft replies and approvals"},
 		{Command: "gate", Description: "Switch gate mode (AUTO|AUTO_LOW_RISK|ALL_MANUAL)"},
 	}
 	names := make([]string, 0, len(cfg.Agents))
@@ -386,6 +436,12 @@ func (c *Channel) SyncBotCommands(ctx context.Context, cfg *config.Config) error
 // ParseUpdate converts a Telegram Update (message or callback_query) into a canonical sdk.Event.
 // Returns callbackQueryID when an inline button callback needs acknowledgment via answerCallbackQuery.
 func ParseUpdate(upd tgUpdate, botUsername string, allowedChats map[string]struct{}) (ev sdk.Event, callbackQueryID string, ok bool) {
+	return ParseUpdateWithOwners(upd, botUsername, allowedChats, nil)
+}
+
+// ParseUpdateWithOwners converts a Telegram Update into sdk.Event while allowing unmentioned group
+// replies from configured workspace owners to pass with bot_addressed=false for passive auto-resolution.
+func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, ownerIDs map[string]struct{}) (ev sdk.Event, callbackQueryID string, ok bool) {
 	if upd.CallbackQuery != nil {
 		cq := upd.CallbackQuery
 		if cq.From.IsBot {
@@ -442,30 +498,68 @@ func ParseUpdate(upd tgUpdate, botUsername string, allowedChats map[string]struc
 		return sdk.Event{}, "", false
 	}
 
-	isGroup := msg.Chat.Type == "group" || msg.Chat.Type == "supergroup"
-	cleanText, directed := normalizeMessageText(rawText, botUsername, isGroup)
+	actorID := strconv.FormatInt(msg.From.ID, 10)
+	isGroup := msg.Chat.Type == sdk.ChatTypeGroup || msg.Chat.Type == "supergroup"
+	cleanText, directed, mentioned := normalizeMessageTextWithMention(rawText, botUsername, isGroup)
+	botAddressed := !isGroup || mentioned
+	if !directed {
+		if isGroup {
+			if _, isOwner := ownerIDs[actorID]; isOwner && !strings.HasPrefix(strings.TrimSpace(rawText), "/") {
+				cleanText = strings.TrimSpace(rawText)
+				directed = true
+				botAddressed = false
+			}
+		}
+	}
 	if !directed || cleanText == "" {
 		return sdk.Event{}, "", false
+	}
+
+	normChatType := normalizeTelegramChatType(msg.Chat.Type)
+	meta := map[string]string{
+		"chat_id":           chatID,
+		sdk.MetaKeyChatType: normChatType,
+		"message_id":        strconv.FormatInt(msg.MessageID, 10),
+	}
+	if isGroup {
+		if botAddressed {
+			meta[sdk.MetaKeyBotAddressed] = "true"
+		} else {
+			meta[sdk.MetaKeyBotAddressed] = "false"
+		}
+	}
+	if msg.ReplyToMessage != nil && msg.ReplyToMessage.MessageID > 0 {
+		meta[sdk.MetaKeyReplyTo] = strconv.FormatInt(msg.ReplyToMessage.MessageID, 10)
+	}
+	if strings.TrimSpace(msg.Chat.Title) != "" {
+		meta["thread_name"] = strings.TrimSpace(msg.Chat.Title)
 	}
 
 	return sdk.Event{
 		ID:        fmt.Sprintf("tg:msg:%d:%d", msg.Chat.ID, msg.MessageID),
 		Channel:   "telegram",
-		ActorID:   strconv.FormatInt(msg.From.ID, 10),
+		ActorID:   actorID,
 		ActorName: formatUserName(*msg.From),
 		ThreadID:  chatID,
 		Kind:      "message",
 		Text:      cleanText,
-		Metadata: map[string]string{
-			"chat_id":    chatID,
-			"chat_type":  msg.Chat.Type,
-			"message_id": strconv.FormatInt(msg.MessageID, 10),
-		},
+		Metadata:  meta,
 		Timestamp: time.Now().UTC(),
 	}, "", true
 }
 
-func normalizeMessageText(raw, botUsername string, isGroup bool) (string, bool) {
+func normalizeTelegramChatType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case sdk.ChatTypeGroup, "supergroup":
+		return sdk.ChatTypeGroup
+	case "private", sdk.ChatTypeDirect:
+		return sdk.ChatTypeDirect
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func normalizeMessageTextWithMention(raw, botUsername string, isGroup bool) (string, bool, bool) {
 	bot := strings.TrimPrefix(strings.TrimSpace(botUsername), "@")
 	out := strings.TrimSpace(raw)
 	mentioned := false
@@ -477,7 +571,7 @@ func normalizeMessageText(raw, botUsername string, isGroup bool) (string, bool) 
 			head := fields[0]
 			if cmd, target, hasAt := strings.Cut(head, "@"); hasAt {
 				if bot != "" && !strings.EqualFold(target, bot) {
-					return "", false
+					return "", false, false
 				}
 				fields[0] = cmd
 				out = strings.Join(fields, " ")
@@ -497,9 +591,9 @@ func normalizeMessageText(raw, botUsername string, isGroup bool) (string, bool) 
 	}
 
 	if isGroup && bot != "" && !mentioned {
-		return "", false
+		return "", false, false
 	}
-	return strings.TrimSpace(out), true
+	return strings.TrimSpace(out), true, mentioned
 }
 
 func parseCallbackData(data string) (action, approvalID string, ok bool) {

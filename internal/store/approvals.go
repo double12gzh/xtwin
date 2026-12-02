@@ -31,11 +31,12 @@ const (
 
 // Canonical kernel approval status constants.
 const (
-	ApprovalPending   = "pending"
-	ApprovalApproved  = "approved"
-	ApprovalDeferred  = "deferred"
-	ApprovalRejected  = "rejected"
-	ApprovalUncertain = "uncertain"
+	ApprovalPending         = "pending"
+	ApprovalApproved        = "approved"
+	ApprovalDeferred        = "deferred"
+	ApprovalRejected        = "rejected"
+	ApprovalUncertain       = "uncertain"
+	ApprovalResolvedByOwner = "resolved_by_owner"
 )
 
 // Canonical approval kind constants (mirrored from pkg/sdk).

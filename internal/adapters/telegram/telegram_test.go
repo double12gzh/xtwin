@@ -107,6 +107,38 @@ func TestTelegramParseUpdateGroupMentionSlashAndCallback(t *testing.T) {
 	if !ok || ev.Text != "summarize PR #12" || ev.ActorID != "55" || ev.ThreadID != "-100" {
 		t.Fatalf("unexpected group mention parse: ok=%v ev=%#v", ok, ev)
 	}
+	if ev.Metadata["chat_type"] != "group" || ev.Metadata["bot_addressed"] != "true" {
+		t.Fatalf("expected normalized chat_type=group and bot_addressed=true, got %#v", ev.Metadata)
+	}
+
+	// Private DM chat_type must normalize to "direct".
+	evDM, _, ok := ParseUpdate(tgUpdate{
+		UpdateID: 10,
+		Message: &tgMessage{
+			MessageID: 99,
+			From:      &tgUser{ID: 55, Username: "alice"},
+			Chat:      tgChat{ID: 1001, Type: "private"},
+			Text:      "ping",
+		},
+	}, "xtwin_bot", nil)
+	if !ok || evDM.Metadata["chat_type"] != "direct" {
+		t.Fatalf("expected private DM chat_type=direct, got ok=%v meta=%#v", ok, evDM.Metadata)
+	}
+
+	// Unmentioned owner group reply is emitted with bot_addressed=false via ParseUpdateWithOwners.
+	evOwnerGrp, _, ok := ParseUpdateWithOwners(tgUpdate{
+		UpdateID: 11,
+		Message: &tgMessage{
+			MessageID:      105,
+			From:           &tgUser{ID: 777, Username: "lead"},
+			Chat:           tgChat{ID: -100, Type: "supergroup"},
+			ReplyToMessage: &tgMessage{MessageID: 10},
+			Text:           "already rolled back example-service",
+		},
+	}, "xtwin_bot", nil, map[string]struct{}{"777": {}})
+	if !ok || evOwnerGrp.Metadata["chat_type"] != "group" || evOwnerGrp.Metadata["bot_addressed"] != "false" || evOwnerGrp.Metadata[sdk.MetaKeyReplyTo] != "10" {
+		t.Fatalf("expected owner group reply emitted with bot_addressed=false and reply_to=10, got ok=%v meta=%#v", ok, evOwnerGrp.Metadata)
+	}
 
 	// Group slash command directed at our bot should normalize `/status@xtwin_bot` -> `/status`.
 	evCmd, _, ok := ParseUpdate(tgUpdate{

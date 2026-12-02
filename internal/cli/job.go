@@ -39,6 +39,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
 	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
 	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))
+	runner.Register(scheduler.NewRadarAutoResolveJob(deps.cfg, deps.store, deps.host.Channels()))
 
 	for _, customJob := range sdk.DefaultRegistry().Jobs() {
 		runner.Register(customJob)
