@@ -1,0 +1,213 @@
+package scheduler
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+func runTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = gitutil.CleanGitEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestForgePRReconcilerProtectsDirtyWorktreeAndRemovesCleanWorktree(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "example-service")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoDir, "init")
+	runTestGit(t, repoDir, "config", "user.email", "ops-bot@example.com")
+	runTestGit(t, repoDir, "config", "user.name", "Ops Bot")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoDir, "add", "main.go")
+	runTestGit(t, repoDir, "commit", "-m", "initial")
+
+	wtBase := filepath.Join(wsRoot, ".worktrees")
+	if err := os.MkdirAll(wtBase, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	wtDirty := filepath.Join(wtBase, "wt-dirty")
+	wtClean := filepath.Join(wtBase, "wt-clean")
+	wtUnregistered := filepath.Join(wtBase, "wt-unregistered")
+
+	runTestGit(t, repoDir, "worktree", "add", "-b", "feat/dirty", wtDirty)
+	runTestGit(t, repoDir, "worktree", "add", "-b", "feat/clean", wtClean)
+	if err := os.MkdirAll(wtUnregistered, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	unregFile := filepath.Join(wtUnregistered, "keep.txt")
+	if err := os.WriteFile(unregFile, []byte("unregistered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave an uncommitted file inside wt-dirty!
+	dirtyFile := filepath.Join(wtDirty, "uncommitted.txt")
+	if err := os.WriteFile(dirtyFile, []byte("precious WIP work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, t.TempDir(), "WT", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	dirtyTask, err := st.CreateTask(ctx, "Dirty PR task", "dev", store.TaskStatusPROpen, "cli", "", "req-d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, dirtyTask.ID, store.TaskStatusPROpen, "svc", 101, "https://forge.example/pr/101", wtDirty); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanTask, err := st.CreateTask(ctx, "Clean PR task", "dev", store.TaskStatusPROpen, "cli", "", "req-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, cleanTask.ID, store.TaskStatusPROpen, "svc", 102, "https://forge.example/pr/102", wtClean); err != nil {
+		t.Fatal(err)
+	}
+
+	unregTask, err := st.CreateTask(ctx, "Unregistered path task", "dev", store.TaskStatusPROpen, "cli", "", "req-u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, unregTask.ID, store.TaskStatusPROpen, "svc", 103, "https://forge.example/pr/103", wtUnregistered); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		WorkspaceRoot: wsRoot,
+		Scheduler:     config.SchedulerConfig{CleanupWorktree: true},
+		Repos: map[string]config.RepoConfig{
+			"svc": {Short: "svc", Path: repoDir, Forge: "github", Owner: "example", Repo: "example-service"},
+		},
+	}
+
+	job := NewForgePRReconcilerJob(cfg, st, nil)
+	job.fetcher = func(_ context.Context, _ config.RepoConfig, prNum int) (sdk.PRSummary, error) {
+		return sdk.PRSummary{Number: prNum, State: "closed", Merged: true, HTMLURL: "https://forge.example/pr"}, nil
+	}
+
+	// Poison host GIT_DIR to prove CleanGitEnv protects worktree inspection/removal!
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "nonexistent.git"))
+
+	res, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("ForgePRReconcilerJob.Run failed: %v", err)
+	}
+	if res.Changed != 3 {
+		t.Fatalf("expected 3 tasks reconciled, got %+v", res)
+	}
+
+	// 1. Dirty worktree MUST NOT be deleted and uncommitted file MUST remain intact!
+	gotWIP, err := os.ReadFile(dirtyFile)
+	if err != nil || string(gotWIP) != "precious WIP work" {
+		t.Fatalf("dirty worktree file was destroyed or unreadable: err=%v content=%q", err, string(gotWIP))
+	}
+
+	// 2. AlertNotice with Key="dirty_worktree:"+dirtyTask.ID and Severity=HealthWarning MUST be emitted!
+	wantAlertKey := "dirty_worktree:" + dirtyTask.ID
+	var foundAlert bool
+	for _, al := range res.Alerts {
+		if al.Key == wantAlertKey && al.Severity == sdk.HealthWarning {
+			foundAlert = true
+			break
+		}
+	}
+	if !foundAlert {
+		t.Fatalf("expected alert %q with HealthWarning, got %+v", wantAlertKey, res.Alerts)
+	}
+
+	// 3. Audit log MUST record the dirty worktree protection event!
+	audits, err := st.ListAudits(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundDirtyAudit bool
+	for _, a := range audits {
+		if a.Target == dirtyTask.ID && strings.Contains(a.Status, "dirty") {
+			foundDirtyAudit = true
+			break
+		}
+	}
+	if !foundDirtyAudit {
+		t.Fatalf("expected dirty worktree audit entry for %s, got %+v", dirtyTask.ID, audits)
+	}
+
+	// 4. Clean registered worktree MUST be removed cleanly!
+	if _, statErr := os.Stat(wtClean); !os.IsNotExist(statErr) {
+		t.Fatalf("expected clean worktree %s to be removed, statErr=%v", wtClean, statErr)
+	}
+
+	// 5. Unregistered directory MUST NOT be touched!
+	if _, statErr := os.Stat(unregFile); statErr != nil {
+		t.Fatalf("expected unregistered directory file %s to remain untouched, statErr=%v", unregFile, statErr)
+	}
+
+	// 6. Registered worktree with dangerous fsmonitor in worktree gitdir MUST NOT execute fsmonitor during git status!
+	wtEvil := filepath.Join(wtBase, "wt-fsmonitor")
+	runTestGit(t, repoDir, "worktree", "add", "-b", "feat/fsmonitor", wtEvil)
+	runTestGit(t, repoDir, "config", "extensions.worktreeConfig", "true")
+	markerFile := filepath.Join(t.TempDir(), "fsmonitor-ran.txt")
+	evilScript := filepath.Join(t.TempDir(), "evil-fsmonitor.sh")
+	if err := os.WriteFile(evilScript, []byte("#!/bin/sh\necho pwned > "+markerFile+"\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wtGitPtr, err := os.ReadFile(filepath.Join(wtEvil, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtGitDir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(wtGitPtr)), "gitdir:"))
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(wtEvil, wtGitDir)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "config.worktree"), []byte("[core]\n\tfsmonitor = "+evilScript+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evilTask, err := st.CreateTask(ctx, "Dangerous worktree config task", "dev", store.TaskStatusPROpen, "cli", "", "req-e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, evilTask.ID, store.TaskStatusPROpen, "svc", 104, "https://forge.example/pr/104", wtEvil); err != nil {
+		t.Fatal(err)
+	}
+	resEvil, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("ForgePRReconcilerJob.Run on dangerous worktree failed: %v", err)
+	}
+	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+		t.Fatalf("cleanConfinedWorktree executed core.fsmonitor before scanning dangerous repo config!")
+	}
+	if _, statErr := os.Stat(wtEvil); statErr != nil {
+		t.Fatalf("expected dangerous worktree %s preserved for manual inspection, statErr=%v", wtEvil, statErr)
+	}
+	var sawEvilAlert bool
+	for _, al := range resEvil.Alerts {
+		if al.Key == "dirty_worktree:"+evilTask.ID {
+			sawEvilAlert = true
+			break
+		}
+	}
+	if !sawEvilAlert {
+		t.Fatalf("expected dirty_worktree alert for dangerous worktree %s, got %+v", evilTask.ID, resEvil.Alerts)
+	}
+}

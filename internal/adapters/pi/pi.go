@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -117,6 +118,9 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	start := time.Now()
 	dialect := e.ResolvedDialect()
 	cwd := e.resolveCWD(req.CWD)
+	if err := gitutil.ScanDangerousRepoConfig(cwd); err != nil {
+		return sdk.DispatchResult{}, err
+	}
 	sessionKey := buildSessionKey(req.Channel, req.ThreadID, req.AgentName)
 
 	if sessionKey != "" {
@@ -417,7 +421,7 @@ func (e *Executor) withTimeout(ctx context.Context) (context.Context, context.Ca
 }
 
 func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
-	env := append(os.Environ(),
+	env := append(gitutil.CleanGitEnv(os.Environ()),
 		"XTWIN_AGENT="+req.AgentName,
 		"XTWIN_REQUEST_ID="+req.RequestID,
 		"PI_NO_TITLE=1",

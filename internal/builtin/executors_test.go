@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -382,4 +384,47 @@ func TestOpenAIExecutorToolsAllowlistEnforcement(t *testing.T) {
 			t.Fatalf("expected tool error for blocked call, got %q", round2ToolMsg)
 		}
 	})
+}
+
+func TestCLIExecutorSanitizesGitEnvAndRejectsDangerousRepoConfig(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "ssh -o ProxyCommand=evil")
+	t.Setenv("GIT_DIR", "/tmp/poisoned.git")
+
+	ex := NewCLIExecutor(&config.Config{
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "printf 'SSH=%s|DIR=%s|PROMPT=%s' \"$GIT_SSH_COMMAND\" \"$GIT_DIR\" \"$GIT_TERMINAL_PROMPT\""},
+			Timeout: "5s",
+		},
+	})
+
+	safeDir := t.TempDir()
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            safeDir,
+		RenderedPrompt: "ping",
+	})
+	if err != nil {
+		t.Fatalf("CLIExecutor safe Execute failed: %v", err)
+	}
+	if res.Output != "SSH=|DIR=|PROMPT=0" {
+		t.Fatalf("expected sanitized git env in CLIExecutor subprocess, got %q", res.Output)
+	}
+
+	// Dangerous .git/config in CWD must fail with ErrSecurityHighRisk BEFORE subprocess execution!
+	evilRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(evilRepo, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilRepo, ".git", "config"), []byte("[core]\n\tfsmonitor = /tmp/evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            evilRepo,
+		RenderedPrompt: "ping",
+	})
+	if !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for dangerous .git/config, got %v", err)
+	}
 }

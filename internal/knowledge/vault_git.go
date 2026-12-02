@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -29,7 +30,6 @@ const (
 	gitDefaultBranchName   = "main"
 	gitRemoteOrigin        = "origin"
 	gitHooksDisableArg     = "core.hooksPath=/dev/null"
-	gitTerminalPromptEnv   = "GIT_TERMINAL_PROMPT=0"
 	gitCursorKeyPrefix     = "kb_git:"
 	gitCursorTimeLayout    = "2006-01-02T15:04:05.000000000Z"
 	gitPublishEffectKind   = "kb.git_publish"
@@ -1278,15 +1278,7 @@ func firstNonOptionGitSubcmd(args []string) string {
 }
 
 func buildHeadlessGitEnv(base []string) []string {
-	env := make([]string, 0, len(base)+1)
-	for _, entry := range base {
-		if strings.HasPrefix(entry, "GIT_TERMINAL_PROMPT=") {
-			continue
-		}
-		env = append(env, entry)
-	}
-	env = append(env, gitTerminalPromptEnv)
-	return env
+	return gitutil.CleanGitEnv(base)
 }
 
 func validateGitMutations(muts []VaultMutation) ([]validatedGitMutation, error) {

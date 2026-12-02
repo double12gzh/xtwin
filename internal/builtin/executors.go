@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -573,10 +574,18 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, c.cfg.Command[0], c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
-	if cwd := strings.TrimSpace(req.CWD); cwd != "" {
-		cmd.Dir = cwd
+	effectiveCWD := strings.TrimSpace(req.CWD)
+	if effectiveCWD != "" {
+		cmd.Dir = effectiveCWD
+	} else if wd, wdErr := os.Getwd(); wdErr == nil {
+		effectiveCWD = wd
 	}
-	cmd.Env = append(os.Environ(),
+	if effectiveCWD != "" {
+		if err := gitutil.ScanDangerousRepoConfig(effectiveCWD); err != nil {
+			return sdk.DispatchResult{}, err
+		}
+	}
+	cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
 		"XTWIN_AGENT="+req.AgentName,
 		"XTWIN_REQUEST_ID="+req.RequestID,
 		"XTWIN_THREAD_ID="+req.ThreadID,
