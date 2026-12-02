@@ -168,14 +168,15 @@ type tgFile struct {
 }
 
 type tgMessage struct {
-	MessageID      int64         `json:"message_id"`
-	From           *tgUser       `json:"from,omitempty"`
-	Chat           tgChat        `json:"chat"`
-	Date           int64         `json:"date"`
-	ReplyToMessage *tgMessage    `json:"reply_to_message,omitempty"`
-	Text           string        `json:"text,omitempty"`
-	Caption        string        `json:"caption,omitempty"`
-	Photo          []tgPhotoSize `json:"photo,omitempty"`
+	MessageID       int64         `json:"message_id"`
+	MessageThreadID int64         `json:"message_thread_id,omitempty"`
+	From            *tgUser       `json:"from,omitempty"`
+	Chat            tgChat        `json:"chat"`
+	Date            int64         `json:"date"`
+	ReplyToMessage  *tgMessage    `json:"reply_to_message,omitempty"`
+	Text            string        `json:"text,omitempty"`
+	Caption         string        `json:"caption,omitempty"`
+	Photo           []tgPhotoSize `json:"photo,omitempty"`
 }
 
 type tgCallbackQuery struct {
@@ -552,6 +553,11 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 	}
 	if msg.ReplyToMessage != nil && msg.ReplyToMessage.MessageID > 0 {
 		meta[sdk.MetaKeyReplyTo] = strconv.FormatInt(msg.ReplyToMessage.MessageID, 10)
+		rootMsg := msg.ReplyToMessage
+		for rootMsg.ReplyToMessage != nil && rootMsg.ReplyToMessage.MessageID > 0 {
+			rootMsg = rootMsg.ReplyToMessage
+		}
+		meta[sdk.MetaKeyRootMessageID] = strconv.FormatInt(rootMsg.MessageID, 10)
 		quoted := strings.TrimSpace(msg.ReplyToMessage.Text)
 		if quoted == "" {
 			quoted = strings.TrimSpace(msg.ReplyToMessage.Caption)
@@ -559,6 +565,8 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 		if quoted != "" {
 			meta[sdk.MetaKeyQuotedText] = quoted
 		}
+	} else if msg.MessageThreadID > 0 {
+		meta[sdk.MetaKeyRootMessageID] = strconv.FormatInt(msg.MessageThreadID, 10)
 	}
 	if strings.TrimSpace(msg.Chat.Title) != "" {
 		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(msg.Chat.Title)

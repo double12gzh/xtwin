@@ -199,7 +199,9 @@ type Engine struct {
 	kbDraftProposer     KBDraftProposer
 	procBudgetMu        sync.RWMutex
 	procBudget          *SubprocessBudget
+	stormCoalescer      *StormCoalescer
 	resourceTools       *ResourceToolProvider
+	taskTools           *TaskHandbackToolProvider
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
 	admissionDropCounts map[string]int64
@@ -238,10 +240,19 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	if st != nil {
 		outbox = NewEffectRunner(st)
 	}
-	var resTools *ResourceToolProvider
-	if cfg != nil && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
-		resTools = NewResourceToolProvider(cfg.Workspace.DataDir)
+	var (
+		resTools       *ResourceToolProvider
+		stormCoalescer *StormCoalescer
+		defaultAgent   string
+	)
+	if cfg != nil {
+		if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+			resTools = NewResourceToolProvider(cfg.Workspace.DataDir)
+		}
+		stormCoalescer = NewStormCoalescer(cfg.Admission.StormWindowDuration())
+		defaultAgent = cfg.Roles.Default
 	}
+	taskTools := NewTaskHandbackToolProvider(st, defaultAgent, st)
 	return &Engine{
 		cfg:                 cfg,
 		store:               st,
@@ -252,7 +263,9 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		plugins:             plugins,
 		dedup:               NewIdempotencyCache(2000),
 		outbox:              outbox,
+		stormCoalescer:      stormCoalescer,
 		resourceTools:       resTools,
+		taskTools:           taskTools,
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
 	}
@@ -294,11 +307,25 @@ func (e *Engine) ResourceToolProvider() sdk.ToolProvider {
 	return e.resourceTools
 }
 
-// BuiltinToolProvider composes Engine's built-in resource__read_chunk provider with optional extra providers (e.g. KB + MCP).
+// StormCoalescer returns Engine's active group alert StormCoalescer (may be nil when disabled).
+func (e *Engine) StormCoalescer() *StormCoalescer {
+	if e == nil {
+		return nil
+	}
+	return e.stormCoalescer
+}
+
+// BuiltinToolProvider composes Engine's built-in resource__read_chunk and task__handback_followup
+// providers with optional extra providers (e.g. KB + MCP).
 func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider {
-	all := make([]sdk.ToolProvider, 0, len(extra)+1)
-	if e != nil && e.resourceTools != nil {
-		all = append(all, e.resourceTools)
+	all := make([]sdk.ToolProvider, 0, len(extra)+2)
+	if e != nil {
+		if e.resourceTools != nil {
+			all = append(all, e.resourceTools)
+		}
+		if e.taskTools != nil {
+			all = append(all, e.taskTools)
+		}
 	}
 	all = append(all, extra...)
 	return ComposeToolProviders(all...)
@@ -438,7 +465,7 @@ func sanitizeMetricChannel(ch string) string {
 
 func sanitizeMetricStatus(st string) string {
 	switch strings.ToLower(strings.TrimSpace(st)) {
-	case "ok", RouteModeControl, metricStatusPendingApproval, metricStatusGateBlocked, AdmissionDecisionIgnored, metricStatusDuplicate, defaultShortCircuitStatus, AdmissionDecisionObserveShadow, metricStatusDenied, metricStatusError:
+	case "ok", RouteModeControl, metricStatusPendingApproval, metricStatusGateBlocked, AdmissionDecisionIgnored, metricStatusDuplicate, defaultShortCircuitStatus, AdmissionDecisionObserveShadow, metricStatusDenied, metricStatusError, metricStatusCoalesced:
 		return strings.ToLower(strings.TrimSpace(st))
 	default:
 		return metricOtherLabel
@@ -1169,6 +1196,51 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		Metadata:         meta,
 	}
 
+	var (
+		stormFlight *StormFlight
+		isLeader    bool
+	)
+	if e.stormCoalescer != nil &&
+		e.stormCoalescer.Enabled() &&
+		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
+		!e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		var coalesced bool
+		stormFlight, isLeader, coalesced = e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, ev.Metadata)
+		if coalesced && stormFlight != nil {
+			if waitErr := stormFlight.Wait(ctx); waitErr != nil {
+				return HandleResult{}, waitErr
+			}
+			leaderDisp, leaderReply, leaderThreadID, leaderErr := stormFlight.Outcome()
+			if leaderErr != nil {
+				return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(leaderErr.Error()).Wrap(leaderErr)
+			}
+			executed = true
+			durationMS := time.Since(start).Milliseconds()
+			sameThread := strings.TrimSpace(ev.ThreadID) != "" && ev.ThreadID == leaderThreadID
+			followerReply := leaderReply
+			if !sameThread {
+				followerReply = formatCrossThreadFollowerReply(leaderDisp.Output, ev)
+			}
+			e.recordAudit(ctx, ev.ActorID, "event.storm_coalesced", route.AgentName, metricStatusCoalesced,
+				fmt.Sprintf("leader_thread=%s same_thread=%v", leaderThreadID, sameThread), durationMS)
+			return HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              metricStatusCoalesced,
+				Route:               route,
+				Reply:               followerReply,
+				SuppressSourceReply: sameThread,
+				Dispatch:            &leaderDisp,
+				GateState:           &gate,
+				DurationMS:          durationMS,
+			}, nil
+		}
+		if isLeader && stormFlight != nil {
+			defer func() {
+				e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
+			}()
+		}
+	}
+
 	logger.Info(ctx, "dispatching event to executor",
 		zap.String("agent", route.AgentName),
 		zap.String("executor", execImpl.Name()),
@@ -1208,6 +1280,18 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 		if dec.MutatedText != "" {
 			output = dec.MutatedText
+			dispRes.Output = output
+		}
+	}
+
+	if isLeader && stormFlight != nil {
+		consolidated, followers := e.stormCoalescer.CompleteFlight(stormFlight, dispRes, output, nil)
+		output = consolidated
+		if len(followers) > 0 {
+			if dispRes.Metadata == nil {
+				dispRes.Metadata = make(map[string]string, 2)
+			}
+			dispRes.Metadata["storm_coalesced_count"] = fmt.Sprintf("%d", len(followers))
 			dispRes.Output = output
 		}
 	}

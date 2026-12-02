@@ -351,3 +351,125 @@ func TestPiExecutorSanitizesGitEnvAndRejectsDangerousRepoConfig(t *testing.T) {
 		t.Fatalf("expected runner NOT invoked when .git/config rejected, calls=%d", len(runner.calls))
 	}
 }
+
+func TestGroupTopicChainSessionKeyIsolationAndReset(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Direct chat keeps continuous thread session key pi:<channel>:<threadID>:<agentName>.
+	dmKey := BuildSessionKey(sdk.DispatchRequest{
+		Channel:   "feishu",
+		ThreadID:  "oc_dm_1",
+		AgentName: "ops-bot",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeDirect,
+			"message_id":        "om_dm_1",
+		},
+	})
+	if dmKey != "pi:feishu:oc_dm_1:ops-bot" {
+		t.Fatalf("expected direct session key pi:feishu:oc_dm_1:ops-bot, got %q", dmKey)
+	}
+
+	// Group chat builds pi:<channel>:<threadID>:topic:<topicRoot>:<agentName>.
+	seq := 0
+	runner := &stubRunner{}
+	ex := New(config.PiExecutorConfig{
+		Enabled:    true,
+		CLIBin:     "omp",
+		SessionDir: filepath.Join(wsDir, "data", "pi-sessions"),
+	}, wsDir, st)
+
+	runTurn := func(req sdk.DispatchRequest, sessionID string) []string {
+		seq++
+		runner.mu.Lock()
+		runner.stream = strings.Join([]string{
+			`{"type":"session","version":3,"id":"` + sessionID + `","cwd":"` + wsDir + `"}`,
+			`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"ok"}]}}`,
+			`{"type":"agent_settled","aborted":false}`,
+		}, "\n") + "\n"
+		runner.mu.Unlock()
+		if _, execErr := ex.Execute(ctx, req); execErr != nil {
+			t.Fatalf("Execute #%d failed: %v", seq, execErr)
+		}
+		runner.mu.Lock()
+		defer runner.mu.Unlock()
+		return runner.calls[len(runner.calls)-1].Args
+	}
+	ex.runner = runner
+
+	// Colleague A starts Topic 1 (msg_root_A) in group cid_team.
+	argsA1 := runTurn(sdk.DispatchRequest{
+		RequestID:      "req-a1",
+		AgentName:      "ops-bot",
+		Channel:        "dingtalk",
+		ThreadID:       "cid_team",
+		CWD:            wsDir,
+		RenderedPrompt: "order-api latency spike",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"message_id":        "msg_root_A",
+		},
+	}, "sess-topic-A")
+	if slices.Contains(argsA1, "--resume") {
+		t.Fatalf("expected fresh session for Topic A turn 1, got args %v", argsA1)
+	}
+
+	// Colleague B starts an unrelated Topic 2 (msg_root_B) in the same group cid_team -> MUST NOT resume sess-topic-A!
+	argsB1 := runTurn(sdk.DispatchRequest{
+		RequestID:      "req-b1",
+		AgentName:      "ops-bot",
+		Channel:        "dingtalk",
+		ThreadID:       "cid_team",
+		CWD:            wsDir,
+		RenderedPrompt: "payment-worker cron question",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"message_id":        "msg_root_B",
+		},
+	}, "sess-topic-B")
+	if slices.Contains(argsB1, "sess-topic-A") {
+		t.Fatalf("unrelated group topic B polluted topic A session: %v", argsB1)
+	}
+
+	// Follow-up reply quoting Topic A (root_message_id or reply_to = msg_root_A) MUST resume sess-topic-A!
+	argsA2 := runTurn(sdk.DispatchRequest{
+		RequestID:      "req-a2",
+		AgentName:      "ops-bot",
+		Channel:        "dingtalk",
+		ThreadID:       "cid_team",
+		CWD:            wsDir,
+		RenderedPrompt: "here is the pprof dump",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:      sdk.ChatTypeGroup,
+			sdk.MetaKeyRootMessageID: "msg_root_A",
+			sdk.MetaKeyReplyTo:       "msg_reply_mid",
+			"message_id":             "msg_followup_A2",
+		},
+	}, "sess-topic-A")
+	if !slices.Contains(argsA2, "--resume") || !slices.Contains(argsA2, "sess-topic-A") {
+		t.Fatalf("expected Topic A quote chain to resume sess-topic-A, got %v", argsA2)
+	}
+
+	// Verify /reset via DeleteSessionsByThread clears all topic sessions in cid_team without touching other threads.
+	if err := st.UpsertSession(ctx, store.AgentSession{
+		SessionKey: "pi:dingtalk:cid_other:ops-bot",
+		Executor:   "pi",
+		AgentName:  "ops-bot",
+		SessionID:  "sess-other",
+		CWD:        wsDir,
+	}); err != nil {
+		t.Fatalf("UpsertSession other: %v", err)
+	}
+	deleted, err := st.DeleteSessionsByThread(ctx, "dingtalk", "cid_team")
+	if err != nil || deleted != 2 {
+		t.Fatalf("expected DeleteSessionsByThread to clear 2 topic sessions in cid_team, got deleted=%d err=%v", deleted, err)
+	}
+	if _, found, _ := st.GetSession(ctx, "pi:dingtalk:cid_other:ops-bot"); !found {
+		t.Fatal("expected other thread session to remain untouched")
+	}
+}

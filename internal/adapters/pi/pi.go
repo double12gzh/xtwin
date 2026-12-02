@@ -121,14 +121,15 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	if err := gitutil.ScanDangerousRepoConfig(cwd); err != nil {
 		return sdk.DispatchResult{}, err
 	}
-	sessionKey := buildSessionKey(req.Channel, req.ThreadID, req.AgentName)
+	sessionKey := BuildSessionKey(req)
+	legacyKey := buildLegacySessionKey(req.Channel, req.ThreadID, req.AgentName)
 
 	if sessionKey != "" {
 		unlock := e.lockSession(sessionKey)
 		defer unlock()
 	}
 
-	resumeID, sessionDir, err := e.prepareSession(ctx, sessionKey, req.AgentName, cwd)
+	resumeID, sessionDir, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, cwd)
 	if err != nil {
 		return sdk.DispatchResult{}, err
 	}
@@ -360,7 +361,7 @@ func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessi
 	return args
 }
 
-func (e *Executor) prepareSession(ctx context.Context, sessionKey, agentName, cwd string) (resumeID, sessionDir string, err error) {
+func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, agentName, cwd string) (resumeID, sessionDir string, err error) {
 	if sessionKey == "" {
 		return "", "", nil
 	}
@@ -375,9 +376,19 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, agentName, cw
 	if e.sessions == nil {
 		return "", sessionDir, nil
 	}
+	lookupKey := sessionKey
 	existing, found, getErr := e.sessions.GetSession(ctx, sessionKey)
 	if getErr != nil {
 		return "", "", getErr
+	}
+	if !found && legacyKey != "" && legacyKey != sessionKey && !strings.Contains(sessionKey, ":topic:") {
+		existing, found, getErr = e.sessions.GetSession(ctx, legacyKey)
+		if getErr != nil {
+			return "", "", getErr
+		}
+		if found {
+			lookupKey = legacyKey
+		}
 	}
 	if !found {
 		return "", sessionDir, nil
@@ -390,8 +401,11 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, agentName, cw
 		}
 	}
 	if expired || (existing.CWD != "" && cwd != "" && existing.CWD != cwd) {
-		_ = e.sessions.DeleteSession(ctx, sessionKey)
+		_ = e.sessions.DeleteSession(ctx, lookupKey)
 		return "", sessionDir, nil
+	}
+	if lookupKey != sessionKey {
+		_ = e.sessions.DeleteSession(ctx, lookupKey)
 	}
 	return existing.SessionID, sessionDir, nil
 }
@@ -496,19 +510,37 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 func (b *limitedBuffer) String() string { return b.buf.String() }
 
-func buildSessionKey(channel, threadID, agentName string) string {
+// BuildSessionKey derives a deterministic Pi/OMP session key from req.
+// Direct threads share continuous session key `pi:<channel>:<threadID>:<agentName>`, while
+// group chats isolate unrelated conversations via `pi:<channel>:<threadID>:topic:<topicRoot>:<agentName>`.
+func BuildSessionKey(req sdk.DispatchRequest) string {
+	th := strings.TrimSpace(req.ThreadID)
+	if th == "" {
+		return ""
+	}
+	ch := firstNonEmpty(req.Channel, defaultSegment)
+	ag := firstNonEmpty(req.AgentName, defaultSegment)
+	if strings.EqualFold(strings.TrimSpace(req.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		topicRoot := firstNonEmpty(
+			req.Metadata[sdk.MetaKeyRootMessageID],
+			req.Metadata[sdk.MetaKeyReplyTo],
+			req.Metadata["message_id"],
+			req.RequestID,
+		)
+		if topicRoot != "" {
+			return "pi:" + ch + ":" + th + ":topic:" + topicRoot + ":" + ag
+		}
+	}
+	return "pi:" + ch + ":" + th + ":" + ag
+}
+
+func buildLegacySessionKey(channel, threadID, agentName string) string {
 	th := strings.TrimSpace(threadID)
 	if th == "" {
 		return ""
 	}
-	ch := strings.TrimSpace(channel)
-	if ch == "" {
-		ch = defaultSegment
-	}
-	ag := strings.TrimSpace(agentName)
-	if ag == "" {
-		ag = defaultSegment
-	}
+	ch := firstNonEmpty(channel, defaultSegment)
+	ag := firstNonEmpty(agentName, defaultSegment)
 	return ch + ":" + th + ":" + ag
 }
 

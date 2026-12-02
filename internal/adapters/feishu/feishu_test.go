@@ -622,4 +622,16 @@ func TestFeishuImageAndPostAttachmentExtraction(t *testing.T) {
 	if err != nil || mime != "image/png" || !strings.Contains(string(data), "feishu-img") {
 		t.Fatalf("expected Feishu DownloadAttachment PNG bytes, got len=%d mime=%q err=%v", len(data), mime, err)
 	}
+
+	// 4. Populate MetaKeyRootMessageID from Feishu root_id (falling back to parent_id).
+	rootNested := `{"header":{"event_id":"ev_root_1"},"event":{"sender":{"sender_id":{"open_id":"ou_alice"}},"message":{"chat_id":"oc_grp_1","chat_type":"group","message_id":"om_reply_3","parent_id":"om_reply_2","root_id":"om_root_1","mentions":[{"id":{"open_id":"ou_bot"},"name":"XTwin"}],"content":"{\"text\":\"@_user_1 follow up\"}"}}}`
+	evRoot, ok := ParseInboundEventWithBot("im.message.receive_v1", rootNested, "ou_bot")
+	if !ok || evRoot.Metadata[sdk.MetaKeyRootMessageID] != "om_root_1" || evRoot.Metadata[sdk.MetaKeyReplyTo] != "om_reply_2" {
+		t.Fatalf("expected root_message_id=om_root_1 and reply_to=om_reply_2, got ok=%v meta=%#v", ok, evRoot.Metadata)
+	}
+	parentOnlyFlat := `{"event_id":"ev_root_2","message_id":"om_reply_4","parent_id":"om_root_only","chat_id":"oc_grp_1","chat_type":"group","sender_id":"ou_alice","sender_type":"user","content":"@XTwin second reply","mentions":[{"id":"ou_bot","name":"XTwin"}]}`
+	evParentOnly, ok := ParseInboundEventWithBot("im.message.receive_v1", parentOnlyFlat, "ou_bot")
+	if !ok || evParentOnly.Metadata[sdk.MetaKeyRootMessageID] != "om_root_only" {
+		t.Fatalf("expected fallback root_message_id=om_root_only from parent_id, got ok=%v meta=%#v", ok, evParentOnly.Metadata)
+	}
 }
