@@ -22,6 +22,9 @@ import (
 const (
 	// DraftVerificationBanner flags draft or unverified notes in search results.
 	DraftVerificationBanner = "[Draft - 待人工核验]"
+	// CodeDriftBanner warns agents when a note's referenced source paths no longer exist in configured code roots.
+	CodeDriftBanner          = "[⚠️ Referenced code paths changed; verify current source]"
+	codeDriftScoreMultiplier = 0.7
 
 	defaultSearchTopK      = 5
 	maxSearchTopK          = 50
@@ -53,24 +56,27 @@ type SearchRequest struct {
 
 // SearchHit represents one ranked knowledge note returned by Searcher.Search.
 type SearchHit struct {
-	NoteID       string   `json:"note_id"`
-	VaultID      string   `json:"vault_id"`
-	RelPath      string   `json:"rel_path"`
-	Title        string   `json:"title"`
-	Status       string   `json:"status"`
-	CurationTier string   `json:"curation_tier"`
-	Tags         []string `json:"tags,omitempty"`
-	Summary      string   `json:"summary,omitempty"`
-	Snippet      string   `json:"snippet,omitempty"`
-	DeepLink     string   `json:"deep_link"`
-	DraftBanner  string   `json:"draft_banner,omitempty"`
-	Score        float64  `json:"score"`
-	FTSScore     float64  `json:"fts_score,omitempty"`
-	FTSRank      int      `json:"fts_rank,omitempty"`
-	ExactScore   float64  `json:"exact_score,omitempty"`
-	ExactRank    int      `json:"exact_rank,omitempty"`
-	VectorScore  float64  `json:"vector_score,omitempty"`
-	VectorRank   int      `json:"vector_rank,omitempty"`
+	NoteID          string   `json:"note_id"`
+	VaultID         string   `json:"vault_id"`
+	RelPath         string   `json:"rel_path"`
+	Title           string   `json:"title"`
+	Status          string   `json:"status"`
+	CurationTier    string   `json:"curation_tier"`
+	Tags            []string `json:"tags,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+	Snippet         string   `json:"snippet,omitempty"`
+	DeepLink        string   `json:"deep_link"`
+	DraftBanner     string   `json:"draft_banner,omitempty"`
+	CodeDrift       bool     `json:"code_drift,omitempty"`
+	CodeDriftBanner string   `json:"code_drift_banner,omitempty"`
+	MissingCodeRefs []string `json:"missing_code_refs,omitempty"`
+	Score           float64  `json:"score"`
+	FTSScore        float64  `json:"fts_score,omitempty"`
+	FTSRank         int      `json:"fts_rank,omitempty"`
+	ExactScore      float64  `json:"exact_score,omitempty"`
+	ExactRank       int      `json:"exact_rank,omitempty"`
+	VectorScore     float64  `json:"vector_score,omitempty"`
+	VectorRank      int      `json:"vector_rank,omitempty"`
 }
 
 // SearchResult captures the ranked hits and vector execution telemetry of Searcher.Search.
@@ -115,14 +121,22 @@ func WithSearchNow(nowFn func() time.Time) SearchOption {
 	}
 }
 
+// WithSearchCodeRoots configures local repository/agent CWD directories used to detect code-reference drift.
+func WithSearchCodeRoots(roots ...string) SearchOption {
+	return func(s *Searcher) {
+		s.codeRoots = normalizeExistingCodeRoots(roots)
+	}
+}
+
 // Searcher executes 3-way hybrid RRF (k=60) retrieval over SQLite FTS5 BM25,
 // exact identifier/path/tag matching, and optional Fail-Open cosine similarity.
 type Searcher struct {
-	store    store.KnowledgeStore
-	vaultsMu sync.RWMutex
-	vaults   map[string]VaultProvider
-	embedder *Embedder
-	nowFn    func() time.Time
+	store     store.KnowledgeStore
+	vaultsMu  sync.RWMutex
+	vaults    map[string]VaultProvider
+	codeRoots []string
+	embedder  *Embedder
+	nowFn     func() time.Time
 }
 
 // NewSearcher constructs a Searcher backed by st and optional SearchOption hooks.
@@ -158,6 +172,26 @@ func (s *Searcher) SetVaults(vaults ...VaultProvider) {
 			s.vaults[v.ID()] = v
 		}
 	}
+}
+
+// SetCodeRoots configures or updates the repository/agent CWD roots checked for code-reference drift.
+func (s *Searcher) SetCodeRoots(roots ...string) {
+	if s == nil {
+		return
+	}
+	s.vaultsMu.Lock()
+	s.codeRoots = normalizeExistingCodeRoots(roots)
+	s.vaultsMu.Unlock()
+}
+
+func (s *Searcher) activeCodeRoots() []string {
+	if s == nil {
+		return nil
+	}
+	s.vaultsMu.RLock()
+	out := append([]string(nil), s.codeRoots...)
+	s.vaultsMu.RUnlock()
+	return out
 }
 
 func (s *Searcher) lookupVault(vaultID string) VaultProvider {
@@ -250,7 +284,7 @@ func (s *Searcher) Search(ctx context.Context, req SearchRequest) (SearchResult,
 		return result, nil
 	}
 
-	ranked := scoreAndSortCandidates(candidates)
+	ranked := s.scoreAndSortCandidates(ctx, candidates)
 	if len(ranked) > topK {
 		ranked = ranked[:topK]
 	}
@@ -269,16 +303,18 @@ func (s *Searcher) Search(ctx context.Context, req SearchRequest) (SearchResult,
 }
 
 type rrfCandidate struct {
-	note        store.KBNote
-	tags        []string
-	ftsScore    float64
-	ftsRank     int
-	exactScore  float64
-	exactRank   int
-	pathBonus   float64
-	vectorScore float64
-	vectorRank  int
-	totalScore  float64
+	note            store.KBNote
+	tags            []string
+	ftsScore        float64
+	ftsRank         int
+	exactScore      float64
+	exactRank       int
+	pathBonus       float64
+	vectorScore     float64
+	vectorRank      int
+	totalScore      float64
+	codeDrift       bool
+	missingCodeRefs []string
 }
 
 func (s *Searcher) runFTSLeg(
@@ -445,7 +481,8 @@ func (s *Searcher) runVectorLeg(
 	return true, false
 }
 
-func scoreAndSortCandidates(candidates map[string]*rrfCandidate) []*rrfCandidate {
+func (s *Searcher) scoreAndSortCandidates(ctx context.Context, candidates map[string]*rrfCandidate) []*rrfCandidate {
+	codeRoots := s.activeCodeRoots()
 	list := make([]*rrfCandidate, 0, len(candidates))
 	for _, c := range candidates {
 		score := 0.0
@@ -463,6 +500,13 @@ func scoreAndSortCandidates(candidates map[string]*rrfCandidate) []*rrfCandidate
 		}
 		score += c.pathBonus
 		score += governanceBoost(c.note)
+		if len(codeRoots) > 0 {
+			if missing := s.detectCandidateCodeDrift(ctx, c.note, codeRoots); len(missing) > 0 {
+				c.codeDrift = true
+				c.missingCodeRefs = missing
+				score *= codeDriftScoreMultiplier
+			}
+		}
 		c.totalScore = score
 		list = append(list, c)
 	}
@@ -477,6 +521,23 @@ func scoreAndSortCandidates(candidates map[string]*rrfCandidate) []*rrfCandidate
 		return list[i].note.RelPath < list[j].note.RelPath
 	})
 	return list
+}
+
+func (s *Searcher) detectCandidateCodeDrift(ctx context.Context, note store.KBNote, codeRoots []string) []string {
+	v := s.lookupVault(note.VaultID)
+	if v == nil {
+		return nil
+	}
+	vf, err := v.ReadFile(ctx, note.RelPath)
+	if err != nil || len(vf.Content) == 0 {
+		return nil
+	}
+	doc, err := ParseDocument(vf.Content)
+	if err != nil {
+		return nil
+	}
+	refs := ExtractDocumentCodeRefs(doc)
+	return FindMissingCodeRefs(refs, codeRoots)
 }
 
 func exactScoreBonus(exactScore float64) float64 {
@@ -510,26 +571,33 @@ func (s *Searcher) buildSearchHit(ctx context.Context, query string, c *rrfCandi
 		draftBanner = DraftVerificationBanner
 	}
 
+	codeDriftBanner := ""
+	if c.codeDrift {
+		codeDriftBanner = CodeDriftBanner
+	}
 	snippet := s.extractHitSnippet(ctx, query, note)
 	return SearchHit{
-		NoteID:       note.ID,
-		VaultID:      note.VaultID,
-		RelPath:      note.RelPath,
-		Title:        note.Title,
-		Status:       note.Status,
-		CurationTier: note.CurationTier,
-		Tags:         c.tags,
-		Summary:      note.Summary,
-		Snippet:      snippet,
-		DeepLink:     deepLink,
-		DraftBanner:  draftBanner,
-		Score:        c.totalScore,
-		FTSScore:     c.ftsScore,
-		FTSRank:      c.ftsRank,
-		ExactScore:   c.exactScore,
-		ExactRank:    c.exactRank,
-		VectorScore:  c.vectorScore,
-		VectorRank:   c.vectorRank,
+		NoteID:          note.ID,
+		VaultID:         note.VaultID,
+		RelPath:         note.RelPath,
+		Title:           note.Title,
+		Status:          note.Status,
+		CurationTier:    note.CurationTier,
+		Tags:            c.tags,
+		Summary:         note.Summary,
+		Snippet:         snippet,
+		DeepLink:        deepLink,
+		DraftBanner:     draftBanner,
+		CodeDrift:       c.codeDrift,
+		CodeDriftBanner: codeDriftBanner,
+		MissingCodeRefs: c.missingCodeRefs,
+		Score:           c.totalScore,
+		FTSScore:        c.ftsScore,
+		FTSRank:         c.ftsRank,
+		ExactScore:      c.exactScore,
+		ExactRank:       c.exactRank,
+		VectorScore:     c.vectorScore,
+		VectorRank:      c.vectorRank,
 	}
 }
 

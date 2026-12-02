@@ -740,6 +740,14 @@ func (r *PreDispatchRetriever) RetrieveForDispatch(ctx context.Context, query st
 
 func formatInjectHit(rank int, h SearchHit) string {
 	var b strings.Builder
+	if h.CodeDrift || h.CodeDriftBanner != "" {
+		banner := strings.TrimSpace(h.CodeDriftBanner)
+		if banner == "" {
+			banner = CodeDriftBanner
+		}
+		b.WriteString(banner)
+		b.WriteByte('\n')
+	}
 	title := strings.TrimSpace(h.Title)
 	if title == "" {
 		title = h.RelPath

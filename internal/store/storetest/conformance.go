@@ -723,18 +723,49 @@ func testKnowledgeConformance(ctx context.Context, t *testing.T, repo store.Repo
 		t.Fatalf("GetKBEmbeddingByHash failed: %+v found=%v err=%v", emb, found, err)
 	}
 
-	if err := repo.RecordKBTelemetry(ctx, store.KBTelemetryEntry{
-		RequestID: "req-kb-1",
-		VaultID:   "v1",
-		RelPath:   "notes/tagged.md",
-		Score:     0.95,
-		Source:    store.KBTelemetrySourceSearch,
-	}); err != nil {
+	if err := repo.RecordKBTelemetry(ctx,
+		store.KBTelemetryEntry{
+			RequestID: "req-kb-1",
+			VaultID:   "v1",
+			RelPath:   "notes/tagged.md",
+			Score:     0.95,
+			Source:    store.KBTelemetrySourceSearch,
+		},
+		store.KBTelemetryEntry{
+			RequestID: "req-kb-1",
+			VaultID:   "v1",
+			RelPath:   "notes/tagged.md",
+			Score:     0.90,
+			Source:    store.KBTelemetrySourceTool,
+		},
+		store.KBTelemetryEntry{
+			RequestID: "req-kb-2",
+			VaultID:   "v1",
+			RelPath:   "notes/tagged.md",
+			Score:     0.92,
+			Source:    store.KBTelemetrySourceInject,
+		},
+		store.KBTelemetryEntry{
+			RequestID: "   ",
+			VaultID:   "v1",
+			RelPath:   "notes/tagged.md",
+			Score:     0.80,
+			Source:    store.KBTelemetrySourceSearch,
+		},
+	); err != nil {
 		t.Fatalf("RecordKBTelemetry failed: %v", err)
 	}
 	counts, err := repo.ListKBTelemetryCounts(ctx, "v1", time.Now().UTC().Add(-time.Hour))
-	if err != nil || counts["notes/tagged.md"] != 1 {
+	if err != nil || counts["notes/tagged.md"] != 4 {
 		t.Fatalf("ListKBTelemetryCounts failed: %+v err=%v", counts, err)
+	}
+	distinctHits, err := repo.ListKBNoteDistinctRequestHits(ctx, "v1")
+	if err != nil || distinctHits[tagged.ID] != 2 {
+		t.Fatalf("ListKBNoteDistinctRequestHits expected 2 distinct non-empty request_id hits for %s, got %+v err=%v", tagged.ID, distinctHits, err)
+	}
+	distinctAllVaults, err := repo.ListKBNoteDistinctRequestHits(ctx, "")
+	if err != nil || distinctAllVaults[tagged.ID] != 2 {
+		t.Fatalf("ListKBNoteDistinctRequestHits(all vaults) expected 2 for %s, got %+v err=%v", tagged.ID, distinctAllVaults, err)
 	}
 
 	draft, err := repo.InsertKBDraft(ctx, store.KBDraft{

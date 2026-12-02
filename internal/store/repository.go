@@ -155,6 +155,7 @@ type KnowledgeStore interface {
 	ListKBEmbeddings(ctx context.Context, vaultID, model string) ([]KBEmbedding, error)
 	RecordKBTelemetry(ctx context.Context, entries ...KBTelemetryEntry) error
 	ListKBTelemetryCounts(ctx context.Context, vaultID string, since time.Time) (map[string]int64, error)
+	ListKBNoteDistinctRequestHits(ctx context.Context, vaultID string) (map[string]int64, error)
 	KBDraftStore
 }
 

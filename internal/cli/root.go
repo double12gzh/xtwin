@@ -74,6 +74,7 @@ type runtimeDeps struct {
 	kbRetriever     kernel.KnowledgeRetriever
 	kbPromoter      kernel.KBPromoter
 	kbDraftProposer kernel.KBDraftProposer
+	kbGraduator     kernel.KBGraduator
 }
 
 func (r *runtimeDeps) newEngine() *kernel.Engine {
@@ -86,6 +87,9 @@ func (r *runtimeDeps) newEngine() *kernel.Engine {
 	}
 	if r.kbDraftProposer != nil {
 		eng.SetKBDraftProposer(r.kbDraftProposer)
+	}
+	if r.kbGraduator != nil {
+		eng.SetKBGraduator(r.kbGraduator)
 	}
 	return eng
 }
@@ -223,6 +227,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbRetriever     kernel.KnowledgeRetriever
 		kbPromoter      kernel.KBPromoter
 		kbDraftProposer kernel.KBDraftProposer
+		kbGraduator     kernel.KBGraduator
 	)
 	if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
 		toolProviders = append(toolProviders, kernel.NewResourceToolProvider(cfg.Workspace.DataDir))
@@ -245,6 +250,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbVaults = vaults
 		syncer := knowledge.NewConfiguredSyncer(st, cfg.Knowledge)
 		searcher := knowledge.NewConfiguredSearcher(st, cfg.Knowledge, vaults...)
+		searcher.SetCodeRoots(cfg.CodeRoots()...)
 		kbTools := knowledge.NewToolProvider(cfg.Knowledge, st, searcher, vaults...)
 		gov := knowledge.NewGovernor(cfg.Knowledge, st, searcher, syncer, vaults...)
 		kbTools.SetDraftProposer(gov.ProposeDraft)
@@ -252,6 +258,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbRetriever = knowledge.NewPreDispatchRetriever(searcher, st)
 		kbPromoter = &promptAwareKBPromoterAdapter{inner: &kernelKBPromoterAdapter{gov: gov}}
 		kbDraftProposer = &kernelKBDraftProposerAdapter{gov: gov}
+		kbGraduator = &kernelKBGraduatorAdapter{gov: gov, pluginsDir: cfg.Workspace.PluginsDir}
 	}
 	if len(toolProviders) > 1 {
 		tools = mcp.NewCompositeToolProvider(toolProviders...)
@@ -275,6 +282,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbRetriever:     kbRetriever,
 		kbPromoter:      kbPromoter,
 		kbDraftProposer: kbDraftProposer,
+		kbGraduator:     kbGraduator,
 	}, nil
 }
 
@@ -438,6 +446,67 @@ func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.K
 
 type kernelKBDraftProposerAdapter struct {
 	gov *knowledge.Governor
+}
+
+type kernelKBGraduatorAdapter struct {
+	gov        *knowledge.Governor
+	pluginsDir string
+}
+
+func (a *kernelKBGraduatorAdapter) VerifyGraduation(ctx context.Context, req kernel.KBGraduateRequest) error {
+	if a == nil || a.gov == nil {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge governor is not configured")
+	}
+	pluginsDir := strings.TrimSpace(req.PluginsDir)
+	if pluginsDir == "" {
+		pluginsDir = a.pluginsDir
+	}
+	return a.gov.VerifyGraduation(ctx, knowledge.ExecuteGraduateRequest{
+		ApprovalID:     req.ApprovalID,
+		VaultID:        req.VaultID,
+		NoteID:         req.NoteID,
+		RelPath:        req.RelPath,
+		NoteSHA256:     req.NoteSHA256,
+		PackSlug:       req.PackSlug,
+		PluginsDir:     pluginsDir,
+		PromptFallback: req.Prompt,
+		ActorID:        req.ActorID,
+		AllowOverwrite: req.AllowOverwrite,
+	})
+}
+
+func (a *kernelKBGraduatorAdapter) Graduate(ctx context.Context, req kernel.KBGraduateRequest) (kernel.KBGraduateResult, error) {
+	if a == nil || a.gov == nil {
+		return kernel.KBGraduateResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor is not configured")
+	}
+	pluginsDir := strings.TrimSpace(req.PluginsDir)
+	if pluginsDir == "" {
+		pluginsDir = a.pluginsDir
+	}
+	res, err := a.gov.ExecuteGraduation(ctx, knowledge.ExecuteGraduateRequest{
+		ApprovalID:     req.ApprovalID,
+		VaultID:        req.VaultID,
+		NoteID:         req.NoteID,
+		RelPath:        req.RelPath,
+		NoteSHA256:     req.NoteSHA256,
+		PackSlug:       req.PackSlug,
+		PluginsDir:     pluginsDir,
+		PromptFallback: req.Prompt,
+		ActorID:        req.ActorID,
+		AllowOverwrite: req.AllowOverwrite,
+	})
+	if err != nil {
+		return kernel.KBGraduateResult{}, err
+	}
+	return kernel.KBGraduateResult{
+		VaultID:      res.VaultID,
+		NoteID:       res.NoteID,
+		RelPath:      res.RelPath,
+		PackSlug:     res.PackSlug,
+		PackDir:      res.PackDir,
+		ManifestPath: res.ManifestPath,
+		SkillPath:    res.SkillPath,
+	}, nil
 }
 
 func (a *kernelKBDraftProposerAdapter) ProposeDraft(ctx context.Context, req kernel.KBDraftProposeRequest) (kernel.KBDraftProposeResult, error) {

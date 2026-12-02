@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -191,6 +192,17 @@ func (a *app) newTaskCmd() *cobra.Command {
 			out := map[string]any{
 				"task":         task,
 				"task_updated": true,
+			}
+			if (task.Status == store.TaskStatusClosed || task.Status == store.TaskStatusMerged) &&
+				deps.cfg != nil && deps.cfg.Knowledge.Enabled && deps.cfg.Knowledge.AutoCurateOnClose {
+				if vaults, vErr := resolveRuntimeKBVaults(deps); vErr == nil && len(vaults) > 0 {
+					syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+					searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
+					gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, vaults...)
+					if curated, curErr := gov.CurateFromResolvedTask(ctx, task, strings.TrimSpace(updProgress)); curErr == nil {
+						out["curated_draft"] = curated
+					}
+				}
 			}
 			if updSyncTracker {
 				syncResults, syncErr := syncTaskTrackers(ctx, deps, task, strings.TrimSpace(updHead), strings.TrimSpace(updProgress))

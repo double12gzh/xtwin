@@ -89,6 +89,30 @@ type ArchiveResult struct {
 	Writeback WritebackResult `json:"writeback"`
 }
 
+// SupersedeResult captures the outcome of superseding an old note with a replacement note.
+type SupersedeResult struct {
+	VaultID        string          `json:"vault_id"`
+	OldRelPath     string          `json:"old_rel_path"`
+	NewRelPath     string          `json:"new_rel_path"`
+	Status         string          `json:"status"`
+	SupersededBy   string          `json:"superseded_by"`
+	RewrittenFiles int             `json:"rewritten_files"`
+	Ref            string          `json:"ref,omitempty"`
+	Mode           string          `json:"mode,omitempty"`
+	DeepLink       string          `json:"deep_link,omitempty"`
+	Writeback      WritebackResult `json:"writeback"`
+}
+
+// IndexResult summarizes compact _index.md catalog generation for a vault.
+type IndexResult struct {
+	VaultID      string          `json:"vault_id"`
+	IndexRelPath string          `json:"index_rel_path"`
+	EntryCount   int             `json:"entry_count"`
+	Ref          string          `json:"ref,omitempty"`
+	Mode         string          `json:"mode,omitempty"`
+	Writeback    WritebackResult `json:"writeback"`
+}
+
 // GovernStore defines the persistence contract required by Governor for draft lifecycle,
 // approval gate creation, and audit logging.
 type GovernStore interface {
@@ -625,6 +649,215 @@ func (g *Governor) ArchiveNote(ctx context.Context, vaultID, relPath, actor stri
 		DeepLink:  vault.DeepLink(vf.RelPath),
 		Writeback: wb,
 	}, nil
+}
+
+// SupersedeNote marks oldRelPath as superseded by newRelPath, rewrites [[old]] wikilinks in active vault notes to [[new]],
+// and refreshes the vault search index.
+func (g *Governor) SupersedeNote(ctx context.Context, vaultID, oldRelPath, newRelPath, actor string) (SupersedeResult, error) {
+	if g == nil {
+		return SupersedeResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor is not configured")
+	}
+	cleanOld, err := NormalizeRelPath(oldRelPath)
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+	if valErr := validateReadableRelPath(cleanOld, false); valErr != nil {
+		return SupersedeResult{}, valErr
+	}
+	cleanNew, err := NormalizeRelPath(newRelPath)
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+	if valErr := validateReadableRelPath(cleanNew, false); valErr != nil {
+		return SupersedeResult{}, valErr
+	}
+	if cleanOld == cleanNew {
+		return SupersedeResult{}, errcode.ErrParamInvalid.WithMsg("old_rel_path and new_rel_path must differ")
+	}
+
+	vault, _, err := g.resolveVault(vaultID)
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+	oldFile, err := vault.ReadFile(ctx, cleanOld)
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+	if _, err := vault.ReadFile(ctx, cleanNew); err != nil {
+		return SupersedeResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("replacement note %q not found in vault %q", cleanNew, vault.ID())).Wrap(err)
+	}
+
+	updatedOldBytes, err := UpdateFrontmatter(oldFile.Content, map[string]any{
+		FMKeyStatus:       store.KBStatusSuperseded,
+		FMKeyCurationTier: store.KBTierSuperseded,
+		FMKeySupersededBy: cleanNew,
+	})
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+
+	files, err := vault.ListFiles(ctx)
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+
+	oldRelStem := trimMarkdownExtension(cleanOld)
+	newRelStem := trimMarkdownExtension(cleanNew)
+	oldBaseStem := path.Base(oldRelStem)
+	newBaseStem := path.Base(newRelStem)
+
+	oldDoc, _ := ParseDocument(oldFile.Content)
+	oldTitle := strings.TrimSpace(oldDoc.Frontmatter.Title)
+
+	stemMatches := 0
+	for _, f := range files {
+		if strings.EqualFold(filenameStem(f.RelPath), oldBaseStem) {
+			stemMatches++
+		}
+	}
+	uniqueOldStem := stemMatches <= 1
+
+	effActor := nonEmptyStr(actor, defaultActorOperator)
+	muts := []VaultMutation{
+		{
+			Kind:    MutationWrite,
+			RelPath: cleanOld,
+			Content: updatedOldBytes,
+			Reason:  "kb.supersede",
+			Author:  effActor,
+		},
+	}
+
+	rewrittenFiles := 0
+	for _, f := range files {
+		if f.RelPath == cleanOld || f.RelPath == cleanNew || isCatalogIndexPath(f.RelPath) {
+			continue
+		}
+		other, readErr := vault.ReadFile(ctx, f.RelPath)
+		if readErr != nil {
+			continue
+		}
+		if doc, parseErr := ParseDocument(other.Content); parseErr == nil {
+			if doc.Frontmatter.Status == store.KBStatusArchived || doc.Frontmatter.Status == store.KBStatusSuperseded {
+				continue
+			}
+		}
+		rewritten, ch1 := RewriteWikiLinks(string(other.Content), oldRelStem, newRelStem)
+		ch2 := false
+		if uniqueOldStem && !strings.EqualFold(oldBaseStem, newBaseStem) {
+			rewritten, ch2 = RewriteWikiLinks(rewritten, oldBaseStem, newRelStem)
+		}
+		ch3 := false
+		if oldTitle != "" && !strings.EqualFold(oldTitle, newBaseStem) && !strings.EqualFold(oldTitle, newRelStem) {
+			rewritten, ch3 = RewriteWikiLinks(rewritten, oldTitle, newRelStem)
+		}
+		if ch1 || ch2 || ch3 {
+			muts = append(muts, VaultMutation{
+				Kind:    MutationWrite,
+				RelPath: f.RelPath,
+				Content: []byte(rewritten),
+				Reason:  "kb.supersede.rewrite_wikilinks",
+				Author:  effActor,
+			})
+			rewrittenFiles++
+		}
+	}
+
+	wb, err := vault.ApplyMutations(ctx, muts)
+	if err != nil {
+		return SupersedeResult{}, err
+	}
+
+	if g.syncer != nil {
+		if _, syncErr := g.syncer.SyncVault(ctx, vault, false); syncErr != nil {
+			logger.Warn(ctx, "fail-open kb index refresh failed after supersede",
+				zap.String("vault_id", vault.ID()),
+				zap.String("old_rel_path", cleanOld),
+				zap.String("new_rel_path", cleanNew),
+				zap.String("error", logger.RedactSecrets(syncErr.Error())),
+			)
+		}
+	}
+
+	if g.store != nil {
+		_ = g.store.RecordAudit(ctx, store.AuditEntry{
+			RequestID: logger.RequestIDFromContext(ctx),
+			Actor:     effActor,
+			Action:    "kb.supersede",
+			Target:    cleanOld,
+			Status:    "ok",
+			Summary:   fmt.Sprintf("superseded %s by %s (rewritten=%d)", cleanOld, cleanNew, rewrittenFiles),
+		})
+	}
+
+	return SupersedeResult{
+		VaultID:        vault.ID(),
+		OldRelPath:     cleanOld,
+		NewRelPath:     cleanNew,
+		Status:         store.KBStatusSuperseded,
+		SupersededBy:   cleanNew,
+		RewrittenFiles: rewrittenFiles,
+		Ref:            wb.Ref,
+		Mode:           wb.Mode,
+		DeepLink:       vault.DeepLink(cleanNew),
+		Writeback:      wb,
+	}, nil
+}
+
+// CurateFromResolvedTask creates a secret-redacted candidate knowledge draft in drafts_dir from a resolved task
+// without auto-publishing.
+func (g *Governor) CurateFromResolvedTask(ctx context.Context, task store.Task, resolutionSummary string) (DraftProposeResult, error) {
+	if g == nil || g.store == nil {
+		return DraftProposeResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor requires initialized store")
+	}
+	cleanTitle := strings.TrimSpace(sanitizeDraftText(task.Title))
+	if cleanTitle == "" {
+		cleanTitle = fmt.Sprintf("Task Resolution %s", strings.TrimSpace(task.ID))
+	}
+	cleanSummary := strings.TrimSpace(sanitizeDraftText(resolutionSummary))
+	shortSummary := firstSentence(cleanSummary, 140)
+	if shortSummary == "" {
+		shortSummary = fmt.Sprintf("Candidate runbook note captured from resolved task %s.", strings.TrimSpace(task.ID))
+	}
+
+	var tags []string
+	if ag := strings.TrimSpace(sanitizeDraftText(task.AgentName)); ag != "" {
+		tags = append(tags, ag)
+	}
+	if repo := strings.TrimSpace(sanitizeDraftText(task.Repo)); repo != "" {
+		tags = append(tags, repo)
+	}
+	tags = append(tags, "auto-curated")
+
+	var body strings.Builder
+	body.WriteString("## Source Task\n\n")
+	if strings.TrimSpace(task.ID) != "" {
+		fmt.Fprintf(&body, "- **Task ID**: `%s`\n", sanitizeDraftText(task.ID))
+	}
+	if strings.TrimSpace(task.AgentName) != "" {
+		fmt.Fprintf(&body, "- **Agent**: `%s`\n", sanitizeDraftText(task.AgentName))
+	}
+	if strings.TrimSpace(task.Repo) != "" {
+		fmt.Fprintf(&body, "- **Repository**: `%s`\n", sanitizeDraftText(task.Repo))
+	}
+	if strings.TrimSpace(task.PRURL) != "" {
+		fmt.Fprintf(&body, "- **PR**: %s\n", sanitizeDraftText(task.PRURL))
+	}
+	body.WriteString("\n## Resolution Summary\n\n")
+	if cleanSummary != "" {
+		body.WriteString(cleanSummary)
+		body.WriteByte('\n')
+	} else {
+		body.WriteString("Task resolved; review and enrich concrete root-cause details before promoting.\n")
+	}
+
+	return g.ProposeDraft(ctx, DraftProposeRequest{
+		Title:        cleanTitle,
+		Summary:      shortSummary,
+		Tags:         tags,
+		MarkdownBody: body.String(),
+		CreatedBy:    "task-curator",
+	})
 }
 
 func (g *Governor) resolveVault(rawVaultID string) (VaultProvider, config.VaultConfig, error) {

@@ -654,10 +654,11 @@ func (e EmbeddingConfig) TimeoutDuration() time.Duration {
 
 // KnowledgeConfig configures the built-in zero-middleware knowledge engine and memory flywheel.
 type KnowledgeConfig struct {
-	Enabled   bool                  `json:"enabled" yaml:"enabled"`
-	Vaults    []VaultConfig         `json:"vaults,omitempty" yaml:"vaults,omitempty"`
-	Inject    KnowledgeInjectConfig `json:"inject,omitempty" yaml:"inject,omitempty"`
-	Embedding EmbeddingConfig       `json:"embedding,omitempty" yaml:"embedding,omitempty"`
+	Enabled           bool                  `json:"enabled" yaml:"enabled"`
+	AutoCurateOnClose bool                  `json:"auto_curate_on_close,omitempty" yaml:"auto_curate_on_close,omitempty"`
+	Vaults            []VaultConfig         `json:"vaults,omitempty" yaml:"vaults,omitempty"`
+	Inject            KnowledgeInjectConfig `json:"inject,omitempty" yaml:"inject,omitempty"`
+	Embedding         EmbeddingConfig       `json:"embedding,omitempty" yaml:"embedding,omitempty"`
 }
 
 // Config is the resolved runtime configuration for an XTwin workspace.
@@ -1471,4 +1472,52 @@ func resolveRelPath(root, configured, fallbackRel string) string {
 		return filepath.Clean(val)
 	}
 	return filepath.Join(root, val)
+}
+
+// CodeRoots returns deduplicated existing directory paths from configured repository paths and agent CWDs.
+func (c *Config) CodeRoots() []string {
+	if c == nil {
+		return nil
+	}
+	var raw []string
+	repoKeys := make([]string, 0, len(c.Repos))
+	for k := range c.Repos {
+		repoKeys = append(repoKeys, k)
+	}
+	for _, k := range repoKeys {
+		if p := strings.TrimSpace(c.Repos[k].Path); p != "" {
+			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
+		}
+	}
+	for _, ag := range c.Agents {
+		if p := strings.TrimSpace(ag.CWD); p != "" {
+			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
+		}
+	}
+	if c.Executors.Pi != nil {
+		if p := strings.TrimSpace(c.Executors.Pi.CWD); p != "" {
+			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
+		}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, cand := range raw {
+		if cand == "" {
+			continue
+		}
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			continue
+		}
+		info, statErr := os.Stat(abs)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		if _, dup := seen[abs]; dup {
+			continue
+		}
+		seen[abs] = struct{}{}
+		out = append(out, abs)
+	}
+	return out
 }

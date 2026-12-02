@@ -1177,3 +1177,182 @@ knowledge:
 		t.Fatalf("expected ErrEffectRejected on readonly kb archive, got %v", err)
 	}
 }
+
+func TestCLIKBIndexSupersedeDraftFromTaskAndGraduate(t *testing.T) {
+	ctx := context.Background()
+	ws := filepath.Join(t.TempDir(), "kb-lifecycle-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	repoDir := filepath.Join(ws, "src-repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "internal", "service"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "service", "live.go"), []byte("package service\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(vaultDir, "00-Drafts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgYAML := `version: "1"
+preset: solo
+workspace:
+  name: kb-lifecycle-ws
+  task_id_prefix: T
+  data_dir: data
+  log_dir: logs
+  plugins_dir: plugins
+identity:
+  display_name: XTwin
+  reply_prefix: "[XTwin]"
+gate:
+  mode: AUTO
+  owner_ids:
+    - ops-owner
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+    soul_file: agents/assistant/SOUL.md
+    cwd: src-repo
+executor:
+  type: echo
+knowledge:
+  enabled: true
+  auto_curate_on_close: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: vault
+      drafts_dir: 00-Drafts
+      published_dir: 01-Notes
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldSOP := "---\ntitle: Old Order SOP\nstatus: published\nsummary: Deprecated order service procedure.\n---\n\nOld steps.\n"
+	newSOP := "---\ntitle: Order Service SOP\nstatus: published\ntags:\n  - order-api\n  - sop\nsummary: Canonical runbook for order-api circuit breaker tuning.\ncode_refs:\n  - internal/service/missing_legacy.go\n---\n\nCheck [[Old Order SOP]] and `internal/service/live.go`.\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "old-sop.md"), []byte(oldSOP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "order-sop.md"), []byte(newSOP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runCLIForTest(t, "kb", "sync", "--workspace", ws); err != nil {
+		t.Fatalf("kb sync failed: %v", err)
+	}
+
+	// 1. xtwin kb lint detects code_drift against agent CWD src-repo.
+	lintOut, err := runCLIForTest(t, "kb", "lint", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("kb lint failed: %v\nout=%s", err, lintOut)
+	}
+	if !strings.Contains(lintOut, `"code_drift"`) || !strings.Contains(lintOut, "missing_legacy.go") {
+		t.Fatalf("expected code_drift issue in kb lint output:\n%s", lintOut)
+	}
+
+	// 2. xtwin kb supersede rewrites links and updates frontmatter.
+	supOut, err := runCLIForTest(t, "kb", "supersede", "--workspace", ws, "01-Notes/old-sop.md", "--by", "01-Notes/order-sop.md")
+	if err != nil {
+		t.Fatalf("kb supersede failed: %v\nout=%s", err, supOut)
+	}
+	if !strings.Contains(supOut, `"superseded"`) {
+		t.Fatalf("expected superseded status in output:\n%s", supOut)
+	}
+
+	// 3. xtwin kb index writes compact _index.md.
+	idxOut, err := runCLIForTest(t, "kb", "index", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("kb index failed: %v\nout=%s", err, idxOut)
+	}
+	if !strings.Contains(idxOut, `"_index.md"`) {
+		t.Fatalf("expected _index.md in kb index output:\n%s", idxOut)
+	}
+	rawIndex, err := os.ReadFile(filepath.Join(vaultDir, "_index.md"))
+	if err != nil || !strings.Contains(string(rawIndex), "[[01-Notes/order-sop.md]]") || strings.Contains(string(rawIndex), "old-sop.md") {
+		t.Fatalf("unexpected _index.md on disk: err=%v\n%s", err, string(rawIndex))
+	}
+
+	// 4. Create task & test xtwin kb draft-from-task.
+	createOut, err := runCLIForTest(t, "task", "create", "--workspace", ws, "--title", "Stabilize order-api", "--agent", "assistant")
+	if err != nil {
+		t.Fatalf("task create failed: %v\nout=%s", err, createOut)
+	}
+	dftOut, err := runCLIForTest(t, "kb", "draft-from-task", "--workspace", ws, "T-001", "--summary", "Fixed retry jitter token sk-proj-99999999999999999999")
+	if err != nil {
+		t.Fatalf("kb draft-from-task failed: %v\nout=%s", err, dftOut)
+	}
+	if !strings.Contains(dftOut, `"pending_review"`) || strings.Contains(dftOut, "sk-proj-99999999999999999999") {
+		t.Fatalf("unexpected draft-from-task output:\n%s", dftOut)
+	}
+
+	// 5. Record 3 distinct request_id hits and run xtwin kb graduate -> queues kb_graduate approval -> approve -> generates L1 pack & kb.graduate audit!
+	a := &app{workspaceDir: ws}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if recErr := deps.store.RecordKBTelemetry(ctx, store.KBTelemetryEntry{
+			RequestID: fmt.Sprintf("req-grad-%d", i),
+			VaultID:   "default",
+			RelPath:   "01-Notes/order-sop.md",
+			Score:     0.95,
+			Source:    store.KBTelemetrySourceInject,
+		}); recErr != nil {
+			deps.close()
+			t.Fatal(recErr)
+		}
+	}
+	deps.close()
+
+	gradOut, err := runCLIForTest(t, "kb", "graduate", "--workspace", ws, "--min-hits", "3")
+	if err != nil {
+		t.Fatalf("kb graduate failed: %v\nout=%s", err, gradOut)
+	}
+	var gradRes struct {
+		OK     bool `json:"ok"`
+		Queued []struct {
+			ApprovalID string `json:"approval_id"`
+			PackSlug   string `json:"pack_slug"`
+		} `json:"queued"`
+	}
+	if err := json.Unmarshal([]byte(gradOut), &gradRes); err != nil || !gradRes.OK || len(gradRes.Queued) != 1 {
+		t.Fatalf("expected 1 queued graduation approval, got:\n%s", gradOut)
+	}
+
+	aprID := gradRes.Queued[0].ApprovalID
+	packSlug := gradRes.Queued[0].PackSlug
+	aprOut, err := runCLIForTest(t, "approval", "approve", "--workspace", ws, aprID, "--actor", "ops-owner")
+	if err != nil {
+		t.Fatalf("approval approve %s failed: %v\nout=%s", aprID, err, aprOut)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "plugins", packSlug, "plugin.yaml")); err != nil {
+		t.Fatalf("expected graduated plugin.yaml under plugins/%s: %v", packSlug, err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "plugins", packSlug, "SKILL.md")); err != nil {
+		t.Fatalf("expected graduated SKILL.md under plugins/%s: %v", packSlug, err)
+	}
+
+	updOut, err := runCLIForTest(t, "task", "update", "--workspace", ws, "T-001", "--status", "closed", "--progress", "Closed with token Bearer secret-bearer-value-999")
+	if err != nil {
+		t.Fatalf("task update closed failed: %v\nout=%s", err, updOut)
+	}
+	if !strings.Contains(updOut, `"curated_draft"`) || strings.Contains(updOut, "secret-bearer-value-999") {
+		t.Fatalf("expected redacted auto-curated draft on task close:\n%s", updOut)
+	}
+
+	auditOut, err := runCLIForTest(t, "audit", "list", "--workspace", ws, "--limit", "20")
+	if err != nil || !strings.Contains(auditOut, `"kb.graduate"`) {
+		t.Fatalf("expected kb.graduate audit record, got err=%v out=%s", err, auditOut)
+	}
+}

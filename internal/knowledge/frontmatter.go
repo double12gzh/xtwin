@@ -25,6 +25,7 @@ const (
 	FMKeyValidUntil   = "valid_until"
 	FMKeySupersededBy = "superseded_by"
 	FMKeySourceRefs   = "source_refs"
+	FMKeyCodeRefs     = "code_refs"
 )
 
 const (
@@ -43,7 +44,7 @@ const (
 	wikiLinkCloseToken = "]]"
 )
 
-// Frontmatter captures the 8 standard XTwin knowledge metadata fields.
+// Frontmatter captures the standard XTwin knowledge metadata fields.
 type Frontmatter struct {
 	Title        string   `yaml:"title,omitempty"`
 	Status       string   `yaml:"status,omitempty"`
@@ -53,6 +54,7 @@ type Frontmatter struct {
 	ValidUntil   string   `yaml:"valid_until,omitempty"`
 	SupersededBy string   `yaml:"superseded_by,omitempty"`
 	SourceRefs   []string `yaml:"source_refs,omitempty"`
+	CodeRefs     []string `yaml:"code_refs,omitempty"`
 }
 
 // Document represents a parsed Markdown note with a lossless YAML AST when frontmatter is present.
@@ -406,6 +408,8 @@ func extractFrontmatter(mapping *yaml.Node) (Frontmatter, error) {
 			fm.SupersededBy = strings.TrimSpace(scalarString(vNode))
 		case FMKeySourceRefs:
 			fm.SourceRefs = stringSliceFromNode(vNode)
+		case FMKeyCodeRefs:
+			fm.CodeRefs = stringSliceFromNode(vNode)
 		}
 	}
 
@@ -615,6 +619,10 @@ func syncStructField(fm *Frontmatter, key string, value any) {
 	case FMKeySourceRefs:
 		if sl, ok := value.([]string); ok {
 			fm.SourceRefs = append([]string(nil), sl...)
+		}
+	case FMKeyCodeRefs:
+		if sl, ok := value.([]string); ok {
+			fm.CodeRefs = append([]string(nil), sl...)
 		}
 	}
 }

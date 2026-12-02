@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +23,7 @@ const (
 	LintIssueInvalidFrontmatter = "invalid_frontmatter"
 	LintIssueExpiredNote        = "expired_note"
 	LintIssueZombieNote         = "zombie_note"
+	LintIssueCodeDrift          = "code_drift"
 	LintIssueReadError          = "read_error"
 )
 
@@ -57,6 +61,7 @@ type LintSummary struct {
 	InvalidFrontmatter int `json:"invalid_frontmatter"`
 	ExpiredNotes       int `json:"expired_notes"`
 	ZombieNotes        int `json:"zombie_notes"`
+	CodeDrift          int `json:"code_drift,omitempty"`
 	ReadErrors         int `json:"read_errors,omitempty"`
 	Total              int `json:"total"`
 }
@@ -137,12 +142,20 @@ func WithLintStaleDays(days int) LintOption {
 	}
 }
 
+// WithLintCodeRoots configures local repository/agent CWD directories used to verify referenced source files.
+func WithLintCodeRoots(roots ...string) LintOption {
+	return func(l *Linter) {
+		l.codeRoots = normalizeExistingCodeRoots(roots)
+	}
+}
+
 // Linter inspects Markdown knowledge vaults for broken wikilinks, invalid YAML frontmatter,
-// expired valid_until notes, and zero-hit zombie notes.
+// expired valid_until notes, code-reference drift, and zero-hit zombie notes.
 type Linter struct {
 	store           store.KnowledgeStore
 	vaults          map[string]VaultProvider
 	vaultOrder      []string
+	codeRoots       []string
 	nowFn           func() time.Time
 	zombieThreshold time.Duration
 }
@@ -310,6 +323,24 @@ func (l *Linter) lintVault(ctx context.Context, vault VaultProvider, now time.Ti
 					Hint:       fmt.Sprintf("review %q, extend 'valid_until', or mark status as 'archived' or 'superseded'", vf.RelPath),
 				})
 				summary.ExpiredNotes++
+			}
+			if len(l.codeRoots) > 0 &&
+				!isCatalogIndexPath(vf.RelPath) &&
+				doc.Frontmatter.Status != store.KBStatusArchived &&
+				doc.Frontmatter.Status != store.KBStatusSuperseded {
+				codeRefs := ExtractDocumentCodeRefs(doc)
+				for _, missingRef := range FindMissingCodeRefs(codeRefs, l.codeRoots) {
+					issues = append(issues, LintIssue{
+						Kind:     LintIssueCodeDrift,
+						Severity: LintSeverityWarning,
+						VaultID:  vault.ID(),
+						RelPath:  vf.RelPath,
+						Target:   missingRef,
+						Message:  fmt.Sprintf("referenced code path %q was not found in configured code roots", missingRef),
+						Hint:     fmt.Sprintf("verify whether %q was moved or deleted and update %q accordingly", missingRef, vf.RelPath),
+					})
+					summary.CodeDrift++
+				}
 			}
 			links = ExtractWikiLinks(contentStr)
 		}
@@ -559,7 +590,139 @@ func addLintSummary(dst *LintSummary, src LintSummary) {
 	dst.InvalidFrontmatter += src.InvalidFrontmatter
 	dst.ExpiredNotes += src.ExpiredNotes
 	dst.ZombieNotes += src.ZombieNotes
+	dst.CodeDrift += src.CodeDrift
 	dst.ReadErrors += src.ReadErrors
+}
+
+var (
+	reInlineBacktickCodeRef = regexp.MustCompile("`((?:internal|cmd|pkg|src|lib|app|api|web|tests|test|configs|scripts)/[A-Za-z0-9_./-]+\\.[A-Za-z0-9]+(?::\\d+|#L\\d+(?:-L?\\d+)?)?)`")
+	reCodeRefLineSuffix     = regexp.MustCompile(`(?::\d+|#L\d+(?:-L?\d+)?)$`)
+)
+
+func normalizeExistingCodeRoots(roots []string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(roots))
+	out := make([]string, 0, len(roots))
+	for _, r := range roots {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			continue
+		}
+		info, statErr := os.Stat(abs)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		if _, dup := seen[abs]; dup {
+			continue
+		}
+		seen[abs] = struct{}{}
+		out = append(out, abs)
+	}
+	return out
+}
+
+func normalizeCodeRefPath(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	s = reCodeRefLineSuffix.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, `\`, "/")
+	s = strings.TrimPrefix(s, "./")
+	if s == "" || strings.HasPrefix(s, "/") || filepath.IsAbs(s) {
+		return "", false
+	}
+	if len(s) >= 2 && s[1] == ':' {
+		return "", false
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	cleaned := path.Clean(s)
+	if isEscapingRelPath(cleaned) || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// ExtractDocumentCodeRefs extracts deduplicated repo-relative source paths from YAML code_refs
+// and inline backtick spans outside fenced code blocks.
+func ExtractDocumentCodeRefs(doc Document) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		norm, ok := normalizeCodeRefPath(raw)
+		if !ok {
+			return
+		}
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	for _, ref := range doc.Frontmatter.CodeRefs {
+		add(ref)
+	}
+	scanMarkdownBody(doc.Body, func(line string) string {
+		matches := reInlineBacktickCodeRef.FindAllStringSubmatch(line, -1)
+		for _, m := range matches {
+			if len(m) >= 2 {
+				add(m[1])
+			}
+		}
+		return line
+	})
+	return out
+}
+
+// FindMissingCodeRefs checks each normalized repo-relative code path against configured codeRoots.
+// When codeRoots is empty, it returns nil (no false positives in unconfigured workspaces).
+func FindMissingCodeRefs(refs, codeRoots []string) []string {
+	if len(refs) == 0 || len(codeRoots) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, ref := range refs {
+		if !codeRefExistsInAnyRoot(ref, codeRoots) {
+			missing = append(missing, ref)
+		}
+	}
+	return missing
+}
+
+func codeRefExistsInAnyRoot(cleanRef string, codeRoots []string) bool {
+	for _, root := range codeRoots {
+		if codeRefExistsUnderRoot(root, cleanRef) {
+			return true
+		}
+		base := filepath.Base(root)
+		if base != "" && base != "." && strings.HasPrefix(cleanRef, base+"/") {
+			trimmed := strings.TrimPrefix(cleanRef, base+"/")
+			if trimmed != "" && codeRefExistsUnderRoot(root, trimmed) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func codeRefExistsUnderRoot(absRoot, cleanRef string) bool {
+	target := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(cleanRef)))
+	rel, err := filepath.Rel(absRoot, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	_, statErr := os.Stat(target)
+	return statErr == nil
 }
 
 func sortLintIssues(issues []LintIssue) {

@@ -102,6 +102,37 @@ type KBDraftProposer interface {
 	ProposeDraft(ctx context.Context, req KBDraftProposeRequest) (KBDraftProposeResult, error)
 }
 
+// KBGraduateRequest carries verified approval target parameters for graduating a knowledge note to an L1 SKILL.md pack.
+type KBGraduateRequest struct {
+	ApprovalID     string
+	ActorID        string
+	VaultID        string
+	NoteID         string
+	RelPath        string
+	NoteSHA256     string
+	PackSlug       string
+	PluginsDir     string
+	Prompt         string
+	AllowOverwrite bool
+}
+
+// KBGraduateResult summarizes the L1 declarative plugin pack created by a kb_graduate approval.
+type KBGraduateResult struct {
+	VaultID      string `json:"vault_id,omitempty"`
+	NoteID       string `json:"note_id"`
+	RelPath      string `json:"rel_path,omitempty"`
+	PackSlug     string `json:"pack_slug"`
+	PackDir      string `json:"pack_dir"`
+	ManifestPath string `json:"manifest_path"`
+	SkillPath    string `json:"skill_path"`
+}
+
+// KBGraduator verifies and executes kb_graduate approvals without importing internal/knowledge.
+type KBGraduator interface {
+	VerifyGraduation(ctx context.Context, req KBGraduateRequest) error
+	Graduate(ctx context.Context, req KBGraduateRequest) (KBGraduateResult, error)
+}
+
 const (
 	defaultShortCircuitStatus   = "fast_reply"
 	auditActionBeforeRoute      = "event.before_route"
@@ -198,6 +229,7 @@ type Engine struct {
 	kbPromoterMu        sync.RWMutex
 	kbPromoter          KBPromoter
 	kbDraftProposer     KBDraftProposer
+	kbGraduator         KBGraduator
 	procBudgetMu        sync.RWMutex
 	procBudget          *SubprocessBudget
 	stormCoalescer      *StormCoalescer
@@ -392,6 +424,26 @@ func (e *Engine) getKBDraftProposer() KBDraftProposer {
 	p := e.kbDraftProposer
 	e.kbPromoterMu.RUnlock()
 	return p
+}
+
+// SetKBGraduator attaches an optional governed knowledge L1 skill graduator to Engine.
+func (e *Engine) SetKBGraduator(g KBGraduator) {
+	if e == nil {
+		return
+	}
+	e.kbPromoterMu.Lock()
+	e.kbGraduator = g
+	e.kbPromoterMu.Unlock()
+}
+
+func (e *Engine) getKBGraduator() KBGraduator {
+	if e == nil {
+		return nil
+	}
+	e.kbPromoterMu.RLock()
+	g := e.kbGraduator
+	e.kbPromoterMu.RUnlock()
+	return g
 }
 
 // MetricsSnapshot returns a zero-PII defensive copy of Engine runtime counters.
