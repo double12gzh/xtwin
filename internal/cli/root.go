@@ -190,6 +190,8 @@ func NewRootCmd() *cobra.Command {
 		a.newForgeCmd(),
 		a.newKBCmd(),
 		a.newNodeCmd(),
+		a.newWhyCmd(),
+		a.newRouteCmd(),
 	)
 	return root
 }

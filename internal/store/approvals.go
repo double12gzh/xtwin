@@ -217,6 +217,12 @@ func migrateControlLoopTx(ctx context.Context, tx *sql.Tx) error {
 	if err := ensureColumnTx(ctx, tx, "gate_state", "radar_mode", "TEXT NOT NULL DEFAULT 'DM_DRAFT'"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "audit_logs", "request_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id)`); err != nil {
+		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
+	}
 	hadTargetFingerprint, err := hasColumnTx(ctx, tx, "approvals", "target_fingerprint")
 	if err != nil {
 		return err

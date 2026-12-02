@@ -50,10 +50,21 @@ type SlotStore interface {
 	ReleaseSlot(ctx context.Context, resource, holder string) error
 }
 
+// AuditFilter specifies optional conjunctive filters for QueryAudits.
+type AuditFilter struct {
+	RequestID string
+	Target    string
+	Actor     string
+	Action    string
+	Query     string
+	Limit     int
+}
+
 // AuditStore persists and queries immutable redacted audit log entries.
 type AuditStore interface {
 	RecordAudit(ctx context.Context, entry AuditEntry) error
 	ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
+	QueryAudits(ctx context.Context, filter AuditFilter) ([]AuditEntry, error)
 }
 
 // CursorStore tracks monotonic composite watermarks for incremental polling and sync jobs.
@@ -203,6 +214,12 @@ type DistributedJobLocker interface {
 	TryAcquireJobLock(ctx context.Context, jobName string) (release func(context.Context) error, acquired bool, err error)
 }
 
+// CausalTraceStore resolves full chronological causal traces across tasks, approvals, outbox effects,
+// knowledge telemetry, token usage, inbound dedup/deferred queues, and audit logs.
+type CausalTraceStore interface {
+	TraceWhy(ctx context.Context, ref string) (WhyTrace, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {
@@ -222,6 +239,7 @@ type Repository interface {
 	DeferredEventStore
 	WebControlStore
 	KnowledgeStore
+	CausalTraceStore
 }
 
 // IsNil reports whether a store interface value is nil or holds a typed nil pointer.
