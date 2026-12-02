@@ -29,7 +29,7 @@ XTwin 当前已经具备微内核事件管线、原子审批流、0-Token 后台
 | 明确拒绝 | 原因 |
 |---|---|
 | 强制引入 PostgreSQL / Redis / Docker Compose 作为运行前提 | 必须守住 `solo` 模式纯 Go 单二进制 + 内嵌 SQLite、5 分钟零中间件启动底线 |
-| 在微内核硬编码特定研发业务流（13 态排障流、Zadig/Prometheus 发版观察、公司专有命令） | 垂直业务流应作为 L1/L2/L3 插件或独立发行版外置，绝不污染 `internal/kernel` |
+| 在微内核硬编码特定研发业务流（多阶段专有研发流、特定 CD 平台发版观察、组织专有命令） | 垂直业务流应作为 L1/L2/L3 插件或独立发行版外置，绝不污染 `internal/kernel` |
 | 将人类知识文档锁进 SQLite 黑盒，或对 Git 知识库使用 `git push --force` | 纯 Markdown 文件永远是人类权威真源；SQLite 仅存可重建索引与遥测 |
 | 在数据库事务内执行任何外部 HTTP / CLI / SSH / Git / Embedding 网络 I/O | 防止 SQLite 写锁阻塞与半提交幽灵状态；严格执行“短事务预留 → 事务外 I/O → 短事务核销” |
 | 对 `running` / `unknown` 副作用执行自动重试，或由清理任务自动删除非终态记录 | 防止群刷屏、重复建 PR、重复写回；不确定态必须带 `evidence` 人工核销 |
