@@ -945,3 +945,32 @@ func TestDingTalkChatTypeNormalizationAndThreadActivityReader(t *testing.T) {
 		t.Fatalf("unexpected dws history poll args: %v", capturedArgs)
 	}
 }
+
+func TestDingTalkImageAttachmentExtraction(t *testing.T) {
+	// 1. Screenshot-only picture message sets Text="[image attachment]" and extracts AttachmentRef.
+	picEv, ok := ParseInboundEvent(`{"event_id":"ev_pic_1","message_id":"msg_pic_1","conversation_id":"cid_ops_01","conversation_type":"2","sender_open_dingtalk_id":"DdUser1","content":{"downloadCode":"dl_code_123","picURL":"https://cdn.example.com/shot.png"}}`)
+	if !ok || picEv.Text != "[image attachment]" || len(picEv.Attachments) != 1 {
+		t.Fatalf("expected screenshot-only dingtalk message accepted with 1 attachment, got ok=%v text=%q atts=%#v", ok, picEv.Text, picEv.Attachments)
+	}
+	if picEv.Attachments[0].Kind != "image" || picEv.Attachments[0].FileID != "dl_code_123" || picEv.Attachments[0].URL != "https://cdn.example.com/shot.png" {
+		t.Fatalf("unexpected dingtalk picture AttachmentRef: %#v", picEv.Attachments[0])
+	}
+
+	// 2. richText message containing both text and inline picture extracts both cleanly.
+	richEv, ok := ParseInboundEvent(`{"event_id":"ev_rich_1","message_id":"msg_rich_1","conversation_id":"cid_ops_01","conversation_type":"2","sender_open_dingtalk_id":"DdUser1","content":{"richText":[{"text":"@ops-bot see error below"},{"type":"picture","downloadCode":"dl_rich_99","mediaId":"@lAD_media_99"}]}}`)
+	if !ok || richEv.Text != "see error below" || len(richEv.Attachments) != 1 || richEv.Attachments[0].FileID != "dl_rich_99" {
+		t.Fatalf("unexpected dingtalk richText parse: ok=%v text=%q atts=%#v", ok, richEv.Text, richEv.Attachments)
+	}
+
+	// 3. DownloadAttachment executes dws chat +messages-resource-download inside temporary CWD.
+	mockDWS := filepath.Join(t.TempDir(), "mock-dws.sh")
+	script := "#!/bin/sh\nprintf '\\211PNG\\r\\n\\032\\ndingtalk-img' > attachment.bin\nprintf '{\"success\":true}'\n"
+	if err := os.WriteFile(mockDWS, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dlCh := NewChannel(config.DingTalkChannelConfig{Enabled: true, CLIBin: mockDWS})
+	data, mime, err := dlCh.DownloadAttachment(context.Background(), richEv, richEv.Attachments[0], 1024*1024)
+	if err != nil || mime != "image/png" || !strings.Contains(string(data), "dingtalk-img") {
+		t.Fatalf("expected DingTalk DownloadAttachment PNG bytes, got len=%d mime=%q err=%v", len(data), mime, err)
+	}
+}

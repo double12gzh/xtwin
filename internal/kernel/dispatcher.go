@@ -111,6 +111,7 @@ type IngressHandlerFunc func(ctx context.Context, channel sdk.ServeableChannel, 
 // IngressDispatcherOptions configures a bounded 3-lane IngressDispatcher.
 type IngressDispatcherOptions struct {
 	Router             *Router
+	VisionEnricher     *VisionEnricher
 	DeferredStore      store.DeferredEventStore
 	DeferredTTL        time.Duration
 	DeferredMaxItems   int
@@ -133,14 +134,15 @@ type ingressLanePool struct {
 }
 
 type ingressTask struct {
-	ctx       context.Context
-	channel   sdk.ServeableChannel
-	ev        sdk.Event
-	lane      IngressLane
-	threadKey string
-	seq       uint64
-	hasSeq    bool
-	dropped   bool
+	ctx        context.Context
+	channel    sdk.ServeableChannel
+	ev         sdk.Event
+	lane       IngressLane
+	threadKey  string
+	seq        uint64
+	hasSeq     bool
+	dropped    bool
+	visionDone bool
 }
 
 type threadMailbox struct {
@@ -155,6 +157,7 @@ type threadMailbox struct {
 // with pre-lock enrichment, per-(channel, threadID) FIFO serialization, overflow deferral, and graceful shutdown drain.
 type IngressDispatcher struct {
 	router           *Router
+	vision           *VisionEnricher
 	deferred         store.DeferredEventStore
 	deferredTTL      time.Duration
 	deferredMaxItems int
@@ -215,6 +218,7 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 
 	d := &IngressDispatcher{
 		router:           opts.Router,
+		vision:           opts.VisionEnricher,
 		deferred:         defStore,
 		deferredTTL:      defTTL,
 		deferredMaxItems: defMax,
@@ -473,17 +477,29 @@ func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 	if task.ev.Kind == "action" && task.ev.Metadata["approval_id"] != "" {
 		return
 	}
-	if task.channel == nil {
-		return
+	var chEnricher sdk.EventEnricher
+	if task.channel != nil {
+		chEnricher, _ = task.channel.(sdk.EventEnricher)
 	}
-	enricher, ok := task.channel.(sdk.EventEnricher)
-	if !ok {
+	needVision := d.vision != nil && d.vision.Enabled() && len(task.ev.Attachments) > 0
+	if chEnricher == nil && !needVision {
 		return
 	}
 
 	hCtx, cleanup := d.newTaskContext(task.ctx, task.lane)
 	defer cleanup()
 
+	if chEnricher != nil {
+		if !d.runChannelEnricher(hCtx, chEnricher, task) {
+			return
+		}
+	}
+	if !task.dropped && d.vision != nil && d.vision.Enabled() && len(task.ev.Attachments) > 0 {
+		d.runVisionEnricher(hCtx, task)
+	}
+}
+
+func (d *IngressDispatcher) runChannelEnricher(hCtx context.Context, enricher sdk.EventEnricher, task *ingressTask) (keep bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error(hCtx, "panic recovered in channel event enricher",
@@ -491,13 +507,14 @@ func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 				zap.Any("panic", r),
 			)
 			task.dropped = true
+			keep = false
 		}
 	}()
 
-	enriched, keep := enricher.EnrichEvent(hCtx, task.ev)
-	if !keep {
+	enriched, ok := enricher.EnrichEvent(hCtx, task.ev)
+	if !ok {
 		task.dropped = true
-		return
+		return false
 	}
 	enriched.Metadata = SanitizeInboundMetadata(enriched.Metadata)
 	if strings.TrimSpace(enriched.Channel) == "" {
@@ -507,6 +524,23 @@ func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 		enriched.ThreadID = task.ev.ThreadID
 	}
 	task.ev = enriched
+	return true
+}
+
+func (d *IngressDispatcher) runVisionEnricher(hCtx context.Context, task *ingressTask) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(hCtx, "panic recovered in vision enricher; proceeding fail-open",
+				zap.String("channel", task.ev.Channel),
+				zap.Any("panic", r),
+			)
+		}
+	}()
+
+	enriched := d.vision.EnrichEvent(hCtx, task.channel, task.ev)
+	enriched.Metadata = SanitizeInboundMetadata(enriched.Metadata)
+	task.ev = enriched
+	task.visionDone = true
 }
 
 func (d *IngressDispatcher) completeEnrichAndDrainThread(lp *ingressLanePool, task *ingressTask) {
@@ -555,6 +589,9 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	hCtx, cleanup := d.newTaskContext(task.ctx, lane)
 	defer cleanup()
 	hCtx = withPreEnriched(hCtx)
+	if task.visionDone {
+		hCtx = withVisionEnriched(hCtx)
+	}
 
 	defer func() {
 		if r := recover(); r != nil {

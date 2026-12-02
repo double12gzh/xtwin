@@ -57,6 +57,7 @@ func (a *app) newServeCmd() *cobra.Command {
 			evTimeout := deps.cfg.EventTimeoutDuration()
 			dispatcher := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
 				Router:           eng.Router(),
+				VisionEnricher:   eng.VisionEnricher(),
 				DeferredStore:    deps.store,
 				DeferredTTL:      deps.cfg.Outbox.DeferredTTLDuration(),
 				DeferredMaxItems: deps.cfg.Outbox.DeferredMaxItems,

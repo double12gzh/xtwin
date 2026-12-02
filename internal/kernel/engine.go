@@ -186,6 +186,7 @@ type Engine struct {
 	store               EngineStore
 	router              *Router
 	admission           *AdmissionFilter
+	vision              *VisionEnricher
 	classifierMu        sync.RWMutex
 	classifier          IntentClassifier
 	plugins             PluginResolver
@@ -217,6 +218,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	var (
 		admFilter  *AdmissionFilter
 		classifier IntentClassifier
+		vision     *VisionEnricher
 	)
 	if cfg != nil {
 		var admErr error
@@ -227,6 +229,9 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		}
 		if cfg.Admission.Classifier.Enabled {
 			classifier = NewHTTPIntentClassifier(cfg.Admission.Classifier)
+		}
+		if visCfg := cfg.EffectiveVision(); visCfg.Enabled {
+			vision = NewVisionEnricher(visCfg, cfg.Workspace.DataDir)
 		}
 	}
 	var outbox *EffectRunner
@@ -242,6 +247,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		store:               st,
 		router:              r,
 		admission:           admFilter,
+		vision:              vision,
 		classifier:          classifier,
 		plugins:             plugins,
 		dedup:               NewIdempotencyCache(2000),
@@ -250,6 +256,14 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
 	}
+}
+
+// VisionEnricher returns the Engine's optional VisionEnricher (may be nil when disabled).
+func (e *Engine) VisionEnricher() *VisionEnricher {
+	if e == nil {
+		return nil
+	}
+	return e.vision
 }
 
 // SetIntentClassifier attaches an optional Stage-2 IntentClassifier override to Engine.
@@ -726,6 +740,14 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
+	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
+		ev.Text = sdk.PlaceholderImageAttachment
+	}
+	if !isVisionEnriched(ctx) && e.vision != nil && e.vision.Enabled() && len(ev.Attachments) > 0 {
+		ev = e.vision.EnrichEvent(ctx, e.resolveChannelWithContext(ctx, ev.Channel), ev)
+		ctx = withVisionEnriched(ctx)
+	}
+
 	text := ev.Text
 	meta := cloneMap(ev.Metadata)
 	delete(meta, MetaTrustedControlPlane)
@@ -975,7 +997,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if cls := e.intentClassifier(); cls != nil && cls.Enabled() &&
 		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
 		route.Prefix == "" {
-		hasClue := strings.TrimSpace(ev.UntrustedPayload) != ""
+		hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
 		verdict := cls.Classify(ctx, utteranceOnly, hasClue)
 		if !verdict.FellOpen {
 			switch verdict.Intent {
@@ -1072,10 +1094,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	var knowledgeCtx string
 	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
+		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[metaVisionOCRText], untrusted)
 		if meta["intent"] == IntentKBQA {
 			if pubHit, pubErr := kr.RetrieveForDispatch(
 				ctx,
-				untrusted,
+				kbQuery,
 				e.cfg.Knowledge.Inject.TopK,
 				e.cfg.Knowledge.Inject.MaxChars,
 				false,
@@ -1087,7 +1110,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		if knowledgeCtx == "" {
 			retrieved, kbErr := kr.RetrieveForDispatch(
 				ctx,
-				untrusted,
+				kbQuery,
 				e.cfg.Knowledge.Inject.TopK,
 				e.cfg.Knowledge.Inject.MaxChars,
 				e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
@@ -1685,4 +1708,20 @@ func composeUntrustedWithQuoted(untrustedPayload, body, quoted string) string {
 		return base
 	}
 	return fmt.Sprintf("[Quoted Context]\n%s\n\n[Message]\n%s", q, base)
+}
+
+func buildKBRetrievalQuery(routeBody, quotedText, ocrPlain, untrustedFallback string) string {
+	ocr := strings.TrimSpace(ocrPlain)
+	if ocr == "" {
+		return untrustedFallback
+	}
+	var parts []string
+	if cleanBody := strings.TrimSpace(routeBody); cleanBody != "" && cleanBody != sdk.PlaceholderImageAttachment {
+		parts = append(parts, cleanBody)
+	}
+	if q := strings.TrimSpace(quotedText); q != "" {
+		parts = append(parts, q)
+	}
+	parts = append(parts, ocr)
+	return strings.Join(parts, "\n")
 }

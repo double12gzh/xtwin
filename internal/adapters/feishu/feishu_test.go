@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -574,5 +576,34 @@ func TestFeishuChatTypeOwnerPassiveParseAndThreadActivityReader(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(capturedArgs, " "), "im +chat-messages-list") {
 		t.Fatalf("unexpected Feishu history poll args: %v", capturedArgs)
+	}
+}
+
+func TestFeishuImageAndPostAttachmentExtraction(t *testing.T) {
+	// 1. Direct msg_type="image" without text sets Text="[image attachment]" and extracts image_key.
+	imgRaw := `{"event_id":"ev_img_1","message_id":"om_img_1","chat_id":"oc_p2p_1","chat_type":"p2p","msg_type":"image","sender_id":"ou_user1","sender_type":"user","content":"{\"image_key\":\"img_v3_001\"}"}`
+	evImg, ok := ParseInboundEventWithBot("im.message.receive_v1", imgRaw, "ou_bot")
+	if !ok || evImg.Text != "[image attachment]" || len(evImg.Attachments) != 1 || evImg.Attachments[0].FileID != "img_v3_001" {
+		t.Fatalf("expected Feishu image message extracted cleanly, got ok=%v text=%q atts=%#v", ok, evImg.Text, evImg.Attachments)
+	}
+
+	// 2. Group `post` message with @bot mention + embedded image extracts text + AttachmentRef!
+	postRaw := `{"event_id":"ev_post_1","message_id":"om_post_1","chat_id":"oc_grp_1","chat_type":"group","msg_type":"post","sender_id":"ou_user1","sender_type":"user","mentions":[{"id":"ou_bot","name":"XTwin"}],"content":"{\"title\":\"Alert\",\"content\":[[{\"tag\":\"at\",\"user_id\":\"ou_bot\"},{\"tag\":\"text\",\"text\":\"gateway 502 screenshot\"},{\"tag\":\"img\",\"image_key\":\"img_v3_post_2\"}]]}"}`
+	evPost, ok := ParseInboundEventWithBot("im.message.receive_v1", postRaw, "ou_bot")
+	if !ok || !strings.Contains(evPost.Text, "gateway 502 screenshot") || len(evPost.Attachments) != 1 || evPost.Attachments[0].FileID != "img_v3_post_2" {
+		t.Fatalf("expected Feishu post text + embedded image extracted, got ok=%v text=%q atts=%#v", ok, evPost.Text, evPost.Attachments)
+	}
+
+	// 3. DownloadAttachment runs inside temporary CWD with relative --output (macOS lark-cli allowlist safe).
+	mockBin := filepath.Join(t.TempDir(), "mock-lark-cli.sh")
+	script := "#!/bin/sh\nprintf '\\211PNG\\r\\n\\032\\nfeishu-img' > resource.bin\nprintf '{\"ok\":true}'\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dlCh := NewChannel(config.FeishuChannelConfig{Enabled: true, CLIBin: mockBin})
+	dlCh.bin = mockBin
+	data, mime, err := dlCh.DownloadAttachment(context.Background(), evImg, evImg.Attachments[0], 1024*1024)
+	if err != nil || mime != "image/png" || !strings.Contains(string(data), "feishu-img") {
+		t.Fatalf("expected Feishu DownloadAttachment PNG bytes, got len=%d mime=%q err=%v", len(data), mime, err)
 	}
 }

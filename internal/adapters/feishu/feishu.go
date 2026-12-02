@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -375,6 +377,7 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		chatID     string
 		chatType   string
 		chatName   string
+		msgType    string
 		msgID      string
 		parentID   string
 		rawContent string
@@ -393,6 +396,10 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		chatID, _ = msgMap["chat_id"].(string)
 		chatType, _ = msgMap["chat_type"].(string)
 		chatName, _ = msgMap["chat_name"].(string)
+		msgType, _ = msgMap["message_type"].(string)
+		if msgType == "" {
+			msgType, _ = msgMap["msg_type"].(string)
+		}
 		msgID, _ = msgMap["message_id"].(string)
 		parentID, _ = msgMap["parent_id"].(string)
 		rawContent, _ = msgMap["content"].(string)
@@ -405,6 +412,10 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		chatID, _ = envelope["chat_id"].(string)
 		chatType, _ = envelope["chat_type"].(string)
 		chatName, _ = envelope["chat_name"].(string)
+		msgType, _ = envelope["msg_type"].(string)
+		if msgType == "" {
+			msgType, _ = envelope["message_type"].(string)
+		}
 		msgID, _ = envelope["message_id"].(string)
 		if msgID == "" {
 			msgID, _ = envelope["id"].(string)
@@ -444,8 +455,11 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		}
 	}
 
-	text := extractTextFromContent(rawContent)
+	text, attachments := extractFeishuContentAndAttachments(msgType, rawContent)
 	text = stripMentionNames(text, mentions)
+	if text == "" && len(attachments) > 0 {
+		text = sdk.PlaceholderImageAttachment
+	}
 	if text == "" {
 		return sdk.Event{}, false
 	}
@@ -482,14 +496,15 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		meta[sdk.MetaKeyQuotedText] = quoted
 	}
 	return sdk.Event{
-		ID:        eventID,
-		Channel:   "feishu",
-		ActorID:   actorID,
-		ThreadID:  chatID,
-		Kind:      eventKey,
-		Text:      text,
-		Metadata:  meta,
-		Timestamp: time.Now().UTC(),
+		ID:          eventID,
+		Channel:     "feishu",
+		ActorID:     actorID,
+		ThreadID:    chatID,
+		Kind:        eventKey,
+		Text:        text,
+		Attachments: attachments,
+		Metadata:    meta,
+		Timestamp:   time.Now().UTC(),
 	}, true
 }
 
@@ -561,19 +576,97 @@ func stripMentionNames(text string, mentions []any) string {
 	return strings.TrimSpace(reMultiSpace.ReplaceAllString(out, " "))
 }
 
-func extractTextFromContent(rawContent string) string {
-	rawContent = strings.TrimSpace(rawContent)
-	if rawContent == "" {
-		return ""
+func extractFeishuContentAndAttachments(msgType, rawContent string) (string, []sdk.AttachmentRef) {
+	trimmed := strings.TrimSpace(rawContent)
+	if trimmed == "" {
+		return "", nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(rawContent), &obj); err == nil {
-		if t, ok := obj["text"].(string); ok {
-			cleaned := reAtPlaceholder.ReplaceAllString(t, " ")
-			return strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		if strings.EqualFold(strings.TrimSpace(msgType), sdk.AttachmentKindImage) {
+			return "", nil
+		}
+		return trimmed, nil
+	}
+
+	var attachments []sdk.AttachmentRef
+	addImageKey := func(imgKey string) {
+		k := strings.TrimSpace(imgKey)
+		if k == "" {
+			return
+		}
+		for _, ex := range attachments {
+			if ex.FileID == k {
+				return
+			}
+		}
+		attachments = append(attachments, sdk.AttachmentRef{
+			Kind:   sdk.AttachmentKindImage,
+			FileID: k,
+		})
+	}
+
+	if imgKey, ok := obj["image_key"].(string); ok && strings.TrimSpace(imgKey) != "" {
+		addImageKey(imgKey)
+	}
+	if t, ok := obj["text"].(string); ok {
+		cleaned := reAtPlaceholder.ReplaceAllString(t, " ")
+		return strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " ")), attachments
+	}
+
+	// Handle Feishu rich-text `post` (direct `{title, content: [[...]]}` or locale-wrapped `{zh_cn: {title, content}}`).
+	postBody := obj
+	if _, hasContent := postBody["content"].([]any); !hasContent {
+		for _, val := range obj {
+			if sub, ok := val.(map[string]any); ok {
+				if _, ok2 := sub["content"].([]any); ok2 {
+					postBody = sub
+					break
+				}
+			}
 		}
 	}
-	return rawContent
+	if rows, ok := postBody["content"].([]any); ok {
+		var textParts []string
+		if title, _ := postBody["title"].(string); strings.TrimSpace(title) != "" {
+			textParts = append(textParts, strings.TrimSpace(title))
+		}
+		for _, row := range rows {
+			elems, ok2 := row.([]any)
+			if !ok2 {
+				continue
+			}
+			for _, elem := range elems {
+				em, ok3 := elem.(map[string]any)
+				if !ok3 {
+					continue
+				}
+				tag, _ := em["tag"].(string)
+				switch strings.ToLower(strings.TrimSpace(tag)) {
+				case "text", "a":
+					if s, _ := em["text"].(string); strings.TrimSpace(s) != "" {
+						textParts = append(textParts, strings.TrimSpace(s))
+					}
+				case "img":
+					if k, _ := em["image_key"].(string); k != "" {
+						addImageKey(k)
+					}
+				}
+			}
+		}
+		joined := reAtPlaceholder.ReplaceAllString(strings.Join(textParts, " "), " ")
+		return strings.TrimSpace(reMultiSpace.ReplaceAllString(joined, " ")), attachments
+	}
+
+	if len(attachments) > 0 || strings.EqualFold(strings.TrimSpace(msgType), sdk.AttachmentKindImage) {
+		return "", attachments
+	}
+	return trimmed, attachments
+}
+
+func extractTextFromContent(rawContent string) string {
+	txt, _ := extractFeishuContentAndAttachments("", rawContent)
+	return txt
 }
 
 // Health inspects native lark-cli binary presence and Feishu auth/bus readiness.
@@ -795,6 +888,83 @@ func parseFeishuMessageTime(item map[string]any) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// DownloadAttachment implements sdk.AttachmentDownloader for Feishu image resources
+// via `lark-cli im +messages-resources-download`.
+func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.AttachmentRef, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 6 * 1024 * 1024
+	}
+	fileKey := strings.TrimSpace(att.FileID)
+	if fileKey == "" {
+		return nil, "", errcode.ErrParamMissing.WithMsg("feishu attachment requires file_id (image_key)")
+	}
+	msgID := ""
+	if ev.Metadata != nil {
+		msgID = strings.TrimSpace(ev.Metadata["message_id"])
+	}
+	if msgID == "" {
+		msgID = strings.TrimSpace(ev.ID)
+	}
+	if msgID == "" {
+		return nil, "", errcode.ErrParamMissing.WithMsg("feishu attachment download requires message_id")
+	}
+
+	tmpDir, err := os.MkdirTemp("", "xtwin-feishu-att-*")
+	if err != nil {
+		return nil, "", errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	relOut := "resource.bin"
+	resType := sdk.AttachmentKindImage
+	if strings.EqualFold(strings.TrimSpace(att.Kind), sdk.AttachmentKindFile) {
+		resType = sdk.AttachmentKindFile
+	}
+	args := []string{
+		"im", "+messages-resources-download",
+		"--as", identityBot,
+		"--message-id", msgID,
+		"--file-key", fileKey,
+		"--type", resType,
+		"--output", relOut,
+		"--json",
+	}
+	if _, err := runLarkJSONInDir(ctx, c.bin, tmpDir, c.execFn, args, ""); err != nil {
+		return nil, "", err
+	}
+	target := resolveDownloadedTempFile(tmpDir, relOut)
+	f, err := os.Open(target) // #nosec G304 -- file written inside dedicated temporary directory
+	if err != nil {
+		return nil, "", errcode.ErrExecutorFailed.Wrap(err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, "", errcode.ErrExecutorFailed.Wrap(err)
+	}
+	mimeType := strings.TrimSpace(att.MimeType)
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	return data, mimeType, nil
+}
+
+func resolveDownloadedTempFile(tmpDir, preferredRel string) string {
+	direct := filepath.Join(tmpDir, preferredRel)
+	if fi, err := os.Lstat(direct); err == nil && fi.Mode().IsRegular() {
+		return direct
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && ent.Type().IsRegular() {
+				return filepath.Join(tmpDir, ent.Name())
+			}
+		}
+	}
+	return direct
+}
+
 // BaseTracker implements sdk.Tracker for Feishu Bitable / Smart Table via lark-cli.
 type BaseTracker struct {
 	cfg    config.FeishuBaseTrackerConfig
@@ -882,6 +1052,10 @@ func (b *BaseTracker) Health(_ context.Context) sdk.HealthReport {
 }
 
 func runLarkJSON(ctx context.Context, bin string, execFn ExecFunc, args []string, stdin string) (map[string]any, error) {
+	return runLarkJSONInDir(ctx, bin, "", execFn, args, stdin)
+}
+
+func runLarkJSONInDir(ctx context.Context, bin, dir string, execFn ExecFunc, args []string, stdin string) (map[string]any, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
@@ -893,6 +1067,9 @@ func runLarkJSON(ctx context.Context, bin string, execFn ExecFunc, args []string
 		stdout, stderr, err = execFn(ctx, bin, args, stdin)
 	} else {
 		cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 -- configured lark-cli sidecar binary
+		if dir != "" {
+			cmd.Dir = dir
+		}
 		cmd.Env = larkEnv()
 		if stdin != "" {
 			cmd.Stdin = strings.NewReader(stdin)
