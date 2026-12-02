@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -12,14 +13,24 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
+	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
+// Semantic CLI exit codes emitted by `xtwin doctor`.
+const (
+	ExitCodeHealthy       = 0
+	ExitCodeRuntimeIssue  = 1
+	ExitCodeReconcileNeed = 2
+	ExitCodeConfigOrStore = 3
+)
+
 // Summary is the full JSON health diagnosis returned by `xtwin doctor`.
 type Summary struct {
 	OK           bool               `json:"ok"`
+	ExitCode     int                `json:"exit_code"`
 	OverallState sdk.HealthState    `json:"overall_state"`
 	Workspace    string             `json:"workspace"`
 	Preset       string             `json:"preset"`
@@ -94,13 +105,29 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	// 3. Primary store & gate check.
 	gateMode := cfg.Gate.Mode
 	paused := cfg.Gate.Paused
+	var (
+		uncertainEffectsCount   int
+		deadLetterDeferredCount int
+	)
 	if st != nil {
 		backendName := strings.TrimSpace(st.BackendName())
 		if backendName == "" {
 			backendName = "primary"
 		}
 		storeCheckName := backendName + "_store"
-		if gs, err := st.GetGateState(ctx); err == nil {
+		var integrityErr error
+		if verifier, ok := st.(interface{ VerifyIntegrity(context.Context) error }); ok {
+			integrityErr = verifier.VerifyIntegrity(ctx)
+		}
+		if integrityErr != nil {
+			checks = append(checks, sdk.HealthReport{
+				Name:       storeCheckName,
+				Kind:       "store",
+				State:      sdk.HealthDanger,
+				Detail:     logger.RedactSecrets(integrityErr.Error()),
+				ActionHint: "inspect .corrupt.<unix> snapshot and restore via 'xtwin store restore <backup.db>'",
+			})
+		} else if gs, err := st.GetGateState(ctx); err == nil {
 			gateMode = gs.Mode
 			paused = gs.Paused
 			checks = append(checks, sdk.HealthReport{
@@ -114,14 +141,18 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 				Name:       storeCheckName,
 				Kind:       "store",
 				State:      sdk.HealthDanger,
-				Detail:     err.Error(),
+				Detail:     logger.RedactSecrets(err.Error()),
 				ActionHint: "verify store connectivity and write permissions on workspace.data_dir",
 			})
 		}
+		outboxRep, uncCount := checkOutboxUncertainWithCount(ctx, st)
+		defRep, dlCount := checkDeferredQueueWithDeadLetters(ctx, cfg, st)
+		uncertainEffectsCount = uncCount
+		deadLetterDeferredCount = dlCount
 		checks = append(checks,
 			checkCursorFreshness(ctx, st),
-			checkOutboxUncertain(ctx, st),
-			checkDeferredQueue(ctx, cfg, st),
+			outboxRep,
+			defRep,
 		)
 		if cfg.Budget.MonthlyLimitUSD > 0 {
 			checks = append(checks, checkBudgetHealth(ctx, cfg, st))
@@ -188,7 +219,15 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		checks = append(checks, checkKBIndexFreshness(ctx, cfg, st), checkKBHealth(ctx, cfg, st))
 	}
 
+	// 7. macOS TCC protected path check on darwin workspaces.
+	if home, hErr := os.UserHomeDir(); hErr == nil {
+		if tccRep, hasTCC := checkMacOSTCCForOS(runtime.GOOS, home, cfg); hasTCC {
+			checks = append(checks, tccRep)
+		}
+	}
+
 	overall := aggregateState(checks)
+	exitCode := ClassifyExitCode(checks, uncertainEffectsCount, deadLetterDeferredCount)
 	pluginCount := 0
 	if host != nil {
 		pluginCount = len(host.List())
@@ -196,6 +235,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 
 	return Summary{
 		OK:           overall != sdk.HealthDanger,
+		ExitCode:     exitCode,
 		OverallState: overall,
 		Workspace:    cfg.Workspace.Name,
 		Preset:       cfg.Preset,
@@ -324,6 +364,54 @@ func aggregateState(checks []sdk.HealthReport) sdk.HealthState {
 	return overall
 }
 
+// ClassifyExitCode maps doctor health checks and reconciliation backlogs to deterministic semantic exit codes:
+//   - 3: configuration invalid or storage integrity/corruption danger
+//   - 2: operator manual reconciliation required (uncertain Outbox effects > 0 or dead_letter deferred events > 0)
+//   - 1: recoverable runtime danger (e.g. MCP server unreachable, channel CLI or executor offline)
+//   - 0: all checks healthy or soft informational warnings
+func ClassifyExitCode(checks []sdk.HealthReport, uncertainEffectsCount, deadLetterDeferredCount int) int {
+	hasRuntimeDanger := false
+	for _, c := range checks {
+		if c.State != sdk.HealthDanger {
+			continue
+		}
+		if c.Kind == "store" || c.Name == "workspace_config" {
+			return ExitCodeConfigOrStore
+		}
+		hasRuntimeDanger = true
+	}
+	if uncertainEffectsCount > 0 || deadLetterDeferredCount > 0 {
+		return ExitCodeReconcileNeed
+	}
+	if hasRuntimeDanger {
+		return ExitCodeRuntimeIssue
+	}
+	return ExitCodeHealthy
+}
+
+func checkMacOSTCCForOS(goos, homeDir string, cfg *config.Config) (sdk.HealthReport, bool) {
+	if cfg == nil {
+		return sdk.HealthReport{}, false
+	}
+	candidates := make([]string, 0, 8)
+	candidates = append(candidates, cfg.WorkspaceRoot, cfg.Workspace.DataDir, cfg.Workspace.LogDir, cfg.Workspace.PluginsDir)
+	candidates = append(candidates, cfg.CodeRoots()...)
+	for _, v := range cfg.Knowledge.Vaults {
+		candidates = append(candidates, v.RootPath)
+	}
+	flagged := service.CheckMacOSTCCPathsForOS(goos, homeDir, candidates...)
+	if len(flagged) == 0 {
+		return sdk.HealthReport{}, false
+	}
+	return sdk.HealthReport{
+		Name:       "macos_tcc_paths",
+		Kind:       "service",
+		State:      sdk.HealthWarning,
+		Detail:     fmt.Sprintf("%d workspace path(s) inside macOS TCC-protected folders: %s", len(flagged), strings.Join(flagged, ", ")),
+		ActionHint: "relocate workspace outside ~/Documents, ~/Desktop, and ~/Downloads (e.g. ~/.xtwin/<name>) or grant Full Disk Access to avoid launchd EX_NOPERM (126)",
+	}, true
+}
+
 const (
 	doctorKindOutbox           = "outbox"
 	doctorCheckOutboxUncertain = "outbox_uncertain"
@@ -333,7 +421,7 @@ const (
 	defaultDeferredCapacity    = 200
 )
 
-func checkOutboxUncertain(ctx context.Context, st Store) sdk.HealthReport {
+func checkOutboxUncertainWithCount(ctx context.Context, st Store) (sdk.HealthReport, int) {
 	items, err := st.ListEffects(ctx, store.EffectFilterUncertain, 200)
 	if err != nil {
 		return sdk.HealthReport{
@@ -342,7 +430,7 @@ func checkOutboxUncertain(ctx context.Context, st Store) sdk.HealthReport {
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("failed reading uncertain outbox effects: %s", logger.RedactSecrets(err.Error())),
 			ActionHint: outboxUncertainHint,
-		}
+		}, 0
 	}
 	if len(items) == 0 {
 		return sdk.HealthReport{
@@ -350,7 +438,7 @@ func checkOutboxUncertain(ctx context.Context, st Store) sdk.HealthReport {
 			Kind:   doctorKindOutbox,
 			State:  sdk.HealthHealthy,
 			Detail: "no uncertain outbox effects",
-		}
+		}, 0
 	}
 
 	now := time.Now().UTC()
@@ -377,7 +465,7 @@ func checkOutboxUncertain(ctx context.Context, st Store) sdk.HealthReport {
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("%d stalled (>5m) of %d uncertain outbox effect(s) (oldest=%s)", stalled, len(items), oldestAge.Round(time.Second)),
 			ActionHint: outboxUncertainHint,
-		}
+		}, len(items)
 	}
 	return sdk.HealthReport{
 		Name:       doctorCheckOutboxUncertain,
@@ -385,10 +473,10 @@ func checkOutboxUncertain(ctx context.Context, st Store) sdk.HealthReport {
 		State:      sdk.HealthHealthy,
 		Detail:     fmt.Sprintf("%d recent uncertain outbox effect(s) (oldest=%s)", len(items), oldestAge.Round(time.Second)),
 		ActionHint: outboxUncertainHint,
-	}
+	}, len(items)
 }
 
-func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.HealthReport {
+func checkDeferredQueueWithDeadLetters(ctx context.Context, cfg *config.Config, st Store) (sdk.HealthReport, int) {
 	capacity := defaultDeferredCapacity
 	if cfg != nil && cfg.Outbox.DeferredMaxItems > 0 {
 		capacity = cfg.Outbox.DeferredMaxItems
@@ -401,7 +489,7 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("failed reading deferred event queue: %s", logger.RedactSecrets(err.Error())),
 			ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
-		}
+		}, 0
 	}
 	deadLetters, dlErr := st.ListDeadLetterDeferredEvents(ctx, 200)
 	if dlErr != nil {
@@ -411,7 +499,7 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("failed reading dead-letter deferred events: %s", logger.RedactSecrets(dlErr.Error())),
 			ActionHint: "inspect deferred_events table for poison-pill payloads",
-		}
+		}, 0
 	}
 	if len(items) == 0 && len(deadLetters) == 0 {
 		return sdk.HealthReport{
@@ -419,7 +507,7 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 			Kind:   doctorKindOutbox,
 			State:  sdk.HealthHealthy,
 			Detail: fmt.Sprintf("no pending deferred events (capacity=%d)", capacity),
-		}
+		}, 0
 	}
 	if len(items) == 0 && len(deadLetters) > 0 {
 		return sdk.HealthReport{
@@ -428,7 +516,7 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 			State:      sdk.HealthWarning,
 			Detail:     fmt.Sprintf("%d dead-letter deferred event(s) exhausted max retries (capacity=%d)", len(deadLetters), capacity),
 			ActionHint: "inspect via 'xtwin deferred list --status dead_letter' and resolve upstream payload or handler failures",
-		}
+		}, len(deadLetters)
 	}
 
 	now := time.Now().UTC()
@@ -454,7 +542,7 @@ func checkDeferredQueue(ctx context.Context, cfg *config.Config, st Store) sdk.H
 		State:      sdk.HealthWarning,
 		Detail:     detail,
 		ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
-	}
+	}, len(deadLetters)
 }
 
 const (

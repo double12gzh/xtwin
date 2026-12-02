@@ -113,6 +113,7 @@ var (
 	ErrPluginInvalid  = &ErrCode{Code: 3003, Category: "plugin_invalid", Msg: "invalid plugin manifest or configuration", ExitCode: 1}
 	ErrPluginFailed   = &ErrCode{Code: 3004, Category: "plugin_failed", Msg: "plugin invocation failed", ExitCode: 1}
 	ErrDoctorFailed   = &ErrCode{Code: 3005, Category: "doctor_failed", Msg: "one or more health checks reported danger", ExitCode: 1}
+	ErrStoreCorrupt   = &ErrCode{Code: 3006, Category: "store_corrupt", Msg: "storage integrity check failed or database file is corrupt", ActionHint: "inspect preserved .corrupt.<unix> snapshot and restore from backup via 'xtwin store restore <backup.db>'", ExitCode: 3}
 )
 
 // 4xxx: Domain state & resource lock errors.

@@ -31,8 +31,12 @@ func (a *app) newDoctorCmd() *cobra.Command {
 			if err := response.JSON(ctx, summary); err != nil {
 				return err
 			}
-			if !summary.OK {
-				return &ExitError{Code: errcode.ErrDoctorFailed.EffectiveExitCode(), Printed: true, Err: errcode.ErrDoctorFailed}
+			if summary.ExitCode != doctor.ExitCodeHealthy {
+				exitBase := errcode.ErrDoctorFailed
+				if summary.ExitCode == doctor.ExitCodeConfigOrStore {
+					exitBase = errcode.ErrStoreCorrupt
+				}
+				return &ExitError{Code: summary.ExitCode, Printed: true, Err: exitBase}
 			}
 			return nil
 		},

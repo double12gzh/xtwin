@@ -98,14 +98,28 @@ func BuildSpec(goos, label, binPath, workspaceDir, logDir string) (Spec, error) 
 
 // Install writes the OS service file (unless dryRun) and optionally loads/starts it.
 func Install(ctx context.Context, spec Spec, dryRun, load bool) (map[string]any, error) {
+	home, _ := os.UserHomeDir()
+	return InstallWithHome(ctx, spec, dryRun, load, home)
+}
+
+// InstallWithHome writes the OS service file and attaches macOS TCC protected-path warning metadata when applicable.
+func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir string) (map[string]any, error) {
+	tccPaths := CheckMacOSTCCPathsForOS(spec.GOOS, homeDir, spec.BinaryPath, spec.WorkspaceDir, spec.LogDir)
+	attachTCC := func(out map[string]any) map[string]any {
+		if len(tccPaths) > 0 {
+			out["tcc_protected_paths"] = tccPaths
+			out["tcc_warning"] = "macOS launchd agents without Full Disk Access fail with EX_NOPERM (126) when accessing ~/Documents, ~/Desktop, or ~/Downloads; relocate workspace (e.g. ~/.xtwin/<name>) or grant Full Disk Access"
+		}
+		return out
+	}
 	if dryRun {
-		return map[string]any{
+		return attachTCC(map[string]any{
 			"dry_run":      true,
 			"goos":         spec.GOOS,
 			"label":        spec.Label,
 			"service_file": spec.ServiceFile,
 			"content":      spec.Content,
-		}, nil
+		}), nil
 	}
 	if err := os.MkdirAll(spec.LogDir, 0o750); err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
@@ -124,13 +138,82 @@ func Install(ctx context.Context, spec Spec, dryRun, load bool) (map[string]any,
 		}
 		loaded = true
 	}
-	return map[string]any{
+	return attachTCC(map[string]any{
 		"dry_run":      false,
 		"goos":         spec.GOOS,
 		"label":        spec.Label,
 		"service_file": spec.ServiceFile,
 		"loaded":       loaded,
-	}, nil
+	}), nil
+}
+
+// CheckMacOSTCCPaths detects paths resolving inside macOS TCC-protected folders (~/Documents, ~/Desktop, ~/Downloads) on darwin.
+func CheckMacOSTCCPaths(paths ...string) []string {
+	home, _ := os.UserHomeDir()
+	return CheckMacOSTCCPathsForOS(runtime.GOOS, home, paths...)
+}
+
+// CheckMacOSTCCPathsForOS detects paths resolving inside ~/Documents, ~/Desktop, or ~/Downloads when goos == "darwin".
+func CheckMacOSTCCPathsForOS(goos, homeDir string, paths ...string) []string {
+	if !strings.EqualFold(strings.TrimSpace(goos), osDarwin) {
+		return nil
+	}
+	trimmedHome := strings.TrimSpace(homeDir)
+	if trimmedHome == "" {
+		return nil
+	}
+	resolvedHome := evalSymlinksWithFallback(trimmedHome)
+	protectedRoots := []string{
+		evalSymlinksWithFallback(filepath.Join(resolvedHome, "Documents")),
+		evalSymlinksWithFallback(filepath.Join(resolvedHome, "Desktop")),
+		evalSymlinksWithFallback(filepath.Join(resolvedHome, "Downloads")),
+	}
+
+	seen := make(map[string]struct{}, len(paths))
+	var flagged []string
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		resolved := evalSymlinksWithFallback(p)
+		for _, root := range protectedRoots {
+			if resolved == root || strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+				cleanOrig := filepath.Clean(p)
+				if _, dup := seen[cleanOrig]; !dup {
+					seen[cleanOrig] = struct{}{}
+					flagged = append(flagged, cleanOrig)
+				}
+				break
+			}
+		}
+	}
+	return flagged
+}
+
+func evalSymlinksWithFallback(rawPath string) string {
+	abs, err := filepath.Abs(rawPath)
+	if err != nil {
+		abs = filepath.Clean(rawPath)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return filepath.Clean(resolved)
+	}
+	// Walk upward to the nearest existing ancestor so symlinks on parent directories are resolved even when child path doesn't exist yet.
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
 }
 
 // Uninstall unloads (best-effort) and deletes this workspace's OS service file.

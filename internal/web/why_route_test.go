@@ -74,4 +74,51 @@ func TestWebWhyEndpointAndRouteDryRunSandbox(t *testing.T) {
 	if len(auditsAfter) != len(auditsBefore) {
 		t.Fatalf("expected zero audit mutations from route dry-run, before=%d after=%d", len(auditsBefore), len(auditsAfter))
 	}
+
+	// 3. /healthz 60s cached probe + HTTP p50/p95 latency metrics in /metrics and /api/overview!
+	hzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	hzRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hzRec, hzReq)
+	if hzRec.Code != http.StatusOK || !strings.Contains(hzRec.Body.String(), `"ok"`) {
+		t.Fatalf("expected 200 ok from /healthz, got %d body=%s", hzRec.Code, hzRec.Body.String())
+	}
+
+	// Close underlying store: within 60s TTL, cached /healthz probe still returns 200; after TTL expiry, returns 503 degraded with zero PII!
+	_ = st.Close()
+	hzCachedRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hzCachedRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil))
+	if hzCachedRec.Code != http.StatusOK {
+		t.Fatalf("expected cached 200 within 60s TTL, got %d", hzCachedRec.Code)
+	}
+	srv.expireHealthCacheForTest()
+	hzDegRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hzDegRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil))
+	if hzDegRec.Code != http.StatusServiceUnavailable || !strings.Contains(hzDegRec.Body.String(), `"degraded"`) {
+		t.Fatalf("expected 503 degraded after TTL expiry when store closed, got %d body=%s", hzDegRec.Code, hzDegRec.Body.String())
+	}
+
+	// Re-open fresh server to verify latency p50/p95 in /api/overview and /metrics.
+	srv2, _, _, _ := setupTestServer(t, "127.0.0.1:0", "XTWIN_TEST_WEB_TOKEN")
+	tok2 := ReadWorkspaceAuthToken(srv2.opts.Config)
+	srv2.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil))
+
+	ovReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/overview", nil)
+	ovReq.Header.Set("Authorization", "Bearer "+tok2)
+	ovRec := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(ovRec, ovReq)
+	if ovRec.Code != http.StatusOK ||
+		!strings.Contains(ovRec.Body.String(), `"http_request_duration_p50_ms"`) ||
+		!strings.Contains(ovRec.Body.String(), `"http_request_duration_p95_ms"`) {
+		t.Fatalf("expected latency p50/p95 in /api/overview, got %d body=%s", ovRec.Code, ovRec.Body.String())
+	}
+
+	metReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/metrics", nil)
+	metReq.Header.Set("Authorization", "Bearer "+tok2)
+	metRec := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(metRec, metReq)
+	if metRec.Code != http.StatusOK ||
+		!strings.Contains(metRec.Body.String(), "http_request_duration_p50_ms") ||
+		!strings.Contains(metRec.Body.String(), "http_request_duration_p95_ms") {
+		t.Fatalf("expected latency p50/p95 in /metrics, got %d body=%s", metRec.Code, metRec.Body.String())
+	}
 }

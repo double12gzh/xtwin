@@ -214,6 +214,23 @@ type DistributedJobLocker interface {
 	TryAcquireJobLock(ctx context.Context, jobName string) (release func(context.Context) error, acquired bool, err error)
 }
 
+// BackupResult summarizes one online local SQLite backup and retention pruning pass.
+type BackupResult struct {
+	BackupPath  string   `json:"backup_path"`
+	SizeBytes   int64    `json:"size_bytes"`
+	Kept        int      `json:"kept"`
+	PrunedFiles []string `json:"pruned_files,omitempty"`
+	CreatedAt   string   `json:"created_at"`
+}
+
+// LocalBackupable is an optional capability implemented by embedded local stores (SQLite)
+// supporting zero-downtime VACUUM INTO backups, verified restores, and PRAGMA integrity checks.
+type LocalBackupable interface {
+	Backup(ctx context.Context, destDir string, keep int) (BackupResult, error)
+	Restore(ctx context.Context, srcFile string) error
+	VerifyIntegrity(ctx context.Context) error
+}
+
 // CausalTraceStore resolves full chronological causal traces across tasks, approvals, outbox effects,
 // knowledge telemetry, token usage, inbound dedup/deferred queues, and audit logs.
 type CausalTraceStore interface {
@@ -256,4 +273,7 @@ func IsNil(v any) bool {
 	}
 }
 
-var _ Repository = (*Store)(nil)
+var (
+	_ Repository      = (*Store)(nil)
+	_ LocalBackupable = (*Store)(nil)
+)

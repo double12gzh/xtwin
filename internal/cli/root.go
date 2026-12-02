@@ -192,6 +192,7 @@ func NewRootCmd() *cobra.Command {
 		a.newNodeCmd(),
 		a.newWhyCmd(),
 		a.newRouteCmd(),
+		a.newStoreCmd(),
 	)
 	return root
 }

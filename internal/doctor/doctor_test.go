@@ -393,3 +393,43 @@ func TestDoctorKnowledgeIndexFreshnessAndHealth(t *testing.T) {
 		t.Fatalf("unexpected kb_health warning: %#v", healthWarn)
 	}
 }
+
+func TestDoctorSemanticExitCodesAndMacOSTCCCheck(t *testing.T) {
+	if code := ClassifyExitCode([]sdk.HealthReport{
+		{Name: "workspace_config", Kind: "core", State: sdk.HealthHealthy},
+	}, 0, 0); code != 0 {
+		t.Fatalf("expected exit code 0 for healthy checks, got %d", code)
+	}
+	if code := ClassifyExitCode([]sdk.HealthReport{
+		{Name: "mcp:notes", Kind: "mcp", State: sdk.HealthDanger},
+	}, 0, 0); code != 1 {
+		t.Fatalf("expected exit code 1 for recoverable runtime danger, got %d", code)
+	}
+	if code := ClassifyExitCode([]sdk.HealthReport{
+		{Name: "outbox_uncertain", Kind: "outbox", State: sdk.HealthWarning},
+	}, 1, 0); code != 2 {
+		t.Fatalf("expected exit code 2 when uncertain outbox effects > 0, got %d", code)
+	}
+	if code := ClassifyExitCode([]sdk.HealthReport{
+		{Name: "deferred_queue", Kind: "outbox", State: sdk.HealthWarning},
+	}, 0, 1); code != 2 {
+		t.Fatalf("expected exit code 2 when dead_letter deferred events > 0, got %d", code)
+	}
+	if code := ClassifyExitCode([]sdk.HealthReport{
+		{Name: "sqlite_store", Kind: "store", State: sdk.HealthDanger},
+	}, 1, 1); code != 3 {
+		t.Fatalf("expected exit code 3 for store danger (highest priority), got %d", code)
+	}
+
+	fakeHome := t.TempDir()
+	docsWS := filepath.Join(fakeHome, "Documents", "my-twin")
+	tccCheck, hasTCC := checkMacOSTCCForOS("darwin", fakeHome, &config.Config{
+		WorkspaceRoot: docsWS,
+		Workspace: config.WorkspaceConfig{
+			DataDir: filepath.Join(docsWS, "data"),
+		},
+	})
+	if !hasTCC || tccCheck.State != sdk.HealthWarning || !strings.Contains(tccCheck.ActionHint, "EX_NOPERM") {
+		t.Fatalf("expected HealthWarning for ~/Documents workspace on darwin, got hasTCC=%v chk=%#v", hasTCC, tccCheck)
+	}
+}

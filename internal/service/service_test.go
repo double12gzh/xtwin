@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -93,5 +95,46 @@ func TestLoadDarwinServiceWaitsForBootoutAndRetriesTransientEIO(t *testing.T) {
 	}
 	if printCalls != 3 || bootstrapCalls != 2 {
 		t.Fatalf("expected 3 print polls and 2 bootstrap attempts, got print=%d bootstrap=%d calls=%v", printCalls, bootstrapCalls, callLog)
+	}
+}
+
+func TestCheckMacOSTCCPathsAndServiceInstallMetadata(t *testing.T) {
+	fakeHome := t.TempDir()
+	docsWS := filepath.Join(fakeHome, "Documents", "ops-twin")
+	deskDir := filepath.Join(fakeHome, "Desktop", "repo")
+	dlDir := filepath.Join(fakeHome, "Downloads", "vault")
+	safeDir := filepath.Join(fakeHome, "srv", "ops-twin")
+	if err := os.MkdirAll(docsWS, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	symToDocs := filepath.Join(fakeHome, "linked-ws")
+	if err := os.Symlink(docsWS, symToDocs); err != nil {
+		t.Fatal(err)
+	}
+
+	gotDarwin := CheckMacOSTCCPathsForOS("darwin", fakeHome, docsWS, deskDir, dlDir, symToDocs, safeDir)
+	if len(gotDarwin) != 4 {
+		t.Fatalf("expected 4 TCC protected paths (including symlink into ~/Documents), got %v", gotDarwin)
+	}
+	if gotLinux := CheckMacOSTCCPathsForOS("linux", fakeHome, docsWS, deskDir); len(gotLinux) != 0 {
+		t.Fatalf("expected zero TCC warnings on linux, got %v", gotLinux)
+	}
+
+	spec := Spec{
+		GOOS:         "darwin",
+		Label:        "io.xtwin.tcc-demo",
+		BinaryPath:   "/usr/local/bin/xtwin",
+		WorkspaceDir: docsWS,
+		LogDir:       filepath.Join(docsWS, "logs"),
+		ServiceFile:  filepath.Join(fakeHome, "Library", "LaunchAgents", "io.xtwin.tcc-demo.plist"),
+		Content:      "<plist/>",
+	}
+	res, err := InstallWithHome(context.Background(), spec, true, false, fakeHome)
+	if err != nil {
+		t.Fatalf("InstallWithHome failed: %v", err)
+	}
+	warnStr, _ := res["tcc_warning"].(string)
+	if !strings.Contains(warnStr, "EX_NOPERM") {
+		t.Fatalf("expected EX_NOPERM TCC warning metadata in service install result, got %#v", res)
 	}
 }
