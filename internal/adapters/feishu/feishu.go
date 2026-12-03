@@ -33,7 +33,10 @@ import (
 // ExecFunc allows unit tests to stub out lark-cli invocations cleanly.
 type ExecFunc func(ctx context.Context, bin string, args []string, stdin string) (stdout, stderr string, err error)
 
-const identityBot = "bot"
+const (
+	identityBot   = "bot"
+	senderTypeApp = "app"
+)
 
 var (
 	reAtPlaceholder = regexp.MustCompile(`@_user_\d+`)
@@ -398,6 +401,9 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		}
 		return sdk.Event{}, false
 	}
+	if strings.Contains(strings.ToLower(strings.TrimSpace(eventKey)), "reaction") {
+		return parseFeishuReactionEvent(eventKey, rawLine, botOpenID, ownerIDs)
+	}
 
 	var envelope map[string]any
 	if err := json.Unmarshal([]byte(rawLine), &envelope); err != nil {
@@ -464,7 +470,7 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 
 	// Ignore bot self-messages to prevent reply loops.
 	stLower := strings.ToLower(strings.TrimSpace(senderType))
-	if stLower == identityBot || stLower == "app" {
+	if stLower == identityBot || stLower == senderTypeApp {
 		return sdk.Event{}, false
 	}
 	botID := strings.TrimSpace(botOpenID)
@@ -829,15 +835,19 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return false, "", nil
 	}
 
+	refMsgID := strings.TrimSpace(afterMessageID)
 	args := []string{
 		"im", "+chat-messages-list",
 		"--as", identityBot,
 		"--chat-id", chatID,
-		"--no-reactions",
 		"--page-size", "20",
 	}
 	if !afterTime.IsZero() {
-		args = append(args, "--start", afterTime.UTC().Format(time.RFC3339))
+		startTime := afterTime.UTC()
+		if refMsgID != "" {
+			startTime = startTime.Add(-15 * time.Minute)
+		}
+		args = append(args, "--start", startTime.Format(time.RFC3339))
 	}
 	args = append(args, "--json")
 
@@ -846,7 +856,6 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return false, "", err
 	}
 	items := extractFeishuHistoryItems(res)
-	refMsgID := strings.TrimSpace(afterMessageID)
 	floor := afterTime.UTC().Truncate(time.Second)
 	botID := strings.TrimSpace(c.cfg.BotOpenID)
 
@@ -856,11 +865,14 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 			msgID, _ = item["id"].(string)
 		}
 		if msgID != "" && msgID == refMsgID {
+			if reactorID := findFeishuReactionActor(item, actors, botID); reactorID != "" {
+				return true, reactorID, nil
+			}
 			continue
 		}
 		senderID, senderType := extractFeishuHistorySender(item)
 		stLower := strings.ToLower(strings.TrimSpace(senderType))
-		if stLower == identityBot || stLower == "app" || (botID != "" && senderID == botID) {
+		if stLower == identityBot || stLower == senderTypeApp || (botID != "" && senderID == botID) {
 			continue
 		}
 		if _, match := actors[senderID]; !match {
@@ -879,6 +891,161 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return true, senderID, nil
 	}
 	return false, "", nil
+}
+
+func parseFeishuReactionEvent(eventKey, rawLine, botOpenID string, ownerIDs map[string]struct{}) (sdk.Event, bool) {
+	lowerKey := strings.ToLower(strings.TrimSpace(eventKey))
+	if strings.Contains(lowerKey, "delete") || strings.Contains(lowerKey, "remove") {
+		return sdk.Event{}, false
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal([]byte(rawLine), &envelope); err != nil {
+		return sdk.Event{}, false
+	}
+	var (
+		eventID string
+		msgID   string
+		chatID  string
+		opType  string
+		actorID string
+	)
+	if header, ok := envelope["header"].(map[string]any); ok {
+		eventID, _ = header["event_id"].(string)
+	}
+	src := envelope
+	if evMap, ok := envelope["event"].(map[string]any); ok && len(evMap) > 0 {
+		src = evMap
+	}
+	if eventID == "" {
+		eventID, _ = envelope["event_id"].(string)
+	}
+	msgID, _ = src["message_id"].(string)
+	chatID, _ = src["chat_id"].(string)
+	opType, _ = src["operator_type"].(string)
+	if opType == "" {
+		opType, _ = src["sender_type"].(string)
+	}
+	actorID = extractFeishuActorOpenID(src)
+	if actorID == "" && src != nil {
+		actorID, _ = envelope["sender_id"].(string)
+	}
+	msgID = strings.TrimSpace(msgID)
+	chatID = strings.TrimSpace(chatID)
+	actorID = strings.TrimSpace(actorID)
+	opLower := strings.ToLower(strings.TrimSpace(opType))
+	if msgID == "" || actorID == "" || opLower == identityBot || opLower == senderTypeApp {
+		return sdk.Event{}, false
+	}
+	if strings.TrimSpace(botOpenID) != "" && actorID == strings.TrimSpace(botOpenID) {
+		return sdk.Event{}, false
+	}
+	if len(ownerIDs) > 0 {
+		if _, isOwner := ownerIDs[actorID]; !isOwner {
+			return sdk.Event{}, false
+		}
+	}
+	if strings.TrimSpace(eventID) == "" {
+		eventID = fmt.Sprintf("rx:%s:%s", msgID, actorID)
+	}
+	meta := map[string]string{
+		"message_id":            msgID,
+		"reaction_target_id":    msgID,
+		sdk.MetaKeyReplyTo:      msgID,
+		sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+		sdk.MetaKeyBotAddressed: "false",
+		"event_key":             eventKey,
+	}
+	if chatID != "" {
+		meta["chat_id"] = chatID
+	}
+	return sdk.Event{
+		ID:        eventID,
+		Channel:   "feishu",
+		ActorID:   actorID,
+		ThreadID:  chatID,
+		Kind:      "reaction",
+		Text:      "[reaction]",
+		Metadata:  meta,
+		Timestamp: time.Now().UTC(),
+	}, true
+}
+
+func extractFeishuActorOpenID(m map[string]any) string {
+	for _, key := range []string{"user_id", "operator_id", "operator", "sender_id", "open_id"} {
+		val, exists := m[key]
+		if !exists || val == nil {
+			continue
+		}
+		if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+		if sub, ok := val.(map[string]any); ok {
+			for _, subKey := range []string{"open_id", "operator_id", "id", "user_id"} {
+				if s, ok2 := sub[subKey].(string); ok2 && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+				if nested, ok2 := sub[subKey].(map[string]any); ok2 {
+					if s, ok3 := nested["open_id"].(string); ok3 && strings.TrimSpace(s) != "" {
+						return strings.TrimSpace(s)
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func findFeishuReactionActor(item map[string]any, actors map[string]struct{}, botID string) string {
+	for _, key := range []string{"reactions", "reaction_list", "reactionList", "emotions"} {
+		arr, ok := item[key].([]any)
+		if !ok {
+			continue
+		}
+		for _, elem := range arr {
+			rx, ok := elem.(map[string]any)
+			if !ok || len(rx) == 0 {
+				continue
+			}
+			opType, _ := rx["operator_type"].(string)
+			if opMap, ok2 := rx["operator"].(map[string]any); ok2 && opType == "" {
+				opType, _ = opMap["operator_type"].(string)
+			}
+			opLower := strings.ToLower(strings.TrimSpace(opType))
+			if opLower == identityBot || opLower == senderTypeApp {
+				continue
+			}
+			if uid := extractFeishuActorOpenID(rx); uid != "" {
+				if botID != "" && uid == botID {
+					continue
+				}
+				if _, match := actors[uid]; match {
+					return uid
+				}
+			}
+			if users, ok2 := rx["users"].([]any); ok2 {
+				for _, u := range users {
+					if s, ok3 := u.(string); ok3 {
+						trimmed := strings.TrimSpace(s)
+						if trimmed != "" && trimmed != botID {
+							if _, match := actors[trimmed]; match {
+								return trimmed
+							}
+						}
+						continue
+					}
+					if uMap, ok3 := u.(map[string]any); ok3 {
+						uid := extractFeishuActorOpenID(uMap)
+						if uid != "" && uid != botID {
+							if _, match := actors[uid]; match {
+								return uid
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func extractFeishuHistoryItems(res map[string]any) []map[string]any {

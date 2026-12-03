@@ -24,6 +24,7 @@ var (
 	_ sdk.ServeableChannel   = (*Channel)(nil)
 	_ sdk.InteractiveChannel = (*Channel)(nil)
 	_ sdk.ProgressChannel    = (*Channel)(nil)
+	_ sdk.EventEnricher      = (*Channel)(nil)
 )
 
 const (

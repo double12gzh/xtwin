@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/dingtalk"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -389,5 +390,82 @@ func TestCleanConfinedWorktreeAcquiresSubprocessSlots(t *testing.T) {
 	}
 	if sawInteractive || acquires < 3 || acquires != releases {
 		t.Fatalf("expected >=3 non-interactive git subprocess acquires/releases, got interactive=%v acquires=%d releases=%d", sawInteractive, acquires, releases)
+	}
+}
+
+func TestRadarAutoResolveJobDingTalkAtMeZeroCallsWhenIdleAndPollsWhenPending(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	callLog := filepath.Join(tmp, "dws-calls.log")
+	mockDWS := filepath.Join(tmp, "mock-dws.sh")
+	script := "#!/bin/sh\necho \"$*\" >> " + callLog + "\n" +
+		`printf '{"success":true,"items":[{"message_id":"dt_src_1","sender_open_dingtalk_id":"DdUser1","reactions":[{"emoji":"OK","openDingTalkId":"DdOwner01"}]}]}'` + "\n"
+	if err := os.WriteFile(mockDWS, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "data"), "DT", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed a non-draft task_dispatch approval: RadarAutoResolveJob MUST still make 0 dws calls!
+	if _, err := st.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "assistant",
+		Subject:     "Deploy service",
+		Channel:     "dingtalk",
+		ThreadID:    "dm:DdOwner01",
+		PayloadJSON: `{"prompt":"deploy"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{OwnerIDs: []string{"DdOwner01"}},
+	}
+	// Default DingTalk channel (ListenKind defaults to "at-me", RadarPollHistory=false, DisableAutoRadarPoll=nil).
+	dtCh := dingtalk.NewChannel(config.DingTalkChannelConfig{
+		Enabled: true,
+		CLIBin:  mockDWS,
+	})
+	job := NewRadarAutoResolveJob(cfg, st, []sdk.Channel{dtCh})
+
+	// 1. Zero pending draft_reply approvals -> 0 dws subprocess invocations!
+	idleRes, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("idle RadarAutoResolveJob.Run failed: %v", err)
+	}
+	if idleRes.Checked != 0 {
+		t.Fatalf("expected 0 checked drafts when idle, got %+v", idleRes)
+	}
+	if _, statErr := os.Stat(callLog); !os.IsNotExist(statErr) {
+		t.Fatalf("expected 0 dws CLI calls when 0 draft_reply approvals are pending")
+	}
+
+	// 2. Create 1 pending draft_reply approval -> default at-me auto-polls and resolves via Owner reaction!
+	draftApr, err := st.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindDraftReply,
+		TargetAgent: "assistant",
+		Subject:     "Answer outage thread",
+		Channel:     "dingtalk",
+		ThreadID:    "dm:DdOwner01",
+		PayloadJSON: `{"source_kind":"im_group","source_chat_id":"cid_grp_atme","source_message_id":"dt_src_1","draft_reply":"draft"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRes, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("active RadarAutoResolveJob.Run failed: %v", err)
+	}
+	if activeRes.Checked != 1 || activeRes.Changed != 1 {
+		t.Fatalf("expected 1 checked and 1 auto-resolved draft on default DingTalk at-me, got %+v", activeRes)
+	}
+	resolved, err := st.GetApproval(ctx, draftApr.ID)
+	if err != nil || resolved.Status != store.ApprovalResolvedByOwner || resolved.DecidedBy != "DdOwner01" {
+		t.Fatalf("expected draftApr resolved_by_owner by DdOwner01, got %+v err=%v", resolved, err)
 	}
 }

@@ -930,8 +930,9 @@ func TestDingTalkChatTypeNormalizationAndThreadActivityReader(t *testing.T) {
 		t.Fatalf("expected direct chat_type for o2o event, got ok=%v meta=%#v", ok, dmEv.Metadata)
 	}
 
-	// Default RadarPollHistory=false must be a 0-call no-op.
-	disabledCh := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+	// Explicit DisableAutoRadarPoll=true (or non-at-me stream with RadarPollHistory=false) must be a 0-call no-op.
+	disableAuto := true
+	disabledCh := NewChannel(config.DingTalkChannelConfig{Enabled: true, DisableAutoRadarPoll: &disableAuto})
 	var reader sdk.ThreadActivityReader = disabledCh
 	called := 0
 	disabledCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
@@ -940,7 +941,12 @@ func TestDingTalkChatTypeNormalizationAndThreadActivityReader(t *testing.T) {
 	}
 	active, actor, err := reader.HasActorActivitySince(ctx, "cid_support_01", "msg_g1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"DdOwner01"})
 	if err != nil || active || actor != "" || called != 0 {
-		t.Fatalf("expected RadarPollHistory=false to skip CLI call, got active=%v actor=%q called=%d err=%v", active, actor, called, err)
+		t.Fatalf("expected DisableAutoRadarPoll=true to skip CLI call, got active=%v actor=%q called=%d err=%v", active, actor, called, err)
+	}
+	allGroupCh := NewChannel(config.DingTalkChannelConfig{Enabled: true, ListenKind: "all-group"})
+	allGroupCh.execFn = disabledCh.execFn
+	if activeAG, _, errAG := allGroupCh.HasActorActivitySince(ctx, "cid_support_01", "msg_g1", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), []string{"DdOwner01"}); errAG != nil || activeAG || called != 0 {
+		t.Fatalf("expected ListenKind=all-group with RadarPollHistory=false to skip CLI call, got active=%v called=%d err=%v", activeAG, called, errAG)
 	}
 
 	// RadarPollHistory=true queries dws chat +chat-messages and matches owner activity after reference time.
@@ -1634,5 +1640,84 @@ func TestDingTalkMultiOptionCardConfirmLinkAndSelectedOptionCallback(t *testing.
 	ev, ok := ParseInboundEvent(cbLine)
 	if !ok || ev.Kind != "action" || ev.Metadata["selected_option"] != "Canary 10%" {
 		t.Fatalf("expected DingTalk callback to extract selected_option='Canary 10%%', got ok=%v ev=%#v", ok, ev)
+	}
+}
+
+func TestDingTalkAutoPollReactionResolveAndContextWindow(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Default ListenKind="at-me" automatically polls on HasActorActivitySince and detects Owner emoji reaction on target message!
+	autoCh := NewChannel(config.DingTalkChannelConfig{
+		Enabled:               true,
+		Profile:               "work",
+		ContextWindowMessages: 25, // clamped to <= 10
+	})
+	var pollArgs []string
+	autoCh.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		pollArgs = append([]string(nil), args...)
+		return `{
+			"items": [
+				{
+					"message_id": "msg_q1",
+					"sender_open_dingtalk_id": "DdColleague1",
+					"created_at": "2026-12-03T09:59:55Z",
+					"reactions": [
+						{"emoji": "THUMBSUP", "users": [{"openDingTalkId": "DdColleague2"}, {"openDingTalkId": "DdOwner01"}]}
+					]
+				}
+			]
+		}`, "", nil
+	}
+	active, actor, err := autoCh.HasActorActivitySince(ctx, "cid_grp_c4", "msg_q1", time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC), []string{"DdOwner01"})
+	if err != nil || !active || actor != "DdOwner01" {
+		t.Fatalf("expected default at-me auto-poll to detect Owner reaction on msg_q1, got active=%v actor=%q err=%v", active, actor, err)
+	}
+	if slices.Contains(pollArgs, "--no-reactions") {
+		t.Fatalf("expected HasActorActivitySince NOT to pass --no-reactions so emoji acks are visible, got %v", pollArgs)
+	}
+
+	// 2. Inbound group reaction event from Owner parses as Kind="reaction" with bot_addressed="false" and reaction_target_id!
+	rxLine := `{"type":"im_message_reaction_created","event_id":"ev_rx_1","conversation_id":"cid_grp_c4","conversation_type":"2","target_message_id":"msg_q1","sender_open_dingtalk_id":"DdOwner01","emoji":"👍"}`
+	rxEv, ok := autoCh.AcceptInboundEvent(ctx, rxLine)
+	if !ok || rxEv.Kind != "reaction" || rxEv.Metadata["reaction_target_id"] != "msg_q1" || rxEv.Metadata[sdk.MetaKeyBotAddressed] != "false" {
+		t.Fatalf("expected inbound DingTalk reaction parsed with Kind=reaction and bot_addressed=false, got ok=%v ev=%#v", ok, rxEv)
+	}
+
+	// 3. EnrichEvent fetches preceding group context window (capped <= 10 + 1 current) and excludes current message_id!
+	var enrichArgs []string
+	autoCh.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		enrichArgs = append([]string(nil), args...)
+		return `{
+			"items": [
+				{"message_id":"m_prev_1","sender":"Alice","created_at":"2026-12-03T10:01:00Z","content":"deploying order-api v2.3.1"},
+				{"message_id":"m_prev_2","sender":"Bob","created_at":"2026-12-03T10:01:20Z","content":{"text":"pods started crashing with OOMKilled"}},
+				{"message_id":"m_cur_3","sender":"Bob","created_at":"2026-12-03T10:01:30Z","content":"@ops-bot please check"}
+			]
+		}`, "", nil
+	}
+	var enricher sdk.EventEnricher = autoCh
+	enriched, keep := enricher.EnrichEvent(ctx, sdk.Event{
+		ID:       "ev_cur_3",
+		Channel:  "dingtalk",
+		ActorID:  "DdBob",
+		ThreadID: "cid_grp_c4",
+		Kind:     "message",
+		Text:     "please check",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"message_id":        "m_cur_3",
+		},
+	})
+	if !keep {
+		t.Fatal("expected EnrichEvent keep=true")
+	}
+	cw := enriched.Metadata["context_window"]
+	if !strings.Contains(cw, "[Alice]: deploying order-api v2.3.1") ||
+		!strings.Contains(cw, "[Bob]: pods started crashing with OOMKilled") ||
+		strings.Contains(cw, "please check") {
+		t.Fatalf("unexpected DingTalk context_window (must include preceding msgs and exclude current): %q", cw)
+	}
+	if !slices.Contains(enrichArgs, "11") {
+		t.Fatalf("expected ContextWindowMessages=25 clamped to 10 (+1 current = --limit 11), got %v", enrichArgs)
 	}
 }

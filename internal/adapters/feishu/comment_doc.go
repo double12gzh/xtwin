@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,7 +85,9 @@ func (c *Channel) EnrichEvent(ctx context.Context, ev sdk.Event) (sdk.Event, boo
 	case eventKindCommentMention:
 		return c.enrichCommentEvent(ctx, ev)
 	case "im.message.receive_v1", "message":
-		return c.enrichIMDocLinks(ctx, ev), true
+		ev = c.enrichIMDocLinks(ctx, ev)
+		ev = c.enrichGroupContextWindow(ctx, ev)
+		return ev, true
 	default:
 		return ev, true
 	}
@@ -422,4 +426,111 @@ func truncateRunes(s string, maxLen int) string {
 		return string(r)
 	}
 	return string(r[:maxLen]) + "..."
+}
+
+func (c *Channel) enrichGroupContextWindow(ctx context.Context, ev sdk.Event) sdk.Event {
+	if c == nil {
+		return ev
+	}
+	limit := c.cfg.EffectiveContextWindowMessages()
+	if limit <= 0 ||
+		strings.HasPrefix(strings.TrimSpace(ev.Text), "/") ||
+		!strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		return ev
+	}
+	chatID := strings.TrimSpace(ev.ThreadID)
+	if chatID == "" {
+		return ev
+	}
+	args := []string{
+		"im", "+chat-messages-list",
+		"--as", identityBot,
+		"--chat-id", chatID,
+		"--no-reactions",
+		"--page-size", strconv.Itoa(limit + 1),
+		"--json",
+	}
+	res, err := c.runJSON(ctx, args, "")
+	if err != nil {
+		return ev
+	}
+	items := extractFeishuHistoryItems(res)
+	if len(items) == 0 {
+		return ev
+	}
+	type windowLine struct {
+		ts    time.Time
+		hasTS bool
+		line  string
+	}
+	curMsgID := strings.TrimSpace(ev.Metadata["message_id"])
+	entries := make([]windowLine, 0, len(items))
+	for _, item := range items {
+		msgID, _ := item["message_id"].(string)
+		if msgID == "" {
+			msgID, _ = item["id"].(string)
+		}
+		if curMsgID != "" && strings.TrimSpace(msgID) == curMsgID {
+			continue
+		}
+		rawText := extractFeishuHistoryText(item)
+		clean := strings.Join(strings.Fields(rawText), " ")
+		if clean == "" {
+			continue
+		}
+		clean = truncateRunes(clean, 240)
+		senderID, _ := extractFeishuHistorySender(item)
+		if senderID == "" {
+			senderID = "member"
+		}
+		ts, hasTS := parseFeishuMessageTime(item)
+		entries = append(entries, windowLine{
+			ts:    ts,
+			hasTS: hasTS,
+			line:  fmt.Sprintf("[%s]: %s", senderID, clean),
+		})
+	}
+	if len(entries) == 0 {
+		return ev
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].hasTS && entries[j].hasTS {
+			return entries[i].ts.Before(entries[j].ts)
+		}
+		return false
+	})
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		lines = append(lines, e.line)
+	}
+	if ev.Metadata == nil {
+		ev.Metadata = make(map[string]string)
+	}
+	ev.Metadata[sdk.MetaKeyContextWindow] = strings.Join(lines, "\n")
+	return ev
+}
+
+func extractFeishuHistoryText(item map[string]any) string {
+	var rawContent string
+	if body, ok := item["body"].(map[string]any); ok {
+		rawContent, _ = body["content"].(string)
+	}
+	if rawContent == "" {
+		rawContent, _ = item["content"].(string)
+	}
+	if strings.TrimSpace(rawContent) == "" {
+		return ""
+	}
+	msgType, _ := item["msg_type"].(string)
+	if msgType == "" {
+		msgType, _ = item["message_type"].(string)
+	}
+	text, _ := extractFeishuContentAndAttachments(msgType, rawContent)
+	if mentions, ok := item["mentions"].([]any); ok && len(mentions) > 0 {
+		text = stripMentionNames(text, mentions)
+	}
+	return strings.TrimSpace(text)
 }

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type AuditRecorder interface {
 const (
 	channelName            = "dingtalk"
 	eventKindAction        = "action"
+	eventKindReaction      = "reaction"
 	eventTypeCardAction    = "user_card_action_triggered"
 	metaKeyConversationID  = "conversation_id"
 	metaKeyMessageID       = "message_id"
@@ -61,6 +63,7 @@ const (
 	kindAllDirect          = "all-direct"
 	kindAllGroup           = "all-group"
 	strTrue                = "true"
+	strFalse               = "false"
 	envDWSDisableKeychain  = "DWS_DISABLE_KEYCHAIN"
 	maxEventFrameBytes     = 2 * 1024 * 1024
 	maxFutureCommandSkew   = 60 * time.Second
@@ -588,6 +591,7 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 		return sdk.Event{}, false
 	}
 	if strings.EqualFold(strings.TrimSpace(c.cfg.ListenKind), kindAtMe) &&
+		ev.Kind != eventKindReaction &&
 		ev.Metadata != nil &&
 		ev.Metadata[sdk.MetaKeyChatType] == sdk.ChatTypeGroup {
 		ev.Metadata[sdk.MetaKeyBotAddressed] = strTrue
@@ -711,6 +715,10 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 		ev, ok := parseCardActionEvent(raw, eventID, subID, ts)
 		return ev, ok, hasTS
 	}
+	if isDingTalkReactionPayload(raw, evType) {
+		ev, ok := parseDingTalkReactionEvent(raw, evType, eventID, subID, ts)
+		return ev, ok, hasTS
+	}
 
 	msgID := firstNonEmptyString(raw[metaKeyMessageID], raw["messageId"])
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
@@ -802,7 +810,7 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 		if addressed {
 			meta[sdk.MetaKeyBotAddressed] = strTrue
 		} else {
-			meta[sdk.MetaKeyBotAddressed] = "false"
+			meta[sdk.MetaKeyBotAddressed] = strFalse
 		}
 	}
 
@@ -1586,9 +1594,9 @@ func epochFloatToTime(f float64) (time.Time, bool) {
 }
 
 // HasActorActivitySince implements sdk.ThreadActivityReader via read-only `dws chat +chat-messages`
-// when channels.dingtalk.radar_poll_history is enabled.
+// when channels.dingtalk.radar_poll_history is enabled or listen_kind is "at-me" without disable_auto_radar_poll.
 func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMessageID string, afterTime time.Time, actorIDs []string) (bool, string, error) {
-	if c == nil || !c.cfg.RadarPollHistory {
+	if c == nil || !c.cfg.ShouldPollRadarHistory() {
 		return false, "", nil
 	}
 	target := strings.TrimSpace(strings.TrimPrefix(threadID, "dm:"))
@@ -1605,15 +1613,19 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return false, "", nil
 	}
 
+	refMsgID := strings.TrimSpace(afterMessageID)
 	args := []string{
 		"chat", "+chat-messages",
 		"--open-conversation-id", target,
-		"--no-reactions",
 		"--limit", "20",
 		"-f", "json",
 	}
 	if !afterTime.IsZero() {
-		args = append(args, "--start", afterTime.UTC().Format(time.RFC3339))
+		startTime := afterTime.UTC()
+		if refMsgID != "" {
+			startTime = startTime.Add(-15 * time.Minute)
+		}
+		args = append(args, "--start", startTime.Format(time.RFC3339))
 	}
 	args = appendProfileFlag(args, c.cfg.Profile)
 
@@ -1622,7 +1634,6 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return false, "", err
 	}
 	items := extractHistoryItems(res)
-	refMsgID := strings.TrimSpace(afterMessageID)
 	floor := afterTime.UTC().Truncate(time.Second)
 
 	for _, item := range items {
@@ -1630,7 +1641,13 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 			continue
 		}
 		msgID := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
-		if msgID != "" && (msgID == refMsgID || c.hasSentMessageID(msgID)) {
+		if msgID != "" && msgID == refMsgID {
+			if reactorID := findDingTalkReactionActor(item, actors); reactorID != "" {
+				return true, reactorID, nil
+			}
+			continue
+		}
+		if msgID != "" && c.hasSentMessageID(msgID) {
 			continue
 		}
 		senderObj := asJSONMap(item["sender"])
@@ -1669,6 +1686,282 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return true, senderID, nil
 	}
 	return false, "", nil
+}
+
+func isDingTalkReactionPayload(raw map[string]any, evType string) bool {
+	lower := strings.ToLower(strings.TrimSpace(evType))
+	if strings.Contains(lower, "reaction") || strings.Contains(lower, "emotion") {
+		return true
+	}
+	if lower == "" && (raw["target_message_id"] != nil || raw["targetMessageId"] != nil) &&
+		(raw["emoji"] != nil || raw["reaction"] != nil || raw["emotion"] != nil) {
+		return true
+	}
+	return false
+}
+
+func parseDingTalkReactionEvent(raw map[string]any, evType, eventID, subID string, ts time.Time) (sdk.Event, bool) {
+	lower := strings.ToLower(strings.TrimSpace(evType))
+	if strings.Contains(lower, "delete") || strings.Contains(lower, "remove") || strings.Contains(lower, "cancel") {
+		return sdk.Event{}, false
+	}
+	if act := strings.ToLower(firstNonEmptyString(raw["action"], raw["operation"])); act == "delete" || act == "remove" || act == "cancel" {
+		return sdk.Event{}, false
+	}
+	targetMsgID := firstNonEmptyString(
+		raw["target_message_id"],
+		raw["targetMessageId"],
+		raw["reaction_message_id"],
+		raw["reactionMessageId"],
+		raw[metaKeyMessageID],
+		raw["messageId"],
+	)
+	senderObj := asJSONMap(raw["sender"])
+	operatorObj := asJSONMap(raw["operator"])
+	senderOpenID := firstNonEmptyString(
+		raw[metaKeySenderOpenID],
+		raw["senderOpenDingtalkId"],
+		raw["openDingTalkId"],
+		raw[metaKeySenderUserID],
+		raw["senderId"],
+		raw["userId"],
+		senderObj["openDingTalkId"],
+		senderObj["userId"],
+		operatorObj["openDingTalkId"],
+		operatorObj["userId"],
+	)
+	if targetMsgID == "" || senderOpenID == "" {
+		return sdk.Event{}, false
+	}
+	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
+	senderName := firstNonEmptyString(raw["senderNick"], senderObj["nick"], senderObj["name"])
+	if s, ok := raw["sender"].(string); ok && strings.TrimSpace(s) != "" {
+		senderName = strings.TrimSpace(s)
+	}
+	chatType := resolveDingTalkChatType(raw, evType, convID)
+	if chatType == "" && convID != "" && !strings.HasPrefix(convID, "dm:") {
+		chatType = sdk.ChatTypeGroup
+	}
+	meta := map[string]string{
+		metaKeyConversationID:   convID,
+		metaKeyMessageID:        targetMsgID,
+		metaKeySenderOpenID:     senderOpenID,
+		metaKeyEventType:        evType,
+		"reaction_target_id":    targetMsgID,
+		sdk.MetaKeyReplyTo:      targetMsgID,
+		sdk.MetaKeyBotAddressed: strFalse,
+	}
+	if chatType != "" {
+		meta[sdk.MetaKeyChatType] = chatType
+	}
+	if subID != "" {
+		meta[metaKeySubscribeID] = subID
+	}
+	if eventID == "" {
+		eventID = fmt.Sprintf("rx:%s:%s", targetMsgID, senderOpenID)
+	}
+	return sdk.Event{
+		ID:        eventID,
+		Channel:   channelName,
+		ActorID:   senderOpenID,
+		ActorName: senderName,
+		ThreadID:  convID,
+		Kind:      eventKindReaction,
+		Text:      "[reaction]",
+		Metadata:  meta,
+		Timestamp: ts,
+	}, true
+}
+
+func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) string {
+	for _, key := range []string{"reactions", "reactionList", "reaction_list", "emotions"} {
+		rawSlice, ok := item[key].([]any)
+		if !ok {
+			continue
+		}
+		for _, elem := range rawSlice {
+			rxMap := asJSONMap(elem)
+			if len(rxMap) == 0 || isBotOrSelfPayload(rxMap) {
+				continue
+			}
+			opMap := asJSONMap(rxMap["operator"])
+			userMap := asJSONMap(rxMap["user"])
+			senderMap := asJSONMap(rxMap["sender"])
+			if directID := firstNonEmptyString(
+				rxMap["openDingTalkId"],
+				rxMap["open_dingtalk_id"],
+				rxMap[metaKeySenderOpenID],
+				rxMap["senderOpenDingtalkId"],
+				rxMap["operatorId"],
+				rxMap["operator_id"],
+				rxMap["userId"],
+				rxMap["user_id"],
+				rxMap["uid"],
+				opMap["openDingTalkId"],
+				opMap["open_dingtalk_id"],
+				opMap["userId"],
+				opMap["id"],
+				userMap["openDingTalkId"],
+				userMap["open_dingtalk_id"],
+				userMap["userId"],
+				userMap["id"],
+				senderMap["openDingTalkId"],
+				senderMap["userId"],
+			); directID != "" {
+				if _, match := actors[directID]; match {
+					return directID
+				}
+			}
+			for _, listKey := range []string{"users", "userIds", "openDingTalkIds", "reactors", "operators"} {
+				uSlice, ok := rxMap[listKey].([]any)
+				if !ok {
+					continue
+				}
+				for _, uElem := range uSlice {
+					if s, isStr := uElem.(string); isStr {
+						trimmed := strings.TrimSpace(s)
+						if _, match := actors[trimmed]; match {
+							return trimmed
+						}
+						continue
+					}
+					uObj := asJSONMap(uElem)
+					if len(uObj) == 0 || isBotOrSelfPayload(uObj) {
+						continue
+					}
+					uid := firstNonEmptyString(
+						uObj["openDingTalkId"],
+						uObj["open_dingtalk_id"],
+						uObj[metaKeySenderOpenID],
+						uObj["senderOpenDingtalkId"],
+						uObj["operatorId"],
+						uObj["userId"],
+						uObj["user_id"],
+						uObj["uid"],
+						uObj["id"],
+					)
+					if _, match := actors[uid]; match {
+						return uid
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// EnrichEvent implements sdk.EventEnricher by optionally loading a bounded preceding group message
+// context window into ev.Metadata[sdk.MetaKeyContextWindow] when ContextWindowMessages > 0.
+func (c *Channel) EnrichEvent(ctx context.Context, ev sdk.Event) (sdk.Event, bool) {
+	if ev.Metadata == nil {
+		ev.Metadata = make(map[string]string)
+	}
+	if c == nil {
+		return ev, true
+	}
+	limit := c.cfg.EffectiveContextWindowMessages()
+	if limit <= 0 ||
+		ev.Kind == eventKindAction ||
+		ev.Kind == "card" ||
+		ev.Kind == eventKindReaction ||
+		strings.HasPrefix(strings.TrimSpace(ev.Text), "/") ||
+		!strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		return ev, true
+	}
+	target := strings.TrimSpace(ev.ThreadID)
+	if target == "" || strings.HasPrefix(target, "dm:") {
+		return ev, true
+	}
+
+	args := []string{
+		"chat", "+chat-messages",
+		"--open-conversation-id", target,
+		"--no-reactions",
+		"--limit", strconv.Itoa(limit + 1),
+		"-f", "json",
+	}
+	args = appendProfileFlag(args, c.cfg.Profile)
+
+	res, err := c.runJSON(ctx, args)
+	if err != nil {
+		return ev, true
+	}
+	items := extractHistoryItems(res)
+	if len(items) == 0 {
+		return ev, true
+	}
+
+	type windowLine struct {
+		ts    time.Time
+		hasTS bool
+		line  string
+	}
+	curMsgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID])
+	entries := make([]windowLine, 0, len(items))
+	for _, item := range items {
+		msgID := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
+		if curMsgID != "" && msgID == curMsgID {
+			continue
+		}
+		rawText, _, _, _ := extractDingTalkMessageAndAttachments(item)
+		clean := strings.Join(strings.Fields(cleanMentionText(rawText)), " ")
+		if clean == "" {
+			continue
+		}
+		clean = truncateContextRunes(clean, 240)
+		senderObj := asJSONMap(item["sender"])
+		senderLabel := firstNonEmptyString(
+			item["senderNick"],
+			senderObj["nick"],
+			senderObj["name"],
+		)
+		if senderLabel == "" {
+			if s, ok := item["sender"].(string); ok && strings.TrimSpace(s) != "" {
+				senderLabel = strings.TrimSpace(s)
+			}
+		}
+		if senderLabel == "" {
+			senderLabel = firstNonEmptyString(
+				item[metaKeySenderOpenID],
+				item["senderOpenDingtalkId"],
+				item["openDingTalkId"],
+				senderObj["openDingTalkId"],
+				"member",
+			)
+		}
+		ts, hasTS := parseEventTimestamp(item)
+		entries = append(entries, windowLine{
+			ts:    ts,
+			hasTS: hasTS,
+			line:  fmt.Sprintf("[%s]: %s", senderLabel, clean),
+		})
+	}
+	if len(entries) == 0 {
+		return ev, true
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].hasTS && entries[j].hasTS {
+			return entries[i].ts.Before(entries[j].ts)
+		}
+		return false
+	})
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		lines = append(lines, e.line)
+	}
+	ev.Metadata[sdk.MetaKeyContextWindow] = strings.Join(lines, "\n")
+	return ev, true
+}
+
+func truncateContextRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 func extractHistoryItems(res map[string]any) []map[string]any {

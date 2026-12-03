@@ -674,6 +674,9 @@ func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 
 // ShouldSkipProgressContext evaluates ShouldSkipProgress using the caller's context.
 func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bool {
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction") {
+		return true
+	}
 	ctx = e.AttachSubprocessContext(ctx, ev)
 	preview, err := e.PreviewAdmission(ev)
 	if err == nil && (preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow) {
@@ -898,7 +901,20 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	meta := cloneMap(ev.Metadata)
 	delete(meta, MetaTrustedControlPlane)
 
-	// Track A passive stream observation: auto-resolve pending group draft_reply items when owner replies in group.
+	// Track A passive stream observation: auto-resolve pending group draft_reply items when owner replies or reacts in group.
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction") {
+		if e.isConfiguredOwner(ev.ActorID) {
+			if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
+				logger.Warn(ctx, "failed observing owner reaction for radar auto-resolve", zap.Error(obsErr))
+			}
+		}
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              "ignored",
+			SuppressSourceReply: true,
+			DurationMS:          time.Since(start).Milliseconds(),
+		}, nil
+	}
 	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) {
 		if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
 			logger.Warn(ctx, "failed observing owner group activity for radar auto-resolve", zap.Error(obsErr))
@@ -1157,7 +1173,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
 		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
-		prompt := nonEmpty(ev.UntrustedPayload, route.Body)
+		prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
 			Prompt:   prompt,
 			Metadata: meta,
@@ -1188,7 +1204,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	// Stage 5: before_dispatch governance hooks.
 
-	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText])
+	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 	if e.plugins != nil {
 		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
 			Stage:     sdk.HookStageBeforeDispatch,
@@ -2056,13 +2072,22 @@ func mergeMap(dst, extra map[string]string) {
 	}
 }
 
-func composeUntrustedWithQuoted(untrustedPayload, body, quoted string) string {
+func composeUntrustedWithQuoted(untrustedPayload, body, quoted string, extraContext ...string) string {
 	base := nonEmpty(untrustedPayload, body)
-	q := strings.TrimSpace(quoted)
-	if q == "" || strings.Contains(base, q) {
+	var sections []string
+	if len(extraContext) > 0 {
+		if cw := strings.TrimSpace(extraContext[0]); cw != "" && !strings.Contains(base, cw) {
+			sections = append(sections, "[Recent Group Context]\n"+cw)
+		}
+	}
+	if q := strings.TrimSpace(quoted); q != "" && !strings.Contains(base, q) {
+		sections = append(sections, "[Quoted Context]\n"+q)
+	}
+	if len(sections) == 0 {
 		return base
 	}
-	return fmt.Sprintf("[Quoted Context]\n%s\n\n[Message]\n%s", q, base)
+	sections = append(sections, "[Message]\n"+base)
+	return strings.Join(sections, "\n\n")
 }
 
 func buildKBRetrievalQuery(routeBody, quotedText, ocrPlain, untrustedFallback string) string {

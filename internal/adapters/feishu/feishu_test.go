@@ -699,3 +699,90 @@ func TestFeishuMultiOptionCardConfirmLinkAndSelectedOptionCallback(t *testing.T)
 		t.Fatalf("expected ParseInboundEventWithBot metadata selected_option='tier-large', got ok=%v ev=%#v", ok, ev)
 	}
 }
+
+func TestFeishuReactionAutoResolveAndGroupContextWindow(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. HasActorActivitySince detects Owner reaction on target message om_q1 (ignoring non-owner and bot reactions).
+	pollCh := NewChannel(config.FeishuChannelConfig{
+		Enabled:               true,
+		BotOpenID:             "ou_bot",
+		RadarPollHistory:      true,
+		ContextWindowMessages: 3,
+	})
+	var pollArgs []string
+	pollCh.execFn = func(_ context.Context, _ string, args []string, _ string) (string, string, error) {
+		pollArgs = append([]string(nil), args...)
+		return `{
+			"ok": true,
+			"data": {
+				"items": [
+					{
+						"message_id": "om_q1",
+						"create_time": "1764755990000",
+						"sender": {"id": "ou_colleague", "sender_type": "user"},
+						"reactions": [
+							{"reaction_type": {"emoji_type": "DONE"}, "operator": {"operator_id": "ou_bot", "operator_type": "app"}},
+							{"reaction_type": {"emoji_type": "THUMBSUP"}, "operator": {"operator_id": "ou_owner", "operator_type": "user"}}
+						]
+					}
+				]
+			}
+		}`, "", nil
+	}
+	active, actor, err := pollCh.HasActorActivitySince(ctx, "oc_grp_rx", "om_q1", time.UnixMilli(1764756000000).UTC(), []string{"ou_owner"})
+	if err != nil || !active || actor != "ou_owner" {
+		t.Fatalf("expected Feishu HasActorActivitySince to detect Owner reaction on om_q1, got active=%v actor=%q err=%v", active, actor, err)
+	}
+	for _, a := range pollArgs {
+		if a == "--no-reactions" {
+			t.Fatalf("expected Feishu HasActorActivitySince NOT to pass --no-reactions, got %v", pollArgs)
+		}
+	}
+
+	// 2. Inbound im.message.reaction.created_v1 from Owner emits Kind="reaction" with reaction_target_id; non-owner is ignored.
+	ownerRxJSON := `{"header":{"event_id":"ev_fs_rx_1"},"event":{"message_id":"om_q1","reaction_type":{"emoji_type":"OK"},"operator_type":"user","user_id":{"open_id":"ou_owner"}}}`
+	rxEv, ok := ParseInboundEventWithBotAndOwners("im.message.reaction.created_v1", ownerRxJSON, "ou_bot", map[string]struct{}{"ou_owner": {}})
+	if !ok || rxEv.Kind != "reaction" || rxEv.Metadata["reaction_target_id"] != "om_q1" || rxEv.ActorID != "ou_owner" {
+		t.Fatalf("expected Owner reaction event parsed cleanly, got ok=%v ev=%#v", ok, rxEv)
+	}
+	otherRxJSON := `{"header":{"event_id":"ev_fs_rx_2"},"event":{"message_id":"om_q1","reaction_type":{"emoji_type":"OK"},"operator_type":"user","user_id":{"open_id":"ou_stranger"}}}`
+	if _, ok := ParseInboundEventWithBotAndOwners("im.message.reaction.created_v1", otherRxJSON, "ou_bot", map[string]struct{}{"ou_owner": {}}); ok {
+		t.Fatal("expected non-owner reaction event ignored")
+	}
+
+	// 3. EnrichEvent populates context_window for group messages while excluding current message_id!
+	pollCh.execFn = func(_ context.Context, _ string, _ []string, _ string) (string, string, error) {
+		return `{
+			"ok": true,
+			"data": {
+				"items": [
+					{"message_id": "om_1", "create_time": "1764756010000", "sender": {"id": "ou_alice", "sender_type": "user"}, "body": {"content": "{\"text\":\"billing webhook returned 504\"}"}},
+					{"message_id": "om_2", "create_time": "1764756020000", "sender": {"id": "ou_bob", "sender_type": "user"}, "body": {"content": "{\"text\":\"trace_id=trc-9988\"}"}},
+					{"message_id": "om_3", "create_time": "1764756030000", "sender": {"id": "ou_bob", "sender_type": "user"}, "body": {"content": "{\"text\":\"@XTwin take a look\"}"}}
+				]
+			}
+		}`, "", nil
+	}
+	enriched, keep := pollCh.EnrichEvent(ctx, sdk.Event{
+		ID:       "ev_fs_3",
+		Channel:  "feishu",
+		ActorID:  "ou_bob",
+		ThreadID: "oc_grp_rx",
+		Kind:     "im.message.receive_v1",
+		Text:     "take a look",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"message_id":        "om_3",
+		},
+	})
+	if !keep {
+		t.Fatal("expected Feishu EnrichEvent keep=true")
+	}
+	cw := enriched.Metadata["context_window"]
+	if !strings.Contains(cw, "billing webhook returned 504") ||
+		!strings.Contains(cw, "trace_id=trc-9988") ||
+		strings.Contains(cw, "take a look") {
+		t.Fatalf("unexpected Feishu context_window: %q", cw)
+	}
+}
