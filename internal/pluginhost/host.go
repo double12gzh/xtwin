@@ -90,8 +90,12 @@ func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Hos
 		manifests = append(manifests, inline)
 	}
 
+	wsRoot := ""
+	if cfg != nil {
+		wsRoot = cfg.WorkspaceRoot
+	}
 	for _, m := range manifests {
-		if err := h.mountManifest(m); err != nil {
+		if err := h.mountManifest(m, wsRoot); err != nil {
 			return nil, err
 		}
 	}
@@ -140,7 +144,7 @@ func discoverManifests(pluginsDir string) ([]sdk.PluginManifest, error) {
 	return manifests, nil
 }
 
-func (h *Host) mountManifest(m sdk.PluginManifest) error {
+func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 	name := strings.ToLower(strings.TrimSpace(m.Name))
 	if name == "" {
 		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("plugin manifest %s missing name", m.SourcePath))
@@ -152,7 +156,7 @@ func (h *Host) mountManifest(m sdk.PluginManifest) error {
 
 	switch m.Transport {
 	case sdk.TransportDeclarative, "":
-		pack, err := loadDeclarativePack(m)
+		pack, err := loadDeclarativePack(m, wsRoot)
 		if err != nil {
 			return err
 		}

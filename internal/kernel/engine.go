@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -236,6 +237,7 @@ type Engine struct {
 	resourceTools       *ResourceToolProvider
 	taskTools           *TaskHandbackToolProvider
 	handoffTools        *TaskHandoffToolProvider
+	skillRefTools       *pluginhost.SkillReferenceToolProvider
 	menuRegistry        *MenuIntentRegistry
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
@@ -277,12 +279,16 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	}
 	var (
 		resTools       *ResourceToolProvider
+		skillRefTools  *pluginhost.SkillReferenceToolProvider
 		stormCoalescer *StormCoalescer
 		defaultAgent   string
 	)
 	if cfg != nil {
 		if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
 			resTools = NewResourceToolProvider(cfg.Workspace.DataDir)
+		}
+		if strings.TrimSpace(cfg.Workspace.PluginsDir) != "" {
+			skillRefTools = pluginhost.NewSkillReferenceToolProvider(cfg.Workspace.PluginsDir)
 		}
 		stormCoalescer = NewStormCoalescer(cfg.Admission.StormWindowDuration())
 		defaultAgent = cfg.Roles.Default
@@ -307,6 +313,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		resourceTools:       resTools,
 		taskTools:           taskTools,
 		handoffTools:        handoffTools,
+		skillRefTools:       skillRefTools,
 		menuRegistry:        NewMenuIntentRegistry(),
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
@@ -360,7 +367,7 @@ func (e *Engine) StormCoalescer() *StormCoalescer {
 // BuiltinToolProvider composes Engine's built-in resource__read_chunk, task__handback_followup,
 // and task__handoff providers with optional extra providers (e.g. KB + MCP).
 func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider {
-	all := make([]sdk.ToolProvider, 0, len(extra)+3)
+	all := make([]sdk.ToolProvider, 0, len(extra)+4)
 	if e != nil {
 		if e.resourceTools != nil {
 			all = append(all, e.resourceTools)
@@ -370,6 +377,9 @@ func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider
 		}
 		if e.handoffTools != nil {
 			all = append(all, e.handoffTools)
+		}
+		if e.skillRefTools != nil {
+			all = append(all, e.skillRefTools)
 		}
 	}
 	all = append(all, extra...)

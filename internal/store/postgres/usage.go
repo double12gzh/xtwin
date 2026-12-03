@@ -128,6 +128,11 @@ func (s *Store) MonthlyUsageSummary(ctx context.Context, yearMonth string, limit
 	return summary, nil
 }
 
+// AgentUsageProfiles returns per-agent token & cache profiles for yearMonth ("YYYY-MM", defaults to current UTC month).
+func (s *Store) AgentUsageProfiles(ctx context.Context, yearMonth string) ([]store.AgentUsageProfile, error) {
+	return store.QueryAgentUsageProfiles(ctx, s.db, true, yearMonth, time.Now().UTC())
+}
+
 func round6(v float64) float64 {
 	return math.Round(v*1_000_000) / 1_000_000
 }

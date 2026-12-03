@@ -433,3 +433,46 @@ func TestDoctorSemanticExitCodesAndMacOSTCCCheck(t *testing.T) {
 		t.Fatalf("expected HealthWarning for ~/Documents workspace on darwin, got hasTCC=%v chk=%#v", hasTCC, tccCheck)
 	}
 }
+
+func TestDoctorPromptCharacterBudgetWarning(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	soulFile := filepath.Join(ws, "SOUL.md")
+	if err := os.WriteFile(soulFile, []byte(strings.Repeat("a", 25000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: ws,
+		ConfigPath:    filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "prompt-budget-ws",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "ops-bot"},
+		Agents:   map[string]config.AgentConfig{"ops-bot": {SoulFile: soulFile}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	chk := findDoctorCheck(t, sum, "prompt_budget")
+	if chk.State != sdk.HealthWarning || !strings.Contains(chk.Detail, "ops-bot") {
+		t.Fatalf("expected prompt_budget HealthWarning for >24000 rune prompt, got %#v", chk)
+	}
+	if sum.ExitCode != ExitCodeHealthy {
+		t.Fatalf("expected soft prompt_budget warning to keep exit_code=0, got %d", sum.ExitCode)
+	}
+}

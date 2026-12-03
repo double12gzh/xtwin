@@ -1054,4 +1054,36 @@ func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testin
 	}); !errors.Is(err, errcode.ErrGateBlocked) {
 		t.Fatalf("expected ErrGateBlocked at maxHops=2, got %v", err)
 	}
+
+	// AgentUsageProfiles conformance (Task 18).
+	if err := repo.RecordUsage(ctx, store.UsageEntry{
+		RequestID:           "req-prof-1",
+		Actor:               "u1",
+		AgentName:           "ops-recommender-agent",
+		Executor:            "openai",
+		Model:               "model-pro",
+		PromptTokens:        10000,
+		CompletionTokens:    1000,
+		CacheReadTokens:     8000,
+		CacheCreationTokens: 500,
+		TotalTokens:         11000,
+		CostUSD:             0.045,
+		CreatedAt:           "2026-10-15T12:00:00Z",
+	}); err != nil {
+		t.Fatalf("RecordUsage(profile) failed: %v", err)
+	}
+	profiles, err := repo.AgentUsageProfiles(ctx, "2026-10")
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("expected 1 AgentUsageProfile for 2026-10, got %+v err=%v", profiles, err)
+	}
+	prof := profiles[0]
+	if prof.AgentName != "ops-recommender-agent" ||
+		prof.Calls != 1 ||
+		prof.TotalPromptTokens != 10000 ||
+		prof.TotalCompletionTokens != 1000 ||
+		prof.TotalCacheReadTokens != 8000 ||
+		prof.TotalCacheCreationTokens != 500 ||
+		prof.ActualCostUSD != 0.045 {
+		t.Fatalf("unexpected AgentUsageProfile: %+v", prof)
+	}
 }

@@ -241,6 +241,9 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	if hoTools := kernel.NewTaskHandoffToolProvider(st, st, cfg.Gate.EffectiveMaxHandoffHops()); hoTools != nil {
 		toolProviders = append(toolProviders, hoTools)
 	}
+	if srTools := pluginhost.NewSkillReferenceToolProvider(cfg.Workspace.PluginsDir); srTools != nil {
+		toolProviders = append(toolProviders, srTools)
+	}
 	if len(cfg.RemoteNodes) > 0 {
 		if nodeTools := node.NewToolProvider(cfg.RemoteNodes); nodeTools != nil {
 			toolProviders = append(toolProviders, nodeTools)

@@ -213,6 +213,93 @@ func (s *Store) monthlyUsageSummaryAt(ctx context.Context, yearMonth string, lim
 	return summary, nil
 }
 
+// AgentUsageProfile captures empirical monthly token, cache-read, and USD cost totals for one agent.
+type AgentUsageProfile struct {
+	AgentName                string  `json:"agent_name"`
+	PrimaryModel             string  `json:"primary_model,omitempty"`
+	Calls                    int     `json:"calls"`
+	TotalPromptTokens        int     `json:"total_prompt_tokens"`
+	TotalCompletionTokens    int     `json:"total_completion_tokens"`
+	TotalCacheReadTokens     int     `json:"total_cache_read_tokens"`
+	TotalCacheCreationTokens int     `json:"total_cache_creation_tokens"`
+	ActualCostUSD            float64 `json:"actual_cost_usd"`
+}
+
+// AgentUsageProfiles returns per-agent token & cache profiles for yearMonth ("YYYY-MM", defaults to current UTC month).
+func (s *Store) AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error) {
+	return QueryAgentUsageProfiles(ctx, s.db, false, yearMonth, time.Now().UTC())
+}
+
+// QueryAgentUsageProfiles queries per-agent token, cache, and cost totals across SQLite or PostgreSQL.
+func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yearMonth string, now time.Time) ([]AgentUsageProfile, error) {
+	ym := strings.TrimSpace(yearMonth)
+	if ym == "" {
+		ym = now.UTC().Format("2006-01")
+	}
+	monthStart, err := time.Parse("2006-01", ym)
+	if err != nil {
+		return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid month %q (expected YYYY-MM)", ym)).Wrap(err)
+	}
+	monthStart = monthStart.UTC()
+	monthEnd := monthStart.AddDate(0, 1, 0)
+
+	q := `
+		SELECT agent_name,
+		       COALESCE(MAX(model), '') AS primary_model,
+		       COUNT(*) AS calls,
+		       COALESCE(SUM(prompt_tokens), 0),
+		       COALESCE(SUM(completion_tokens), 0),
+		       COALESCE(SUM(cache_read_tokens), 0),
+		       COALESCE(SUM(cache_creation_tokens), 0),
+		       COALESCE(SUM(cost_usd), 0)
+		FROM usage_logs
+		WHERE created_at >= ? AND created_at < ?
+		GROUP BY agent_name
+		ORDER BY SUM(cost_usd) DESC, SUM(prompt_tokens) DESC, agent_name ASC`
+	if postgres {
+		q = `
+		SELECT agent_name,
+		       COALESCE(MAX(model), '') AS primary_model,
+		       COUNT(*) AS calls,
+		       COALESCE(SUM(prompt_tokens), 0),
+		       COALESCE(SUM(completion_tokens), 0),
+		       COALESCE(SUM(cache_read_tokens), 0),
+		       COALESCE(SUM(cache_creation_tokens), 0),
+		       COALESCE(SUM(cost_usd), 0)
+		FROM usage_logs
+		WHERE created_at >= $1 AND created_at < $2
+		GROUP BY agent_name
+		ORDER BY SUM(cost_usd) DESC, SUM(prompt_tokens) DESC, agent_name ASC`
+	}
+
+	rows, err := db.QueryContext(ctx, q, monthStart.Format(time.RFC3339), monthEnd.Format(time.RFC3339))
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]AgentUsageProfile, 0, 8)
+	for rows.Next() {
+		var p AgentUsageProfile
+		var cost float64
+		if scanErr := rows.Scan(
+			&p.AgentName,
+			&p.PrimaryModel,
+			&p.Calls,
+			&p.TotalPromptTokens,
+			&p.TotalCompletionTokens,
+			&p.TotalCacheReadTokens,
+			&p.TotalCacheCreationTokens,
+			&cost,
+		); scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		p.ActualCostUSD = round6(cost)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func round6(v float64) float64 {
 	return math.Round(v*1_000_000) / 1_000_000
 }

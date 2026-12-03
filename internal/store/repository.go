@@ -110,6 +110,7 @@ type AlertCooldownStore interface {
 type UsageStore interface {
 	RecordUsage(ctx context.Context, entry UsageEntry) error
 	MonthlyUsageSummary(ctx context.Context, yearMonth string, limitUSD, warnPct float64) (UsageSummary, error)
+	AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error)
 }
 
 // SessionStore persists conversation thread bindings for stateful CLI/executor sessions.
