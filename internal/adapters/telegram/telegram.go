@@ -293,20 +293,44 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	if card.AgentName != "" {
 		lines = append(lines, fmt.Sprintf("Target Agent: %s", card.AgentName))
 	}
+	question := strings.TrimSpace(card.Question)
+	if question == "" && card.Metadata != nil {
+		question = strings.TrimSpace(card.Metadata["question"])
+	}
+	if question != "" {
+		lines = append(lines, "", "Question: "+question)
+	}
 	if strings.TrimSpace(card.Summary) != "" {
 		lines = append(lines, "", strings.TrimSpace(card.Summary))
 	}
-
-	markup := tgInlineMarkup{
-		InlineKeyboard: [][]tgInlineButton{
-			{
-				{Text: "Approve", CallbackData: callbackPrefix + "approve:" + card.ApprovalID},
-				{Text: "Defer", CallbackData: callbackPrefix + "defer:" + card.ApprovalID},
-				{Text: "Reject", CallbackData: callbackPrefix + "reject:" + card.ApprovalID},
-			},
-		},
+	if card.Metadata != nil {
+		if confirmURL := strings.TrimSpace(card.Metadata["confirm_url"]); confirmURL != "" {
+			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
+		}
 	}
-	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
+
+	var markup tgInlineMarkup
+	hasOptions := false
+	for _, rawOpt := range card.Options {
+		if strings.TrimSpace(rawOpt) != "" {
+			hasOptions = true
+			break
+		}
+	}
+	switch {
+	case hasOptions:
+		rows := make([][]tgInlineButton, 0, len(card.Options)+1)
+		for idx, rawOpt := range card.Options {
+			opt := strings.TrimSpace(rawOpt)
+			if opt == "" {
+				continue
+			}
+			cbData := fmt.Sprintf("opt:%d:%s", idx, card.ApprovalID)
+			rows = append(rows, []tgInlineButton{{Text: opt, CallbackData: cbData}})
+		}
+		rows = append(rows, []tgInlineButton{{Text: "Reject", CallbackData: callbackPrefix + "reject:" + card.ApprovalID}})
+		markup = tgInlineMarkup{InlineKeyboard: rows}
+	case strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply):
 		row := make([]tgInlineButton, 0, 3)
 		if strings.TrimSpace(card.Summary) != "" {
 			row = append(row, tgInlineButton{Text: "Send Reply", CallbackData: callbackPrefix + "send_draft_reply:" + card.ApprovalID})
@@ -316,6 +340,16 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 			tgInlineButton{Text: "Ignore", CallbackData: callbackPrefix + "ignore_draft:" + card.ApprovalID},
 		)
 		markup = tgInlineMarkup{InlineKeyboard: [][]tgInlineButton{row}}
+	default:
+		markup = tgInlineMarkup{
+			InlineKeyboard: [][]tgInlineButton{
+				{
+					{Text: "Approve", CallbackData: callbackPrefix + "approve:" + card.ApprovalID},
+					{Text: "Defer", CallbackData: callbackPrefix + "defer:" + card.ApprovalID},
+					{Text: "Reject", CallbackData: callbackPrefix + "reject:" + card.ApprovalID},
+				},
+			},
+		}
 	}
 	rawRes, err := c.callAPI(ctx, c.client, "sendMessage", map[string]any{
 		"chat_id":      target,
@@ -466,7 +500,7 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 		if cq.From.IsBot {
 			return sdk.Event{}, "", false
 		}
-		action, approvalID, valid := parseCallbackData(cq.Data)
+		action, approvalID, selectedOptIdx, valid := parseCallbackDataWithOption(cq.Data)
 		if !valid {
 			return sdk.Event{}, cq.ID, false
 		}
@@ -481,6 +515,14 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 			}
 			cbToken = fmt.Sprintf("%d:%d", cq.Message.Chat.ID, cq.Message.MessageID)
 		}
+		meta := map[string]string{
+			"approval_id":    approvalID,
+			"action":         action,
+			"callback_token": cbToken,
+		}
+		if selectedOptIdx != "" {
+			meta["selected_option_index"] = selectedOptIdx
+		}
 		return sdk.Event{
 			ID:        fmt.Sprintf("tg:cb:%d", upd.UpdateID),
 			Channel:   "telegram",
@@ -489,11 +531,7 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 			ThreadID:  chatID,
 			Kind:      "action",
 			Text:      action,
-			Metadata: map[string]string{
-				"approval_id":    approvalID,
-				"action":         action,
-				"callback_token": cbToken,
-			},
+			Metadata:  meta,
 			Timestamp: time.Now().UTC(),
 		}, cq.ID, true
 	}
@@ -697,6 +735,30 @@ func normalizeMessageTextWithMention(raw, botUsername string, isGroup bool) (str
 		return "", false, false
 	}
 	return strings.TrimSpace(out), true, mentioned
+}
+
+func parseCallbackDataWithOption(data string) (action, approvalID, selectedOptionIdx string, ok bool) {
+	trimmed := strings.TrimSpace(data)
+	optRest := ""
+	switch {
+	case strings.HasPrefix(trimmed, "opt:"):
+		optRest = strings.TrimPrefix(trimmed, "opt:")
+	case strings.HasPrefix(trimmed, callbackPrefix+"opt:"):
+		optRest = strings.TrimPrefix(trimmed, callbackPrefix+"opt:")
+	}
+	if optRest != "" {
+		rawIdx, aprID, found := strings.Cut(optRest, ":")
+		if !found || strings.TrimSpace(aprID) == "" {
+			return "", "", "", false
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(rawIdx))
+		if err != nil || idx < 0 {
+			return "", "", "", false
+		}
+		return "approve", strings.TrimSpace(aprID), strconv.Itoa(idx), true
+	}
+	action, approvalID, ok = parseCallbackData(trimmed)
+	return action, approvalID, "", ok
 }
 
 func parseCallbackData(data string) (action, approvalID string, ok bool) {

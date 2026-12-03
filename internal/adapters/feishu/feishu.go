@@ -371,19 +371,28 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 	}
 	if eventKey == "card.action.trigger" {
 		if act, ok := ParseCardActionEvent(rawLine); ok {
+			meta := map[string]string{
+				"approval_id":    act.ApprovalID,
+				"action":         act.Action,
+				"callback_token": act.CallbackToken,
+				"event_key":      eventKey,
+			}
+			if strings.TrimSpace(act.SelectedOption) != "" {
+				meta["selected_option"] = strings.TrimSpace(act.SelectedOption)
+			}
+			for k, v := range act.Metadata {
+				if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+					meta[k] = v
+				}
+			}
 			return sdk.Event{
-				ID:       fmt.Sprintf("card:%s:%s", act.ApprovalID, act.CallbackToken),
-				Channel:  "feishu",
-				ActorID:  act.ActorID,
-				ThreadID: act.ThreadID,
-				Kind:     "action",
-				Text:     act.Action,
-				Metadata: map[string]string{
-					"approval_id":    act.ApprovalID,
-					"action":         act.Action,
-					"callback_token": act.CallbackToken,
-					"event_key":      eventKey,
-				},
+				ID:        fmt.Sprintf("card:%s:%s", act.ApprovalID, act.CallbackToken),
+				Channel:   "feishu",
+				ActorID:   act.ActorID,
+				ThreadID:  act.ThreadID,
+				Kind:      "action",
+				Text:      act.Action,
+				Metadata:  meta,
 				Timestamp: time.Now().UTC(),
 			}, true
 		}

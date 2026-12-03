@@ -526,3 +526,168 @@ func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
 		t.Fatalf("expected second proactive digest within 8h cooldown to be suppressed, got sent=%v count=%d err=%v", sent2, proactiveSent, err)
 	}
 }
+
+func TestEditDraftControlCommandConfirmURLAndOptionIndexResolution(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "c3-radar-ws",
+			TaskIDPrefix: "C",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"u_owner"}, OwnerDMThreadID: "dm_owner_1"},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	icCh := &mockRadarInteractiveChannel{name: "dingtalk"}
+	eng := NewEngine(cfg, st, &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{icCh}})
+	eng.SetActionConfirmURLMinter(func(apr store.Approval, _ time.Duration) string {
+		return "https://console.internal.test/act/tok-" + apr.ID
+	})
+
+	// 1. Router parses /edit <APR-ID> <revised reply> as ActionEditDraft on LaneInteractive.
+	parsed := eng.ParseRoute("/edit C-APR-001 Revised production timeline: 15m ETA.")
+	if parsed.Mode != RouteModeControl || parsed.Action != ActionEditDraft || parsed.Arg != "C-APR-001" || parsed.Body != "Revised production timeline: 15m ETA." {
+		t.Fatalf("unexpected /edit route parse: %+v", parsed)
+	}
+	if lane := ClassifyEventLane(eng.Router(), sdk.Event{Text: "/edit C-APR-001 hi"}); lane != LaneInteractive {
+		t.Fatalf("expected /edit on LaneInteractive, got %s", lane)
+	}
+
+	// 2. Create draft_reply via deliverRadarDraftCard -> card carries confirm_url, Question, Options, and ExternalRef.
+	draftPayload := ApprovalPayload{
+		SourceKind:      sdk.SourceKindIMGroup,
+		SourceChatID:    "cid_grp_edit",
+		SourceMessageID: "msg_root_edit",
+		OriginalText:    "When will the fix ship?",
+		DraftReply:      "Initial draft reply.",
+		Question:        "How should we respond?",
+		Options:         []string{"Ship now", "Hold for QA"},
+	}
+	draftApr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Ship ETA", draftPayload, "dingtalk", "dm_owner_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.deliverRadarDraftCard(ctx, &draftApr, draftPayload, "dm_owner_1")
+	if len(icCh.sentCards) != 1 {
+		t.Fatalf("expected 1 interactive draft card, got %d", len(icCh.sentCards))
+	}
+	sentCard := icCh.sentCards[0].Card
+	if sentCard.Metadata["confirm_url"] != "https://console.internal.test/act/tok-"+draftApr.ID ||
+		sentCard.Question != "How should we respond?" || len(sentCard.Options) != 2 {
+		t.Fatalf("expected confirm_url, Question, and Options on interactive draft card, got %+v", sentCard)
+	}
+
+	// Non-owner /edit must fail with ErrUnauthorized.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev_edit_unauth",
+		Channel: "dingtalk",
+		ActorID: "u_intruder",
+		Text:    "/edit " + draftApr.ID + " spoofed reply",
+	}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner /edit, got %v", err)
+	}
+
+	// Missing revised text must fail with ErrParamInvalid.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev_edit_empty",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/edit " + draftApr.ID,
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for empty /edit text, got %v", err)
+	}
+
+	// Valid owner /edit sends revised reply to cid_grp_edit AND updates interactive DM card via ExternalRef!
+	editRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_edit_ok",
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm_owner_1",
+		Text:     "/edit " + draftApr.ID + " Confirmed: fix rolls out in 10 minutes.",
+	})
+	if err != nil || editRes.Status != RouteModeControl || !strings.Contains(editRes.Reply, draftApr.ID) {
+		t.Fatalf("expected /edit control success, got res=%+v err=%v", editRes, err)
+	}
+	if len(icCh.sentMsgs) != 1 || icCh.sentMsgs[0].ThreadID != "cid_grp_edit" || !strings.Contains(icCh.sentMsgs[0].Text, "Confirmed: fix rolls out in 10 minutes.") {
+		t.Fatalf("expected revised reply sent to cid_grp_edit, got %+v", icCh.sentMsgs)
+	}
+	if len(icCh.updatedCards) != 1 || icCh.updatedCards[0].Token != "card_ref_"+draftApr.ID {
+		t.Fatalf("expected interactive DM card updated in-place after /edit, got %+v", icCh.updatedCards)
+	}
+
+	// 3. Plain-text channel fallback appends Confirm / Edit in Browser & Confirm in Browser links!
+	plainCh := &mockRadarPlainChannel{name: "dingtalk"}
+	engPlain := NewEngine(cfg, st, &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{plainCh}})
+	engPlain.SetActionConfirmURLMinter(func(apr store.Approval, _ time.Duration) string {
+		return "https://console.internal.test/act/tok-" + apr.ID
+	})
+	plainDraft, err := engPlain.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Plain draft", draftPayload, "dingtalk", "dm_owner_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	engPlain.deliverRadarDraftCard(ctx, &plainDraft, draftPayload, "dm_owner_1")
+	if len(plainCh.sentMsgs) != 1 || !strings.Contains(plainCh.sentMsgs[0].Text, "Confirm / Edit in Browser: https://console.internal.test/act/tok-"+plainDraft.ID) {
+		t.Fatalf("expected Confirm / Edit in Browser link in plain draft notice, got %+v", plainCh.sentMsgs)
+	}
+
+	plainApr, err := engPlain.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Plain task", ApprovalPayload{Prompt: "echo task"}, "dingtalk", "cid_grp_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	engPlain.deliverApprovalCard(ctx, plainApr, sdk.Event{Channel: "dingtalk", ThreadID: "cid_grp_1"}, "echo task")
+	if len(plainCh.sentMsgs) != 2 || !strings.Contains(plainCh.sentMsgs[1].Text, "Confirm in Browser: https://console.internal.test/act/tok-"+plainApr.ID) {
+		t.Fatalf("expected Confirm in Browser link in plain approval notice, got %+v", plainCh.sentMsgs)
+	}
+
+	// 4. /edit on a non-draft_reply approval must be rejected with ErrParamInvalid.
+	if _, err := engPlain.HandleEvent(ctx, sdk.Event{
+		ID:      "ev_edit_wrong_kind",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/edit " + plainApr.ID + " should fail",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid when /edit targets task_dispatch approval, got %v", err)
+	}
+
+	// 5. selected_option_index resolves against pendingPayload.Options in Engine.HandleAction.
+	optApr, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Choose strategy", ApprovalPayload{
+		Prompt:   "deploy service",
+		Question: "Pick rollout mode",
+		Options:  []string{"canary", "blue-green"},
+	}, "telegram", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, badIdxErr := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: optApr.ID,
+		Action:     "approve",
+		ActorID:    "u_owner",
+		Channel:    "telegram",
+		Metadata:   map[string]string{"selected_option_index": "5"},
+	}); !errors.Is(badIdxErr, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid on out-of-range selected_option_index, got %v", badIdxErr)
+	}
+	outOpt, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: optApr.ID,
+		Action:     "approve",
+		ActorID:    "u_owner",
+		Channel:    "telegram",
+		Metadata:   map[string]string{"selected_option_index": "1"},
+	})
+	if err != nil || outOpt.Status != store.ApprovalApproved {
+		t.Fatalf("expected selected_option_index=1 to approve cleanly, got out=%+v err=%v", outOpt, err)
+	}
+}

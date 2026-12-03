@@ -384,3 +384,84 @@ func TestTelegramDownloadAttachmentAndSizeCap(t *testing.T) {
 		t.Fatalf("expected reply_to=90 and root_message_id=80, got ok=%v meta=%#v", okReply, updReplyChain.Metadata)
 	}
 }
+
+func TestTelegramMultiOptionCardConfirmLinkAndCompactCallbackData(t *testing.T) {
+	t.Setenv("TEST_TG_TOKEN_OPT", "123456:mock-token")
+
+	var sentPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sentPayload)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"result": map[string]any{"message_id": 77, "chat": map[string]any{"id": 1001, "type": "private"}},
+		})
+	}))
+	defer srv.Close()
+
+	ch := NewChannel(config.TelegramChannelConfig{
+		Enabled:       true,
+		TokenEnv:      "TEST_TG_TOKEN_OPT",
+		APIBase:       srv.URL,
+		DefaultChatID: "1001",
+	})
+
+	longOption := "Approve progressive canary rollout with automatic error-budget rollback guard"
+	if _, err := ch.SendApprovalCard(context.Background(), "1001", sdk.ApprovalCard{
+		ApprovalID: "T-APR-009",
+		Kind:       sdk.ApprovalKindTaskDispatch,
+		Subject:    "Canary release",
+		Question:   "Select release policy",
+		Options:    []string{longOption, "Hold until Monday"},
+		Metadata: map[string]string{
+			"confirm_url": "https://console.internal.test/act/tok_tg_9",
+		},
+	}); err != nil {
+		t.Fatalf("SendApprovalCard with options failed: %v", err)
+	}
+
+	text, _ := sentPayload["text"].(string)
+	if !strings.Contains(text, "[Open Confirm / Edit Page](https://console.internal.test/act/tok_tg_9)") ||
+		!strings.Contains(text, "Select release policy") {
+		t.Fatalf("expected confirm_url link and Question in Telegram message text, got:\n%s", text)
+	}
+
+	rawMarkup, _ := json.Marshal(sentPayload["reply_markup"])
+	var parsedMarkup tgInlineMarkup
+	if err := json.Unmarshal(rawMarkup, &parsedMarkup); err != nil {
+		t.Fatalf("failed unmarshaling reply_markup: %v", err)
+	}
+	var sawOpt0, sawOpt1, sawReject bool
+	for _, row := range parsedMarkup.InlineKeyboard {
+		for _, btn := range row {
+			if len(btn.CallbackData) >= 64 {
+				t.Fatalf("Telegram callback_data exceeds 64-byte limit (%d bytes): %q", len(btn.CallbackData), btn.CallbackData)
+			}
+			switch btn.CallbackData {
+			case "opt:0:T-APR-009":
+				sawOpt0 = true
+			case "opt:1:T-APR-009":
+				sawOpt1 = true
+			case "xtwin:reject:T-APR-009":
+				sawReject = true
+			}
+		}
+	}
+	if !sawOpt0 || !sawOpt1 || !sawReject {
+		t.Fatalf("expected compact opt:0, opt:1, and reject inline buttons, got %+v", parsedMarkup)
+	}
+
+	ev, cqID, ok := ParseUpdate(tgUpdate{
+		UpdateID: 700,
+		CallbackQuery: &tgCallbackQuery{
+			ID:      "cq-opt-1",
+			From:    tgUser{ID: 55, Username: "alice"},
+			Message: &tgMessage{MessageID: 77, Chat: tgChat{ID: 1001, Type: "private"}},
+			Data:    "opt:1:T-APR-009",
+		},
+	}, "xtwin_bot", nil)
+	if !ok || cqID != "cq-opt-1" || ev.Kind != "action" || ev.Metadata["action"] != "approve" ||
+		ev.Metadata["approval_id"] != "T-APR-009" || ev.Metadata["selected_option_index"] != "1" {
+		t.Fatalf("unexpected parsed Telegram option callback: ok=%v cqID=%q ev=%#v", ok, cqID, ev)
+	}
+}

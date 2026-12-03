@@ -663,3 +663,39 @@ func TestFeishuSubprocessLimiterWrapsCommandsAndDownload(t *testing.T) {
 		t.Fatalf("expected 2 subprocess acquires & releases across Send and DownloadAttachment, got acquires=%d releases=%d", acquires, releases)
 	}
 }
+
+func TestFeishuMultiOptionCardConfirmLinkAndSelectedOptionCallback(t *testing.T) {
+	card := BuildApprovalCard(sdk.ApprovalCard{
+		ApprovalID: "APR-FS-OPT-1",
+		Kind:       sdk.ApprovalKindTaskDispatch,
+		Subject:    "Scale worker pool",
+		AgentName:  "ops",
+		Question:   "Which cluster tier?",
+		Options:    []string{"tier-small", "tier-large"},
+		Metadata: map[string]string{
+			"confirm_url": "https://console.internal.test/act/tok_fs_1",
+		},
+	})
+	rawBytes, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStr := string(rawBytes)
+	if !strings.Contains(rawStr, "[Open Confirm / Edit Page](https://console.internal.test/act/tok_fs_1)") ||
+		!strings.Contains(rawStr, "Which cluster tier?") ||
+		!strings.Contains(rawStr, `"selected_option":"tier-small"`) ||
+		!strings.Contains(rawStr, `"selected_option":"tier-large"`) ||
+		!strings.Contains(rawStr, `"action":"reject"`) {
+		t.Fatalf("expected confirm_url link, question, option buttons, and Reject in Feishu card, got: %s", rawStr)
+	}
+
+	cbJSON := `{"event":{"token":"tok_fs_opt","operator":{"open_id":"ou_owner"},"context":{"open_chat_id":"oc_1"},"action":{"value":{"action":"approve","approval_id":"APR-FS-OPT-1","selected_option":"tier-large"}}}}`
+	act, ok := ParseCardActionEvent(cbJSON)
+	if !ok || act.SelectedOption != "tier-large" {
+		t.Fatalf("expected ParseCardActionEvent SelectedOption='tier-large', got ok=%v act=%#v", ok, act)
+	}
+	ev, ok := ParseInboundEventWithBot("card.action.trigger", cbJSON, "ou_bot")
+	if !ok || ev.Metadata["selected_option"] != "tier-large" {
+		t.Fatalf("expected ParseInboundEventWithBot metadata selected_option='tier-large', got ok=%v ev=%#v", ok, ev)
+	}
+}

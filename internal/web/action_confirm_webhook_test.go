@@ -543,3 +543,78 @@ func TestMultiSourceWebhookIngressSecretsMaxBytesAndObserveMode(t *testing.T) {
 		t.Fatalf("expected 3rd executor call after Dispatcher drain, got %d", len(capExec.requests))
 	}
 }
+
+func TestMintActionConfirmURLAndWorkspaceSharedHMAC(t *testing.T) {
+	t.Setenv("TEST_WEB_TOKEN_URL", "url-token-secret")
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{Name: "ws-act-url", DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "U"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "ops-bot"},
+		Agents:    map[string]config.AgentConfig{"ops-bot": {RoutePrefix: "/ops"}},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Web: config.WebConfig{
+			Enabled:      true,
+			Addr:         "0.0.0.0:9090",
+			PublicURL:    "https://console.internal.test:8443/",
+			AuthTokenEnv: "TEST_WEB_TOKEN_URL",
+		},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "U", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	srv, err := New(Options{
+		Config: cfg,
+		Store:  st,
+		Host:   host,
+		Engine: eng,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "ops-bot", "Public URL confirm", kernel.ApprovalPayload{
+		SourceKind:   sdk.SourceKindIMGroup,
+		SourceChatID: "cid_pub_1",
+		DraftReply:   "Draft via public URL",
+	}, "dingtalk", "cid_pub_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fullURL := srv.MintActionConfirmURL(apr, 24*time.Hour)
+	if !strings.HasPrefix(fullURL, "https://console.internal.test:8443/act/") {
+		t.Fatalf("expected PublicURL base on MintActionConfirmURL, got %q", fullURL)
+	}
+
+	// Standalone MintWorkspaceActionConfirmURL using persisted .web-session-key must produce a token accepted by srv!
+	standaloneURL := MintWorkspaceActionConfirmURL(cfg, apr, 24*time.Hour)
+	if !strings.HasPrefix(standaloneURL, "https://console.internal.test:8443/act/") {
+		t.Fatalf("expected standalone MintWorkspaceActionConfirmURL to use PublicURL, got %q", standaloneURL)
+	}
+	req := httptest.NewRequest(http.MethodGet, standaloneURL, http.NoBody)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected GET %s accepted by Server (including PublicURL host guard), got %d: %s", standaloneURL, rec.Code, rec.Body.String())
+	}
+
+	// Without PublicURL, wildcard listen addr normalizes cleanly to http://127.0.0.1:9090/act/...
+	cfgNoPub := *cfg
+	cfgNoPub.Web.PublicURL = ""
+	fallbackURL := MintWorkspaceActionConfirmURL(&cfgNoPub, apr, 24*time.Hour)
+	if !strings.HasPrefix(fallbackURL, "http://127.0.0.1:9090/act/") {
+		t.Fatalf("expected normalized listen addr fallback URL, got %q", fallbackURL)
+	}
+}

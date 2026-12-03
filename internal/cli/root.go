@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	pgstore "github.com/double12gzh/xtwin/internal/store/postgres"
+	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -90,6 +92,12 @@ func (r *runtimeDeps) newEngine() *kernel.Engine {
 	}
 	if r.kbGraduator != nil {
 		eng.SetKBGraduator(r.kbGraduator)
+	}
+	if r.cfg != nil && (r.cfg.Web.Enabled || strings.TrimSpace(r.cfg.Web.PublicURL) != "") {
+		cfgRef := r.cfg
+		eng.SetActionConfirmURLMinter(func(apr store.Approval, ttl time.Duration) string {
+			return web.MintWorkspaceActionConfirmURL(cfgRef, apr, ttl)
+		})
 	}
 	return eng
 }

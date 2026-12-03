@@ -41,6 +41,7 @@ const (
 	ActionResume    = "resume"
 	ActionReset     = "reset"
 	ActionRemember  = "remember"
+	ActionEditDraft = "edit_draft"
 	ActionInvalid   = "invalid"
 )
 
@@ -102,18 +103,19 @@ type Router struct {
 }
 
 var (
-	reStatus   = regexp.MustCompile(`(?i)^/status$`)
-	reHelp     = regexp.MustCompile(`(?i)^/help$`)
-	reDigest   = regexp.MustCompile(`(?i)^/digest$`)
-	reMenu     = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
-	reGate     = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine   = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
-	reRadar    = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	rePause    = regexp.MustCompile(`(?i)^/pause$`)
-	reResume   = regexp.MustCompile(`(?i)^/resume$`)
-	reReset    = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	reRemember = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
-	rePrefix   = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
+	reStatus    = regexp.MustCompile(`(?i)^/status$`)
+	reHelp      = regexp.MustCompile(`(?i)^/help$`)
+	reDigest    = regexp.MustCompile(`(?i)^/digest$`)
+	reMenu      = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
+	reGate      = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine    = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
+	reRadar     = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	rePause     = regexp.MustCompile(`(?i)^/pause$`)
+	reResume    = regexp.MustCompile(`(?i)^/resume$`)
+	reReset     = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember  = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	reEditDraft = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	rePrefix    = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
 
 	gateAliases = map[string]string{
 		"auto":          config.GateAuto,
@@ -778,6 +780,15 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 			Mode:    RouteModeControl,
 			Action:  ActionRemember,
 			Body:    strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reEditDraft.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionEditDraft,
+			Arg:     strings.TrimSpace(m[1]),
+			Body:    strings.TrimSpace(m[2]),
 			Cleaned: cleaned,
 		}, true
 	}

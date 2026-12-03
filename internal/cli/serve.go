@@ -86,6 +86,7 @@ func (a *app) newServeCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				eng.SetActionConfirmURLMinter(webSrv.MintActionConfirmURL)
 			}
 
 			logger.Info(ctx, "starting xtwin daemon",
@@ -319,13 +320,14 @@ func sanitizeInboundActionMetadata(raw map[string]string) map[string]string {
 func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {
 	meta := sanitizeInboundActionMetadata(ev.Metadata)
 	act := sdk.ActionEvent{
-		ApprovalID:    ev.Metadata["approval_id"],
-		Action:        ev.Metadata["action"],
-		ActorID:       ev.ActorID,
-		CallbackToken: ev.Metadata["callback_token"],
-		Channel:       ch.Name(),
-		ThreadID:      ev.ThreadID,
-		Metadata:      meta,
+		ApprovalID:     ev.Metadata["approval_id"],
+		Action:         ev.Metadata["action"],
+		ActorID:        ev.ActorID,
+		CallbackToken:  ev.Metadata["callback_token"],
+		Channel:        ch.Name(),
+		ThreadID:       ev.ThreadID,
+		SelectedOption: ev.Metadata["selected_option"],
+		Metadata:       meta,
 	}
 	outcome, err := eng.HandleAction(ctx, act)
 	if err != nil {
