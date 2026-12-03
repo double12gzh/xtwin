@@ -40,7 +40,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 
 	runner.Register(scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers))
 	runner.Register(scheduler.NewTrackerWatcherJob(deps.cfg, deps.store, watchables, sink))
-	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.mcp))
+	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.tools))
 	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
 	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
 	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))

@@ -218,7 +218,15 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	// 5. MCP servers & configured remote nodes live health probes (falls back to declaration count if no ToolProvider wired).
 	if len(cfg.MCPServers) > 0 || len(cfg.RemoteNodes) > 0 {
 		if tools != nil {
-			checks = append(checks, tools.Health(ctx)...)
+			for _, rep := range tools.Health(ctx) {
+				if rep.Kind == doctorKindKnowledge && cfg != nil && cfg.Knowledge.Enabled {
+					continue // Knowledge vaults are comprehensively probed in section 6 below.
+				}
+				if strings.TrimSpace(rep.Name) == "" {
+					continue
+				}
+				checks = append(checks, rep)
+			}
 		} else if len(cfg.MCPServers) > 0 {
 			checks = append(checks, sdk.HealthReport{
 				Name:   "mcp_servers",
