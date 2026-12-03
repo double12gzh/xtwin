@@ -24,7 +24,7 @@ type DeclarativePack struct {
 	AttachTo      []string
 }
 
-func loadDeclarativePack(m sdk.PluginManifest) (DeclarativePack, error) {
+func loadDeclarativePack(m sdk.PluginManifest, wsRoot string) (DeclarativePack, error) {
 	baseDir := ""
 	if m.SourcePath != "" {
 		baseDir = filepath.Dir(m.SourcePath)
@@ -52,6 +52,14 @@ func loadDeclarativePack(m sdk.PluginManifest) (DeclarativePack, error) {
 	}
 
 	if baseDir != "" {
+		fragDirs := make([]string, 0, 2)
+		fragDirs = append(fragDirs, filepath.Join(baseDir, "fragments"))
+		if strings.TrimSpace(wsRoot) != "" {
+			fragDirs = append(fragDirs, filepath.Join(wsRoot, "agents", "fragments"))
+		} else {
+			fragDirs = append(fragDirs, filepath.Join(filepath.Dir(filepath.Dir(baseDir)), "agents", "fragments"))
+		}
+
 		// Load explicit soul_file or auto-discover SOUL.md in the pack directory.
 		soulRel := strings.TrimSpace(m.SoulFile)
 		if soulRel != "" {
@@ -59,9 +67,17 @@ func loadDeclarativePack(m sdk.PluginManifest) (DeclarativePack, error) {
 			if err != nil {
 				return DeclarativePack{}, err
 			}
-			pack.SoulContent = content
+			expanded, err := config.ExpandPromptFragments(content, fragDirs...)
+			if err != nil {
+				return DeclarativePack{}, err
+			}
+			pack.SoulContent = expanded
 		} else if content, err := readPackFile(baseDir, "SOUL.md", false); err == nil && content != "" {
-			pack.SoulContent = content
+			expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
+			if expErr != nil {
+				return DeclarativePack{}, expErr
+			}
+			pack.SoulContent = expanded
 		}
 
 		// Load explicit skill_files or auto-discover SKILL.md in the pack directory.
@@ -72,11 +88,19 @@ func loadDeclarativePack(m sdk.PluginManifest) (DeclarativePack, error) {
 					return DeclarativePack{}, err
 				}
 				if content != "" {
-					pack.SkillContents = append(pack.SkillContents, content)
+					expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
+					if expErr != nil {
+						return DeclarativePack{}, expErr
+					}
+					pack.SkillContents = append(pack.SkillContents, expanded)
 				}
 			}
 		} else if content, err := readPackFile(baseDir, "SKILL.md", false); err == nil && content != "" {
-			pack.SkillContents = append(pack.SkillContents, content)
+			expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
+			if expErr != nil {
+				return DeclarativePack{}, expErr
+			}
+			pack.SkillContents = append(pack.SkillContents, expanded)
 		}
 	}
 	return pack, nil

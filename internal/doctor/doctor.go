@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/knowledge"
@@ -21,10 +22,11 @@ import (
 
 // Semantic CLI exit codes emitted by `xtwin doctor`.
 const (
-	ExitCodeHealthy       = 0
-	ExitCodeRuntimeIssue  = 1
-	ExitCodeReconcileNeed = 2
-	ExitCodeConfigOrStore = 3
+	ExitCodeHealthy             = 0
+	ExitCodeRuntimeIssue        = 1
+	ExitCodeReconcileNeed       = 2
+	ExitCodeConfigOrStore       = 3
+	DefaultMaxSystemPromptChars = 24000
 )
 
 // Summary is the full JSON health diagnosis returned by `xtwin doctor`.
@@ -101,6 +103,9 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 			Detail: fmt.Sprintf("all %d agent persona file(s) verified", len(cfg.Agents)),
 		})
 	}
+
+	// 2b. System prompt character budget check (SOUL.md + L1 SKILL.md).
+	checks = append(checks, checkPromptCharBudget(cfg, host))
 
 	// 3. Primary store & gate check.
 	gateMode := cfg.Gate.Mode
@@ -410,6 +415,70 @@ func checkMacOSTCCForOS(goos, homeDir string, cfg *config.Config) (sdk.HealthRep
 		Detail:     fmt.Sprintf("%d workspace path(s) inside macOS TCC-protected folders: %s", len(flagged), strings.Join(flagged, ", ")),
 		ActionHint: "relocate workspace outside ~/Documents, ~/Desktop, and ~/Downloads (e.g. ~/.xtwin/<name>) or grant Full Disk Access to avoid launchd EX_NOPERM (126)",
 	}, true
+}
+
+func checkPromptCharBudget(cfg *config.Config, host *pluginhost.Host) sdk.HealthReport {
+	maxChars := DefaultMaxSystemPromptChars
+	if cfg != nil && cfg.Executor.MaxSystemPromptChars > 0 {
+		maxChars = cfg.Executor.MaxSystemPromptChars
+	}
+	seen := make(map[string]struct{}, 8)
+	names := make([]string, 0, 8)
+	if cfg != nil {
+		for name := range cfg.Agents {
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+	}
+	if host != nil {
+		for name := range host.DeclarativeAgents() {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, name)
+			}
+		}
+	}
+	sort.Strings(names)
+
+	var exceeded []string
+	maxObserved := 0
+	for _, name := range names {
+		var rendered string
+		if cfg != nil {
+			rendered = cfg.ReadAgentSoul(name)
+		}
+		if host != nil {
+			if addendum := strings.TrimSpace(host.SystemPromptAddendum(name)); addendum != "" {
+				if rendered != "" {
+					rendered = rendered + "\n\n---\n\n" + addendum
+				} else {
+					rendered = addendum
+				}
+			}
+		}
+		runes := utf8.RuneCountInString(rendered)
+		if runes > maxObserved {
+			maxObserved = runes
+		}
+		if runes > maxChars {
+			exceeded = append(exceeded, fmt.Sprintf("%s (%d>%d runes)", name, runes, maxChars))
+		}
+	}
+	if len(exceeded) > 0 {
+		return sdk.HealthReport{
+			Name:       "prompt_budget",
+			Kind:       "core",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%d agent system prompt(s) exceed budget: %s", len(exceeded), strings.Join(exceeded, ", ")),
+			ActionHint: "move bulky runbook tables into plugins/<pack>/references/ and load on demand via skill__read_reference",
+		}
+	}
+	return sdk.HealthReport{
+		Name:   "prompt_budget",
+		Kind:   "core",
+		State:  sdk.HealthHealthy,
+		Detail: fmt.Sprintf("all %d agent system prompt(s) within %d-rune budget (max=%d)", len(names), maxChars, maxObserved),
+	}
 }
 
 const (

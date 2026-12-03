@@ -134,15 +134,24 @@ type AgentConfig struct {
 
 // ExecutorConfig configures the active execution backend.
 type ExecutorConfig struct {
-	Type           string            `json:"type" yaml:"type"`
-	Model          string            `json:"model,omitempty" yaml:"model,omitempty"`
-	BaseURL        string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	APIKeyEnv      string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	Command        []string          `json:"command,omitempty" yaml:"command,omitempty"`
-	Timeout        string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	RenderMode     string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
-	StripThinkTags *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
-	Env            map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Type                 string            `json:"type" yaml:"type"`
+	Model                string            `json:"model,omitempty" yaml:"model,omitempty"`
+	BaseURL              string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv            string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Command              []string          `json:"command,omitempty" yaml:"command,omitempty"`
+	Timeout              string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	RenderMode           string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
+	StripThinkTags       *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
+	MaxSystemPromptChars int               `json:"max_system_prompt_chars,omitempty" yaml:"max_system_prompt_chars,omitempty"`
+	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+// EffectiveMaxSystemPromptChars returns MaxSystemPromptChars with a 24,000-rune default.
+func (e ExecutorConfig) EffectiveMaxSystemPromptChars() int {
+	if e.MaxSystemPromptChars <= 0 {
+		return 24000
+	}
+	return e.MaxSystemPromptChars
 }
 
 // ShouldStripThinkTags reports whether reasoning <think> blocks should be stripped (defaults to true).
@@ -1401,16 +1410,26 @@ func validateOptionalStreamDuration(field, raw string) error {
 	return nil
 }
 
-// ReadAgentSoul loads an agent's SOUL.md (and optional MEMORY.md) if present.
+// ReadAgentSoul loads an agent's SOUL.md (and optional MEMORY.md) if present, expanding confined {{fragment:<name>}} directives.
 func (c *Config) ReadAgentSoul(agentName string) string {
 	agent, ok := c.Agents[agentName]
 	if !ok {
 		return ""
 	}
+	fragDirs := make([]string, 0, 2)
+	if strings.TrimSpace(c.WorkspaceRoot) != "" {
+		fragDirs = append(fragDirs, filepath.Join(c.WorkspaceRoot, "agents", "fragments"))
+	} else if strings.TrimSpace(agent.SoulFile) != "" {
+		fragDirs = append(fragDirs, filepath.Join(filepath.Dir(filepath.Dir(agent.SoulFile)), "fragments"))
+	}
+
 	var parts []string
 	if agent.SoulFile != "" {
 		if b, err := os.ReadFile(agent.SoulFile); err == nil { // #nosec G304 -- workspace-scoped agent persona file
 			if s := strings.TrimSpace(string(b)); s != "" {
+				if expanded, expErr := ExpandPromptFragments(s, fragDirs...); expErr == nil {
+					s = expanded
+				}
 				parts = append(parts, s)
 			}
 		}
