@@ -1497,6 +1497,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
+		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s gate mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.Mode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_mode", gate.Mode, "ok", reply, time.Since(start).Milliseconds())
 	case ActionEngineSet:
@@ -1509,6 +1510,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
+		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s active executor switched to %s", e.cfg.Identity.ReplyPrefix, gate.ExecutorType)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_executor", gate.ExecutorType, "ok", reply, time.Since(start).Milliseconds())
 	case ActionRadarSet:
@@ -1516,6 +1518,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
+		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s mention radar mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.RadarMode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_radar", gate.RadarMode, "ok", reply, time.Since(start).Milliseconds())
 	case ActionPause:
@@ -1523,6 +1526,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
+		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s workspace paused", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.pause", "workspace", "ok", reply, time.Since(start).Milliseconds())
 	case ActionResume:
@@ -1530,6 +1534,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
+		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s workspace resumed", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.resume", "workspace", "ok", reply, time.Since(start).Milliseconds())
 	case ActionReset:
@@ -1565,6 +1570,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if propErr != nil {
 			return HandleResult{}, propErr
 		}
+		e.InvalidateMenuCache()
 		overlapNote := ""
 		if draftRes.OverlapCount > 0 {
 			overlapNote = fmt.Sprintf(" (overlap_candidates=%d)", draftRes.OverlapCount)

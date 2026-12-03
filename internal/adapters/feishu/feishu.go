@@ -375,10 +375,12 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 	if eventKey == "card.action.trigger" {
 		if act, ok := ParseCardActionEvent(rawLine); ok {
 			meta := map[string]string{
-				"approval_id":    act.ApprovalID,
 				"action":         act.Action,
 				"callback_token": act.CallbackToken,
 				"event_key":      eventKey,
+			}
+			if strings.TrimSpace(act.ApprovalID) != "" {
+				meta["approval_id"] = act.ApprovalID
 			}
 			if strings.TrimSpace(act.SelectedOption) != "" {
 				meta["selected_option"] = strings.TrimSpace(act.SelectedOption)
@@ -388,13 +390,30 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 					meta[k] = v
 				}
 			}
+			menuIntentID := strings.TrimSpace(meta["menu_intent_id"])
+			evID := strings.TrimSpace(meta["event_id"])
+			if evID == "" {
+				if menuIntentID != "" {
+					ref := strings.TrimSpace(act.CallbackToken)
+					if ref == "" {
+						ref = strings.TrimSpace(meta["existing_message_id"])
+					}
+					evID = fmt.Sprintf("card:menu:%s:%s", menuIntentID, ref)
+				} else {
+					evID = fmt.Sprintf("card:%s:%s", act.ApprovalID, act.CallbackToken)
+				}
+			}
+			evText := act.Action
+			if menuIntentID != "" {
+				evText = "/menu " + menuIntentID
+			}
 			return sdk.Event{
-				ID:        fmt.Sprintf("card:%s:%s", act.ApprovalID, act.CallbackToken),
+				ID:        evID,
 				Channel:   "feishu",
 				ActorID:   act.ActorID,
 				ThreadID:  act.ThreadID,
 				Kind:      "action",
-				Text:      act.Action,
+				Text:      evText,
 				Metadata:  meta,
 				Timestamp: time.Now().UTC(),
 			}, true
@@ -786,6 +805,7 @@ func DynamicSlashCommands(cfg *config.Config) []SlashCommand {
 	cmds := []SlashCommand{
 		{Command: "status", Description: "Inspect XTwin gate, executor, and health status (0-Token)"},
 		{Command: "help", Description: "List available XTwin commands"},
+		{Command: "menu", Description: "Open interactive XTwin control menu (0-Token)"},
 		{Command: "digest", Description: "Summarize pending draft replies and approvals (0-Token)"},
 		{Command: "gate", Description: "Inspect or switch approval gate (AUTO|AUTO_LOW_RISK|ALL_MANUAL)"},
 		{Command: "engine", Description: "Inspect or switch active executor backend (0-Token)"},
@@ -1399,11 +1419,31 @@ func larkEnv() []string {
 
 // ResolveNativeLarkCLI locates the native Go lark-cli binary, bypassing Node wrapper shims when present.
 func ResolveNativeLarkCLI(configured string) (string, bool) {
+	if s := strings.TrimSpace(configured); s != "" && s != "lark-cli" {
+		if info, err := os.Stat(s); err == nil && !info.IsDir() {
+			if isNativeBinary(s) {
+				return s, true
+			}
+			if resolved, rErr := filepath.EvalSymlinks(s); rErr == nil {
+				if isNativeBinary(resolved) {
+					return resolved, true
+				}
+				dir := filepath.Dir(resolved)
+				for _, probe := range []string{
+					filepath.Join(dir, "lark-cli"),
+					filepath.Join(filepath.Dir(dir), "bin", "lark-cli"),
+				} {
+					if pInfo, pErr := os.Stat(probe); pErr == nil && !pInfo.IsDir() && isNativeBinary(probe) {
+						return probe, true
+					}
+				}
+			}
+			return s, false
+		}
+		return s, false
+	}
 	home, _ := os.UserHomeDir()
 	candidates := make([]string, 0, 8)
-	if s := strings.TrimSpace(configured); s != "" {
-		candidates = append(candidates, s)
-	}
 	if p, err := exec.LookPath("lark-cli"); err == nil {
 		candidates = append(candidates, p)
 	}

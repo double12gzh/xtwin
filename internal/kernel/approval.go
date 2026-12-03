@@ -258,6 +258,7 @@ func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject
 	if err != nil {
 		return store.Approval{}, err
 	}
+	e.InvalidateMenuCache()
 	e.recordAudit(ctx, "system", "approval.request", apr.ID, store.ApprovalPending, apr.Subject, 0)
 	return apr, nil
 }
@@ -366,6 +367,8 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 			Body:       fmt.Sprintf("Approval **%s** was already `%s` by `%s` (idempotent skip).", apr.ID, apr.Status, apr.DecidedBy),
 		}, nil
 	}
+	e.InvalidateMenuCache()
+	defer e.InvalidateMenuCache()
 
 	var payload ApprovalPayload
 	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)

@@ -786,3 +786,75 @@ func TestFeishuReactionAutoResolveAndGroupContextWindow(t *testing.T) {
 		t.Fatalf("unexpected Feishu context_window: %q", cw)
 	}
 }
+
+func TestFeishuInteractiveMenuCardCallbackAndInPlaceUpdate(t *testing.T) {
+	ctx := context.Background()
+	buttonsJSON := `[
+		{"label":"Gate: ALL_MANUAL","action":"menu_select","context":{"menu_intent_id":"mnu_000000000001"}},
+		{"label":"Approve T-001","action":"menu_select","primary":true,"context":{"menu_intent_id":"mnu_000000000002"}}
+	]`
+
+	var calls []struct {
+		args  []string
+		stdin string
+	}
+	ch := NewChannel(config.FeishuChannelConfig{Enabled: true, DefaultChatID: "oc_menu_1"})
+	ch.execFn = func(_ context.Context, _ string, args []string, stdin string) (string, string, error) {
+		calls = append(calls, struct {
+			args  []string
+			stdin string
+		}{args: append([]string(nil), args...), stdin: stdin})
+		return `{"ok":true,"data":{"message_id":"om_menu_card_1"}}`, "", nil
+	}
+
+	// 1. Initial Kind="menu" SendApprovalCard sends interactive menu card with menu_intent_id button values (no Approval ID clutter).
+	msgID, err := ch.SendApprovalCard(ctx, "oc_menu_1", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "XTwin Control Menu (1/2)",
+		Subject:    "Control Menu",
+		Summary:    "**Gate**: `AUTO` | **Pending Approvals**: 1",
+		Metadata: map[string]string{
+			"menu_buttons_json": buttonsJSON,
+		},
+	})
+	if err != nil || msgID != "om_menu_card_1" {
+		t.Fatalf("SendApprovalCard(menu) failed: msgID=%q err=%v", msgID, err)
+	}
+	if len(calls) != 1 || !strings.Contains(strings.Join(calls[0].args, " "), "POST /open-apis/im/v1/messages") {
+		t.Fatalf("expected initial POST /open-apis/im/v1/messages, got %+v", calls)
+	}
+	if strings.Contains(calls[0].stdin, "Approval ID") || !strings.Contains(calls[0].stdin, "mnu_000000000001") || !strings.Contains(calls[0].stdin, "mnu_000000000002") {
+		t.Fatalf("expected clean menu card with opaque menu_intent_id buttons, got stdin=%s", calls[0].stdin)
+	}
+
+	// 2. Callback parsing (both nested Event v2 and flat lark-cli) extracts menu_intent_id + open_message_id / existing_message_id!
+	cbNested := `{"header":{"event_id":"ev_fs_menu_1"},"event":{"token":"c-tok-menu-1","operator":{"open_id":"ou_owner"},"context":{"open_chat_id":"oc_menu_1","open_message_id":"om_menu_card_1"},"action":{"value":{"action":"menu_select","menu_intent_id":"mnu_000000000001"}}}}`
+	evNested, ok := ParseInboundEventWithBot("card.action.trigger", cbNested, "ou_bot")
+	if !ok || evNested.Metadata["menu_intent_id"] != "mnu_000000000001" || evNested.Metadata["existing_message_id"] != "om_menu_card_1" {
+		t.Fatalf("expected nested Feishu menu callback parsed with menu_intent_id & existing_message_id, got ok=%v ev=%#v", ok, evNested)
+	}
+	cbFlat := `{"event_id":"ev_fs_menu_2","token":"c-tok-menu-2","operator_id":"ou_owner","open_chat_id":"oc_menu_1","open_message_id":"om_menu_card_1","action_value":{"action":"menu_select","menu_intent_id":"mnu_000000000002"}}`
+	evFlat, ok := ParseInboundEventWithBot("card.action.trigger", cbFlat, "ou_bot")
+	if !ok || evFlat.Metadata["menu_intent_id"] != "mnu_000000000002" || evFlat.Metadata["existing_message_id"] != "om_menu_card_1" {
+		t.Fatalf("expected flat Feishu menu callback parsed with menu_intent_id & existing_message_id, got ok=%v ev=%#v", ok, evFlat)
+	}
+
+	// 3. SendApprovalCard(Kind="menu") with existing_message_id="om_menu_card_1" patches the existing card in-place via PATCH!
+	patchedID, err := ch.SendApprovalCard(ctx, "oc_menu_1", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "XTwin Control Menu (1/2)",
+		Summary:    "**Gate**: `ALL_MANUAL` | **Pending Approvals**: 1",
+		Metadata: map[string]string{
+			"menu_buttons_json":   buttonsJSON,
+			"existing_message_id": "om_menu_card_1",
+		},
+	})
+	if err != nil || patchedID != "om_menu_card_1" {
+		t.Fatalf("in-place menu card PATCH failed: id=%q err=%v", patchedID, err)
+	}
+	if len(calls) != 2 || !strings.Contains(strings.Join(calls[1].args, " "), "PATCH /open-apis/im/v1/messages/om_menu_card_1") {
+		t.Fatalf("expected PATCH /open-apis/im/v1/messages/om_menu_card_1, got %v", calls[1].args)
+	}
+}

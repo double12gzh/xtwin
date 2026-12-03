@@ -14,6 +14,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -22,8 +23,12 @@ const (
 	MenuPageSize = 5
 	// MenuIntentTTL bounds how long an opaque `mnu_<random12>` handle remains valid.
 	MenuIntentTTL = 15 * time.Minute
+	// MenuSnapshotTTL bounds how long a `/menu` store projection snapshot is reused before refresh.
+	MenuSnapshotTTL = 3 * time.Second
 	// MaxMenuIntents caps the in-memory menu intent handle table.
 	MaxMenuIntents = 512
+
+	menuHealthProbeTimeout = 1500 * time.Millisecond
 
 	// MenuIntentPage navigates to a 1-based `/menu` page.
 	MenuIntentPage = "page"
@@ -52,6 +57,7 @@ type MenuButton struct {
 
 // MenuCardView holds the structured UI projection for `/menu`.
 type MenuCardView struct {
+	Revision   uint64       `json:"revision,omitempty"`
 	Page       int          `json:"page"`
 	TotalPages int          `json:"total_pages"`
 	Title      string       `json:"title"`
@@ -87,24 +93,96 @@ func (v *MenuCardView) ButtonsPayloadJSON() string {
 	return string(raw)
 }
 
-// MenuIntentRegistry stores bounded, short-lived opaque `mnu_<random12>` handles in memory.
-type MenuIntentRegistry struct {
-	mu      sync.Mutex
-	maxSize int
-	ttl     time.Duration
-	nowFn   func() time.Time
-	order   []string
-	items   map[string]MenuIntent
+type menuProjectionSnapshot struct {
+	revision  uint64
+	expiresAt time.Time
+	gate      store.GateState
+	approvals []store.Approval
+	tasks     []store.Task
 }
 
-// NewMenuIntentRegistry constructs a concurrency-safe MenuIntentRegistry (TTL 15m, max 512 entries).
+// MenuIntentRegistry stores bounded, short-lived opaque `mnu_<random12>` handles in memory
+// alongside a short-TTL (`3s`) store projection snapshot guarded by a monotonic revision counter.
+type MenuIntentRegistry struct {
+	mu          sync.Mutex
+	maxSize     int
+	ttl         time.Duration
+	snapshotTTL time.Duration
+	nowFn       func() time.Time
+	order       []string
+	items       map[string]MenuIntent
+	revision    uint64
+	snapshot    *menuProjectionSnapshot
+}
+
+// NewMenuIntentRegistry constructs a concurrency-safe MenuIntentRegistry (TTL 15m, max 512 entries, 3s snapshot cache).
 func NewMenuIntentRegistry() *MenuIntentRegistry {
 	return &MenuIntentRegistry{
-		maxSize: MaxMenuIntents,
-		ttl:     MenuIntentTTL,
-		nowFn:   func() time.Time { return time.Now().UTC() },
-		order:   make([]string, 0, 64),
-		items:   make(map[string]MenuIntent, 64),
+		maxSize:     MaxMenuIntents,
+		ttl:         MenuIntentTTL,
+		snapshotTTL: MenuSnapshotTTL,
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		order:       make([]string, 0, 64),
+		items:       make(map[string]MenuIntent, 64),
+	}
+}
+
+// Revision returns the current monotonic state revision of the registry.
+func (r *MenuIntentRegistry) Revision() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.revision
+}
+
+// InvalidateSnapshot increments the monotonic revision counter and clears any cached `/menu` snapshot.
+func (r *MenuIntentRegistry) InvalidateSnapshot() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.revision++
+	r.snapshot = nil
+	return r.revision
+}
+
+func (r *MenuIntentRegistry) loadSnapshot() (menuProjectionSnapshot, uint64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	if r.snapshot == nil || r.snapshot.revision != r.revision || !now.Before(r.snapshot.expiresAt) {
+		r.snapshot = nil
+		return menuProjectionSnapshot{}, r.revision, false
+	}
+	cp := menuProjectionSnapshot{
+		revision:  r.snapshot.revision,
+		expiresAt: r.snapshot.expiresAt,
+		gate:      r.snapshot.gate,
+		approvals: append([]store.Approval(nil), r.snapshot.approvals...),
+		tasks:     append([]store.Task(nil), r.snapshot.tasks...),
+	}
+	return cp, r.revision, true
+}
+
+func (r *MenuIntentRegistry) storeSnapshot(expectedRev uint64, gate store.GateState, approvals []store.Approval, tasks []store.Task) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revision != expectedRev {
+		return
+	}
+	ttl := r.snapshotTTL
+	if ttl <= 0 {
+		ttl = MenuSnapshotTTL
+	}
+	r.snapshot = &menuProjectionSnapshot{
+		revision:  expectedRev,
+		expiresAt: r.now().Add(ttl),
+		gate:      gate,
+		approvals: append([]store.Approval(nil), approvals...),
+		tasks:     append([]store.Task(nil), tasks...),
 	}
 }
 
@@ -241,7 +319,7 @@ func (e *Engine) handleMenu(ctx context.Context, ev sdk.Event, route RouteResult
 		page = parsedPage
 	}
 
-	gate, view, reply, err := e.buildMenuProjection(ctx, page, statusBanner)
+	gate, view, reply, err := e.buildMenuProjection(ctx, ev.Channel, page, statusBanner)
 	if err != nil {
 		return HandleResult{}, err
 	}
@@ -265,6 +343,7 @@ func (e *Engine) executeMenuIntent(ctx context.Context, ev sdk.Event, intent Men
 		if err != nil {
 			return "", err
 		}
+		e.InvalidateMenuCache()
 		msg := fmt.Sprintf("Gate updated to %s.", gs.Mode)
 		e.recordAudit(ctx, ev.ActorID, "menu.set_gate", gs.Mode, "ok", msg, time.Since(start).Milliseconds())
 		return msg, nil
@@ -273,6 +352,7 @@ func (e *Engine) executeMenuIntent(ctx context.Context, ev sdk.Event, intent Men
 		if err != nil {
 			return "", err
 		}
+		e.InvalidateMenuCache()
 		msg := fmt.Sprintf("Radar updated to %s.", gs.RadarMode)
 		e.recordAudit(ctx, ev.ActorID, "menu.set_radar", gs.RadarMode, "ok", msg, time.Since(start).Milliseconds())
 		return msg, nil
@@ -307,19 +387,74 @@ func (e *Engine) executeMenuIntent(ctx context.Context, ev sdk.Event, intent Men
 	}
 }
 
-func (e *Engine) buildMenuProjection(ctx context.Context, requestedPage int, banner string) (store.GateState, *MenuCardView, string, error) {
+func (e *Engine) loadOrFetchMenuSnapshot(ctx context.Context) (store.GateState, []store.Approval, []store.Task, uint64, error) {
+	reg := e.ensureMenuRegistry()
+	if snap, rev, ok := reg.loadSnapshot(); ok {
+		return snap.gate, snap.approvals, snap.tasks, rev, nil
+	}
+	_, startRev, _ := reg.loadSnapshot()
 	gate, err := e.store.GetGateState(ctx)
 	if err != nil {
-		return store.GateState{}, nil, "", err
+		return store.GateState{}, nil, nil, 0, err
 	}
 	approvals, err := e.store.ListApprovals(ctx, store.ApprovalPending, 100)
 	if err != nil {
-		return store.GateState{}, nil, "", err
+		return store.GateState{}, nil, nil, 0, err
 	}
 	tasks, err := e.store.ListTasks(ctx, 100)
 	if err != nil {
+		return store.GateState{}, nil, nil, 0, err
+	}
+	reg.storeSnapshot(startRev, gate, approvals, tasks)
+	return gate, approvals, tasks, reg.Revision(), nil
+}
+
+func (e *Engine) resolveOriginatingMenuChannel(ctx context.Context, channelName string) sdk.Channel {
+	target := strings.TrimSpace(channelName)
+	if ctxCh := sourceChannelFromContext(ctx); ctxCh != nil {
+		if target == "" || strings.EqualFold(ctxCh.Name(), target) {
+			return ctxCh
+		}
+	}
+	if target == "" {
+		return nil
+	}
+	cp, ok := e.plugins.(ChannelProvider)
+	if !ok || cp == nil {
+		return nil
+	}
+	for _, ch := range cp.Channels() {
+		if ch != nil && strings.EqualFold(ch.Name(), target) {
+			return ch
+		}
+	}
+	return nil
+}
+
+func (e *Engine) probeMenuChannelNotice(ctx context.Context, channelName string) string {
+	ch := e.resolveOriginatingMenuChannel(ctx, channelName)
+	if ch == nil {
+		return ""
+	}
+	hCtx, cancel := context.WithTimeout(ctx, menuHealthProbeTimeout)
+	defer cancel()
+	rep := ch.Health(hCtx)
+	if rep.State != sdk.HealthWarning && rep.State != sdk.HealthDanger {
+		return ""
+	}
+	detail := strings.TrimSpace(logger.RedactSecrets(rep.Detail))
+	if detail == "" {
+		detail = string(rep.State)
+	}
+	return "> ⚠️ **Channel Notice**: " + detail
+}
+
+func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, requestedPage int, banner string) (store.GateState, *MenuCardView, string, error) {
+	gate, approvals, tasks, revision, err := e.loadOrFetchMenuSnapshot(ctx)
+	if err != nil {
 		return store.GateState{}, nil, "", err
 	}
+	channelNotice := e.probeMenuChannelNotice(ctx, channelName)
 
 	items := make([]menuListItem, 0, len(approvals)+len(tasks))
 	for _, apr := range approvals {
@@ -366,6 +501,9 @@ func (e *Engine) buildMenuProjection(ctx context.Context, requestedPage int, ban
 	radar := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
 
 	var mdLines []string
+	if channelNotice != "" {
+		mdLines = append(mdLines, channelNotice, "")
+	}
 	if strings.TrimSpace(banner) != "" {
 		mdLines = append(mdLines, "**Update**: "+strings.TrimSpace(banner), "")
 	}
@@ -437,6 +575,7 @@ func (e *Engine) buildMenuProjection(ctx context.Context, requestedPage int, ban
 	title := fmt.Sprintf("%s Control Menu (%d/%d)", nonEmpty(e.cfg.Identity.DisplayName, "XTwin"), page, totalPages)
 	md := strings.Join(mdLines, "\n")
 	view := &MenuCardView{
+		Revision:   revision,
 		Page:       page,
 		TotalPages: totalPages,
 		Title:      title,
@@ -452,6 +591,22 @@ func nextMenuPageHint(page, total int) int {
 		return page + 1
 	}
 	return 1
+}
+
+// MenuRevision returns the Engine's current monotonic `/menu` projection revision.
+func (e *Engine) MenuRevision() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.ensureMenuRegistry().Revision()
+}
+
+// InvalidateMenuCache increments Engine's `/menu` revision and drops any cached snapshot immediately.
+func (e *Engine) InvalidateMenuCache() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.ensureMenuRegistry().InvalidateSnapshot()
 }
 
 func (e *Engine) ensureMenuRegistry() *MenuIntentRegistry {

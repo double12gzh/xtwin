@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -360,6 +361,9 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 		dc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
 		if st != nil {
 			dc.SetAuditStore(st)
+		}
+		if dataDir := strings.TrimSpace(cfg.Workspace.DataDir); dataDir != "" {
+			dc.SetCardPoolPath(filepath.Join(dataDir, "dingtalk_cards.json"))
 		}
 		host.MountChannel(dc, "adapter")
 	}

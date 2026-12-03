@@ -1279,6 +1279,9 @@ func TestDingTalkA2UICardOfflineLintWithRealDWSIfInstalled(t *testing.T) {
 	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true})
 	res, lintErr := ch.runJSON(context.Background(), []string{"aicard", "lint", "--file", cardPath, "--preflight", "new-card", "--format", "json"})
 	if lintErr != nil {
+		if strings.Contains(lintErr.Error(), "schema.") || strings.Contains(lintErr.Error(), "A2UI syntax") {
+			t.Fatalf("dws aicard lint rejected generated A2UI v1.0 card: %v", lintErr)
+		}
 		t.Skipf("dws aicard lint subcommand not available: %v", lintErr)
 	}
 	data := asJSONMap(res["data"])
@@ -1719,5 +1722,178 @@ func TestDingTalkAutoPollReactionResolveAndContextWindow(t *testing.T) {
 	}
 	if !slices.Contains(enrichArgs, "11") {
 		t.Fatalf("expected ContextWindowMessages=25 clamped to 10 (+1 current = --limit 11), got %v", enrichArgs)
+	}
+}
+
+func TestDingTalkA2UIFixedActionSlotsAndExplicitButtonVariant(t *testing.T) {
+	// 1. New card with 7 buttons (4 side-by-side rows / single buttons) populates act-slot-1..act-slot-4
+	// and explicitly sets "variant": "primary" or "default" on every Button.
+	page1Buttons := []CardButtonSpec{
+		{Label: "Gate: ALL_MANUAL", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000001"}},
+		{Label: "Radar: OFF", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000002"}},
+		{Label: "Approve APR-001", Action: "menu_select", Primary: true, Context: map[string]any{"menu_intent_id": "mnu_000000000003"}},
+		{Label: "Approve APR-002", Action: "menu_select", Primary: true, Context: map[string]any{"menu_intent_id": "mnu_000000000004"}},
+		{Label: "Approve APR-003", Action: "menu_select", Primary: true, Context: map[string]any{"menu_intent_id": "mnu_000000000005"}},
+		{Label: "Prev (1/2)", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000006"}},
+		{Label: "Next (2/2)", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000007"}},
+	}
+	newMsgs := BuildNewA2UICardMessages("xtwin-menu", "Control Menu (1/2)", "**Page**: 1/2", page1Buttons)
+	if len(newMsgs) != 3 {
+		t.Fatalf("expected 3 A2UI init messages, got %d", len(newMsgs))
+	}
+	updNew := asJSONMap(newMsgs[2]["updateComponents"])
+	newComps, _ := updNew["components"].([]map[string]any)
+	byID := make(map[string]map[string]any, len(newComps))
+	buttonCount := 0
+	for _, comp := range newComps {
+		id, _ := comp["id"].(string)
+		byID[id] = comp
+		if comp["component"] == "Button" {
+			buttonCount++
+			v, _ := comp["variant"].(string)
+			if v != buttonVariantPrimary && v != buttonVariantDefault {
+				t.Fatalf("expected explicit Button variant ('primary' or 'default'), got %q on %+v", v, comp)
+			}
+		}
+	}
+	if buttonCount != len(page1Buttons) {
+		t.Fatalf("expected %d Button components, got %d", len(page1Buttons), buttonCount)
+	}
+	rootChildren, _ := byID["root"]["children"].([]string)
+	wantRoot := []string{"title", "body", "act-slot-1", "act-slot-2", "act-slot-3", "act-slot-4"}
+	if !slices.Equal(rootChildren, wantRoot) {
+		t.Fatalf("expected root.children=%v, got %v", wantRoot, rootChildren)
+	}
+	for i := 1; i <= 4; i++ {
+		slotID := fmt.Sprintf("act-slot-%d", i)
+		slot := byID[slotID]
+		if slot == nil || slot["component"] != "Column" {
+			t.Fatalf("expected %s Column slot, got %+v", slotID, slot)
+		}
+		children, ok := slot["children"].([]string)
+		if !ok || len(children) == 0 {
+			t.Fatalf("expected populated %s on page 1, got %+v", slotID, slot)
+		}
+	}
+
+	// 2. Delta update to page 2 with only 3 buttons (2 rows: Gate+Radar row, Prev button) MUST emit empty children: []
+	// on act-slot-3 and act-slot-4 so DingTalk mobile clients clear page 1's residual approval rows!
+	page2Buttons := []CardButtonSpec{
+		{Label: "Gate: ALL_MANUAL", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000011"}},
+		{Label: "Radar: OFF", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000012"}},
+		{Label: "Prev (1/2)", Action: "menu_select", Context: map[string]any{"menu_intent_id": "mnu_000000000013"}},
+	}
+	deltaMsgs := BuildDeltaA2UICardMessages("xtwin-menu", "Control Menu (2/2)", "**Page**: 2/2", page2Buttons)
+	if len(deltaMsgs) != 1 {
+		t.Fatalf("expected 1 delta message, got %d", len(deltaMsgs))
+	}
+	rawDeltaBytes, err := json.Marshal(deltaMsgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDeltaStr := string(rawDeltaBytes)
+	if strings.Contains(rawDeltaStr, `"children":null`) {
+		t.Fatalf("delta slots must serialize empty array [] (never null): %s", rawDeltaStr)
+	}
+	updDelta := asJSONMap(deltaMsgs[0]["updateComponents"])
+	deltaComps, _ := updDelta["components"].([]map[string]any)
+	deltaByID := make(map[string]map[string]any, len(deltaComps))
+	for _, comp := range deltaComps {
+		id, _ := comp["id"].(string)
+		deltaByID[id] = comp
+	}
+	// act-b3 was Primary ("primary") on page 1, and is non-primary ("Prev (1/2)") on page 2 -> must explicitly overwrite variant!
+	if v3, _ := deltaByID["act-b3"]["variant"].(string); v3 != buttonVariantDefault {
+		t.Fatalf("expected act-b3 variant explicitly reset to 'default' on page 2 delta, got %q (%+v)", v3, deltaByID["act-b3"])
+	}
+	for _, emptySlotID := range []string{"act-slot-3", "act-slot-4"} {
+		slot := deltaByID[emptySlotID]
+		children, ok := slot["children"].([]string)
+		if !ok || children == nil || len(children) != 0 {
+			t.Fatalf("expected %s to have explicit empty []string{} children on page 2 delta, got %+v", emptySlotID, slot)
+		}
+	}
+}
+
+func TestDingTalkPersistentCardPoolAcrossRestartAndSymlinkGuard(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	poolPath := filepath.Join(dataDir, "dingtalk_cards.json")
+
+	ch1 := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_persist_1"})
+	ch1.SetCardPoolPath(poolPath)
+	ch1.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "APR-PERSIST-1") {
+			return `{"success":true,"bizId":"biz_apr_persist_1"}`, "", nil
+		}
+		return `{"success":true,"bizId":"biz_menu_persist_1"}`, "", nil
+	}
+
+	aprBiz, err := ch1.SendApprovalCard(ctx, "dm:DdOwner1", sdk.ApprovalCard{
+		ApprovalID: "APR-PERSIST-1",
+		Subject:    "Persist across serve restart",
+	})
+	if err != nil || aprBiz != "biz_apr_persist_1" {
+		t.Fatalf("SendApprovalCard failed: biz=%q err=%v", aprBiz, err)
+	}
+	fi, err := os.Lstat(poolPath)
+	if err != nil {
+		t.Fatalf("expected persisted card pool file at %s: %v", poolPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 permissions on %s, got %04o", poolPath, perm)
+	}
+
+	// Simulate xtwin serve restart: construct a brand-new Channel and load from poolPath.
+	var restartedCalls [][]string
+	ch2 := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_persist_1"})
+	ch2.SetCardPoolPath(poolPath)
+	ch2.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		restartedCalls = append(restartedCalls, append([]string(nil), args...))
+		return `{"success":true}`, "", nil
+	}
+	if ch2.ActiveCardCount() != 1 {
+		t.Fatalf("expected 1 active PROCESSING card restored after restart, got %d", ch2.ActiveCardCount())
+	}
+
+	// Resolve by approvalID alone (empty callbackToken) -> must map APR-PERSIST-1 -> biz_apr_persist_1 & surface xtwin-apr-APR-PERSIST-1!
+	if err := ch2.UpdateCallbackCard(ctx, "", sdk.ActionOutcome{
+		ApprovalID: "APR-PERSIST-1",
+		Status:     "approved",
+		Title:      "Approved | APR-PERSIST-1",
+		Body:       "Executed after restart.",
+	}, "DdOwner1"); err != nil {
+		t.Fatalf("UpdateCallbackCard after restart failed: %v", err)
+	}
+	if len(restartedCalls) != 1 {
+		t.Fatalf("expected 1 update-a2ui-card call after restart, got %d", len(restartedCalls))
+	}
+	updJoined := strings.Join(restartedCalls[0], " ")
+	if !strings.Contains(updJoined, "--biz-id biz_apr_persist_1") || !strings.Contains(updJoined, "xtwin-apr-APR-PERSIST-1") {
+		t.Fatalf("expected persisted approval->bizId & surfaceId mapping used after restart, got: %s", updJoined)
+	}
+	if ch2.ActiveCardCount() != 0 {
+		t.Fatalf("expected 0 active cards after UpdateCallbackCard FINISH, got %d", ch2.ActiveCardCount())
+	}
+
+	// Symlink guard: replacing dingtalk_cards.json with a symlink must NOT overwrite the symlink target!
+	victimPath := filepath.Join(t.TempDir(), "secret_victim.json")
+	if err := os.WriteFile(victimPath, []byte("DO_NOT_TOUCH"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPoolPath := filepath.Join(t.TempDir(), "symlink_cards.json")
+	if err := os.Symlink(victimPath, symlinkPoolPath); err != nil {
+		t.Fatal(err)
+	}
+	chSym := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_sym"})
+	chSym.SetCardPoolPath(symlinkPoolPath)
+	chSym.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{"success":true,"bizId":"biz_sym_1"}`, "", nil
+	}
+	_, _ = chSym.SendApprovalCard(ctx, "cid_sym", sdk.ApprovalCard{ApprovalID: "APR-SYM-1", Subject: "Symlink test"})
+	victimAfter, err := os.ReadFile(victimPath)
+	if err != nil || string(victimAfter) != "DO_NOT_TOUCH" {
+		t.Fatalf("symlink guard violated! victim file contents=%q err=%v", string(victimAfter), err)
 	}
 }
