@@ -900,3 +900,253 @@ remote_nodes:
 		t.Fatalf("expected warning state for unreachable node:edge-down, got %+v", downNode)
 	}
 }
+
+type blockingSchedulerDWSJob struct {
+	name string
+	ch   sdk.ThreadActivityReader
+}
+
+func (j *blockingSchedulerDWSJob) Name() string            { return j.name }
+func (j *blockingSchedulerDWSJob) Interval() time.Duration { return time.Minute }
+func (j *blockingSchedulerDWSJob) Run(ctx context.Context, _ bool) (sdk.JobResult, error) {
+	_, _, err := j.ch.HasActorActivitySince(ctx, "cid_sched_bg", "m_0", time.Now().Add(-time.Minute), []string{"DdOwner1"})
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	return sdk.JobResult{Checked: 1}, nil
+}
+
+func TestSubprocessBudgetEndToEndOpenAINonBlockingAndDingTalkSchedulerIsolation(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	// Mock OpenAI HTTP endpoint: pure HTTP, must never consume or block on SubprocessBudget.
+	openAISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cmpl-e2e-proc",
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "openai fast reply"}},
+			},
+		})
+	}))
+	defer openAISrv.Close()
+
+	// Real helper script acting as `dws`: scheduler background polling on cid_sched_bg blocks until releaseFile exists;
+	// interactive DM / card commands return immediately.
+	releaseFile := filepath.Join(ws, "release-sched-bg")
+	fakeDWS := filepath.Join(ws, "dws-e2e.sh")
+	script := `#!/bin/sh
+case "$*" in
+  *"cid_sched_bg"*)
+    while [ ! -f "` + releaseFile + `" ]; do
+      sleep 0.02
+    done
+    printf '{"success":true,"messages":[]}'
+    ;;
+  *)
+    printf '{"success":true,"bizId":"biz_e2e_1","messageId":"m_e2e_1"}'
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeDWS, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgYAML := `version: "1"
+preset: team
+workspace:
+  name: proc-e2e-ws
+  task_id_prefix: P
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+gate:
+  mode: AUTO
+  owner_ids:
+    - DdOwner1
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+executor:
+  type: openai
+  model: gpt-4o-mini
+  base_url: ` + openAISrv.URL + `
+  timeout: 5s
+channels:
+  dingtalk:
+    enabled: true
+    cli_bin: ` + fakeDWS + `
+    send_as: bot
+    robot_code: ding_robot_1
+    reply_mode: send
+    radar_poll_history: true
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &app{workspaceDir: ws, logLevel: "error"}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatalf("loadRuntime failed: %v", err)
+	}
+	defer deps.close()
+	_, _ = deps.store.SetRadarMode(ctx, store.RadarModeOff, "DdOwner1")
+
+	// Total=3, ReservedInteractive=1 -> maxBackground=2.
+	budget := kernel.NewSubprocessBudget(3, 1)
+	eng := deps.newEngine()
+	eng.SetSubprocessBudget(budget)
+	runner := buildScheduler(deps, eng)
+
+	var dtCh sdk.ServeableChannel
+	for _, ch := range deps.host.Channels() {
+		if sc, ok := ch.(sdk.ServeableChannel); ok && sc.Name() == "dingtalk" {
+			dtCh = sc
+			break
+		}
+	}
+	if dtCh == nil {
+		t.Fatal("expected mounted dingtalk ServeableChannel")
+	}
+	actReader, ok := dtCh.(sdk.ThreadActivityReader)
+	if !ok {
+		t.Fatal("expected dingtalk channel to implement ThreadActivityReader")
+	}
+
+	// Register 3 background scheduler jobs that each invoke `dws`; only 2 may hold background slots simultaneously!
+	for _, jName := range []string{"bg_dws_1", "bg_dws_2", "bg_dws_3"} {
+		runner.Register(&blockingSchedulerDWSJob{name: jName, ch: actReader})
+	}
+	bgDone := make(chan error, 3)
+	for _, jName := range []string{"bg_dws_1", "bg_dws_2", "bg_dws_3"} {
+		name := jName
+		go func() {
+			_, runErr := runner.RunOnce(ctx, name, false)
+			bgDone <- runErr
+		}()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, inBg, _, _ := budget.Stats()
+		if inBg == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	inTot, inBg, _, _ := budget.Stats()
+	if inBg != 2 || inTot != 2 {
+		_ = os.WriteFile(releaseFile, []byte("ok"), 0o600)
+		for i := 0; i < 3; i++ {
+			<-bgDone
+		}
+		t.Fatalf("expected scheduler background dws jobs capped at 2/3 slots, got inTot=%d inBg=%d", inTot, inBg)
+	}
+
+	// 1. OpenAIExecutor on a background group event MUST NOT block even when all background slots are held!
+	grpCtx, grpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer grpCancel()
+	grpRes, err := eng.HandleEvent(grpCtx, sdk.Event{
+		ID:       "ev-openai-grp-1",
+		Channel:  "telegram",
+		ThreadID: "grp-1",
+		ActorID:  "u-1",
+		Text:     "/ask status check",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
+	})
+	if err != nil || grpRes.Reply != "openai fast reply" {
+		_ = os.WriteFile(releaseFile, []byte("ok"), 0o600)
+		for i := 0; i < 3; i++ {
+			<-bgDone
+		}
+		t.Fatalf("OpenAIExecutor blocked when background SubprocessBudget slots were held: res=%+v err=%v", grpRes, err)
+	}
+
+	// 2. Interactive DingTalk DM (`chat_type=direct`) + card callback action MUST NOT starve behind saturated background scheduler jobs!
+	dmDone := make(chan struct{})
+	go func() {
+		handleServeChannelEvent(ctx, 1500*time.Millisecond, eng, dtCh, sdk.Event{
+			ID:       "ev-dt-dm-1",
+			Channel:  "dingtalk",
+			ThreadID: "dm:DdOwner1",
+			ActorID:  "DdOwner1",
+			Kind:     "message",
+			Text:     "/ask urgent ping",
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:       sdk.ChatTypeDirect,
+				"sender_open_dingtalk_id": "DdOwner1",
+				"event_type":              "user_im_message_receive_o2o_all",
+			},
+		})
+		close(dmDone)
+	}()
+	select {
+	case <-dmDone:
+	case <-time.After(1500 * time.Millisecond):
+		_ = os.WriteFile(releaseFile, []byte("ok"), 0o600)
+		for i := 0; i < 3; i++ {
+			<-bgDone
+		}
+		t.Fatal("interactive DingTalk DM starved under background scheduler subprocess saturation")
+	}
+
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Urgent card check", kernel.ApprovalPayload{
+		Prompt: "approved check",
+	}, "dingtalk", "dm:DdOwner1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actDone := make(chan struct{})
+	go func() {
+		handleServeChannelEvent(ctx, 1500*time.Millisecond, eng, dtCh, sdk.Event{
+			ID:       "ev-dt-act-1",
+			Channel:  "dingtalk",
+			ThreadID: "dm:DdOwner1",
+			ActorID:  "DdOwner1",
+			Kind:     "action",
+			Metadata: map[string]string{
+				"approval_id":    apr.ID,
+				"action":         "approve",
+				"callback_token": "biz_e2e_1",
+			},
+		})
+		close(actDone)
+	}()
+	select {
+	case <-actDone:
+	case <-time.After(1500 * time.Millisecond):
+		_ = os.WriteFile(releaseFile, []byte("ok"), 0o600)
+		for i := 0; i < 3; i++ {
+			<-bgDone
+		}
+		t.Fatal("interactive DingTalk card action starved under background scheduler subprocess saturation")
+	}
+	decided, err := deps.store.GetApproval(ctx, apr.ID)
+	if err != nil || decided.Status != store.ApprovalApproved {
+		_ = os.WriteFile(releaseFile, []byte("ok"), 0o600)
+		for i := 0; i < 3; i++ {
+			<-bgDone
+		}
+		t.Fatalf("expected interactive DingTalk card approval to succeed, got %+v err=%v", decided, err)
+	}
+
+	// Release background jobs and verify clean completion with 0 leaked slots.
+	if err := os.WriteFile(releaseFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if runErr := <-bgDone; runErr != nil {
+			t.Fatalf("background scheduler job failed: %v", runErr)
+		}
+	}
+	inTotAfter, inBgAfter, _, _ := budget.Stats()
+	if inTotAfter != 0 || inBgAfter != 0 {
+		t.Fatalf("expected 0 leaked subprocess slots after completion, got total=%d bg=%d", inTotAfter, inBgAfter)
+	}
+}

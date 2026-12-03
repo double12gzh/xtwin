@@ -32,4 +32,16 @@ func TestOrcaExecutor(t *testing.T) {
 	if !strings.Contains(joined, "--to bot:worker") || !strings.Contains(joined, "--from xtwin-test") {
 		t.Fatalf("unexpected orca args: %s", joined)
 	}
+
+	var acquires, releases int
+	limCtx := sdk.WithSubprocessLimiter(context.Background(), func(_ context.Context, _ bool) (func(), error) {
+		acquires++
+		return func() { releases++ }, nil
+	})
+	if _, err := ex.Execute(limCtx, sdk.DispatchRequest{RequestID: "req-orca-2", AgentName: "worker", RenderedPrompt: "body"}); err != nil {
+		t.Fatalf("Execute with limiter failed: %v", err)
+	}
+	if acquires != 1 || releases != 1 {
+		t.Fatalf("expected 1 subprocess acquire/release in OrcaExecutor, got acquires=%d releases=%d", acquires, releases)
+	}
 }

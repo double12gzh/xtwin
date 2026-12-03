@@ -488,3 +488,89 @@ func TestCLIExecutorSanitizesGitEnvAndRejectsDangerousRepoConfig(t *testing.T) {
 		t.Fatalf("expected ErrSecurityHighRisk for dangerous .git/config, got %v", err)
 	}
 }
+
+func TestSubprocessBudgetOpenAIDoesNotAcquireWhileCLIExecutorAcquires(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cmpl-no-proc-slot",
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "pure http ok"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	var (
+		mu              sync.Mutex
+		acquires        int
+		releases        int
+		seenInteractive []bool
+	)
+	bgExhaustedLimiter := func(ctx context.Context, interactive bool) (func(), error) {
+		mu.Lock()
+		acquires++
+		seenInteractive = append(seenInteractive, interactive)
+		mu.Unlock()
+		if !interactive {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return func() {
+			mu.Lock()
+			releases++
+			mu.Unlock()
+		}, nil
+	}
+
+	// 1. OpenAIExecutor MUST NOT acquire any subprocess slot even when all background slots are exhausted.
+	openAIExec := NewOpenAIExecutor(&config.Config{
+		Executor: config.ExecutorConfig{Type: "openai", Model: "gpt-4o-mini", BaseURL: srv.URL, Timeout: "2s"},
+	})
+	bgCtx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), false), bgExhaustedLimiter)
+	res, err := openAIExec.Execute(bgCtx, sdk.DispatchRequest{
+		RequestID:      "req-http-1",
+		AgentName:      "assistant",
+		RenderedPrompt: "hello",
+	})
+	if err != nil || res.Output != "pure http ok" {
+		t.Fatalf("expected OpenAIExecutor to succeed without subprocess slot, got res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	if acquires != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 subprocess acquires from OpenAIExecutor, got %d", acquires)
+	}
+	mu.Unlock()
+
+	// 2. CLIExecutor MUST block/fail on exhausted background slots, and succeed on interactive slots.
+	cliExec := NewCLIExecutor(&config.Config{
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "printf 'cli-ok'"},
+			Timeout: "80ms",
+		},
+	})
+	if _, bgErr := cliExec.Execute(bgCtx, sdk.DispatchRequest{
+		RequestID:      "req-cli-bg",
+		AgentName:      "ops",
+		RenderedPrompt: "run bg",
+	}); bgErr == nil {
+		t.Fatal("expected CLIExecutor background call to fail when background subprocess slots are exhausted")
+	}
+
+	intCtx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), bgExhaustedLimiter)
+	cliRes, cliErr := cliExec.Execute(intCtx, sdk.DispatchRequest{
+		RequestID:      "req-cli-int",
+		AgentName:      "ops",
+		RenderedPrompt: "run interactive",
+	})
+	if cliErr != nil || cliRes.Output != "cli-ok" {
+		t.Fatalf("expected CLIExecutor interactive call to succeed, got res=%+v err=%v", cliRes, cliErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if acquires != 2 || releases != 1 || len(seenInteractive) != 2 || seenInteractive[0] || !seenInteractive[1] {
+		t.Fatalf("unexpected CLIExecutor subprocess acquire stats: acquires=%d releases=%d interactive=%v", acquires, releases, seenInteractive)
+	}
+}

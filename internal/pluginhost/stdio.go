@@ -142,6 +142,12 @@ func (s *stdioPlugin) call(ctx context.Context, method string, params any) (json
 	}
 	inBytes = append(inBytes, '\n')
 
+	release, acqErr := sdk.AcquireSubprocess(runCtx)
+	if acqErr != nil {
+		return nil, acqErr
+	}
+	defer release()
+
 	cmd := exec.CommandContext(runCtx, s.manifest.Command[0], s.manifest.Command[1:]...) // #nosec G204 -- explicit user-configured plugin executable
 	cmd.Env = append(os.Environ(), flattenEnv(s.manifest.Env)...)
 	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {

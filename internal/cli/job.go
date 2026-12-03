@@ -21,6 +21,11 @@ import (
 func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	cooldown := config.ParseDurationOr(deps.cfg.Scheduler.AlertCooldown, 12*time.Hour)
 	runner := scheduler.NewRunner(deps.store, deps.host.Channels(), deps.cfg.Gate.OwnerIDs, cooldown)
+	budget := kernel.DefaultSubprocessBudget()
+	if eng != nil && eng.SubprocessBudget() != nil {
+		budget = eng.SubprocessBudget()
+	}
+	runner.SetSubprocessLimiter(budget.Acquire)
 
 	trackers := deps.host.Trackers()
 	watchables := make([]sdk.WatchableTracker, 0, len(trackers))
@@ -33,7 +38,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	var sink scheduler.TrackerEventSink
 	if eng != nil {
 		sink = func(ctx context.Context, ev sdk.Event) error {
-			_, err := eng.HandleEvent(ctx, ev)
+			_, err := eng.HandleEvent(sdk.WithInteractiveExecution(ctx, false), ev)
 			return err
 		}
 	}

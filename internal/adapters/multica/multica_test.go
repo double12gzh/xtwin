@@ -67,4 +67,16 @@ func TestMulticaExecutorAndTruncateTitle(t *testing.T) {
 	if strings.Contains(tr, "lim…") {
 		t.Fatalf("expected word-aware truncation without splitting 'limit', got %q", tr)
 	}
+
+	var acquires, releases int
+	limCtx := sdk.WithSubprocessLimiter(context.Background(), func(_ context.Context, _ bool) (func(), error) {
+		acquires++
+		return func() { releases++ }, nil
+	})
+	if _, err := ex.Execute(limCtx, sdk.DispatchRequest{AgentName: "worker", RenderedPrompt: "body"}); err != nil {
+		t.Fatalf("Execute with limiter failed: %v", err)
+	}
+	if acquires != 1 || releases != 1 {
+		t.Fatalf("expected 1 subprocess acquire/release in MulticaExecutor, got acquires=%d releases=%d", acquires, releases)
+	}
 }

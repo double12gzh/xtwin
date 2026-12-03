@@ -2,7 +2,10 @@ package kernel
 
 import (
 	"context"
+	"strings"
 	"sync"
+
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const (
@@ -10,22 +13,43 @@ const (
 	DefaultSubprocessTotal = 6
 	// DefaultSubprocessReservedInteractive is the default number of subprocess slots reserved for interactive callers.
 	DefaultSubprocessReservedInteractive = 2
-)
 
-type interactiveExecContextKey struct{}
+	eventKindAction = "action"
+)
 
 // WithInteractiveExecution marks ctx as an interactive or background execution path for SubprocessBudget scheduling.
 func WithInteractiveExecution(ctx context.Context, interactive bool) context.Context {
-	return context.WithValue(ctx, interactiveExecContextKey{}, interactive)
+	return sdk.WithInteractiveExecution(ctx, interactive)
 }
 
 // IsInteractiveExecution reports whether ctx is marked as an interactive execution path.
 func IsInteractiveExecution(ctx context.Context) bool {
-	if ctx == nil {
+	return sdk.IsInteractiveExecution(ctx)
+}
+
+// IsInteractiveEvent reports whether ev represents an interactive user/card/DM/control path
+// eligible for reserved interactive SubprocessBudget slots.
+func IsInteractiveEvent(ev sdk.Event) bool {
+	if ev.Kind == eventKindAction {
+		return true
+	}
+	if ev.Metadata != nil {
+		if strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+			return true
+		}
+	}
+	if strings.HasPrefix(strings.TrimSpace(ev.ThreadID), "dm:") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(ev.Channel)) {
+	case controlChannelCLI, controlChannelWeb:
+		return true
+	default:
 		return false
 	}
-	v, _ := ctx.Value(interactiveExecContextKey{}).(bool)
-	return v
 }
 
 var (

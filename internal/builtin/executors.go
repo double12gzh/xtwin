@@ -571,20 +571,30 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 			WithHint("set executor.command in config.yaml, e.g. [\"claude\", \"-p\"]")
 	}
 	start := time.Now()
-	runCtx, cancel := context.WithTimeout(ctx, c.cfg.TimeoutDuration())
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, c.cfg.Command[0], c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
 	effectiveCWD := strings.TrimSpace(req.CWD)
-	if effectiveCWD != "" {
-		cmd.Dir = effectiveCWD
-	} else if wd, wdErr := os.Getwd(); wdErr == nil {
-		effectiveCWD = wd
+	if effectiveCWD == "" {
+		if wd, wdErr := os.Getwd(); wdErr == nil {
+			effectiveCWD = wd
+		}
 	}
 	if effectiveCWD != "" {
 		if err := gitutil.ScanDangerousRepoConfig(effectiveCWD); err != nil {
 			return sdk.DispatchResult{}, err
 		}
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, c.cfg.TimeoutDuration())
+	defer cancel()
+
+	release, acqErr := sdk.AcquireSubprocess(runCtx)
+	if acqErr != nil {
+		return sdk.DispatchResult{}, acqErr
+	}
+	defer release()
+
+	cmd := exec.CommandContext(runCtx, c.cfg.Command[0], c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
+	if strings.TrimSpace(req.CWD) != "" {
+		cmd.Dir = strings.TrimSpace(req.CWD)
 	}
 	cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
 		"XTWIN_AGENT="+req.AgentName,

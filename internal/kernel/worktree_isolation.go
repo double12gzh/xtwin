@@ -16,6 +16,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func inspectGitMarker(absRepo string) (bool, error) {
@@ -108,9 +109,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	}
 
 	cleanEnv := gitutil.CleanGitEnv(os.Environ())
-	statusCmd := exec.CommandContext(ctx, "git", "-C", absRepo, "status", "--porcelain") // #nosec G204 -- local repo path from workspace config
-	statusCmd.Env = cleanEnv
-	statusOut, statusErr := statusCmd.Output()
+	statusOut, statusErr := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "status", "--porcelain")
 	if statusErr != nil {
 		releaseInitSlot()
 		logger.Warn(ctx, "skipping isolate_worktree; git status check failed",
@@ -160,21 +159,15 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		}
 	case os.IsNotExist(existsErr):
 		branchName := "xtwin/" + seg
-		pruneCmd := exec.CommandContext(ctx, "git", "-C", absRepo, "worktree", "prune") // #nosec G204 -- local repo path from workspace config
-		pruneCmd.Env = cleanEnv
-		_ = pruneCmd.Run()
+		_, _ = runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "worktree", "prune")
 
-		refCheck := exec.CommandContext(ctx, "git", "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName) // #nosec G204 -- validated branch name
-		refCheck.Env = cleanEnv
 		var addArgs []string
-		if refCheck.Run() == nil {
+		if _, refErr := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); refErr == nil {
 			addArgs = []string{"-C", absRepo, "worktree", "add", wtPath, branchName}
 		} else {
 			addArgs = []string{"-C", absRepo, "worktree", "add", "-b", branchName, wtPath, "HEAD"}
 		}
-		addCmd := exec.CommandContext(ctx, "git", addArgs...) // #nosec G204 -- validated confined worktree path and safe branch name
-		addCmd.Env = cleanEnv
-		if out, addErr := addCmd.CombinedOutput(); addErr != nil {
+		if out, addErr := runIsolatedWorktreeGit(ctx, cleanEnv, true, addArgs...); addErr != nil {
 			releaseInitSlot()
 			return "", noop, errcode.ErrExecutorFailed.
 				WithMsg(fmt.Sprintf("failed creating isolated git worktree: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).
@@ -227,4 +220,19 @@ func sanitizeWorktreeSegment(raw string) string {
 		out = out[:64]
 	}
 	return out
+}
+
+func runIsolatedWorktreeGit(ctx context.Context, cleanEnv []string, combined bool, args ...string) ([]byte, error) {
+	release, err := sdk.AcquireSubprocess(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- validated local repository and confined worktree arguments
+	cmd.Env = cleanEnv
+	if combined {
+		return cmd.CombinedOutput()
+	}
+	return cmd.Output()
 }

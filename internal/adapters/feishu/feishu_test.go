@@ -635,3 +635,31 @@ func TestFeishuImageAndPostAttachmentExtraction(t *testing.T) {
 		t.Fatalf("expected fallback root_message_id=om_root_only from parent_id, got ok=%v meta=%#v", ok, evParentOnly.Metadata)
 	}
 }
+
+func TestFeishuSubprocessLimiterWrapsCommandsAndDownload(t *testing.T) {
+	mockBin := filepath.Join(t.TempDir(), "mock-lark.sh")
+	script := "#!/bin/sh\nif [ \"$2\" = \"+messages-resources-download\" ]; then\n  printf '\\211PNG\\r\\n\\032\\nimg' > resource.bin\nfi\nprintf '{\"ok\":true}'\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ch := NewChannel(config.FeishuChannelConfig{Enabled: true, CLIBin: mockBin, DefaultChatID: "oc_test"})
+	ch.bin = mockBin
+
+	var acquires, releases int
+	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), func(_ context.Context, interactive bool) (func(), error) {
+		if !interactive {
+			t.Error("expected interactive=true")
+		}
+		acquires++
+		return func() { releases++ }, nil
+	})
+	if err := ch.Send(ctx, "oc_test", "hello", nil); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if _, _, err := ch.DownloadAttachment(ctx, sdk.Event{ID: "om_1"}, sdk.AttachmentRef{Kind: "image", FileID: "img_1"}, 4096); err != nil {
+		t.Fatalf("DownloadAttachment failed: %v", err)
+	}
+	if acquires != 2 || releases != 2 {
+		t.Fatalf("expected 2 subprocess acquires & releases across Send and DownloadAttachment, got acquires=%d releases=%d", acquires, releases)
+	}
+}
