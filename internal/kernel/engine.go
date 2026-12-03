@@ -233,6 +233,8 @@ type Engine struct {
 	kbGraduator         KBGraduator
 	procBudgetMu        sync.RWMutex
 	procBudget          *SubprocessBudget
+	actConfirmMu        sync.RWMutex
+	actConfirmMinter    ActionConfirmURLMinter
 	stormCoalescer      *StormCoalescer
 	resourceTools       *ResourceToolProvider
 	taskTools           *TaskHandbackToolProvider
@@ -1462,7 +1464,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /menu, /digest, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /menu, /digest, /edit <APR-ID> <reply>, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
 			e.cfg.Identity.ReplyPrefix, routes)
 	case ActionMenu:
 		return e.handleMenu(ctx, ev, route, start)
@@ -1554,6 +1556,41 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s captured knowledge draft %s (%s -> %s); approval=%s%s",
 			e.cfg.Identity.ReplyPrefix, draftRes.DraftID, draftRes.DraftRelPath, draftRes.TargetRelPath, nonEmpty(draftRes.ApprovalID, "-"), overlapNote)
 		e.recordAudit(ctx, ev.ActorID, "kb.remember", draftRes.DraftID, "ok", reply, time.Since(start).Milliseconds())
+	case ActionEditDraft:
+		aprID := strings.TrimSpace(route.Arg)
+		revisedText := strings.TrimSpace(route.Body)
+		if aprID == "" || revisedText == "" {
+			return HandleResult{}, errcode.ErrParamInvalid.WithMsg("usage: /edit <APR-ID> <revised reply text>")
+		}
+		if e.store == nil {
+			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /edit")
+		}
+		apr, getErr := e.store.GetApproval(ctx, aprID)
+		if getErr != nil {
+			return HandleResult{}, getErr
+		}
+		if !strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply) {
+			return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("approval %s has kind %q; /edit only supports %s", apr.ID, apr.Kind, store.ApprovalKindDraftReply))
+		}
+		var actMeta map[string]string
+		if IsTrustedControlPlane(ctx) && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI) {
+			actMeta = map[string]string{MetaTrustedControlPlane: metaFlagTrue}
+		}
+		outcome, actErr := e.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID:       apr.ID,
+			Action:           actionSendDraftReply,
+			ActorID:          ev.ActorID,
+			Channel:          ev.Channel,
+			ThreadID:         ev.ThreadID,
+			EditedDraftReply: revisedText,
+			Metadata:         actMeta,
+		})
+		if actErr != nil {
+			return HandleResult{}, actErr
+		}
+		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
+		gate, _ = e.store.GetGateState(ctx)
+		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
 	default:
 		return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown control argument %q", route.Arg))
 	}
@@ -1776,52 +1813,152 @@ func (e *Engine) formattedAgentRoutes() string {
 	return " | agents: " + strings.Join(prefixes, ", ")
 }
 
+func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Approval, fallbackChannel string, outcome sdk.ActionOutcome, actorID string) {
+	if e == nil || strings.TrimSpace(apr.ExternalRef) == "" {
+		return
+	}
+	ch := e.resolveChannelWithContext(ctx, nonEmpty(apr.Channel, fallbackChannel))
+	if ch == nil {
+		return
+	}
+	ic, ok := ch.(sdk.InteractiveChannel)
+	if !ok {
+		return
+	}
+	tok := strings.TrimSpace(apr.ExternalRef)
+	if strings.EqualFold(ch.Name(), "telegram") && !strings.Contains(tok, ":") && strings.TrimSpace(apr.ThreadID) != "" {
+		tok = strings.TrimSpace(apr.ThreadID) + ":" + tok
+	}
+	if err := ic.UpdateCallbackCard(ctx, tok, outcome, actorID); err != nil {
+		logger.Warn(ctx, "failed updating interactive callback card after /edit",
+			zap.String("approval_id", apr.ID),
+			zap.String("channel", ch.Name()),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+	}
+}
+
 func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev sdk.Event, summary string) {
-	cp, ok := e.plugins.(ChannelProvider)
-	if !ok || cp == nil {
-		return
+	var payload ApprovalPayload
+	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+	confirmURL := e.MintActionConfirmURL(apr)
+
+	cardMeta := map[string]string{}
+	if confirmURL != "" {
+		cardMeta["confirm_url"] = confirmURL
 	}
-	channels := cp.Channels()
-	if len(channels) == 0 {
-		return
+	if strings.TrimSpace(payload.Question) != "" {
+		cardMeta["question"] = strings.TrimSpace(payload.Question)
 	}
+
 	var targetCh sdk.InteractiveChannel
 	targetThread := strings.TrimSpace(ev.ThreadID)
-	for _, ch := range channels {
-		ic, isIC := ch.(sdk.InteractiveChannel)
-		if !isIC {
-			continue
-		}
-		if ch.Name() == ev.Channel {
-			targetCh = ic
-			break
-		}
-		if targetCh == nil {
-			targetCh = ic
+	if cp, ok := e.plugins.(ChannelProvider); ok && cp != nil {
+		for _, ch := range cp.Channels() {
+			ic, isIC := ch.(sdk.InteractiveChannel)
+			if !isIC {
+				continue
+			}
+			if ch.Name() == ev.Channel {
+				targetCh = ic
+				break
+			}
+			if targetCh == nil {
+				targetCh = ic
+			}
 		}
 	}
 	if targetCh == nil {
-		return
-	}
-	if targetCh.Name() != ev.Channel || targetThread == "" {
-		targetThread = ""
-		if len(e.cfg.Gate.OwnerIDs) > 0 {
-			targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+		if ctxCh, isIC := sourceChannelFromContext(ctx).(sdk.InteractiveChannel); isIC {
+			targetCh = ctxCh
 		}
 	}
-	ref, err := e.sendApprovalCardWithOutbox(ctx, targetCh, targetThread, sdk.ApprovalCard{
-		ApprovalID: apr.ID,
-		Kind:       apr.Kind,
-		Subject:    apr.Subject,
-		AgentName:  apr.TargetAgent,
-		Summary:    truncateRunes(summary, 400),
-	})
-	if err != nil {
-		logger.Warn(ctx, "failed sending approval card", zap.String("approval_id", apr.ID), zap.String("channel", targetCh.Name()), zap.Error(err))
+	if targetCh != nil {
+		if targetCh.Name() != ev.Channel || targetThread == "" {
+			targetThread = ""
+			if len(e.cfg.Gate.OwnerIDs) > 0 {
+				targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+			}
+		}
+		var metaArg map[string]string
+		if len(cardMeta) > 0 {
+			metaArg = cardMeta
+		}
+		ref, err := e.sendApprovalCardWithOutbox(ctx, targetCh, targetThread, sdk.ApprovalCard{
+			ApprovalID: apr.ID,
+			Kind:       apr.Kind,
+			Subject:    apr.Subject,
+			AgentName:  apr.TargetAgent,
+			Summary:    truncateRunes(summary, 400),
+			Question:   payload.Question,
+			Options:    payload.Options,
+			Metadata:   metaArg,
+		})
+		if err != nil {
+			logger.Warn(ctx, "failed sending approval card", zap.String("approval_id", apr.ID), zap.String("channel", targetCh.Name()), zap.Error(err))
+			return
+		}
+		if ref != "" {
+			_ = e.store.SetApprovalExternalRef(ctx, apr.ID, ref)
+		}
 		return
 	}
-	if ref != "" {
-		_ = e.store.SetApprovalExternalRef(ctx, apr.ID, ref)
+
+	// Plain-text fallback for non-interactive channels when mounted.
+	plainCh := e.resolveChannelWithContext(ctx, ev.Channel)
+	if plainCh == nil {
+		return
+	}
+	plainThread := e.resolveOwnerDMThread(plainCh.Name())
+	if plainThread == "" {
+		plainThread = targetThread
+	}
+	if plainThread == "" {
+		return
+	}
+	lines := []string{
+		fmt.Sprintf("%s Approval Pending | %s", e.cfg.Identity.ReplyPrefix, apr.ID),
+		fmt.Sprintf("Subject: %s (%s)", apr.Subject, apr.TargetAgent),
+	}
+	if strings.TrimSpace(payload.Question) != "" {
+		lines = append(lines, "Question: "+strings.TrimSpace(payload.Question))
+	}
+	if strings.TrimSpace(summary) != "" {
+		lines = append(lines, "", truncateRunes(summary, 400))
+	}
+	if confirmURL != "" {
+		lines = append(lines, "", "Confirm in Browser: "+confirmURL)
+	}
+	lines = append(lines, "", fmt.Sprintf("Run: xtwin approval approve %s", apr.ID))
+	body := strings.Join(lines, "\n")
+
+	if e.outbox != nil {
+		idemKey := "approval_card:" + apr.ID
+		effPayload := map[string]string{
+			"approval_id": apr.ID,
+			"channel":     plainCh.Name(),
+			"thread_id":   plainThread,
+		}
+		if _, sendErr := e.outbox.Run(ctx, "channel.send_approval_notice", idemKey, effPayload, func(runCtx context.Context) (string, error) {
+			if err := plainCh.Send(runCtx, plainThread, body, nil); err != nil {
+				return "", err
+			}
+			return outboxSentOKJSON, nil
+		}); sendErr != nil {
+			logger.Warn(ctx, "failed sending plain approval notice",
+				zap.String("approval_id", apr.ID),
+				zap.String("channel", plainCh.Name()),
+				zap.String("error", logger.RedactSecrets(sendErr.Error())),
+			)
+		}
+		return
+	}
+	if sendErr := plainCh.Send(ctx, plainThread, body, nil); sendErr != nil {
+		logger.Warn(ctx, "failed sending plain approval notice",
+			zap.String("approval_id", apr.ID),
+			zap.String("channel", plainCh.Name()),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
 	}
 }
 

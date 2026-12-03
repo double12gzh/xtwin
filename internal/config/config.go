@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -344,6 +345,7 @@ type RemoteNodeConfig struct {
 type WebConfig struct {
 	Enabled                      bool                           `json:"enabled" yaml:"enabled"`
 	Addr                         string                         `json:"addr,omitempty" yaml:"addr,omitempty"`
+	PublicURL                    string                         `json:"public_url,omitempty" yaml:"public_url,omitempty"`
 	AuthTokenEnv                 string                         `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
 	AllowUnauthenticatedLoopback bool                           `json:"allow_unauthenticated_loopback,omitempty" yaml:"allow_unauthenticated_loopback,omitempty"`
 	ExpectedHosts                []string                       `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
@@ -1227,6 +1229,12 @@ func (c *Config) Validate() error {
 	}
 	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
 		return err
+	}
+	if pubURL := strings.TrimSpace(c.Web.PublicURL); pubURL != "" {
+		u, uErr := url.Parse(pubURL)
+		if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.public_url %q must be a valid http:// or https:// URL", c.Web.PublicURL))
+		}
 	}
 	for i, h := range c.Web.ExpectedHosts {
 		if strings.Contains(h, "://") || strings.ContainsAny(h, "/?#@ \t\r\n") {

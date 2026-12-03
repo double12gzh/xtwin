@@ -15,7 +15,7 @@ import (
 
 // BuildApprovalCard constructs a Feishu interactive approval card bound to a canonical ApprovalID.
 // When card.Kind == "draft_reply", it renders the 3-button draft confirmation card
-// (Send Reply / Convert to Task / Ignore).
+// (Send Reply / Convert to Task / Ignore) unless explicit multi-choice Options are provided.
 func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
 		return buildDraftReplyCard(card)
@@ -31,9 +31,51 @@ func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 	if card.AgentName != "" {
 		mdLines = append(mdLines, fmt.Sprintf("**Target Agent**: `%s`", card.AgentName))
 	}
+	if q := resolveCardQuestion(card); q != "" {
+		mdLines = append(mdLines, "", "**Question**: "+q)
+	}
 	if strings.TrimSpace(card.Summary) != "" {
 		mdLines = append(mdLines, "", card.Summary)
 	}
+	if confirmURL := resolveCardConfirmURL(card); confirmURL != "" {
+		mdLines = append(mdLines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
+	}
+
+	var actions []any
+	if opts := cleanFeishuOptions(card.Options); len(opts) > 0 {
+		actions = buildFeishuOptionButtons(card.ApprovalID, opts)
+	} else {
+		actions = []any{
+			map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "Approve"},
+				"value": map[string]any{
+					"action":      "approve",
+					"approval_id": card.ApprovalID,
+				},
+			},
+			map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "Defer"},
+				"value": map[string]any{
+					"action":      "defer",
+					"approval_id": card.ApprovalID,
+				},
+			},
+			map[string]any{
+				"tag":  "button",
+				"type": "danger",
+				"text": map[string]any{"tag": "plain_text", "content": "Reject"},
+				"value": map[string]any{
+					"action":      "reject",
+					"approval_id": card.ApprovalID,
+				},
+			},
+		}
+	}
+
 	return map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
 		"header": map[string]any{
@@ -44,39 +86,68 @@ func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 			map[string]any{"tag": "markdown", "content": strings.Join(mdLines, "\n")},
 			map[string]any{"tag": "hr"},
 			map[string]any{
-				"tag": "action",
-				"actions": []any{
-					map[string]any{
-						"tag":  "button",
-						"type": "primary",
-						"text": map[string]any{"tag": "plain_text", "content": "Approve"},
-						"value": map[string]any{
-							"action":      "approve",
-							"approval_id": card.ApprovalID,
-						},
-					},
-					map[string]any{
-						"tag":  "button",
-						"type": "default",
-						"text": map[string]any{"tag": "plain_text", "content": "Defer"},
-						"value": map[string]any{
-							"action":      "defer",
-							"approval_id": card.ApprovalID,
-						},
-					},
-					map[string]any{
-						"tag":  "button",
-						"type": "danger",
-						"text": map[string]any{"tag": "plain_text", "content": "Reject"},
-						"value": map[string]any{
-							"action":      "reject",
-							"approval_id": card.ApprovalID,
-						},
-					},
-				},
+				"tag":     "action",
+				"actions": actions,
 			},
 		},
 	}
+}
+
+func resolveCardQuestion(card sdk.ApprovalCard) string {
+	if q := strings.TrimSpace(card.Question); q != "" {
+		return q
+	}
+	if card.Metadata != nil {
+		return strings.TrimSpace(card.Metadata["question"])
+	}
+	return ""
+}
+
+func resolveCardConfirmURL(card sdk.ApprovalCard) string {
+	if card.Metadata == nil {
+		return ""
+	}
+	return strings.TrimSpace(card.Metadata["confirm_url"])
+}
+
+func cleanFeishuOptions(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func buildFeishuOptionButtons(approvalID string, opts []string) []any {
+	actions := make([]any, 0, len(opts)+1)
+	for i, opt := range opts {
+		btnType := "default"
+		if i == 0 {
+			btnType = "primary"
+		}
+		actions = append(actions, map[string]any{
+			"tag":  "button",
+			"type": btnType,
+			"text": map[string]any{"tag": "plain_text", "content": opt},
+			"value": map[string]any{
+				"action":          "approve",
+				"approval_id":     approvalID,
+				"selected_option": opt,
+			},
+		})
+	}
+	actions = append(actions, map[string]any{
+		"tag":  "button",
+		"type": "danger",
+		"text": map[string]any{"tag": "plain_text", "content": "Reject"},
+		"value": map[string]any{
+			"action":      "reject",
+			"approval_id": approvalID,
+		},
+	})
+	return actions
 }
 
 func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
@@ -99,45 +170,56 @@ func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
 			mdLines = append(mdLines, "", "**Original Message**:", "> "+orig)
 		}
 	}
+	if q := resolveCardQuestion(card); q != "" {
+		mdLines = append(mdLines, "", "**Question**: "+q)
+	}
 	if strings.TrimSpace(card.Summary) != "" {
 		mdLines = append(mdLines, "", "**Proposed Reply**:", card.Summary)
 	}
-
-	actions := make([]any, 0, 3)
-	if strings.TrimSpace(card.Summary) != "" {
-		actions = append(actions, map[string]any{
-			"tag":  "button",
-			"type": "primary",
-			"text": map[string]any{"tag": "plain_text", "content": "Send Reply"},
-			"value": map[string]any{
-				"action":      "send_draft_reply",
-				"approval_id": card.ApprovalID,
-				"draft_id":    card.ApprovalID,
-			},
-		})
+	if confirmURL := resolveCardConfirmURL(card); confirmURL != "" {
+		mdLines = append(mdLines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
 	}
-	actions = append(actions,
-		map[string]any{
-			"tag":  "button",
-			"type": "default",
-			"text": map[string]any{"tag": "plain_text", "content": "Convert to Task"},
-			"value": map[string]any{
-				"action":      "convert_draft_to_task",
-				"approval_id": card.ApprovalID,
-				"draft_id":    card.ApprovalID,
+
+	var actions []any
+	if opts := cleanFeishuOptions(card.Options); len(opts) > 0 {
+		actions = buildFeishuOptionButtons(card.ApprovalID, opts)
+	} else {
+		actions = make([]any, 0, 3)
+		if strings.TrimSpace(card.Summary) != "" {
+			actions = append(actions, map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "Send Reply"},
+				"value": map[string]any{
+					"action":      "send_draft_reply",
+					"approval_id": card.ApprovalID,
+					"draft_id":    card.ApprovalID,
+				},
+			})
+		}
+		actions = append(actions,
+			map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "Convert to Task"},
+				"value": map[string]any{
+					"action":      "convert_draft_to_task",
+					"approval_id": card.ApprovalID,
+					"draft_id":    card.ApprovalID,
+				},
 			},
-		},
-		map[string]any{
-			"tag":  "button",
-			"type": "danger",
-			"text": map[string]any{"tag": "plain_text", "content": "Ignore"},
-			"value": map[string]any{
-				"action":      "ignore_draft",
-				"approval_id": card.ApprovalID,
-				"draft_id":    card.ApprovalID,
+			map[string]any{
+				"tag":  "button",
+				"type": "danger",
+				"text": map[string]any{"tag": "plain_text", "content": "Ignore"},
+				"value": map[string]any{
+					"action":      "ignore_draft",
+					"approval_id": card.ApprovalID,
+					"draft_id":    card.ApprovalID,
+				},
 			},
-		},
-	)
+		)
+	}
 
 	return map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
@@ -278,13 +360,22 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		return sdk.ActionEvent{}, false
 	}
 
+	selectedOpt, _ := valMap["selected_option"].(string)
+	selectedOptIdx, _ := valMap["selected_option_index"].(string)
+	var meta map[string]string
+	if strings.TrimSpace(selectedOptIdx) != "" {
+		meta = map[string]string{"selected_option_index": strings.TrimSpace(selectedOptIdx)}
+	}
+
 	return sdk.ActionEvent{
-		ApprovalID:    strings.TrimSpace(approvalID),
-		Action:        strings.TrimSpace(action),
-		ActorID:       strings.TrimSpace(actorID),
-		CallbackToken: strings.TrimSpace(token),
-		Channel:       "feishu",
-		ThreadID:      strings.TrimSpace(chatID),
+		ApprovalID:     strings.TrimSpace(approvalID),
+		Action:         strings.TrimSpace(action),
+		ActorID:        strings.TrimSpace(actorID),
+		CallbackToken:  strings.TrimSpace(token),
+		Channel:        "feishu",
+		ThreadID:       strings.TrimSpace(chatID),
+		SelectedOption: strings.TrimSpace(selectedOpt),
+		Metadata:       meta,
 	}, true
 }
 

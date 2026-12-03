@@ -204,12 +204,19 @@ func New(opts Options) (*Server, error) {
 		eventsHub = newChangeHub(notifier)
 	}
 
+	hostEntries := append([]string(nil), opts.Config.Web.ExpectedHosts...)
+	if pubURL := strings.TrimSpace(opts.Config.Web.PublicURL); pubURL != "" {
+		if u, uErr := url.Parse(pubURL); uErr == nil && strings.TrimSpace(u.Host) != "" {
+			hostEntries = append(hostEntries, u.Host)
+		}
+	}
+
 	s := &Server{
 		opts:          opts,
 		addr:          addr,
 		authToken:     token,
 		isLoopback:    loopback,
-		expectedHosts: parseAllowedHostRules(opts.Config.Web.ExpectedHosts),
+		expectedHosts: parseAllowedHostRules(hostEntries),
 		sessionKey:    sessionKey,
 		eventsHub:     eventsHub,
 		httpRequests:  make(map[httpMetricKey]int64),

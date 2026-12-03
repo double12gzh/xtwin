@@ -1578,3 +1578,61 @@ esac
 		t.Fatalf("expected 0 leaked slots and maxSeenBg<=2, got total=%d bg=%d maxSeenBg=%d", finalTot, finalBg, maxSeenBg.Load())
 	}
 }
+
+func TestDingTalkMultiOptionCardConfirmLinkAndSelectedOptionCallback(t *testing.T) {
+	ctx := context.Background()
+	var sentArgs []string
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_opt_1"})
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		sentArgs = append([]string(nil), args...)
+		return `{"success":true,"bizId":"biz_opt_1"}`, "", nil
+	}
+
+	_, err := ch.SendApprovalCard(ctx, "dm:DdOwner1", sdk.ApprovalCard{
+		ApprovalID: "APR-OPT-1",
+		Kind:       sdk.ApprovalKindTaskDispatch,
+		Subject:    "Database migration rollout",
+		AgentName:  "ops-bot",
+		Question:   "Select rollout strategy",
+		Options:    []string{"Canary 10%", "Blue-Green"},
+		Metadata: map[string]string{
+			"confirm_url": "https://console.internal.test/act/tok_dt_1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendApprovalCard with options failed: %v", err)
+	}
+	joined := strings.Join(sentArgs, " ")
+	if !strings.Contains(joined, "[Open Confirm / Edit Page](https://console.internal.test/act/tok_dt_1)") ||
+		!strings.Contains(joined, "Select rollout strategy") ||
+		!strings.Contains(joined, "Canary 10%") ||
+		!strings.Contains(joined, "Blue-Green") ||
+		!strings.Contains(joined, "Reject") {
+		t.Fatalf("expected confirm_url link, question, option buttons, and Reject in DingTalk A2UI card, got: %s", joined)
+	}
+
+	cbLine := `{
+		"type": "user_card_action_triggered",
+		"event_id": "evt_opt_cb_1",
+		"payload": {
+			"body": {
+				"a2uiEvent": {
+					"action": {
+						"name": "approve",
+						"context": {
+							"approval_id": "APR-OPT-1",
+							"action": "approve",
+							"selected_option": "Canary 10%"
+						}
+					}
+				},
+				"bizInfoDTO": {"bizId": "biz_opt_1", "openConversationId": "cid_opt_1"},
+				"operatorDTO": {"openDingTalkId": "DdOwner1"}
+			}
+		}
+	}`
+	ev, ok := ParseInboundEvent(cbLine)
+	if !ok || ev.Kind != "action" || ev.Metadata["selected_option"] != "Canary 10%" {
+		t.Fatalf("expected DingTalk callback to extract selected_option='Canary 10%%', got ok=%v ev=%#v", ok, ev)
+	}
+}

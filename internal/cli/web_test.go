@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,14 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/double12gzh/xtwin/internal/builtin"
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func TestWebLoginURLCLICommand(t *testing.T) {
@@ -109,5 +117,119 @@ func TestWebLoginURLCLICommand(t *testing.T) {
 	}
 	if !strings.Contains(outCfg, "http://127.0.0.1:7777/console/login?ticket=") {
 		t.Fatalf("expected config web.addr 127.0.0.1:7777 in output:\n%s", outCfg)
+	}
+}
+
+func TestWebTokenCLISubcommand(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "web-token-twin")
+	if out, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init failed: %v\nout=%s", err, out)
+	}
+
+	const envTok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	t.Setenv("XTWIN_WEB_TOKEN", envTok)
+
+	outMasked, err := runCLIForTest(t, "web", "token", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("web token failed: %v\nout=%s", err, outMasked)
+	}
+	if strings.Contains(outMasked, envTok) {
+		t.Fatalf("expected default web token output to mask raw token, got:\n%s", outMasked)
+	}
+
+	outRevealed, err := runCLIForTest(t, "web", "token", "--workspace", ws, "--reveal")
+	if err != nil {
+		t.Fatalf("web token --reveal failed: %v\nout=%s", err, outRevealed)
+	}
+	var resp struct {
+		OK         bool   `json:"ok"`
+		Configured bool   `json:"configured"`
+		Token      string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(outRevealed), &resp); err != nil {
+		t.Fatalf("invalid JSON from web token --reveal: %v\nout=%s", err, outRevealed)
+	}
+	if !resp.OK || !resp.Configured || resp.Token != envTok {
+		t.Fatalf("unexpected web token --reveal payload: %+v", resp)
+	}
+}
+
+type noopServeableChannel struct {
+	name string
+}
+
+func (n *noopServeableChannel) Name() string { return n.name }
+func (n *noopServeableChannel) Send(_ context.Context, _ string, _ string, _ map[string]string) error {
+	return nil
+}
+func (n *noopServeableChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: n.name, Kind: "channel", State: sdk.HealthHealthy}
+}
+func (n *noopServeableChannel) Listen(_ context.Context, _ func(context.Context, sdk.Event)) error {
+	return nil
+}
+
+func TestHandleInboundActionSelectedOptionAndEngineFallbackMinter(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	dataDir := filepath.Join(ws, "data")
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{Name: "ws-serve-opt", DataDir: dataDir, TaskIDPrefix: "S"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Web:       config.WebConfig{Enabled: true, PublicURL: "https://console.internal.test"},
+	}
+	if _, err := web.LoadOrCreateDataSecret(dataDir, ".web-session-key", 32, false); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, dataDir, "S", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct Engine without explicit SetActionConfirmURLMinter to verify built-in .web-session-key fallback!
+	eng := kernel.NewEngine(cfg, st, host)
+
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Select region", kernel.ApprovalPayload{
+		Prompt:   "deploy service",
+		Question: "Target region?",
+		Options:  []string{"us-east", "ap-south"},
+	}, "telegram", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackConfirmURL := eng.MintActionConfirmURL(apr)
+	if !strings.HasPrefix(fallbackConfirmURL, "https://console.internal.test/act/") {
+		t.Fatalf("expected Engine fallback MintActionConfirmURL to use persisted .web-session-key, got %q", fallbackConfirmURL)
+	}
+
+	// Verify serve.go handleInboundAction forwards selected_option_index to Engine.HandleAction!
+	handleInboundAction(ctx, eng, &noopServeableChannel{name: "telegram"}, sdk.Event{
+		ID:       "tg:cb:1",
+		Channel:  "telegram",
+		ActorID:  "u_owner",
+		ThreadID: "1001",
+		Kind:     "action",
+		Metadata: map[string]string{
+			"approval_id":           apr.ID,
+			"action":                "approve",
+			"callback_token":        "1001:42",
+			"selected_option_index": "1",
+		},
+	})
+	updated, err := st.GetApproval(ctx, apr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != store.ApprovalApproved {
+		t.Fatalf("expected handleInboundAction with selected_option_index=1 to approve %s, got %s", apr.ID, updated.Status)
 	}
 }

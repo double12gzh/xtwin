@@ -305,6 +305,7 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 		return
 	}
 
+	confirmURL := e.MintActionConfirmURL(*apr)
 	cardMeta := map[string]string{}
 	if payload.SourceKind != "" {
 		cardMeta["source_kind"] = payload.SourceKind
@@ -318,6 +319,12 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 	if payload.SourceChatID != "" {
 		cardMeta["source_chat_id"] = payload.SourceChatID
 	}
+	if strings.TrimSpace(payload.Question) != "" {
+		cardMeta["question"] = strings.TrimSpace(payload.Question)
+	}
+	if confirmURL != "" {
+		cardMeta["confirm_url"] = confirmURL
+	}
 
 	if ic, ok := ch.(sdk.InteractiveChannel); ok {
 		ref, err := e.sendApprovalCardWithOutbox(ctx, ic, dmThread, sdk.ApprovalCard{
@@ -327,6 +334,8 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 			Subject:    apr.Subject,
 			AgentName:  apr.TargetAgent,
 			Summary:    truncateRunes(payload.DraftReply, 800),
+			Question:   payload.Question,
+			Options:    payload.Options,
 			Metadata:   cardMeta,
 		})
 		if err != nil {
@@ -354,6 +363,9 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 	}
 	if strings.TrimSpace(payload.DraftReply) != "" {
 		lines = append(lines, "", "Proposed Reply:", truncateRunes(payload.DraftReply, 1000))
+	}
+	if confirmURL != "" {
+		lines = append(lines, "", "Confirm / Edit in Browser: "+confirmURL)
 	}
 	lines = append(lines, "", fmt.Sprintf("Run: xtwin approval decide %s --action send_draft_reply", apr.ID))
 	body := strings.Join(lines, "\n")

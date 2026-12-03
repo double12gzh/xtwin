@@ -43,7 +43,11 @@ func (a *app) newWebCmd() *cobra.Command {
 			}
 			_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
 
-			baseURL, err := resolveWebLoginBaseURL(baseURLFlag, addrFlag, cfg.Web.Addr)
+			effectiveBase := baseURLFlag
+			if strings.TrimSpace(effectiveBase) == "" && strings.TrimSpace(addrFlag) == "" && strings.TrimSpace(cfg.Web.PublicURL) != "" {
+				effectiveBase = cfg.Web.PublicURL
+			}
+			baseURL, err := resolveWebLoginBaseURL(effectiveBase, addrFlag, cfg.Web.Addr)
 			if err != nil {
 				return err
 			}
@@ -73,8 +77,44 @@ func (a *app) newWebCmd() *cobra.Command {
 	loginURLCmd.Flags().StringVar(&addrFlag, "addr", "", "Web Console listen address override (defaults to config web.addr or 127.0.0.1:8080)")
 	loginURLCmd.Flags().StringVar(&baseURLFlag, "base-url", "", "Explicit http(s)://host:port base URL override")
 
-	webCmd.AddCommand(loginURLCmd)
+	var revealToken bool
+	tokenCmd := &cobra.Command{
+		Use:   "token",
+		Short: "Inspect the active workspace Web Console Bearer token (masked by default; pass --reveal for raw token)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			cfg, err := config.Load(a.workspaceDir, a.configPath)
+			if err != nil {
+				return err
+			}
+			_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
+
+			tok := web.ReadWorkspaceAuthToken(cfg)
+			out := map[string]any{
+				"configured":    tok != "",
+				"auth_required": !cfg.Web.AllowUnauthenticatedLoopback || tok != "",
+			}
+			if tok != "" {
+				out["masked_token"] = maskWebToken(tok)
+				if revealToken {
+					out["token"] = tok
+				}
+			}
+			return response.OK(ctx, out)
+		},
+	}
+	tokenCmd.Flags().BoolVar(&revealToken, "reveal", false, "Include the raw Bearer token in JSON output")
+
+	webCmd.AddCommand(loginURLCmd, tokenCmd)
 	return webCmd
+}
+
+func maskWebToken(tok string) string {
+	s := strings.TrimSpace(tok)
+	if len(s) <= 8 {
+		return "****"
+	}
+	return s[:4] + "..." + s[len(s)-4:]
 }
 
 func resolveWebLoginBaseURL(baseURLFlag, addrFlag, cfgAddr string) (string, error) {

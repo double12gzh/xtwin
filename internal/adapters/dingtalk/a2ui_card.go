@@ -684,15 +684,32 @@ func buildApprovalMarkdown(card sdk.ApprovalCard) string {
 	if card.AgentName != "" {
 		lines = append(lines, fmt.Sprintf("**Agent**: `%s`", card.AgentName))
 	}
-	if card.Metadata != nil {
-		if q := strings.TrimSpace(card.Metadata["question"]); q != "" {
-			lines = append(lines, "", "**Question**: "+q)
-		}
+	question := strings.TrimSpace(card.Question)
+	if question == "" && card.Metadata != nil {
+		question = strings.TrimSpace(card.Metadata["question"])
+	}
+	if question != "" {
+		lines = append(lines, "", "**Question**: "+question)
 	}
 	if strings.TrimSpace(card.Summary) != "" {
 		lines = append(lines, "", strings.TrimSpace(card.Summary))
 	}
+	if card.Metadata != nil {
+		if confirmURL := strings.TrimSpace(card.Metadata["confirm_url"]); confirmURL != "" {
+			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
+		}
+	}
 	return strings.Join(lines, "\n")
+}
+
+func cleanCardOptions(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if t := strings.TrimSpace(item); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
@@ -706,6 +723,27 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 	}
 	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") {
 		return nil
+	}
+	if opts := cleanCardOptions(card.Options); len(opts) > 0 {
+		out := make([]CardButtonSpec, 0, len(opts)+1)
+		for i, opt := range opts {
+			out = append(out, CardButtonSpec{
+				Label:   opt,
+				Action:  "approve",
+				Primary: i == 0,
+				Context: map[string]any{
+					"approval_id":     card.ApprovalID,
+					"action":          "approve",
+					"selected_option": opt,
+				},
+			})
+		}
+		out = append(out, CardButtonSpec{
+			Label:   "Reject",
+			Action:  "reject",
+			Context: map[string]any{"approval_id": card.ApprovalID, "action": "reject"},
+		})
+		return out
 	}
 	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
 		out := make([]CardButtonSpec, 0, 3)

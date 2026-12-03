@@ -215,6 +215,8 @@ type ApprovalCard struct {
 	Subject    string            `json:"subject"`
 	AgentName  string            `json:"agent_name,omitempty"`
 	Summary    string            `json:"summary,omitempty"`
+	Question   string            `json:"question,omitempty"`
+	Options    []string          `json:"options,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 }
 

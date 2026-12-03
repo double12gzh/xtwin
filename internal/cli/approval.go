@@ -119,6 +119,12 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			if originalText != "" {
 				cardMeta["original_text"] = originalText
 			}
+			if strings.TrimSpace(question) != "" {
+				cardMeta["question"] = strings.TrimSpace(question)
+			}
+			if confirmURL := eng.MintActionConfirmURL(apr); confirmURL != "" {
+				cardMeta["confirm_url"] = confirmURL
+			}
 			cardRef := ""
 			if channel != "" {
 				for _, ch := range deps.host.Channels() {
@@ -132,6 +138,8 @@ func (a *app) newApprovalCmd() *cobra.Command {
 							Subject:    apr.Subject,
 							AgentName:  apr.TargetAgent,
 							Summary:    cardSummary,
+							Question:   question,
+							Options:    options,
 							Metadata:   cardMeta,
 						}); sendErr == nil && ref != "" {
 							cardRef = ref

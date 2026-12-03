@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"html/template"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -21,10 +23,9 @@ const (
 	// PrincipalWebActConfirm identifies an operator confirming via a signed two-step /act/{token} link.
 	PrincipalWebActConfirm = "web:act_confirm"
 
-	defaultActTokenTTL = 24 * time.Hour
-	maxActFormBytes    = 64 * 1024
-	actSigDomain       = "act-v1:"
-	actCSRFDomain      = "act-csrf:"
+	maxActFormBytes = 64 * 1024
+	actSigDomain    = "act-v1:"
+	actCSRFDomain   = "act-csrf:"
 )
 
 type actTokenClaims struct {
@@ -179,18 +180,34 @@ var actConfirmTmpl = template.Must(template.New("act_confirm").Parse(`<!doctype 
 // MintActionConfirmPath creates a compact HMAC-SHA256 signed URL path (`/act/{token}`)
 // binding `(approval_id, target_fingerprint, exp_unix)` with default TTL 24h when ttl == 0.
 func (s *Server) MintActionConfirmPath(apr store.Approval, ttl time.Duration) string {
-	if ttl == 0 {
-		ttl = defaultActTokenTTL
+	return kernel.MintActionConfirmPathWithKey(s.sessionKey, apr, ttl)
+}
+
+// MintActionConfirmURL creates a full clickable confirmation URL (`<public_url_or_addr>/act/{token}`)
+// binding `(approval_id, target_fingerprint, exp_unix)` with default TTL 24h when ttl == 0.
+func (s *Server) MintActionConfirmURL(apr store.Approval, ttl time.Duration) string {
+	var pubURL string
+	if s.opts.Config != nil {
+		pubURL = s.opts.Config.Web.PublicURL
 	}
-	claims := actTokenClaims{
-		ApprovalID:  strings.TrimSpace(apr.ID),
-		Fingerprint: strings.TrimSpace(apr.TargetFingerprint),
-		ExpUnix:     time.Now().UTC().Add(ttl).Unix(),
+	return kernel.ResolveActionConfirmBaseURL(pubURL, s.addr) + s.MintActionConfirmPath(apr, ttl)
+}
+
+// MintWorkspaceActionConfirmURL mints a signed `/act/{token}` URL from an existing `<DataDir>/.web-session-key`
+// when Web Console or `web.public_url` is configured on cfg, sharing the exact same HMAC format as Server.
+func MintWorkspaceActionConfirmURL(cfg *config.Config, apr store.Approval, ttl time.Duration) string {
+	if cfg == nil || (!cfg.Web.Enabled && strings.TrimSpace(cfg.Web.PublicURL) == "") {
+		return ""
 	}
-	rawJSON, _ := json.Marshal(claims)
-	payloadB64 := base64.RawURLEncoding.EncodeToString(rawJSON)
-	sigB64 := s.computeActHMAC(actSigDomain + payloadB64)
-	return "/act/" + payloadB64 + "." + sigB64
+	dataDir := strings.TrimSpace(cfg.Workspace.DataDir)
+	if dataDir == "" {
+		return ""
+	}
+	key, ok, err := readDataSecretFile(filepath.Join(dataDir, webSessionKeyFilename), 32, false, false)
+	if err != nil || !ok || len(key) == 0 {
+		return ""
+	}
+	return kernel.ResolveActionConfirmBaseURL(cfg.Web.PublicURL, cfg.Web.Addr) + kernel.MintActionConfirmPathWithKey(key, apr, ttl)
 }
 
 func (s *Server) computeActHMAC(material string) string {

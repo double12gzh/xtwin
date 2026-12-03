@@ -874,6 +874,8 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		}
 	}
 	expectedFP := firstMapString(ctxSources, "expected_fingerprint", "expectedFingerprint")
+	selectedOpt := firstMapString(ctxSources, "selected_option", "selectedOption")
+	selectedOptIdx := firstMapString(ctxSources, "selected_option_index", "selectedOptionIndex")
 	menuIntentID := firstMapString(ctxSources, "menu_intent_id", "intent_id")
 
 	meta := map[string]string{
@@ -893,6 +895,12 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	}
 	if expectedFP != "" {
 		meta["expected_fingerprint"] = expectedFP
+	}
+	if selectedOpt != "" {
+		meta["selected_option"] = selectedOpt
+	}
+	if selectedOptIdx != "" {
+		meta["selected_option_index"] = selectedOptIdx
 	}
 	if menuIntentID != "" {
 		meta["menu_intent_id"] = menuIntentID
