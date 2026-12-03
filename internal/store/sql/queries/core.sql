@@ -32,18 +32,18 @@ INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
 FROM tasks
 WHERE id = ?;
 
 -- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
 -- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
 FROM tasks
 WHERE status = ?
 ORDER BY updated_at ASC
@@ -64,13 +64,18 @@ WHERE id = CAST(sqlc.arg(id) AS TEXT);
 
 -- name: UpdateTaskMetadata :execrows
 UPDATE tasks
-SET status = CASE WHEN CAST(sqlc.arg(status) AS TEXT) != '' THEN CAST(sqlc.arg(status) AS TEXT) ELSE status END,
+SET agent_name = CASE WHEN CAST(sqlc.arg(agent_name) AS TEXT) != '' THEN CAST(sqlc.arg(agent_name) AS TEXT) ELSE agent_name END,
+    status = CASE WHEN CAST(sqlc.arg(status) AS TEXT) != '' THEN CAST(sqlc.arg(status) AS TEXT) ELSE status END,
     repo = CASE WHEN CAST(sqlc.arg(repo) AS TEXT) != '' THEN CAST(sqlc.arg(repo) AS TEXT) ELSE repo END,
     pr_number = CASE WHEN CAST(sqlc.arg(pr_number) AS INTEGER) > 0 THEN CAST(sqlc.arg(pr_number) AS INTEGER) ELSE pr_number END,
     pr_url = CASE WHEN CAST(sqlc.arg(pr_url) AS TEXT) != '' THEN CAST(sqlc.arg(pr_url) AS TEXT) ELSE pr_url END,
     worktree = CASE WHEN CAST(sqlc.arg(worktree) AS TEXT) != '' THEN CAST(sqlc.arg(worktree) AS TEXT) ELSE worktree END,
     source_ref = CASE WHEN CAST(sqlc.arg(source_ref) AS TEXT) != '' THEN CAST(sqlc.arg(source_ref) AS TEXT) ELSE source_ref END,
     external_id = CASE WHEN CAST(sqlc.arg(external_id) AS TEXT) != '' THEN CAST(sqlc.arg(external_id) AS TEXT) ELSE external_id END,
+    hop_count = CASE WHEN CAST(sqlc.arg(set_hop_count) AS INTEGER) != 0 THEN CAST(sqlc.arg(hop_count) AS INTEGER) ELSE hop_count END,
+    coder_agent = CASE WHEN CAST(sqlc.arg(coder_agent) AS TEXT) != '' THEN CAST(sqlc.arg(coder_agent) AS TEXT) ELSE coder_agent END,
+    reviewed_by = CASE WHEN CAST(sqlc.arg(reviewed_by) AS TEXT) != '' THEN CAST(sqlc.arg(reviewed_by) AS TEXT) ELSE reviewed_by END,
+    review_sha = CASE WHEN CAST(sqlc.arg(review_sha) AS TEXT) != '' THEN CAST(sqlc.arg(review_sha) AS TEXT) ELSE review_sha END,
     updated_at = CAST(sqlc.arg(updated_at) AS TEXT)
 WHERE id = CAST(sqlc.arg(id) AS TEXT);
 

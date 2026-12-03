@@ -93,6 +93,15 @@ type GateConfig struct {
 	Paused          bool     `json:"paused" yaml:"paused"`
 	OwnerIDs        []string `json:"owner_ids,omitempty" yaml:"owner_ids,omitempty"`
 	OwnerDMThreadID string   `json:"owner_dm_thread_id,omitempty" yaml:"owner_dm_thread_id,omitempty"`
+	MaxHandoffHops  int      `json:"max_handoff_hops,omitempty" yaml:"max_handoff_hops,omitempty"`
+}
+
+// EffectiveMaxHandoffHops returns MaxHandoffHops with a safe default of 8 hops.
+func (g GateConfig) EffectiveMaxHandoffHops() int {
+	if g.MaxHandoffHops <= 0 {
+		return 8
+	}
+	return g.MaxHandoffHops
 }
 
 // RolesConfig binds canonical framework roles to named agents in Agents.
@@ -456,21 +465,22 @@ type ExecutorsConfig struct {
 
 // RepoConfig describes one managed Git repository and its Forge/convention settings.
 type RepoConfig struct {
-	Short             string            `json:"short,omitempty" yaml:"short,omitempty"`
-	Path              string            `json:"path,omitempty" yaml:"path,omitempty"`
-	Forge             string            `json:"forge,omitempty" yaml:"forge,omitempty"` // github | gitcode | gitlab
-	APIBase           string            `json:"api_base,omitempty" yaml:"api_base,omitempty"`
-	Owner             string            `json:"owner,omitempty" yaml:"owner,omitempty"`
-	Repo              string            `json:"repo,omitempty" yaml:"repo,omitempty"`
-	TokenEnv          string            `json:"token_env,omitempty" yaml:"token_env,omitempty"`
-	DefaultBranch     string            `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
-	DevAgent          string            `json:"dev_agent,omitempty" yaml:"dev_agent,omitempty"`
-	BranchPrefix      string            `json:"branch_prefix,omitempty" yaml:"branch_prefix,omitempty"`
-	IssuePrefix       string            `json:"issue_prefix,omitempty" yaml:"issue_prefix,omitempty"`
-	Stack             string            `json:"stack,omitempty" yaml:"stack,omitempty"`
-	VerifyCommands    []string          `json:"verify_commands,omitempty" yaml:"verify_commands,omitempty"`
-	BlockQuickActions *bool             `json:"block_quick_actions,omitempty" yaml:"block_quick_actions,omitempty"`
-	Env               map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Short                   string            `json:"short,omitempty" yaml:"short,omitempty"`
+	Path                    string            `json:"path,omitempty" yaml:"path,omitempty"`
+	Forge                   string            `json:"forge,omitempty" yaml:"forge,omitempty"` // github | gitcode | gitlab
+	APIBase                 string            `json:"api_base,omitempty" yaml:"api_base,omitempty"`
+	Owner                   string            `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Repo                    string            `json:"repo,omitempty" yaml:"repo,omitempty"`
+	TokenEnv                string            `json:"token_env,omitempty" yaml:"token_env,omitempty"`
+	DefaultBranch           string            `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
+	DevAgent                string            `json:"dev_agent,omitempty" yaml:"dev_agent,omitempty"`
+	BranchPrefix            string            `json:"branch_prefix,omitempty" yaml:"branch_prefix,omitempty"`
+	IssuePrefix             string            `json:"issue_prefix,omitempty" yaml:"issue_prefix,omitempty"`
+	Stack                   string            `json:"stack,omitempty" yaml:"stack,omitempty"`
+	VerifyCommands          []string          `json:"verify_commands,omitempty" yaml:"verify_commands,omitempty"`
+	BlockQuickActions       *bool             `json:"block_quick_actions,omitempty" yaml:"block_quick_actions,omitempty"`
+	RequireDistinctReviewer bool              `json:"require_distinct_reviewer,omitempty" yaml:"require_distinct_reviewer,omitempty"`
+	Env                     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // ShouldBlockQuickActions reports whether Forge quick-action slash commands should be sanitized (defaults to true).

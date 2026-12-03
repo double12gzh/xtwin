@@ -25,6 +25,7 @@ type GateStore interface {
 
 // TaskPatch specifies optional non-empty metadata fields to update on an existing task.
 type TaskPatch struct {
+	AgentName  string
 	Status     string
 	Repo       string
 	PRNumber   int
@@ -32,6 +33,20 @@ type TaskPatch struct {
 	Worktree   string
 	SourceRef  string
 	ExternalID string
+	HopCount   *int
+	CoderAgent string
+	ReviewedBy string
+	ReviewSHA  string
+}
+
+// TaskHandoffRequest specifies parameters for an atomic multi-agent task handoff.
+type TaskHandoffRequest struct {
+	TaskID     string
+	ActorAgent string
+	ToAgent    string
+	Role       string // "implement" | "review"
+	CommitSHA  string
+	MaxHops    int
 }
 
 // TaskStore manages canonical work items tracked by XTwin.
@@ -42,6 +57,7 @@ type TaskStore interface {
 	ListTasksByStatus(ctx context.Context, status string, limit int) ([]Task, error)
 	UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error
 	UpdateTask(ctx context.Context, taskID string, patch TaskPatch) (Task, error)
+	HandoffTask(ctx context.Context, req TaskHandoffRequest) (Task, error)
 }
 
 // SlotStore manages exclusive concurrency locks over logical workspace resources.
@@ -237,6 +253,19 @@ type CausalTraceStore interface {
 	TraceWhy(ctx context.Context, ref string) (WhyTrace, error)
 }
 
+// ScheduledActionStore manages one-shot future actions and delayed post-execution verification checks.
+type ScheduledActionStore interface {
+	CreateScheduledAction(ctx context.Context, action ScheduledAction) (ScheduledAction, error)
+	GetScheduledAction(ctx context.Context, id string) (ScheduledAction, error)
+	ListScheduledActions(ctx context.Context, statusFilter string, limit int) ([]ScheduledAction, error)
+	ClaimDueScheduledActions(ctx context.Context, now time.Time, limit int) ([]ScheduledAction, error)
+	CancelScheduledAction(ctx context.Context, id, actor string) (ScheduledAction, error)
+	MarkScheduledActionFailed(ctx context.Context, id string) (ScheduledAction, error)
+	BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error
+	ClaimDuePostChecks(ctx context.Context, now time.Time, limit int) ([]ScheduledAction, error)
+	CompleteScheduledActionPostCheck(ctx context.Context, id, postCheckStatus string) (ScheduledAction, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {
@@ -257,6 +286,7 @@ type Repository interface {
 	WebControlStore
 	KnowledgeStore
 	CausalTraceStore
+	ScheduledActionStore
 }
 
 // IsNil reports whether a store interface value is nil or holds a typed nil pointer.

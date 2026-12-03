@@ -238,6 +238,9 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	if hbTools := kernel.NewTaskHandbackToolProvider(st, cfg.Roles.Default, st); hbTools != nil {
 		toolProviders = append(toolProviders, hbTools)
 	}
+	if hoTools := kernel.NewTaskHandoffToolProvider(st, st, cfg.Gate.EffectiveMaxHandoffHops()); hoTools != nil {
+		toolProviders = append(toolProviders, hoTools)
+	}
 	if len(cfg.RemoteNodes) > 0 {
 		if nodeTools := node.NewToolProvider(cfg.RemoteNodes); nodeTools != nil {
 			toolProviders = append(toolProviders, nodeTools)

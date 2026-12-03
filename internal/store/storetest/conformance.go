@@ -939,4 +939,119 @@ func testQueryAuditsAndWhyTrace(ctx context.Context, t *testing.T, repo store.Re
 	if _, err := repo.TraceWhy(ctx, "REQ-DOES-NOT-EXIST-999"); !errors.Is(err, errcode.ErrTaskNotFound) {
 		t.Fatalf("expected ErrTaskNotFound on unknown causal ref, got %v", err)
 	}
+
+	runScheduledActionsAndTaskHandoffConformance(ctx, t, repo)
+}
+
+func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	actDue, err := repo.CreateScheduledAction(ctx, store.ScheduledAction{
+		Kind:              "agent_dispatch",
+		TargetAgent:       "ops-bot",
+		Channel:           "feishu",
+		ThreadID:          "oc_conf_1",
+		Prompt:            "Verify order-api replica count",
+		RunAt:             now.Add(-1 * time.Minute).Format(time.RFC3339),
+		PostCheckDelaySec: 60,
+		CardRef:           "card_conf_1",
+		CreatedBy:         "ops-user",
+	})
+	if err != nil {
+		t.Fatalf("CreateScheduledAction(due) failed: %v", err)
+	}
+	actFuture, err := repo.CreateScheduledAction(ctx, store.ScheduledAction{
+		Kind:        "agent_dispatch",
+		TargetAgent: "ops-bot",
+		Prompt:      "Future check",
+		RunAt:       now.Add(2 * time.Hour).Format(time.RFC3339),
+		CreatedBy:   "ops-user",
+	})
+	if err != nil {
+		t.Fatalf("CreateScheduledAction(future) failed: %v", err)
+	}
+
+	pendingList, err := repo.ListScheduledActions(ctx, store.ScheduledActionStatusPending, 20)
+	if err != nil || len(pendingList) < 2 {
+		t.Fatalf("expected >= 2 pending scheduled actions, got %+v err=%v", pendingList, err)
+	}
+
+	cancelled, err := repo.CancelScheduledAction(ctx, actFuture.ID, "ops-user")
+	if err != nil || cancelled.Status != store.ScheduledActionStatusCancelled {
+		t.Fatalf("CancelScheduledAction failed: %+v err=%v", cancelled, err)
+	}
+
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		claimed []store.ScheduledAction
+	)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, cErr := repo.ClaimDueScheduledActions(ctx, now, 10)
+			if cErr != nil {
+				t.Errorf("ClaimDueScheduledActions failed: %v", cErr)
+				return
+			}
+			if len(got) > 0 {
+				mu.Lock()
+				claimed = append(claimed, got...)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(claimed) != 1 || claimed[0].ID != actDue.ID {
+		t.Fatalf("expected atomic single claim of %s, got %+v", actDue.ID, claimed)
+	}
+
+	duePC, err := repo.ClaimDuePostChecks(ctx, now.Add(65*time.Second), 10)
+	if err != nil || len(duePC) != 1 || duePC[0].ID != actDue.ID {
+		t.Fatalf("expected ClaimDuePostChecks to return %s after delay, got %+v err=%v", actDue.ID, duePC, err)
+	}
+	donePC, err := repo.CompleteScheduledActionPostCheck(ctx, actDue.ID, store.PostCheckStatusPassed)
+	if err != nil || donePC.PostCheckStatus != store.PostCheckStatusPassed {
+		t.Fatalf("CompleteScheduledActionPostCheck failed: %+v err=%v", donePC, err)
+	}
+
+	// Task handoff conformance (hop_count, coder_agent, distinct reviewer, maxHops gate).
+	ht, err := repo.CreateTask(ctx, "Handoff conformance task", "coder-a", store.TaskStatusOpen, "cli", "", "req-conf-ho")
+	if err != nil {
+		t.Fatalf("CreateTask(handoff) failed: %v", err)
+	}
+	ht1, err := repo.HandoffTask(ctx, store.TaskHandoffRequest{
+		TaskID:     ht.ID,
+		ActorAgent: "coder-a",
+		ToAgent:    "reviewer-b",
+		Role:       "implement",
+		CommitSHA:  "deadbeef01",
+		MaxHops:    2,
+	})
+	if err != nil || ht1.HopCount != 1 || ht1.CoderAgent != "coder-a" || ht1.AgentName != "reviewer-b" {
+		t.Fatalf("HandoffTask(implement) mismatch: %+v err=%v", ht1, err)
+	}
+	ht2, err := repo.HandoffTask(ctx, store.TaskHandoffRequest{
+		TaskID:     ht.ID,
+		ActorAgent: "reviewer-b",
+		ToAgent:    "release-c",
+		Role:       "review",
+		CommitSHA:  "deadbeef01",
+		MaxHops:    2,
+	})
+	if err != nil || ht2.HopCount != 2 || ht2.ReviewedBy != "reviewer-b" || ht2.ReviewSHA != "deadbeef01" {
+		t.Fatalf("HandoffTask(review) mismatch: %+v err=%v", ht2, err)
+	}
+	if _, err := repo.HandoffTask(ctx, store.TaskHandoffRequest{
+		TaskID:     ht.ID,
+		ActorAgent: "release-c",
+		ToAgent:    "coder-a",
+		Role:       "implement",
+		CommitSHA:  "deadbeef02",
+		MaxHops:    2,
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked at maxHops=2, got %v", err)
+	}
 }

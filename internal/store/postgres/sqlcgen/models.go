@@ -163,6 +163,24 @@ type KbTelemetry struct {
 	CreatedAt string
 }
 
+type ScheduledAction struct {
+	ID                string
+	Kind              string
+	TargetAgent       string
+	Channel           string
+	ThreadID          string
+	Prompt            string
+	PayloadJson       string
+	RunAt             string
+	Status            string
+	PostCheckDelaySec int32
+	PostCheckStatus   string
+	CardRef           string
+	CreatedBy         string
+	CreatedAt         string
+	UpdatedAt         string
+}
+
 type SchemaMigration struct {
 	Version   string
 	AppliedAt string
@@ -198,6 +216,10 @@ type Task struct {
 	SourceRef  string
 	CreatedAt  string
 	UpdatedAt  string
+	HopCount   int32
+	CoderAgent string
+	ReviewedBy string
+	ReviewSha  string
 }
 
 type UsageLog struct {

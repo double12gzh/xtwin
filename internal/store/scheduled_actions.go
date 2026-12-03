@@ -1,0 +1,499 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+// Canonical scheduled_actions lifecycle and post_check statuses.
+const (
+	ScheduledActionStatusPending   = "pending"
+	ScheduledActionStatusConsumed  = "consumed"
+	ScheduledActionStatusCancelled = "cancelled"
+	ScheduledActionStatusFailed    = "failed"
+
+	PostCheckStatusNone    = "none"
+	PostCheckStatusPending = "pending"
+	PostCheckStatusPassed  = "passed"
+	PostCheckStatusFailed  = "failed"
+
+	defaultScheduledActionKind = "agent_dispatch"
+	defaultMaxHandoffHops      = 8
+)
+
+var reClockHHMM = regexp.MustCompile(`^([01]?\d|2[0-3]):([0-5]\d)$`)
+
+// ScheduledAction represents a persisted one-shot future action and optional delayed post-check.
+type ScheduledAction struct {
+	ID                string `json:"id"`
+	Kind              string `json:"kind"`
+	TargetAgent       string `json:"target_agent"`
+	Channel           string `json:"channel,omitempty"`
+	ThreadID          string `json:"thread_id,omitempty"`
+	Prompt            string `json:"prompt"`
+	PayloadJSON       string `json:"payload_json,omitempty"`
+	RunAt             string `json:"run_at"`
+	Status            string `json:"status"`
+	PostCheckDelaySec int    `json:"post_check_delay_sec,omitempty"`
+	PostCheckStatus   string `json:"post_check_status"`
+	CardRef           string `json:"card_ref,omitempty"`
+	CreatedBy         string `json:"created_by,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+// ParseScheduleTime parses a natural delay (`+10m`, `+2h`), a 24h clock (`HH:MM`), or an RFC3339 timestamp relative to now.
+func ParseScheduleTime(raw string, now time.Time) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, errcode.ErrParamMissing.WithMsg("schedule time (--at) is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if strings.HasPrefix(s, "+") {
+		dur, err := time.ParseDuration(strings.TrimSpace(s[1:]))
+		if err != nil || dur <= 0 {
+			return time.Time{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid relative schedule delay %q (expected e.g. +15m or +2h)", raw))
+		}
+		return now.Add(dur).UTC(), nil
+	}
+	if m := reClockHHMM.FindStringSubmatch(s); len(m) == 3 {
+		hour, _ := strconv.Atoi(m[1])
+		minute, _ := strconv.Atoi(m[2])
+		loc := now.Location()
+		target := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, loc)
+		if !target.After(now) {
+			target = target.Add(24 * time.Hour)
+		}
+		return target.UTC(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts.UTC(), nil
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts.UTC(), nil
+	}
+	return time.Time{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported schedule time %q (expected +15m, +2h, HH:MM, or RFC3339)", raw))
+}
+
+// NewScheduledActionID generates a unique `SCH-<hex>` identifier.
+func NewScheduledActionID() string {
+	buf := make([]byte, 6)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("SCH-%d", time.Now().UTC().UnixNano())
+	}
+	return "SCH-" + hex.EncodeToString(buf)
+}
+
+// NormalizeScheduledActionForInsert validates and populates defaults on a new ScheduledAction.
+func NormalizeScheduledActionForInsert(action ScheduledAction, now string) (ScheduledAction, error) {
+	if strings.TrimSpace(action.ID) == "" {
+		action.ID = NewScheduledActionID()
+	}
+	action.Kind = strings.TrimSpace(action.Kind)
+	if action.Kind == "" {
+		action.Kind = defaultScheduledActionKind
+	}
+	action.TargetAgent = strings.TrimSpace(action.TargetAgent)
+	if action.TargetAgent == "" {
+		return ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action target_agent is required")
+	}
+	action.Prompt = strings.TrimSpace(action.Prompt)
+	action.PayloadJSON = strings.TrimSpace(action.PayloadJSON)
+	if action.PayloadJSON == "" {
+		action.PayloadJSON = "{}"
+	}
+	action.RunAt = strings.TrimSpace(action.RunAt)
+	if action.RunAt == "" {
+		return ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action run_at is required")
+	}
+	parsedRunAt, err := time.Parse(time.RFC3339Nano, action.RunAt)
+	if err != nil {
+		parsedRunAt, err = time.Parse(time.RFC3339, action.RunAt)
+		if err != nil {
+			return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action run_at %q must be RFC3339", action.RunAt))
+		}
+	}
+	action.RunAt = parsedRunAt.UTC().Format(time.RFC3339)
+	action.Status = ScheduledActionStatusPending
+	if action.PostCheckDelaySec < 0 {
+		action.PostCheckDelaySec = 0
+	}
+	if action.PostCheckDelaySec > 0 {
+		action.PostCheckStatus = PostCheckStatusPending
+	} else {
+		action.PostCheckStatus = PostCheckStatusNone
+	}
+	action.Channel = strings.TrimSpace(action.Channel)
+	action.ThreadID = strings.TrimSpace(action.ThreadID)
+	action.CardRef = strings.TrimSpace(action.CardRef)
+	action.CreatedBy = strings.TrimSpace(action.CreatedBy)
+	action.CreatedAt = now
+	action.UpdatedAt = now
+	return action, nil
+}
+
+const scheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
+
+func scanScheduledActionRow(scanner interface{ Scan(dest ...any) error }) (ScheduledAction, error) {
+	var a ScheduledAction
+	err := scanner.Scan(
+		&a.ID,
+		&a.Kind,
+		&a.TargetAgent,
+		&a.Channel,
+		&a.ThreadID,
+		&a.Prompt,
+		&a.PayloadJSON,
+		&a.RunAt,
+		&a.Status,
+		&a.PostCheckDelaySec,
+		&a.PostCheckStatus,
+		&a.CardRef,
+		&a.CreatedBy,
+		&a.CreatedAt,
+		&a.UpdatedAt,
+	)
+	return a, err
+}
+
+// CreateScheduledAction inserts a new pending scheduled action in SQLite.
+func (s *Store) CreateScheduledAction(ctx context.Context, action ScheduledAction) (ScheduledAction, error) {
+	norm, err := NormalizeScheduledActionForInsert(action, nowRFC3339())
+	if err != nil {
+		return ScheduledAction{}, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO scheduled_actions (`+scheduledActionColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		norm.ID, norm.Kind, norm.TargetAgent, norm.Channel, norm.ThreadID,
+		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.Status,
+		norm.PostCheckDelaySec, norm.PostCheckStatus, norm.CardRef,
+		norm.CreatedBy, norm.CreatedAt, norm.UpdatedAt,
+	)
+	if err != nil {
+		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return norm, nil
+}
+
+// GetScheduledAction loads one scheduled action by ID from SQLite.
+func (s *Store) GetScheduledAction(ctx context.Context, id string) (ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
+	}
+	row := s.db.QueryRowContext(ctx, `SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE id = ?`, cleanID)
+	act, err := scanScheduledActionRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action %q not found", cleanID))
+	}
+	if err != nil {
+		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return act, nil
+}
+
+// ListScheduledActions returns scheduled actions filtered optionally by status.
+func (s *Store) ListScheduledActions(ctx context.Context, statusFilter string, limit int) ([]ScheduledAction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	status := strings.TrimSpace(statusFilter)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if status != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? ORDER BY run_at ASC, id ASC LIMIT ?`,
+			status, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+scheduledActionColumns+` FROM scheduled_actions ORDER BY created_at DESC, id DESC LIMIT ?`,
+			limit)
+	}
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]ScheduledAction, 0, 8)
+	for rows.Next() {
+		a, scanErr := scanScheduledActionRow(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ClaimDueScheduledActions atomically transitions due `pending` scheduled actions to `consumed` in SQLite so an action never fires twice.
+func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, limit int) ([]ScheduledAction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? AND run_at <= ? ORDER BY run_at ASC, id ASC LIMIT ?`,
+		ScheduledActionStatusPending, nowStr, limit)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	candidates := make([]ScheduledAction, 0, 4)
+	for rows.Next() {
+		a, scanErr := scanScheduledActionRow(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		candidates = append(candidates, a)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+
+	claimed := make([]ScheduledAction, 0, len(candidates))
+	for _, cand := range candidates {
+		res, updErr := tx.ExecContext(ctx,
+			`UPDATE scheduled_actions SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+			ScheduledActionStatusConsumed, nowStr, cand.ID, ScheduledActionStatusPending)
+		if updErr != nil {
+			return nil, errcode.ErrInternal.Wrap(updErr)
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			cand.Status = ScheduledActionStatusConsumed
+			cand.UpdatedAt = nowStr
+			claimed = append(claimed, cand)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return claimed, nil
+}
+
+// CancelScheduledAction cancels a `pending` scheduled action cleanly before execution.
+func (s *Store) CancelScheduledAction(ctx context.Context, id, _ string) (ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
+	}
+	nowStr := nowRFC3339()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = ?,
+		    post_check_status = CASE WHEN post_check_status = ? THEN ? ELSE post_check_status END,
+		    updated_at = ?
+		WHERE id = ? AND status = ?`,
+		ScheduledActionStatusCancelled, PostCheckStatusPending, PostCheckStatusNone, nowStr, cleanID, ScheduledActionStatusPending)
+	if err != nil {
+		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		existing, getErr := s.GetScheduledAction(ctx, cleanID)
+		if getErr != nil {
+			return ScheduledAction{}, getErr
+		}
+		return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action %s cannot be cancelled from status %q", cleanID, existing.Status))
+	}
+	return s.GetScheduledAction(ctx, cleanID)
+}
+
+// MarkScheduledActionFailed transitions a scheduled action to `failed`.
+func (s *Store) MarkScheduledActionFailed(ctx context.Context, id string) (ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	nowStr := nowRFC3339()
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET status = ?, post_check_status = CASE WHEN post_check_status = ? THEN ? ELSE post_check_status END, updated_at = ? WHERE id = ?`,
+		ScheduledActionStatusFailed, PostCheckStatusPending, PostCheckStatusFailed, nowStr, cleanID); err != nil {
+		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return s.GetScheduledAction(ctx, cleanID)
+}
+
+// BindScheduledActionCardRef updates card_ref on a scheduled action.
+func (s *Store) BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET card_ref = ?, updated_at = ? WHERE id = ?`,
+		strings.TrimSpace(cardRef), nowRFC3339(), strings.TrimSpace(id))
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
+// ClaimDuePostChecks returns `consumed` scheduled actions whose `post_check_delay_sec` has elapsed and `post_check_status == 'pending'`.
+func (s *Store) ClaimDuePostChecks(ctx context.Context, now time.Time, limit int) ([]ScheduledAction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? AND post_check_delay_sec > 0 AND post_check_status = ? ORDER BY updated_at ASC, id ASC LIMIT ?`,
+		ScheduledActionStatusConsumed, PostCheckStatusPending, limit)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	due := make([]ScheduledAction, 0, 4)
+	for rows.Next() {
+		a, scanErr := scanScheduledActionRow(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		if IsPostCheckDue(a, now) {
+			due = append(due, a)
+		}
+	}
+	return due, rows.Err()
+}
+
+// IsPostCheckDue reports whether a consumed action's post-check delay has elapsed as of now.
+func IsPostCheckDue(a ScheduledAction, now time.Time) bool {
+	if a.Status != ScheduledActionStatusConsumed || a.PostCheckDelaySec <= 0 || a.PostCheckStatus != PostCheckStatusPending {
+		return false
+	}
+	consumedAt, err := time.Parse(time.RFC3339Nano, a.UpdatedAt)
+	if err != nil {
+		consumedAt, err = time.Parse(time.RFC3339, a.UpdatedAt)
+		if err != nil {
+			return false
+		}
+	}
+	return !now.Before(consumedAt.Add(time.Duration(a.PostCheckDelaySec) * time.Second))
+}
+
+// CompleteScheduledActionPostCheck updates post_check_status (`passed` | `failed`) on a scheduled action.
+func (s *Store) CompleteScheduledActionPostCheck(ctx context.Context, id, postCheckStatus string) (ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	status := strings.TrimSpace(postCheckStatus)
+	switch status {
+	case PostCheckStatusPassed, PostCheckStatusFailed, PostCheckStatusNone:
+	default:
+		return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid post_check_status %q", postCheckStatus))
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET post_check_status = ?, updated_at = ? WHERE id = ?`,
+		status, nowRFC3339(), cleanID); err != nil {
+		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return s.GetScheduledAction(ctx, cleanID)
+}
+
+// ApplyTaskHandoffRules computes the next task state under hop_count and distinct-reviewer invariants.
+func ApplyTaskHandoffRules(current Task, req TaskHandoffRequest) (Task, error) {
+	toAgent := strings.TrimSpace(req.ToAgent)
+	if toAgent == "" {
+		return Task{}, errcode.ErrParamMissing.WithMsg("to_agent is required")
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role != "implement" && role != "review" {
+		return Task{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid handoff role %q (expected implement or review)", req.Role))
+	}
+	maxHops := req.MaxHops
+	if maxHops <= 0 {
+		maxHops = defaultMaxHandoffHops
+	}
+	if current.HopCount >= maxHops {
+		return Task{}, errcode.ErrGateBlocked.
+			WithMsg(fmt.Sprintf("task %s exceeded maximum handoff hops (%d)", current.ID, maxHops)).
+			WithHint("escalate to human operator or increase gate.max_handoff_hops in config.yaml")
+	}
+
+	actor := strings.TrimSpace(req.ActorAgent)
+	if actor == "" {
+		actor = strings.TrimSpace(current.AgentName)
+	}
+	sha := strings.TrimSpace(req.CommitSHA)
+
+	next := current
+	next.AgentName = toAgent
+	next.HopCount = current.HopCount + 1
+
+	switch role {
+	case "implement":
+		if actor != "" {
+			next.CoderAgent = actor
+		}
+		if sha != "" && sha != next.ReviewSHA {
+			next.ReviewedBy = ""
+			next.ReviewSHA = ""
+		}
+	case "review":
+		if actor != "" && actor != next.CoderAgent {
+			next.ReviewedBy = actor
+			next.ReviewSHA = sha
+		}
+	}
+	return next, nil
+}
+
+// HandoffTask atomically increments hop_count and updates coder_agent / distinct-reviewer metadata in SQLite.
+func (s *Store) HandoffTask(ctx context.Context, req TaskHandoffRequest) (Task, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		return Task{}, errcode.ErrParamMissing.WithMsg("task_id is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	qtx := s.q().WithTx(tx)
+	row, err := qtx.GetTask(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
+	}
+	if err != nil {
+		return Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	next, ruleErr := ApplyTaskHandoffRules(taskFromSQLC(row), req)
+	if ruleErr != nil {
+		return Task{}, ruleErr
+	}
+	nowStr := nowRFC3339()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET agent_name = ?, hop_count = ?, coder_agent = ?, reviewed_by = ?, review_sha = ?, updated_at = ?
+		WHERE id = ?`,
+		next.AgentName, next.HopCount, next.CoderAgent, next.ReviewedBy, next.ReviewSHA, nowStr, taskID); err != nil {
+		return Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	updatedRow, err := qtx.GetTask(ctx, taskID)
+	if err != nil {
+		return Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	return taskFromSQLC(updatedRow), nil
+}

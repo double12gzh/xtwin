@@ -209,6 +209,10 @@ func migrateControlLoopTx(ctx context.Context, tx *sql.Tx) error {
 		{"pr_url", "TEXT NOT NULL DEFAULT ''"},
 		{"worktree", "TEXT NOT NULL DEFAULT ''"},
 		{"source_ref", "TEXT NOT NULL DEFAULT ''"},
+		{"hop_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"coder_agent", "TEXT NOT NULL DEFAULT ''"},
+		{"reviewed_by", "TEXT NOT NULL DEFAULT ''"},
+		{"review_sha", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumnTx(ctx, tx, "tasks", col.name, col.def); err != nil {
 			return err
@@ -383,22 +387,33 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo strin
 	return nil
 }
 
-// UpdateTask updates non-empty status, repo, PR, worktree, source_ref, and external_id fields on a task and returns the updated record.
+// UpdateTask updates non-empty status, repo, PR, worktree, source_ref, external_id, and handoff fields on a task and returns the updated record.
 func (s *Store) UpdateTask(ctx context.Context, taskID string, patch TaskPatch) (Task, error) {
 	id := strings.TrimSpace(taskID)
 	if id == "" {
 		return Task{}, errcode.ErrParamMissing.WithMsg("task id is required")
 	}
+	var setHop, hopVal int64
+	if patch.HopCount != nil {
+		setHop = 1
+		hopVal = int64(*patch.HopCount)
+	}
 	n, err := s.q().UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
-		Status:     strings.TrimSpace(patch.Status),
-		Repo:       strings.TrimSpace(patch.Repo),
-		PrNumber:   int64(patch.PRNumber),
-		PrUrl:      strings.TrimSpace(patch.PRURL),
-		Worktree:   strings.TrimSpace(patch.Worktree),
-		SourceRef:  strings.TrimSpace(patch.SourceRef),
-		ExternalID: strings.TrimSpace(patch.ExternalID),
-		UpdatedAt:  nowRFC3339(),
-		ID:         id,
+		AgentName:   strings.TrimSpace(patch.AgentName),
+		Status:      strings.TrimSpace(patch.Status),
+		Repo:        strings.TrimSpace(patch.Repo),
+		PrNumber:    int64(patch.PRNumber),
+		PrUrl:       strings.TrimSpace(patch.PRURL),
+		Worktree:    strings.TrimSpace(patch.Worktree),
+		SourceRef:   strings.TrimSpace(patch.SourceRef),
+		ExternalID:  strings.TrimSpace(patch.ExternalID),
+		SetHopCount: setHop,
+		HopCount:    hopVal,
+		CoderAgent:  strings.TrimSpace(patch.CoderAgent),
+		ReviewedBy:  strings.TrimSpace(patch.ReviewedBy),
+		ReviewSha:   strings.TrimSpace(patch.ReviewSHA),
+		UpdatedAt:   nowRFC3339(),
+		ID:          id,
 	})
 	if err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)

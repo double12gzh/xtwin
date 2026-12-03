@@ -73,22 +73,33 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo strin
 	return nil
 }
 
-// UpdateTask updates non-empty status, repo, PR, worktree, source_ref, and external_id fields on a task and returns the updated record.
+// UpdateTask updates non-empty status, repo, PR, worktree, source_ref, external_id, and handoff fields on a task and returns the updated record.
 func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskPatch) (store.Task, error) {
 	id := strings.TrimSpace(taskID)
 	if id == "" {
 		return store.Task{}, errcode.ErrParamMissing.WithMsg("task id is required")
 	}
+	var setHop, hopVal int32
+	if patch.HopCount != nil {
+		setHop = 1
+		hopVal = int32(*patch.HopCount)
+	}
 	n, err := s.queries.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
-		Status:     strings.TrimSpace(patch.Status),
-		Repo:       strings.TrimSpace(patch.Repo),
-		PrNumber:   int32(patch.PRNumber),
-		PrUrl:      strings.TrimSpace(patch.PRURL),
-		Worktree:   strings.TrimSpace(patch.Worktree),
-		SourceRef:  strings.TrimSpace(patch.SourceRef),
-		ExternalID: strings.TrimSpace(patch.ExternalID),
-		UpdatedAt:  nowRFC3339(),
-		ID:         id,
+		AgentName:   strings.TrimSpace(patch.AgentName),
+		Status:      strings.TrimSpace(patch.Status),
+		Repo:        strings.TrimSpace(patch.Repo),
+		PrNumber:    int32(patch.PRNumber),
+		PrUrl:       strings.TrimSpace(patch.PRURL),
+		Worktree:    strings.TrimSpace(patch.Worktree),
+		SourceRef:   strings.TrimSpace(patch.SourceRef),
+		ExternalID:  strings.TrimSpace(patch.ExternalID),
+		SetHopCount: setHop,
+		HopCount:    hopVal,
+		CoderAgent:  strings.TrimSpace(patch.CoderAgent),
+		ReviewedBy:  strings.TrimSpace(patch.ReviewedBy),
+		ReviewSha:   strings.TrimSpace(patch.ReviewSHA),
+		UpdatedAt:   nowRFC3339(),
+		ID:          id,
 	})
 	if err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)

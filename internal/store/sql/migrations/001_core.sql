@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 	pr_url TEXT NOT NULL DEFAULT '',
 	worktree TEXT NOT NULL DEFAULT '',
 	source_ref TEXT NOT NULL DEFAULT '',
+	hop_count INTEGER NOT NULL DEFAULT 0,
+	coder_agent TEXT NOT NULL DEFAULT '',
+	reviewed_by TEXT NOT NULL DEFAULT '',
+	review_sha TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );

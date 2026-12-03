@@ -286,6 +286,10 @@ func taskFromSQLC(row sqlcgen.Task) store.Task {
 		PRURL:      row.PrUrl,
 		Worktree:   row.Worktree,
 		SourceRef:  row.SourceRef,
+		HopCount:   int(row.HopCount),
+		CoderAgent: row.CoderAgent,
+		ReviewedBy: row.ReviewedBy,
+		ReviewSHA:  row.ReviewSha,
 		CreatedAt:  row.CreatedAt,
 		UpdatedAt:  row.UpdatedAt,
 	}
