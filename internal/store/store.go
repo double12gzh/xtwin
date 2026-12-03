@@ -31,11 +31,58 @@ type Store struct {
 	taskNumRe    *regexp.Regexp
 }
 
+type corruptDetectingDBTX struct {
+	db     *sql.DB
+	dbPath string
+}
+
+func (d *corruptDetectingDBTX) wrap(err error) error {
+	if err != nil && IsSQLiteCorruptError(err) {
+		_, _ = snapshotCorruptSQLiteFile(d.dbPath)
+		return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite database corrupt at %s", d.dbPath)).Wrap(err)
+	}
+	return err
+}
+
+func (d *corruptDetectingDBTX) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	res, err := d.db.ExecContext(ctx, query, args...)
+	return res, d.wrap(err)
+}
+
+func (d *corruptDetectingDBTX) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	stmt, err := d.db.PrepareContext(ctx, query)
+	return stmt, d.wrap(err)
+}
+
+func (d *corruptDetectingDBTX) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	rows, err := d.db.QueryContext(ctx, query, args...)
+	return rows, d.wrap(err)
+}
+
+func (d *corruptDetectingDBTX) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return d.db.QueryRowContext(ctx, query, args...)
+}
+
 func (s *Store) q() *sqlcgen.Queries {
 	if s.queries != nil {
 		return s.queries
 	}
-	return sqlcgen.New(s.db)
+	return sqlcgen.New(&corruptDetectingDBTX{db: s.db, dbPath: s.dbPath})
+}
+
+func (s *Store) wrapSQLiteErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsSQLiteCorruptError(err) {
+		_, _ = snapshotCorruptSQLiteFile(s.dbPath)
+		return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite database corrupt at %s", s.dbPath)).Wrap(err)
+	}
+	var ec *errcode.ErrCode
+	if errors.As(err, &ec) {
+		return err
+	}
+	return errcode.ErrInternal.Wrap(err)
 }
 
 // GateState holds the persisted approval gate, radar policy, and pause switch state.
@@ -205,7 +252,7 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 
 	st := &Store{
 		db:           db,
-		queries:      sqlcgen.New(db),
+		queries:      sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: dbPath}),
 		dbPath:       dbPath,
 		taskIDPrefix: prefix,
 		taskNumRe:    regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `-(\d+)$`),
@@ -324,7 +371,7 @@ func taskFromSQLC(row sqlcgen.Task) Task {
 func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
 	row, err := s.q().GetGateState(ctx)
 	if err != nil {
-		return GateState{}, errcode.ErrInternal.Wrap(err)
+		return GateState{}, s.wrapSQLiteErr(err)
 	}
 	gs := GateState{
 		Mode:         row.Mode,
@@ -450,7 +497,7 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	}
 	rows, err := s.q().ListTasks(ctx, int64(limit))
 	if err != nil {
-		return nil, errcode.ErrInternal.Wrap(err)
+		return nil, s.wrapSQLiteErr(err)
 	}
 	out := make([]Task, 0, len(rows))
 	for _, row := range rows {
@@ -462,7 +509,7 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 func (s *Store) nextTaskID(ctx context.Context) (string, error) {
 	ids, err := s.q().ListTaskIDs(ctx)
 	if err != nil {
-		return "", errcode.ErrInternal.Wrap(err)
+		return "", s.wrapSQLiteErr(err)
 	}
 	maxNum := 0
 	for _, id := range ids {

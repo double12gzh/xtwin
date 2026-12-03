@@ -158,7 +158,7 @@ func (p *TaskHandoffToolProvider) CallTool(ctx context.Context, qualifiedName, a
 		return sdk.ToolCallResult{}, err
 	}
 
-	reviewRecorded := role == "review" && updated.ReviewedBy != "" && updated.ReviewedBy == currentAgent && updated.ReviewedBy != updated.CoderAgent
+	reviewRecorded := role == "review" && updated.ReviewedBy != "" && updated.ReviewSHA != "" && updated.ReviewedBy == currentAgent && updated.ReviewedBy != updated.CoderAgent
 	if !store.IsNil(p.audits) {
 		_ = p.audits.RecordAudit(ctx, store.AuditEntry{
 			RequestID: logger.RequestIDFromContext(ctx),

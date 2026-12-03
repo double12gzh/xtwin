@@ -1375,6 +1375,7 @@ func (s *Server) handleKBSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	searcher := knowledge.NewConfiguredSearcher(s.opts.Store, s.opts.Config.Knowledge, allVaults...)
+	searcher.SetCodeRoots(s.opts.Config.CodeRoots()...)
 	res, err := searcher.Search(ctx, knowledge.SearchRequest{
 		Query:           query,
 		VaultID:         vaultID,
@@ -1497,6 +1498,7 @@ func (s *Server) handleKBLint(w http.ResponseWriter, r *http.Request) {
 		s.opts.Store,
 		knowledge.WithLintVaults(selected...),
 		knowledge.WithLintStaleDays(staleDays),
+		knowledge.WithLintCodeRoots(s.opts.Config.CodeRoots()...),
 	)
 	report, err := linter.Run(ctx, vaultID)
 	if err != nil {
@@ -1590,24 +1592,21 @@ func (w *statusCaptureWriter) Write(p []byte) (int, error) {
 }
 
 func (s *Server) checkStoreHealthCached(ctx context.Context) bool {
-	now := time.Now()
 	s.healthMu.Lock()
-	if !s.healthCheckedAt.IsZero() && now.Sub(s.healthCheckedAt) < healthzCacheTTL {
-		ok := s.healthOK
-		s.healthMu.Unlock()
-		return ok
-	}
-	s.healthMu.Unlock()
+	defer s.healthMu.Unlock()
 
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	now := time.Now()
+	if !s.healthCheckedAt.IsZero() && now.Sub(s.healthCheckedAt) < healthzCacheTTL {
+		return s.healthOK
+	}
+
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	_, err := s.opts.Store.GetGateState(probeCtx)
 	healthy := err == nil
 
-	s.healthMu.Lock()
 	s.healthCheckedAt = time.Now()
 	s.healthOK = healthy
-	s.healthMu.Unlock()
 	return healthy
 }
 

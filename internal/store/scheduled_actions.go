@@ -336,13 +336,13 @@ func (s *Store) MarkScheduledActionFailed(ctx context.Context, id string) (Sched
 	return s.GetScheduledAction(ctx, cleanID)
 }
 
-// BindScheduledActionCardRef updates card_ref on a scheduled action.
+// BindScheduledActionCardRef updates card_ref on a scheduled action without overwriting updated_at (which anchors post_check_delay_sec).
 func (s *Store) BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE scheduled_actions SET card_ref = ?, updated_at = ? WHERE id = ?`,
-		strings.TrimSpace(cardRef), nowRFC3339(), strings.TrimSpace(id))
+		`UPDATE scheduled_actions SET card_ref = ? WHERE id = ?`,
+		strings.TrimSpace(cardRef), strings.TrimSpace(id))
 	if err != nil {
-		return errcode.ErrInternal.Wrap(err)
+		return s.wrapSQLiteErr(err)
 	}
 	return nil
 }
@@ -355,11 +355,19 @@ func (s *Store) ClaimDuePostChecks(ctx context.Context, now time.Time, limit int
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowUnix := now.UTC().Unix()
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? AND post_check_delay_sec > 0 AND post_check_status = ? ORDER BY updated_at ASC, id ASC LIMIT ?`,
-		ScheduledActionStatusConsumed, PostCheckStatusPending, limit)
+		`SELECT `+scheduledActionColumns+`
+		 FROM scheduled_actions
+		 WHERE status = ?
+		   AND post_check_delay_sec > 0
+		   AND post_check_status = ?
+		   AND (CAST(strftime('%s', updated_at) AS INTEGER) + post_check_delay_sec) <= ?
+		 ORDER BY (CAST(strftime('%s', updated_at) AS INTEGER) + post_check_delay_sec) ASC, id ASC
+		 LIMIT ?`,
+		ScheduledActionStatusConsumed, PostCheckStatusPending, nowUnix, limit)
 	if err != nil {
-		return nil, errcode.ErrInternal.Wrap(err)
+		return nil, s.wrapSQLiteErr(err)
 	}
 	defer rows.Close()
 
@@ -367,13 +375,13 @@ func (s *Store) ClaimDuePostChecks(ctx context.Context, now time.Time, limit int
 	for rows.Next() {
 		a, scanErr := scanScheduledActionRow(rows)
 		if scanErr != nil {
-			return nil, errcode.ErrInternal.Wrap(scanErr)
+			return nil, s.wrapSQLiteErr(scanErr)
 		}
 		if IsPostCheckDue(a, now) {
 			due = append(due, a)
 		}
 	}
-	return due, rows.Err()
+	return due, s.wrapSQLiteErr(rows.Err())
 }
 
 // IsPostCheckDue reports whether a consumed action's post-check delay has elapsed as of now.
@@ -443,12 +451,12 @@ func ApplyTaskHandoffRules(current Task, req TaskHandoffRequest) (Task, error) {
 		if actor != "" {
 			next.CoderAgent = actor
 		}
-		if sha != "" && sha != next.ReviewSHA {
+		if sha == "" || sha != next.ReviewSHA {
 			next.ReviewedBy = ""
 			next.ReviewSHA = ""
 		}
 	case "review":
-		if actor != "" && actor != next.CoderAgent {
+		if actor != "" && actor != next.CoderAgent && sha != "" {
 			next.ReviewedBy = actor
 			next.ReviewSHA = sha
 		}

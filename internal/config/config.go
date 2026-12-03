@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -1442,6 +1443,45 @@ func (c *Config) ReadAgentSoul(agentName string) string {
 		}
 	}
 	return strings.Join(parts, "\n\n---\n\n")
+}
+
+// ValidateAgentSoulFragments checks all configured workspace agent SOUL.md files for invalid, missing,
+// or symlinked {{fragment:<name>}} directives and returns human-readable error descriptions.
+func (c *Config) ValidateAgentSoulFragments() []string {
+	if c == nil || len(c.Agents) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.Agents))
+	for name := range c.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var problems []string
+	for _, name := range names {
+		ag := c.Agents[name]
+		if strings.TrimSpace(ag.SoulFile) == "" {
+			continue
+		}
+		b, err := os.ReadFile(ag.SoulFile) // #nosec G304 -- workspace-scoped agent persona file
+		if err != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" || !strings.Contains(s, "{{fragment:") {
+			continue
+		}
+		var fragDirs []string
+		if strings.TrimSpace(c.WorkspaceRoot) != "" {
+			fragDirs = append(fragDirs, filepath.Join(c.WorkspaceRoot, "agents", "fragments"))
+		} else {
+			fragDirs = append(fragDirs, filepath.Join(filepath.Dir(filepath.Dir(ag.SoulFile)), "fragments"))
+		}
+		if _, expErr := ExpandPromptFragments(s, fragDirs...); expErr != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", name, expErr))
+		}
+	}
+	return problems
 }
 
 // LoadDotEnv parses a simple KEY=VALUE .env file without overwriting existing env vars.

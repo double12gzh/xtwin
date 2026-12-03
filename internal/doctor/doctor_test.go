@@ -475,4 +475,35 @@ func TestDoctorPromptCharacterBudgetWarning(t *testing.T) {
 	if sum.ExitCode != ExitCodeHealthy {
 		t.Fatalf("expected soft prompt_budget warning to keep exit_code=0, got %d", sum.ExitCode)
 	}
+
+	// Broken {{fragment:...}} in workspace SOUL.md must warn in agent_souls, and KB code_drift must surface in kb_health!
+	if err := os.WriteFile(soulFile, []byte("Persona\n{{fragment:missing-frag}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(ws, "repo")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	driftNote := "---\ntitle: Drift Runbook\nstatus: published\ncode_refs:\n  - internal/missing/handler.go\n---\n\nCheck handler.\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "drift.md"), []byte(driftNote), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Repos = map[string]config.RepoConfig{"order-api": {Path: repoDir}}
+	cfg.Knowledge = config.KnowledgeConfig{
+		Enabled: true,
+		Vaults:  []config.VaultConfig{{ID: "default", Mode: config.VaultModeLocal, RootPath: vaultDir}},
+	}
+	sumFragAndDrift := Run(ctx, cfg, st, host)
+	soulChk := findDoctorCheck(t, sumFragAndDrift, "agent_souls")
+	if soulChk.State != sdk.HealthWarning || !strings.Contains(soulChk.Detail, "fragment") {
+		t.Fatalf("expected agent_souls HealthWarning for missing SOUL.md fragment, got %#v", soulChk)
+	}
+	kbChk := findDoctorCheck(t, sumFragAndDrift, doctorCheckKBHealth)
+	if kbChk.State != sdk.HealthWarning || !strings.Contains(kbChk.Detail, "code_drift=1") {
+		t.Fatalf("expected kb_health HealthWarning reporting code_drift=1, got %#v", kbChk)
+	}
 }

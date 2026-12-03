@@ -89,14 +89,21 @@ func (b *sqlParamBuilder) inStrings(col string, vals []string) string {
 	return col + " IN (" + strings.Join(ph, ", ") + ")"
 }
 
+func escapeSQLLike(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}
+
 // QueryAudits filters audit_logs on SQLite using conjunctive exact and case-insensitive substring predicates.
 func (s *Store) QueryAudits(ctx context.Context, filter AuditFilter) ([]AuditEntry, error) {
-	return QueryAuditsWithDB(ctx, s.db, false, filter)
+	items, err := QueryAuditsWithDB(ctx, s.db, false, filter)
+	return items, s.wrapSQLiteErr(err)
 }
 
 // TraceWhy resolves the full correlated causal timeline for ref on SQLite.
 func (s *Store) TraceWhy(ctx context.Context, ref string) (WhyTrace, error) {
-	return TraceWhyWithDB(ctx, s.db, false, ref)
+	trace, err := TraceWhyWithDB(ctx, s.db, false, ref)
+	return trace, s.wrapSQLiteErr(err)
 }
 
 // QueryAuditsWithDB executes a parameterized AuditFilter query against SQLite or PostgreSQL.
@@ -124,14 +131,14 @@ func QueryAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditF
 		conds = append(conds, "action = "+b.add(v))
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		pat := "%" + q + "%"
+		pat := "%" + escapeSQLLike(q) + "%"
 		p1 := b.add(pat)
 		p2 := b.add(pat)
 		p3 := b.add(pat)
 		p4 := b.add(pat)
 		p5 := b.add(pat)
 		conds = append(conds, fmt.Sprintf(
-			"(LOWER(summary) LIKE %s OR LOWER(target) LIKE %s OR LOWER(action) LIKE %s OR LOWER(actor) LIKE %s OR LOWER(request_id) LIKE %s)",
+			"(LOWER(summary) LIKE %s ESCAPE '\\' OR LOWER(target) LIKE %s ESCAPE '\\' OR LOWER(action) LIKE %s ESCAPE '\\' OR LOWER(actor) LIKE %s ESCAPE '\\' OR LOWER(request_id) LIKE %s ESCAPE '\\')",
 			p1, p2, p3, p4, p5,
 		))
 	}
@@ -186,15 +193,24 @@ func TraceWhyWithDB(ctx context.Context, db *sql.DB, isPG bool, rawRef string) (
 	addNonEmpty(aprIDSet, ref)
 	addNonEmpty(effIDSet, ref)
 
-	// Perform 3 iterative closure expansion passes so ref -> task -> approval -> action_request_id -> effect/usage all link.
+	// Perform 3 iterative closure expansion passes so ref -> deferred/task -> approval -> action_request_id -> effect/usage all link.
 	var (
-		tasks     []Task
-		approvals []Approval
-		effects   []Effect
-		audits    []AuditEntry
+		tasks        []Task
+		approvals    []Approval
+		effects      []Effect
+		audits       []AuditEntry
+		deferredRows []DeferredEvent
 	)
 	for pass := 0; pass < 3; pass++ {
 		var err error
+		deferredRows, err = queryTraceDeferred(ctx, db, isPG, mapKeysSorted(reqIDSet), ref)
+		if err != nil {
+			return WhyTrace{}, err
+		}
+		for _, df := range deferredRows {
+			addNonEmpty(reqIDSet, df.ExternalEventID)
+		}
+
 		tasks, err = queryTraceTasks(ctx, db, isPG, mapKeysSorted(taskIDSet), mapKeysSorted(reqIDSet))
 		if err != nil {
 			return WhyTrace{}, err
@@ -236,16 +252,18 @@ func TraceWhyWithDB(ctx context.Context, db *sql.DB, isPG bool, rawRef string) (
 		}
 		for _, au := range audits {
 			addNonEmpty(reqIDSet, au.RequestID)
-			if strings.HasPrefix(au.Target, "APR-") {
+			switch {
+			case strings.HasPrefix(au.Target, "APR-"):
 				addNonEmpty(aprIDSet, au.Target)
-			} else if strings.HasPrefix(au.Target, "EFF-") {
+			case strings.HasPrefix(au.Target, "EFF-"):
 				addNonEmpty(effIDSet, au.Target)
+			case strings.HasPrefix(au.Action, "task."), strings.HasPrefix(au.Action, "forge."):
+				addNonEmpty(taskIDSet, au.Target)
 			}
 		}
 	}
 
-	// Remove the speculative initial ref from reqIDSet unless ref actually matched a request_id or event_id,
-	// while still querying kb_telemetry, usage_logs, inbound_dedup, and deferred_events against all candidate request IDs.
+	// Query kb_telemetry, usage_logs, and inbound_dedup against all expanded candidate request IDs.
 	candidateReqIDs := mapKeysSorted(reqIDSet)
 	kbHits, err := queryTraceKBHits(ctx, db, isPG, candidateReqIDs)
 	if err != nil {
@@ -256,10 +274,6 @@ func TraceWhyWithDB(ctx context.Context, db *sql.DB, isPG bool, rawRef string) (
 		return WhyTrace{}, err
 	}
 	dedupRows, err := queryTraceDedup(ctx, db, isPG, candidateReqIDs, ref)
-	if err != nil {
-		return WhyTrace{}, err
-	}
-	deferredRows, err := queryTraceDeferred(ctx, db, isPG, candidateReqIDs, ref)
 	if err != nil {
 		return WhyTrace{}, err
 	}
@@ -292,7 +306,13 @@ func TraceWhyWithDB(ctx context.Context, db *sql.DB, isPG bool, rawRef string) (
 	for _, d := range dedupRows {
 		addNonEmpty(realReqSet, d.EventID)
 	}
+	for _, df := range deferredRows {
+		addNonEmpty(realReqSet, df.ExternalEventID)
+	}
 	realReqIDs := mapKeysSorted(realReqSet)
+	if realReqIDs == nil {
+		realReqIDs = []string{}
+	}
 
 	timeline := buildWhyTimeline(tasks, approvals, effects, kbHits, usageRows, dedupRows, deferredRows, audits)
 	var totalTokens int
@@ -346,7 +366,7 @@ func queryTraceTasks(ctx context.Context, db *sql.DB, isPG bool, taskIDs, reqIDs
 		return []Task{}, nil
 	}
 	// #nosec G202 -- static columns and parameterized IN clauses.
-	q := `SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+	q := `SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
 		FROM tasks WHERE ` + strings.Join(ors, " OR ") + ` ORDER BY created_at ASC, id ASC LIMIT 200`
 	rows, err := db.QueryContext(ctx, q, b.args...)
 	if err != nil {
@@ -359,7 +379,9 @@ func queryTraceTasks(ctx context.Context, db *sql.DB, isPG bool, taskIDs, reqIDs
 		var t Task
 		if scanErr := rows.Scan(
 			&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID,
-			&t.Repo, &t.PRNumber, &t.PRURL, &t.Worktree, &t.SourceRef, &t.CreatedAt, &t.UpdatedAt,
+			&t.Repo, &t.PRNumber, &t.PRURL, &t.Worktree, &t.SourceRef,
+			&t.HopCount, &t.CoderAgent, &t.ReviewedBy, &t.ReviewSHA,
+			&t.CreatedAt, &t.UpdatedAt,
 		); scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}
@@ -379,7 +401,7 @@ func queryTraceApprovals(ctx context.Context, db *sql.DB, isPG bool, aprIDs, req
 	}
 	for _, tid := range taskIDs {
 		if strings.TrimSpace(tid) != "" {
-			ors = append(ors, "payload_json LIKE "+b.add("%\""+tid+"\"%"))
+			ors = append(ors, "payload_json LIKE "+b.add("%\""+escapeSQLLike(tid)+"\"%")+" ESCAPE '\\'")
 		}
 	}
 	if len(ors) == 0 {

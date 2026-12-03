@@ -101,6 +101,20 @@ func TestPromptFragmentsExpansionAndSecurityConfinement(t *testing.T) {
 	if _, err := Load(cfg, sdk.NewRegistry()); err == nil {
 		t.Fatal("expected symlink fragment file to be rejected")
 	}
+
+	// Security 4: Trailing unterminated {{fragment: after a valid {{fragment:...}} in the same file MUST be rejected!
+	if _, err := config.ExpandPromptFragments("{{fragment:safety-core}}\n{{fragment:unterminated", wsFrags); err == nil {
+		t.Fatal("expected trailing unterminated {{fragment: directive to be rejected")
+	}
+
+	// Security 5: Symlinked SKILL.md inside pack directory MUST be rejected via os.Lstat!
+	_ = os.Remove(filepath.Join(packDir, "SKILL.md"))
+	if err := os.Symlink(secretOutside, filepath.Join(packDir, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfg, sdk.NewRegistry()); err == nil {
+		t.Fatal("expected symlinked SKILL.md inside declarative pack to be rejected")
+	}
 }
 
 func TestSkillReadReferenceToolConfinementAnd32KiBCap(t *testing.T) {

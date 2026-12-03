@@ -78,7 +78,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		Detail: fmt.Sprintf("loaded %s (preset=%s, agents=%d)", cfg.ConfigPath, cfg.Preset, len(cfg.Agents)),
 	})
 
-	// 2. Agent SOUL files check.
+	// 2. Agent SOUL files & prompt fragment check.
 	missingSouls := 0
 	for _, agent := range cfg.Agents {
 		if agent.SoulFile != "" {
@@ -87,7 +87,9 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 			}
 		}
 	}
-	if missingSouls > 0 {
+	soulFragProblems := cfg.ValidateAgentSoulFragments()
+	switch {
+	case missingSouls > 0:
 		checks = append(checks, sdk.HealthReport{
 			Name:       "agent_souls",
 			Kind:       "core",
@@ -95,7 +97,15 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 			Detail:     fmt.Sprintf("%d configured SOUL.md file(s) not found", missingSouls),
 			ActionHint: "verify soul_file paths in config.yaml or regenerate via 'xtwin init'",
 		})
-	} else {
+	case len(soulFragProblems) > 0:
+		checks = append(checks, sdk.HealthReport{
+			Name:       "agent_souls",
+			Kind:       "core",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("invalid prompt fragment directive(s) in SOUL.md: %s", logger.RedactSecrets(strings.Join(soulFragProblems, "; "))),
+			ActionHint: "ensure {{fragment:<name>}} files exist as regular .md files under agents/fragments/",
+		})
+	default:
 		checks = append(checks, sdk.HealthReport{
 			Name:   "agent_souls",
 			Kind:   "core",
@@ -858,7 +868,11 @@ func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.Health
 	var report knowledge.LintReport
 	if len(healthyVaults) > 0 {
 		var lintErr error
-		report, lintErr = knowledge.NewLinter(st, knowledge.WithLintVaults(healthyVaults...)).Run(ctx, "")
+		report, lintErr = knowledge.NewLinter(
+			st,
+			knowledge.WithLintVaults(healthyVaults...),
+			knowledge.WithLintCodeRoots(cfg.CodeRoots()...),
+		).Run(ctx, "")
 		if lintErr != nil {
 			return sdk.HealthReport{
 				Name:       doctorCheckKBHealth,
@@ -881,6 +895,9 @@ func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.Health
 		report.Summary.ZombieNotes,
 		len(pendingDrafts),
 	)
+	if report.Summary.CodeDrift > 0 {
+		detail = fmt.Sprintf("%s code_drift=%d", detail, report.Summary.CodeDrift)
+	}
 	if report.Summary.ReadErrors > 0 {
 		detail = fmt.Sprintf("%s read_errors=%d", detail, report.Summary.ReadErrors)
 	}

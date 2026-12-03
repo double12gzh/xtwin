@@ -184,9 +184,18 @@ func (s *Store) Backup(ctx context.Context, destDir string, keep int) (BackupRes
 	}
 
 	now := time.Now().UTC()
-	fileName := fmt.Sprintf("%s%s%s", backupFilePrefix, now.Format("20060102T150405.000000000Z"), backupFileSuffix)
-	backupPath := filepath.Join(absDir, fileName)
-	if _, lErr := os.Lstat(backupPath); lErr == nil {
+	var backupPath string
+	for attempt := 0; attempt < 16; attempt++ {
+		candTime := now.Add(time.Duration(attempt) * time.Nanosecond)
+		fileName := fmt.Sprintf("%s%s%s", backupFilePrefix, candTime.Format("20060102T150405.000000000Z"), backupFileSuffix)
+		candPath := filepath.Join(absDir, fileName)
+		if _, lErr := os.Lstat(candPath); errors.Is(lErr, os.ErrNotExist) {
+			backupPath = candPath
+			now = candTime
+			break
+		}
+	}
+	if backupPath == "" {
 		return BackupResult{}, errcode.ErrInternal.WithMsg("backup target file already exists")
 	}
 
@@ -255,8 +264,11 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 	}
 	db.SetMaxOpenConns(1)
 	s.db = db
-	s.queries = sqlcgen.New(db)
-	return s.VerifyIntegrity(ctx)
+	s.queries = sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: s.dbPath})
+	if err := s.VerifyIntegrity(ctx); err != nil {
+		return err
+	}
+	return s.migrate(ctx, "", "")
 }
 
 // RestoreSQLiteDatabaseFile validates srcFile and atomically replaces `<dataDir>/xtwin.db` even when the existing DB is corrupt.
@@ -369,9 +381,13 @@ func replaceSQLiteFileAtomically(srcFile, destDBPath string) error {
 
 	_ = os.Remove(destDBPath + "-wal")
 	_ = os.Remove(destDBPath + "-shm")
+	_ = os.Remove(destDBPath + "-journal")
 	if renameErr := os.Rename(tmpName, destDBPath); renameErr != nil {
 		return errcode.ErrInternal.Wrap(renameErr)
 	}
+	_ = os.Remove(destDBPath + "-wal")
+	_ = os.Remove(destDBPath + "-shm")
+	_ = os.Remove(destDBPath + "-journal")
 	cleanup = false
 	return nil
 }

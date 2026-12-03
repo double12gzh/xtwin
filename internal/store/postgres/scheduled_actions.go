@@ -192,11 +192,11 @@ func (s *Store) MarkScheduledActionFailed(ctx context.Context, id string) (store
 	return s.GetScheduledAction(ctx, cleanID)
 }
 
-// BindScheduledActionCardRef updates card_ref on a scheduled action in PostgreSQL.
+// BindScheduledActionCardRef updates card_ref on a scheduled action in PostgreSQL without overwriting updated_at (which anchors post_check_delay_sec).
 func (s *Store) BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE scheduled_actions SET card_ref = $1, updated_at = $2 WHERE id = $3`,
-		strings.TrimSpace(cardRef), nowRFC3339(), strings.TrimSpace(id))
+		`UPDATE scheduled_actions SET card_ref = $1 WHERE id = $2`,
+		strings.TrimSpace(cardRef), strings.TrimSpace(id))
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -211,9 +211,17 @@ func (s *Store) ClaimDuePostChecks(ctx context.Context, now time.Time, limit int
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowStr := now.UTC().Format(time.RFC3339)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+pgScheduledActionColumns+` FROM scheduled_actions WHERE status = $1 AND post_check_delay_sec > 0 AND post_check_status = $2 ORDER BY updated_at ASC, id ASC LIMIT $3`,
-		store.ScheduledActionStatusConsumed, store.PostCheckStatusPending, limit)
+		`SELECT `+pgScheduledActionColumns+`
+		 FROM scheduled_actions
+		 WHERE status = $1
+		   AND post_check_delay_sec > 0
+		   AND post_check_status = $2
+		   AND (updated_at::timestamptz + (post_check_delay_sec * interval '1 second')) <= $3::timestamptz
+		 ORDER BY (updated_at::timestamptz + (post_check_delay_sec * interval '1 second')) ASC, id ASC
+		 LIMIT $4`,
+		store.ScheduledActionStatusConsumed, store.PostCheckStatusPending, nowStr, limit)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
