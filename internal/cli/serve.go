@@ -261,29 +261,33 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		return
 	}
 	if res.MenuCard != nil {
-		if ic, ok := channel.(sdk.InteractiveChannel); ok && channel.Name() == "dingtalk" {
+		if ic, ok := channel.(sdk.InteractiveChannel); ok {
+			menuMeta := make(map[string]string, 6)
 			if buttonsJSON := res.MenuCard.ButtonsPayloadJSON(); buttonsJSON != "" {
-				menuMeta := map[string]string{"menu_buttons_json": buttonsJSON}
-				if ev.Metadata != nil {
-					if strings.TrimSpace(ev.Metadata["biz_id"]) != "" {
-						menuMeta["existing_biz_id"] = strings.TrimSpace(ev.Metadata["biz_id"])
-					}
-					for _, k := range []string{sdk.MetaKeyChatType, "sender_open_dingtalk_id", "event_type"} {
-						if v := strings.TrimSpace(ev.Metadata[k]); v != "" {
-							menuMeta[k] = v
-						}
+				menuMeta["menu_buttons_json"] = buttonsJSON
+			}
+			if ev.Metadata != nil {
+				if biz := strings.TrimSpace(ev.Metadata["biz_id"]); biz != "" {
+					menuMeta["existing_biz_id"] = biz
+				}
+				if existingMsgID := resolveExistingMenuMessageID(ev); existingMsgID != "" {
+					menuMeta["existing_message_id"] = existingMsgID
+				}
+				for _, k := range []string{sdk.MetaKeyChatType, "sender_open_dingtalk_id", "event_type"} {
+					if v := strings.TrimSpace(ev.Metadata[k]); v != "" {
+						menuMeta[k] = v
 					}
 				}
-				if _, menuErr := ic.SendApprovalCard(hCtx, ev.ThreadID, sdk.ApprovalCard{
-					ApprovalID: "MENU",
-					Kind:       "menu",
-					Title:      res.MenuCard.Title,
-					Subject:    "Control Menu",
-					Summary:    res.MenuCard.Markdown,
-					Metadata:   menuMeta,
-				}); menuErr == nil {
-					return
-				}
+			}
+			if _, menuErr := ic.SendApprovalCard(hCtx, ev.ThreadID, sdk.ApprovalCard{
+				ApprovalID: "MENU",
+				Kind:       "menu",
+				Title:      res.MenuCard.Title,
+				Subject:    "Control Menu",
+				Summary:    res.MenuCard.Markdown,
+				Metadata:   menuMeta,
+			}); menuErr == nil {
+				return
 			}
 		}
 	}
@@ -295,6 +299,32 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			)
 		}
 	}
+}
+
+func resolveExistingMenuMessageID(ev sdk.Event) string {
+	if ev.Metadata == nil {
+		return ""
+	}
+	if explicit := strings.TrimSpace(ev.Metadata["existing_message_id"]); explicit != "" {
+		return explicit
+	}
+	isActionOrCard := strings.EqualFold(strings.TrimSpace(ev.Kind), "action") ||
+		strings.EqualFold(strings.TrimSpace(ev.Kind), "card") ||
+		strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" ||
+		strings.TrimSpace(ev.Metadata["intent_id"]) != ""
+	if !isActionOrCard {
+		return ""
+	}
+	if mid := strings.TrimSpace(ev.Metadata["message_id"]); strings.HasPrefix(mid, "om_") {
+		return mid
+	}
+	if cbTok := strings.TrimSpace(ev.Metadata["callback_token"]); cbTok != "" {
+		return cbTok
+	}
+	if mid := strings.TrimSpace(ev.Metadata["message_id"]); mid != "" {
+		return mid
+	}
+	return strings.TrimSpace(ev.Metadata["biz_id"])
 }
 
 func replyMeta(ev sdk.Event) map[string]string {

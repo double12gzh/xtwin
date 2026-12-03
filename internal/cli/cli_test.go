@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/feishu"
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
@@ -1148,5 +1150,205 @@ channels:
 	inTotAfter, inBgAfter, _, _ := budget.Stats()
 	if inTotAfter != 0 || inBgAfter != 0 {
 		t.Fatalf("expected 0 leaked subprocess slots after completion, got total=%d bg=%d", inTotAfter, inBgAfter)
+	}
+}
+
+func TestServeCrossIMMenuCardsInPlaceUpdateAndDingTalkCardPoolWiring(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	// 1. Verify mountConfiguredAdapters wires SetCardPoolPath(<DataDir>/dingtalk_cards.json) on DingTalk channel.
+	fakeDWS := filepath.Join(ws, "fake-dws.sh")
+	if err := os.WriteFile(fakeDWS, []byte("#!/bin/sh\nprintf '{\"success\":true,\"bizId\":\"biz_wired_1\"}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeLark := filepath.Join(ws, "fake-lark.sh")
+	larkLog := filepath.Join(ws, "lark-calls.ndjson")
+	larkScript := "#!/bin/sh\nbody=$(cat)\nprintf '%s\\n' \"$* ||| $body\" >> \"" + larkLog + "\"\nprintf '{\"ok\":true,\"data\":{\"message_id\":\"om_srv_menu_1\"}}'\n"
+	if err := os.WriteFile(fakeLark, []byte(larkScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		tgMu         sync.Mutex
+		tgMsgCalls   []string
+		tgLastMarkup map[string]any
+	)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if method == "getMe" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"id": 999, "is_bot": true, "first_name": "XTwin", "username": "xtwin_bot"},
+			})
+			return
+		}
+		tgMu.Lock()
+		tgMsgCalls = append(tgMsgCalls, method)
+		if rm, ok := body["reply_markup"].(map[string]any); ok {
+			tgLastMarkup = rm
+		}
+		tgMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"result": map[string]any{"message_id": 55, "chat": map[string]any{"id": 2002, "type": "private"}},
+		})
+	}))
+	defer tgSrv.Close()
+	t.Setenv("TEST_TG_CROSS_MENU_TOKEN", "123456:mock-token")
+
+	cfgYAML := `version: "1"
+preset: solo
+workspace:
+  name: cross-im-menu-ws
+  task_id_prefix: M
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+gate:
+  mode: AUTO
+  owner_ids:
+    - ou_owner
+    - "777"
+    - DdOwner1
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+executor:
+  type: echo
+channels:
+  dingtalk:
+    enabled: true
+    cli_bin: ` + fakeDWS + `
+    default_chat_id: cid_dt_1
+  feishu:
+    enabled: true
+    cli_bin: ` + fakeLark + `
+    default_chat_id: oc_fs_1
+  telegram:
+    enabled: true
+    token_env: TEST_TG_CROSS_MENU_TOKEN
+    api_base: ` + tgSrv.URL + `
+    default_chat_id: "2002"
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &app{workspaceDir: ws, logLevel: "error"}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatalf("loadRuntime failed: %v", err)
+	}
+	defer deps.close()
+
+	eng := deps.newEngine()
+	var dtCh, fsCh, tgCh sdk.ServeableChannel
+	for _, ch := range deps.host.Channels() {
+		sc, ok := ch.(sdk.ServeableChannel)
+		if !ok {
+			continue
+		}
+		switch sc.Name() {
+		case "dingtalk":
+			dtCh = sc
+		case "feishu":
+			fsCh = sc
+		case "telegram":
+			tgCh = sc
+		}
+	}
+	if dtCh == nil || fsCh == nil || tgCh == nil {
+		t.Fatalf("expected dingtalk, feishu, and telegram mounted, got dt=%v fs=%v tg=%v", dtCh != nil, fsCh != nil, tgCh != nil)
+	}
+
+	// Trigger /menu on DingTalk -> must persist <DataDir>/dingtalk_cards.json!
+	handleServeChannelEvent(ctx, 10*time.Second, eng, dtCh, sdk.Event{
+		ID:       "ev-dt-menu-1",
+		Channel:  "dingtalk",
+		ActorID:  "DdOwner1",
+		ThreadID: "cid_dt_1",
+		Kind:     "message",
+		Text:     "/menu",
+	})
+	poolFile := filepath.Join(deps.cfg.Workspace.DataDir, "dingtalk_cards.json")
+	if _, statErr := os.Stat(poolFile); statErr != nil {
+		t.Fatalf("expected root.go to wire SetCardPoolPath(%s): %v", poolFile, statErr)
+	}
+
+	// 2. Trigger /menu on Feishu -> sends interactive card; clicking button updates existing card in-place via PATCH!
+	handleServeChannelEvent(ctx, 10*time.Second, eng, fsCh, sdk.Event{
+		ID:       "ev-fs-menu-1",
+		Channel:  "feishu",
+		ActorID:  "ou_owner",
+		ThreadID: "oc_fs_1",
+		Kind:     "message",
+		Text:     "/menu",
+	})
+	larkBytes, err := os.ReadFile(larkLog)
+	if err != nil || !strings.Contains(string(larkBytes), "POST /open-apis/im/v1/messages") || !strings.Contains(string(larkBytes), `"msg_type":"interactive"`) {
+		t.Fatalf("expected Feishu /menu rendered as interactive card, log=%q err=%v", string(larkBytes), err)
+	}
+
+	// Obtain two real opaque menu intent tokens from Engine.HandleEvent("/menu").
+	seedMenuRes, err := eng.HandleEvent(ctx, sdk.Event{ActorID: "ou_owner", Text: "/menu"})
+	if err != nil || seedMenuRes.MenuCard == nil || len(seedMenuRes.MenuCard.Buttons) < 2 {
+		t.Fatalf("expected /menu buttons from Engine, got res=%+v err=%v", seedMenuRes, err)
+	}
+	gateTok := seedMenuRes.MenuCard.Buttons[0].IntentID
+	radarTok := seedMenuRes.MenuCard.Buttons[1].IntentID
+
+	fsClickRaw := `{"header":{"event_id":"ev_fs_click_1"},"event":{"token":"c-tok-1","operator":{"open_id":"ou_owner"},"context":{"open_chat_id":"oc_fs_1","open_message_id":"om_srv_menu_1"},"action":{"value":{"action":"menu_select","menu_intent_id":"` + gateTok + `"}}}}`
+	fsClickEv, ok := feishu.ParseInboundEventWithBot("card.action.trigger", fsClickRaw, "")
+	if !ok {
+		t.Fatal("expected Feishu menu button callback event to parse")
+	}
+	handleServeChannelEvent(ctx, 10*time.Second, eng, fsCh, fsClickEv)
+	larkBytesAfter, _ := os.ReadFile(larkLog)
+	if !strings.Contains(string(larkBytesAfter), "PATCH /open-apis/im/v1/messages/om_srv_menu_1") {
+		t.Fatalf("expected Feishu menu button click to PATCH om_srv_menu_1 in-place, log:\n%s", string(larkBytesAfter))
+	}
+
+	// 3. Trigger /menu on Telegram -> sends inline keyboard card; clicking mnu:<intent_id> calls editMessageText in-place!
+	handleServeChannelEvent(ctx, 10*time.Second, eng, tgCh, sdk.Event{
+		ID:       "ev-tg-menu-1",
+		Channel:  "telegram",
+		ActorID:  "777",
+		ThreadID: "2002",
+		Kind:     "message",
+		Text:     "/menu",
+	})
+	tgMu.Lock()
+	gotInitCalls := append([]string(nil), tgMsgCalls...)
+	gotInitMarkup := tgLastMarkup
+	tgMu.Unlock()
+	if len(gotInitCalls) != 1 || gotInitCalls[0] != "sendMessage" || gotInitMarkup == nil {
+		t.Fatalf("expected Telegram /menu rendered as interactive sendMessage with reply_markup, calls=%v markup=%v", gotInitCalls, gotInitMarkup)
+	}
+	tgClickEv := sdk.Event{
+		ID:       "tg:cb:991",
+		Channel:  "telegram",
+		ActorID:  "777",
+		ThreadID: "2002",
+		Kind:     "action",
+		Text:     "/menu " + radarTok,
+		Metadata: map[string]string{
+			"action":         "menu_select",
+			"menu_intent_id": radarTok,
+			"callback_token": "2002:55",
+		},
+	}
+	handleServeChannelEvent(ctx, 10*time.Second, eng, tgCh, tgClickEv)
+	tgMu.Lock()
+	gotAfterCalls := append([]string(nil), tgMsgCalls...)
+	tgMu.Unlock()
+	if len(gotAfterCalls) != 2 || gotAfterCalls[1] != "editMessageText" {
+		t.Fatalf("expected Telegram menu button click to update card in-place via editMessageText, got calls=%v", gotAfterCalls)
 	}
 }

@@ -85,6 +85,7 @@ type Channel struct {
 	auditStore          AuditRecorder
 	nowFn               func() time.Time
 	cardPool            *CardPool
+	cardPoolPath        string
 	activeChildPID      atomic.Int64
 	leaseIdleOverride   time.Duration
 	leaseMaxAgeOverride time.Duration
@@ -913,6 +914,9 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	if menuIntentID != "" {
 		meta["menu_intent_id"] = menuIntentID
 		meta["intent_id"] = menuIntentID
+		if bizID != "" {
+			meta["existing_message_id"] = bizID
+		}
 	}
 
 	if approvalID == "" || action == "" {

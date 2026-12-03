@@ -465,3 +465,109 @@ func TestTelegramMultiOptionCardConfirmLinkAndCompactCallbackData(t *testing.T) 
 		t.Fatalf("unexpected parsed Telegram option callback: ok=%v cqID=%q ev=%#v", ok, cqID, ev)
 	}
 }
+
+func TestTelegramInteractiveMenuCardCallbackAndEditInPlace(t *testing.T) {
+	t.Setenv("TEST_TG_TOKEN_MENU", "123456:mock-token")
+
+	var (
+		mu       sync.Mutex
+		methods  []string
+		payloads []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		method := parts[len(parts)-1]
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		methods = append(methods, method)
+		payloads = append(payloads, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"result": map[string]any{"message_id": 88, "chat": map[string]any{"id": 1001, "type": "private"}},
+		})
+	}))
+	defer srv.Close()
+
+	ch := NewChannel(config.TelegramChannelConfig{
+		Enabled:       true,
+		TokenEnv:      "TEST_TG_TOKEN_MENU",
+		APIBase:       srv.URL,
+		DefaultChatID: "1001",
+	})
+
+	buttonsJSON := `[
+		{"label":"Gate: ALL_MANUAL","action":"menu_select","context":{"menu_intent_id":"mnu_000000000001"}},
+		{"label":"Radar: OFF","action":"menu_select","context":{"menu_intent_id":"mnu_000000000002"}},
+		{"label":"Next (2/2)","action":"menu_select","context":{"menu_intent_id":"mnu_000000000003"}}
+	]`
+
+	// 1. Initial SendApprovalCard(Kind="menu") sends message with mnu:<intent_id> inline keyboard buttons.
+	msgID, err := ch.SendApprovalCard(context.Background(), "1001", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "XTwin Control Menu (1/2)",
+		Subject:    "Control Menu",
+		Summary:    "**Gate**: `AUTO` | **Pending Approvals**: 0",
+		Metadata:   map[string]string{"menu_buttons_json": buttonsJSON},
+	})
+	if err != nil || msgID != "88" {
+		t.Fatalf("SendApprovalCard(menu) failed: msgID=%q err=%v", msgID, err)
+	}
+	mu.Lock()
+	initMethod := methods[0]
+	initPayload := payloads[0]
+	mu.Unlock()
+	if initMethod != "sendMessage" {
+		t.Fatalf("expected initial sendMessage, got %s", initMethod)
+	}
+	initText, _ := initPayload["text"].(string)
+	if strings.Contains(initText, "Approval ID:") || !strings.Contains(initText, "XTwin Control Menu (1/2)") {
+		t.Fatalf("unexpected Telegram menu message text:\n%s", initText)
+	}
+	rawMarkup, _ := json.Marshal(initPayload["reply_markup"])
+	if !strings.Contains(string(rawMarkup), `"mnu:mnu_000000000001"`) || !strings.Contains(string(rawMarkup), `"mnu:mnu_000000000003"`) {
+		t.Fatalf("expected mnu:<intent_id> callback_data in reply_markup, got %s", string(rawMarkup))
+	}
+
+	// 2. ParseUpdate extracts menu_intent_id and existing_message_id from mnu:<intent_id> callback_data!
+	ev, cqID, ok := ParseUpdate(tgUpdate{
+		UpdateID: 901,
+		CallbackQuery: &tgCallbackQuery{
+			ID:      "cq-menu-1",
+			From:    tgUser{ID: 777, Username: "owner"},
+			Message: &tgMessage{MessageID: 88, Chat: tgChat{ID: 1001, Type: "private"}},
+			Data:    "mnu:mnu_000000000001",
+		},
+	}, "xtwin_bot", nil)
+	if !ok || cqID != "cq-menu-1" || ev.Metadata["menu_intent_id"] != "mnu_000000000001" || ev.Metadata["existing_message_id"] == "" {
+		t.Fatalf("expected Telegram mnu:<intent_id> callback parsed cleanly, got ok=%v cqID=%q ev=%#v", ok, cqID, ev)
+	}
+
+	// 3. SendApprovalCard(Kind="menu") with existing_message_id edits the message in-place via editMessageText!
+	editedID, err := ch.SendApprovalCard(context.Background(), "1001", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "XTwin Control Menu (1/2)",
+		Summary:    "**Gate**: `ALL_MANUAL` | **Pending Approvals**: 0",
+		Metadata: map[string]string{
+			"menu_buttons_json":   buttonsJSON,
+			"existing_message_id": ev.Metadata["existing_message_id"],
+		},
+	})
+	if err != nil || editedID != "88" {
+		t.Fatalf("in-place Telegram menu editMessageText failed: id=%q err=%v", editedID, err)
+	}
+	mu.Lock()
+	secondMethod := methods[1]
+	secondPayload := payloads[1]
+	mu.Unlock()
+	if secondMethod != "editMessageText" {
+		t.Fatalf("expected editMessageText when existing_message_id is set, got %s", secondMethod)
+	}
+	if secondPayload["chat_id"] != "1001" || int64(secondPayload["message_id"].(float64)) != 88 {
+		t.Fatalf("unexpected editMessageText target: %#v", secondPayload)
+	}
+}

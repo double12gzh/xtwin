@@ -483,6 +483,9 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 		ch := e.resolveChannelWithContext(ctx, nonEmpty(updated.Channel, ev.Channel))
 		NotifyAutoResolvedCard(ctx, ch, updated, ev.ActorID)
 	}
+	if resolved > 0 {
+		e.InvalidateMenuCache()
+	}
 	return resolved, nil
 }
 

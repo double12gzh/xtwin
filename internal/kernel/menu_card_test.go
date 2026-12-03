@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -256,5 +257,303 @@ func TestMenuIntentRegistryTTLExpiryAndMax512Bounds(t *testing.T) {
 	now = now.Add(16 * time.Minute)
 	if _, ok := reg.Resolve(lastTok); ok {
 		t.Fatal("expected token expired after 15m TTL")
+	}
+}
+
+type countingMenuEngineStore struct {
+	store.Repository
+	gateReads     atomic.Int64
+	approvalReads atomic.Int64
+	taskReads     atomic.Int64
+}
+
+func (s *countingMenuEngineStore) GetGateState(ctx context.Context) (store.GateState, error) {
+	s.gateReads.Add(1)
+	return s.Repository.GetGateState(ctx)
+}
+
+func (s *countingMenuEngineStore) ListApprovals(ctx context.Context, status string, limit int) ([]store.Approval, error) {
+	s.approvalReads.Add(1)
+	return s.Repository.ListApprovals(ctx, status, limit)
+}
+
+func (s *countingMenuEngineStore) ListTasks(ctx context.Context, limit int) ([]store.Task, error) {
+	s.taskReads.Add(1)
+	return s.Repository.ListTasks(ctx, limit)
+}
+
+type stubMenuHealthChannel struct {
+	name   string
+	state  sdk.HealthState
+	detail string
+	delay  time.Duration
+}
+
+func (c *stubMenuHealthChannel) Name() string { return c.name }
+func (c *stubMenuHealthChannel) Send(context.Context, string, string, map[string]string) error {
+	return nil
+}
+func (c *stubMenuHealthChannel) Health(ctx context.Context) sdk.HealthReport {
+	if c.delay > 0 {
+		select {
+		case <-time.After(c.delay):
+		case <-ctx.Done():
+			return sdk.HealthReport{
+				Name:   c.name,
+				Kind:   string(sdk.PluginKindChannel),
+				State:  sdk.HealthWarning,
+				Detail: "health probe timed out",
+			}
+		}
+	}
+	return sdk.HealthReport{
+		Name:   c.name,
+		Kind:   string(sdk.PluginKindChannel),
+		State:  c.state,
+		Detail: c.detail,
+	}
+}
+
+func TestMenuSnapshotCacheMonotonicRevisionAndImmediateInvalidation(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	rawStore, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawStore.Close() }()
+
+	counted := &countingMenuEngineStore{Repository: rawStore}
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(cfg, counted, host)
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	eng.ensureMenuRegistry().nowFn = func() time.Time { return now }
+
+	var firstAprID string
+	for i := 1; i <= 6; i++ {
+		apr, reqErr := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", fmt.Sprintf("Task %d", i), ApprovalPayload{
+			Prompt: fmt.Sprintf("run-%d", i),
+		}, "dingtalk", "cid_1")
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		if i == 1 {
+			firstAprID = apr.ID
+		}
+	}
+
+	counted.gateReads.Store(0)
+	counted.approvalReads.Store(0)
+	counted.taskReads.Store(0)
+	revBeforeMenu := eng.MenuRevision()
+
+	// 1. Initial /menu populates 3s snapshot cache.
+	res1, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-cache-1",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil || res1.MenuCard == nil {
+		t.Fatalf("/menu #1 failed: %v", err)
+	}
+	if counted.gateReads.Load() != 1 || counted.approvalReads.Load() != 1 || counted.taskReads.Load() != 1 {
+		t.Fatalf("expected 1 store snapshot read on cold cache, got gate=%d apr=%d task=%d",
+			counted.gateReads.Load(), counted.approvalReads.Load(), counted.taskReads.Load())
+	}
+
+	// 2. Within 3s (+1s), /menu 2 hits snapshot cache with zero extra store reads and unchanged revision.
+	now = now.Add(1 * time.Second)
+	res2, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-cache-2",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu 2",
+	})
+	if err != nil || !strings.Contains(res2.Reply, "2/2") {
+		t.Fatalf("/menu 2 failed: reply=%q err=%v", res2.Reply, err)
+	}
+	if counted.gateReads.Load() != 1 || counted.approvalReads.Load() != 1 || counted.taskReads.Load() != 1 {
+		t.Fatalf("expected 3s snapshot cache hit on /menu 2, got gate=%d apr=%d task=%d",
+			counted.gateReads.Load(), counted.approvalReads.Load(), counted.taskReads.Load())
+	}
+	if eng.MenuRevision() != revBeforeMenu {
+		t.Fatalf("expected revision unchanged during read-only /menu calls, got %d != %d", eng.MenuRevision(), revBeforeMenu)
+	}
+
+	// 3. After >3s (+3s), cache expires naturally and refreshes from store.
+	now = now.Add(3 * time.Second)
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-cache-3",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	}); err != nil {
+		t.Fatalf("/menu after 3s expiry failed: %v", err)
+	}
+	if counted.approvalReads.Load() != 2 || counted.taskReads.Load() != 2 {
+		t.Fatalf("expected snapshot refresh after 3s TTL expiry, got apr=%d task=%d", counted.approvalReads.Load(), counted.taskReads.Load())
+	}
+
+	// 4. Gate transition (/gate AUTO) immediately bumps monotonic revision and invalidates snapshot within 0s!
+	prevRev := eng.MenuRevision()
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-gate-auto",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/gate AUTO",
+	}); err != nil {
+		t.Fatalf("/gate AUTO failed: %v", err)
+	}
+	if eng.MenuRevision() <= prevRev {
+		t.Fatalf("expected monotonic MenuRevision bump on /gate AUTO, prev=%d cur=%d", prevRev, eng.MenuRevision())
+	}
+	resAfterGate, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-cache-after-gate",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil || !strings.Contains(resAfterGate.MenuCard.Markdown, "**Gate**: `AUTO`") {
+		t.Fatalf("expected immediate fresh Gate=AUTO after invalidation, got md=%q err=%v", resAfterGate.MenuCard.Markdown, err)
+	}
+
+	// 5. Radar transition (/radar OFF) immediately bumps monotonic revision and invalidates snapshot!
+	prevRev = eng.MenuRevision()
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-radar-off",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/radar OFF",
+	}); err != nil {
+		t.Fatalf("/radar OFF failed: %v", err)
+	}
+	if eng.MenuRevision() <= prevRev {
+		t.Fatalf("expected monotonic MenuRevision bump on /radar OFF, prev=%d cur=%d", prevRev, eng.MenuRevision())
+	}
+	resAfterRadar, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-cache-after-radar",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil || !strings.Contains(resAfterRadar.MenuCard.Markdown, "**Radar**: `OFF`") {
+		t.Fatalf("expected immediate fresh Radar=OFF after invalidation, got md=%q err=%v", resAfterRadar.MenuCard.Markdown, err)
+	}
+
+	// 6. Approval state transition (HandleAction) immediately bumps monotonic revision and invalidates snapshot!
+	prevRev = eng.MenuRevision()
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: firstAprID,
+		Action:     "approve",
+		ActorID:    "u_owner",
+		Channel:    "dingtalk",
+		ThreadID:   "cid_1",
+	}); err != nil {
+		t.Fatalf("HandleAction approve failed: %v", err)
+	}
+	if eng.MenuRevision() <= prevRev {
+		t.Fatalf("expected monotonic MenuRevision bump on approval transition, prev=%d cur=%d", prevRev, eng.MenuRevision())
+	}
+	resAfterApr, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-cache-after-apr",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil || !strings.Contains(resAfterApr.MenuCard.Markdown, "**Pending Approvals**: 5") {
+		t.Fatalf("expected immediate fresh Pending Approvals: 5 after HandleAction, got md=%q err=%v", resAfterApr.MenuCard.Markdown, err)
+	}
+}
+
+func TestMenuChannelHealthWarningAndDangerBannerWithTimeout(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng := NewEngine(cfg, st, nil)
+
+	// 1. Healthy channel -> no warning banner.
+	healthyCh := &stubMenuHealthChannel{name: "dingtalk", state: sdk.HealthHealthy, detail: "dws ready"}
+	resOK, err := eng.HandleEvent(WithSourceChannel(ctx, healthyCh), sdk.Event{
+		ID:      "ev-hlth-ok",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resOK.MenuCard.Markdown, "Channel Notice") {
+		t.Fatalf("unexpected Channel Notice on healthy channel: %s", resOK.MenuCard.Markdown)
+	}
+
+	// 2. Warning channel (e.g. foreign_consumer_on_bus) -> prepends `> ⚠️ **Channel Notice**: <detail>` at top!
+	warnCh := &stubMenuHealthChannel{
+		name:   "dingtalk",
+		state:  sdk.HealthWarning,
+		detail: "foreign_consumer_on_bus (pid=9876, event=user_im_message_receive_at)",
+	}
+	resWarn, err := eng.HandleEvent(WithSourceChannel(ctx, warnCh), sdk.Event{
+		ID:      "ev-hlth-warn",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWarnPrefix := "> ⚠️ **Channel Notice**: foreign_consumer_on_bus (pid=9876, event=user_im_message_receive_at)"
+	if !strings.HasPrefix(resWarn.MenuCard.Markdown, wantWarnPrefix) {
+		t.Fatalf("expected MenuCard.Markdown to start with %q, got:\n%s", wantWarnPrefix, resWarn.MenuCard.Markdown)
+	}
+
+	// 3. Danger channel -> prepends `> ⚠️ **Channel Notice**: <detail>`, and enforces <=1.5s timeout on slow Health(ctx)!
+	slowCh := &stubMenuHealthChannel{
+		name:   "feishu",
+		state:  sdk.HealthDanger,
+		detail: "lark-cli binary not found",
+		delay:  5 * time.Second,
+	}
+	start := time.Now()
+	resSlow, err := eng.HandleEvent(WithSourceChannel(ctx, slowCh), sdk.Event{
+		ID:      "ev-hlth-slow",
+		Channel: "feishu",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("expected channel Health(ctx) bounded by 1.5s timeout, took %v", elapsed)
+	}
+	if !strings.HasPrefix(resSlow.MenuCard.Markdown, "> ⚠️ **Channel Notice**:") {
+		t.Fatalf("expected timeout fallback Channel Notice at top of Markdown, got:\n%s", resSlow.MenuCard.Markdown)
 	}
 }

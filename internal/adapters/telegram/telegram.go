@@ -32,6 +32,7 @@ const (
 	defaultPollTimeoutSec = 30
 	maxMessageRunes       = 4000
 	callbackPrefix        = "xtwin:"
+	menuCallbackPrefix    = "mnu:"
 )
 
 var reTelegramAtMention = regexp.MustCompile(`(?:^|[\s,;:([{"'，、])@([a-zA-Z0-9_-]+)`)
@@ -272,8 +273,139 @@ func (c *Channel) Send(ctx context.Context, threadID, text string, meta map[stri
 	return nil
 }
 
-// SendApprovalCard implements sdk.InteractiveChannel by delivering a message with Approve/Defer/Reject buttons.
+type tgMenuButtonSpec struct {
+	Label   string         `json:"label"`
+	Action  string         `json:"action"`
+	Primary bool           `json:"primary,omitempty"`
+	Context map[string]any `json:"context,omitempty"`
+}
+
+func buildTelegramMenuMarkup(rawButtonsJSON string) tgInlineMarkup {
+	trimmed := strings.TrimSpace(rawButtonsJSON)
+	if trimmed == "" {
+		return tgInlineMarkup{}
+	}
+	var specs []tgMenuButtonSpec
+	if json.Unmarshal([]byte(trimmed), &specs) != nil || len(specs) == 0 {
+		return tgInlineMarkup{}
+	}
+	rows := make([][]tgInlineButton, 0, len(specs))
+	var pending *tgInlineButton
+	flush := func() {
+		if pending != nil {
+			rows = append(rows, []tgInlineButton{*pending})
+			pending = nil
+		}
+	}
+	for _, spec := range specs {
+		lbl := strings.TrimSpace(spec.Label)
+		if lbl == "" {
+			continue
+		}
+		var intentID string
+		if spec.Context != nil {
+			if s, ok := spec.Context["menu_intent_id"].(string); ok && strings.TrimSpace(s) != "" {
+				intentID = strings.TrimSpace(s)
+			} else if s, ok := spec.Context["intent_id"].(string); ok && strings.TrimSpace(s) != "" {
+				intentID = strings.TrimSpace(s)
+			}
+		}
+		if intentID == "" {
+			continue
+		}
+		cbData := menuCallbackPrefix + intentID
+		if len(cbData) >= 64 {
+			continue
+		}
+		btn := tgInlineButton{Text: lbl, CallbackData: cbData}
+		if len([]rune(lbl)) <= 20 {
+			if pending == nil {
+				cp := btn
+				pending = &cp
+			} else {
+				rows = append(rows, []tgInlineButton{*pending, btn})
+				pending = nil
+			}
+		} else {
+			flush()
+			rows = append(rows, []tgInlineButton{btn})
+		}
+	}
+	flush()
+	return tgInlineMarkup{InlineKeyboard: rows}
+}
+
+func (c *Channel) sendMenuCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	target := strings.TrimSpace(threadID)
+	if target == "" {
+		target = strings.TrimSpace(c.cfg.DefaultChatID)
+	}
+	title := strings.TrimSpace(card.Title)
+	if title == "" {
+		title = "XTwin Control Menu"
+	}
+	text := title
+	if summary := strings.TrimSpace(card.Summary); summary != "" {
+		text = title + "\n\n" + summary
+	}
+	var rawBtns, existingID string
+	if card.Metadata != nil {
+		rawBtns = card.Metadata["menu_buttons_json"]
+		existingID = strings.TrimSpace(card.Metadata["existing_message_id"])
+	}
+	markup := buildTelegramMenuMarkup(rawBtns)
+
+	if existingID != "" {
+		editChatID := target
+		var editMsgID int64
+		if cID, mID, ok := parseCallbackToken(existingID); ok {
+			editChatID = cID
+			editMsgID = mID
+		} else if mID, err := strconv.ParseInt(existingID, 10, 64); err == nil && mID > 0 {
+			editMsgID = mID
+		}
+		if editChatID != "" && editMsgID > 0 {
+			payload := map[string]any{
+				"chat_id":    editChatID,
+				"message_id": editMsgID,
+				"text":       text,
+			}
+			if len(markup.InlineKeyboard) > 0 {
+				payload["reply_markup"] = markup
+			}
+			if _, err := c.callAPI(ctx, c.client, "editMessageText", payload); err != nil {
+				return "", err
+			}
+			return strconv.FormatInt(editMsgID, 10), nil
+		}
+	}
+
+	if target == "" {
+		return "", errcode.ErrParamMissing.WithMsg("SendApprovalCard requires threadID or channels.telegram.default_chat_id")
+	}
+	payload := map[string]any{
+		"chat_id": target,
+		"text":    text,
+	}
+	if len(markup.InlineKeyboard) > 0 {
+		payload["reply_markup"] = markup
+	}
+	rawRes, err := c.callAPI(ctx, c.client, "sendMessage", payload)
+	if err != nil {
+		return "", err
+	}
+	var sent tgMessage
+	if err := json.Unmarshal(rawRes, &sent); err == nil && sent.MessageID > 0 {
+		return strconv.FormatInt(sent.MessageID, 10), nil
+	}
+	return "", nil
+}
+
+// SendApprovalCard implements sdk.InteractiveChannel by delivering a message with Approve/Defer/Reject buttons (or `/menu` inline keyboard).
 func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") {
+		return c.sendMenuCard(ctx, threadID, card)
+	}
 	target := strings.TrimSpace(threadID)
 	if target == "" {
 		target = strings.TrimSpace(c.cfg.DefaultChatID)
@@ -462,6 +594,7 @@ func (c *Channel) SyncBotCommands(ctx context.Context, cfg *config.Config) error
 	cmds := []tgBotCommand{
 		{Command: "status", Description: "Inspect XTwin gate and executor status"},
 		{Command: "help", Description: "List available XTwin commands"},
+		{Command: "menu", Description: "Open interactive XTwin control menu"},
 		{Command: "digest", Description: "Summarize pending draft replies and approvals"},
 		{Command: "gate", Description: "Switch gate mode (AUTO|AUTO_LOW_RISK|ALL_MANUAL)"},
 	}
@@ -499,6 +632,44 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 		cq := upd.CallbackQuery
 		if cq.From.IsBot {
 			return sdk.Event{}, "", false
+		}
+		if menuIntentID, isMenu := parseMenuCallbackData(cq.Data); isMenu {
+			chatID := ""
+			cbToken := ""
+			msgIDStr := ""
+			if cq.Message != nil {
+				chatID = strconv.FormatInt(cq.Message.Chat.ID, 10)
+				if len(allowedChats) > 0 {
+					if _, allowed := allowedChats[chatID]; !allowed {
+						return sdk.Event{}, cq.ID, false
+					}
+				}
+				msgIDStr = strconv.FormatInt(cq.Message.MessageID, 10)
+				cbToken = fmt.Sprintf("%d:%d", cq.Message.Chat.ID, cq.Message.MessageID)
+			}
+			meta := map[string]string{
+				"action":         "menu_select",
+				"menu_intent_id": menuIntentID,
+				"intent_id":      menuIntentID,
+			}
+			if cbToken != "" {
+				meta["callback_token"] = cbToken
+			}
+			if msgIDStr != "" {
+				meta["message_id"] = msgIDStr
+				meta["existing_message_id"] = msgIDStr
+			}
+			return sdk.Event{
+				ID:        fmt.Sprintf("tg:cb:%d", upd.UpdateID),
+				Channel:   "telegram",
+				ActorID:   strconv.FormatInt(cq.From.ID, 10),
+				ActorName: formatUserName(cq.From),
+				ThreadID:  chatID,
+				Kind:      "action",
+				Text:      "/menu " + menuIntentID,
+				Metadata:  meta,
+				Timestamp: time.Now().UTC(),
+			}, cq.ID, true
 		}
 		action, approvalID, selectedOptIdx, valid := parseCallbackDataWithOption(cq.Data)
 		if !valid {
@@ -735,6 +906,23 @@ func normalizeMessageTextWithMention(raw, botUsername string, isGroup bool) (str
 		return "", false, false
 	}
 	return strings.TrimSpace(out), true, mentioned
+}
+
+func parseMenuCallbackData(data string) (string, bool) {
+	trimmed := strings.TrimSpace(data)
+	var rest string
+	switch {
+	case strings.HasPrefix(trimmed, menuCallbackPrefix):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, menuCallbackPrefix))
+	case strings.HasPrefix(trimmed, callbackPrefix+menuCallbackPrefix):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, callbackPrefix+menuCallbackPrefix))
+	default:
+		return "", false
+	}
+	if rest == "" || len(rest) > 48 {
+		return "", false
+	}
+	return rest, true
 }
 
 func parseCallbackDataWithOption(data string) (action, approvalID, selectedOptionIdx string, ok bool) {

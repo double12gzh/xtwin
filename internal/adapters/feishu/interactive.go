@@ -14,9 +14,13 @@ import (
 )
 
 // BuildApprovalCard constructs a Feishu interactive approval card bound to a canonical ApprovalID.
+// When card.Kind == "menu", it renders an interactive `/menu` card from `menu_buttons_json`.
 // When card.Kind == "draft_reply", it renders the 3-button draft confirmation card
 // (Send Reply / Convert to Task / Ignore) unless explicit multi-choice Options are provided.
 func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
+	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") {
+		return buildMenuCard(card)
+	}
 	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
 		return buildDraftReplyCard(card)
 	}
@@ -235,8 +239,109 @@ func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
 	}
 }
 
-// SendApprovalCard implements sdk.InteractiveChannel by delivering an interactive approval card.
+type feishuMenuButtonSpec struct {
+	Label   string         `json:"label"`
+	Action  string         `json:"action"`
+	Primary bool           `json:"primary,omitempty"`
+	Context map[string]any `json:"context,omitempty"`
+}
+
+func buildMenuCard(card sdk.ApprovalCard) map[string]any {
+	title := strings.TrimSpace(card.Title)
+	if title == "" {
+		title = "XTwin Control Menu"
+	}
+	body := strings.TrimSpace(card.Summary)
+	if body == "" {
+		body = strings.TrimSpace(card.Subject)
+	}
+	if body == "" {
+		body = "-"
+	}
+
+	var actions []any
+	if card.Metadata != nil {
+		if rawBtns := strings.TrimSpace(card.Metadata["menu_buttons_json"]); rawBtns != "" {
+			var specs []feishuMenuButtonSpec
+			if json.Unmarshal([]byte(rawBtns), &specs) == nil {
+				for _, spec := range specs {
+					lbl := strings.TrimSpace(spec.Label)
+					if lbl == "" {
+						continue
+					}
+					btnType := "default"
+					if spec.Primary {
+						btnType = "primary"
+					}
+					actName := strings.TrimSpace(spec.Action)
+					if actName == "" {
+						actName = "menu_select"
+					}
+					val := map[string]any{"action": actName}
+					for k, v := range spec.Context {
+						if strings.TrimSpace(k) != "" {
+							val[k] = v
+						}
+					}
+					actions = append(actions, map[string]any{
+						"tag":   "button",
+						"type":  btnType,
+						"text":  map[string]any{"tag": "plain_text", "content": lbl},
+						"value": val,
+					})
+				}
+			}
+		}
+	}
+
+	elements := []any{
+		map[string]any{"tag": "markdown", "content": body},
+	}
+	if len(actions) > 0 {
+		elements = append(elements,
+			map[string]any{"tag": "hr"},
+			map[string]any{"tag": "action", "actions": actions},
+		)
+	}
+
+	return map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"template": "blue",
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+		},
+		"elements": elements,
+	}
+}
+
+// SendApprovalCard implements sdk.InteractiveChannel by delivering an interactive approval or menu card.
 func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	cardMap := BuildApprovalCard(card)
+	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") && card.Metadata != nil {
+		if existingID := strings.TrimSpace(card.Metadata["existing_message_id"]); existingID != "" {
+			if strings.HasPrefix(existingID, "om_") {
+				if err := c.PatchCardMessage(ctx, existingID, cardMap); err != nil {
+					return "", err
+				}
+				return existingID, nil
+			}
+			bodyBytes, err := json.Marshal(map[string]any{
+				"token": existingID,
+				"card":  cardMap,
+			})
+			if err != nil {
+				return "", errcode.ErrInternal.Wrap(err)
+			}
+			if _, err := c.runJSON(ctx, []string{
+				"api", "POST", "/open-apis/interactive/v1/card/update",
+				"--as", "bot", "--data", "-", "--json",
+			}, string(bodyBytes)); err != nil {
+				return "", err
+			}
+			return existingID, nil
+		}
+	}
+
 	target := strings.TrimSpace(threadID)
 	if target == "" {
 		target = c.cfg.DefaultChatID
@@ -248,7 +353,7 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	if strings.HasPrefix(target, "ou_") {
 		receiveType = "open_id"
 	}
-	cardJSON, err := json.Marshal(BuildApprovalCard(card))
+	cardJSON, err := json.Marshal(cardMap)
 	if err != nil {
 		return "", errcode.ErrInternal.Wrap(err)
 	}
@@ -326,12 +431,16 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		return sdk.ActionEvent{}, false
 	}
 	var (
-		valMap  map[string]any
-		actorID string
-		token   string
-		chatID  string
+		valMap    map[string]any
+		actorID   string
+		token     string
+		chatID    string
+		openMsgID string
+		eventID   string
 	)
 	if evMap, ok := envelope["event"].(map[string]any); ok {
+		headerMap, _ := envelope["header"].(map[string]any)
+		eventID, _ = headerMap["event_id"].(string)
 		actionMap, _ := evMap["action"].(map[string]any)
 		valMap = parseActionValueMap(actionMap["value"])
 		operatorMap, _ := evMap["operator"].(map[string]any)
@@ -339,13 +448,22 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		token, _ = evMap["token"].(string)
 		ctxMap, _ := evMap["context"].(map[string]any)
 		chatID, _ = ctxMap["open_chat_id"].(string)
+		openMsgID, _ = ctxMap["open_message_id"].(string)
+		if openMsgID == "" {
+			openMsgID, _ = evMap["open_message_id"].(string)
+		}
 	} else {
+		eventID, _ = envelope["event_id"].(string)
 		valMap = parseActionValueMap(envelope["action_value"])
 		actorID, _ = envelope["operator_id"].(string)
 		token, _ = envelope["token"].(string)
 		chatID, _ = envelope["open_chat_id"].(string)
 		if chatID == "" {
 			chatID, _ = envelope["chat_id"].(string)
+		}
+		openMsgID, _ = envelope["open_message_id"].(string)
+		if openMsgID == "" {
+			openMsgID, _ = envelope["message_id"].(string)
 		}
 	}
 	action, _ := valMap["action"].(string)
@@ -356,15 +474,37 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 	if strings.TrimSpace(approvalID) == "" {
 		approvalID, _ = valMap["task_id"].(string)
 	}
-	if strings.TrimSpace(action) == "" || strings.TrimSpace(approvalID) == "" {
+	menuIntentID, _ := valMap["menu_intent_id"].(string)
+	if strings.TrimSpace(menuIntentID) == "" {
+		menuIntentID, _ = valMap["intent_id"].(string)
+	}
+	menuIntentID = strings.TrimSpace(menuIntentID)
+	if menuIntentID != "" && strings.TrimSpace(action) == "" {
+		action = "menu_select"
+	}
+	if strings.TrimSpace(action) == "" || (strings.TrimSpace(approvalID) == "" && menuIntentID == "") {
 		return sdk.ActionEvent{}, false
 	}
 
 	selectedOpt, _ := valMap["selected_option"].(string)
 	selectedOptIdx, _ := valMap["selected_option_index"].(string)
-	var meta map[string]string
+	meta := make(map[string]string)
 	if strings.TrimSpace(selectedOptIdx) != "" {
-		meta = map[string]string{"selected_option_index": strings.TrimSpace(selectedOptIdx)}
+		meta["selected_option_index"] = strings.TrimSpace(selectedOptIdx)
+	}
+	if strings.TrimSpace(openMsgID) != "" {
+		meta["message_id"] = strings.TrimSpace(openMsgID)
+		meta["existing_message_id"] = strings.TrimSpace(openMsgID)
+	}
+	if strings.TrimSpace(eventID) != "" {
+		meta["event_id"] = strings.TrimSpace(eventID)
+	}
+	if menuIntentID != "" {
+		meta["menu_intent_id"] = menuIntentID
+		meta["intent_id"] = menuIntentID
+	}
+	if len(meta) == 0 {
+		meta = nil
 	}
 
 	return sdk.ActionEvent{
