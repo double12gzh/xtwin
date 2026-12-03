@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const (
@@ -134,7 +136,11 @@ func sanitizeCompactFence(body string) string {
 func sortedNonEmptyKeys(m map[string]string) []string {
 	keys := make([]string, 0, len(m))
 	for k, v := range m {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" || cleanKey == sdk.MetaKeyContextWindow || cleanKey == sdk.MetaKeyQuotedText || cleanKey == metaVisionOCRText {
+			continue
+		}
+		if strings.TrimSpace(v) != "" {
 			keys = append(keys, k)
 		}
 	}

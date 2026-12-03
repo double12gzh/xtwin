@@ -405,14 +405,19 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 // workspace owner posts in a group chat, matching pending draft_reply approvals for that group
 // are atomically transitioned to resolved_by_owner and their DM cards are updated in-place.
 func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (int, error) {
-	if e == nil || e.store == nil {
+	if e == nil || e.store == nil || !e.isConfiguredOwner(ev.ActorID) {
 		return 0, nil
 	}
-	if ev.Metadata == nil || !strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+	isReaction := strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction")
+	if !isReaction && (ev.Metadata == nil || !strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup)) {
 		return 0, nil
 	}
 	groupID := strings.TrimSpace(ev.ThreadID)
-	if groupID == "" || !e.isConfiguredOwner(ev.ActorID) {
+	var replyRef string
+	if ev.Metadata != nil {
+		replyRef = strings.TrimSpace(nonEmpty(ev.Metadata["reaction_target_id"], nonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["parent_id"])))
+	}
+	if groupID == "" && replyRef == "" {
 		return 0, nil
 	}
 
@@ -420,7 +425,6 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 	if err != nil {
 		return 0, err
 	}
-	replyRef := strings.TrimSpace(nonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["parent_id"]))
 
 	type candidate struct {
 		apr     store.Approval
@@ -437,14 +441,14 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 		if json.Unmarshal([]byte(apr.PayloadJSON), &p) != nil {
 			continue
 		}
-		if strings.TrimSpace(p.SourceChatID) != groupID {
+		if groupID != "" && strings.TrimSpace(p.SourceChatID) != groupID {
 			continue
 		}
 		if replyRef != "" && strings.TrimSpace(p.SourceMessageID) == replyRef {
 			exactMatches = append(exactMatches, candidate{apr: apr, payload: p})
 			continue
 		}
-		if replyRef == "" || strings.TrimSpace(p.SourceMessageID) == "" {
+		if !isReaction && groupID != "" && (replyRef == "" || strings.TrimSpace(p.SourceMessageID) == "") {
 			if !evTimeBeforeCreatedAt(ev.Timestamp, apr.CreatedAt) {
 				groupMatches = append(groupMatches, candidate{apr: apr, payload: p})
 			}
@@ -463,13 +467,17 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 			continue
 		}
 		resolved++
+		auditSummary := fmt.Sprintf("owner %s replied directly in group %s", ev.ActorID, nonEmpty(groupID, cand.payload.SourceChatID))
+		if isReaction {
+			auditSummary = fmt.Sprintf("owner %s reacted on source message in %s", ev.ActorID, nonEmpty(groupID, cand.payload.SourceChatID))
+		}
 		e.recordAudit(
 			ctx,
 			ev.ActorID,
 			"approval.auto_resolve_owner",
 			updated.ID,
 			store.ApprovalResolvedByOwner,
-			fmt.Sprintf("owner %s replied directly in group %s", ev.ActorID, groupID),
+			auditSummary,
 			0,
 		)
 		ch := e.resolveChannelWithContext(ctx, nonEmpty(updated.Channel, ev.Channel))

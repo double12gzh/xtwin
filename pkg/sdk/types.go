@@ -25,6 +25,7 @@ const (
 	MetaKeyQuotedText     = "quoted_text"
 	MetaKeyThreadName     = "thread_name"
 	MetaKeyMentionedNames = "mentioned_names"
+	MetaKeyContextWindow  = "context_window"
 
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"

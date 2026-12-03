@@ -182,15 +182,29 @@ type MCPServerConfig struct {
 
 // FeishuChannelConfig configures the optional built-in Feishu (`lark-cli`) Channel adapter.
 type FeishuChannelConfig struct {
-	Enabled          bool     `json:"enabled" yaml:"enabled"`
-	CLIBin           string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
-	TenantDomain     string   `json:"tenant_domain,omitempty" yaml:"tenant_domain,omitempty"`
-	AppID            string   `json:"app_id,omitempty" yaml:"app_id,omitempty"`
-	BotOpenID        string   `json:"bot_open_id,omitempty" yaml:"bot_open_id,omitempty"`
-	DefaultChatID    string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
-	WarnHours        float64  `json:"warn_hours,omitempty" yaml:"warn_hours,omitempty"`
-	Events           []string `json:"events,omitempty" yaml:"events,omitempty"`
-	RadarPollHistory bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
+	Enabled               bool     `json:"enabled" yaml:"enabled"`
+	CLIBin                string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	TenantDomain          string   `json:"tenant_domain,omitempty" yaml:"tenant_domain,omitempty"`
+	AppID                 string   `json:"app_id,omitempty" yaml:"app_id,omitempty"`
+	BotOpenID             string   `json:"bot_open_id,omitempty" yaml:"bot_open_id,omitempty"`
+	DefaultChatID         string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	WarnHours             float64  `json:"warn_hours,omitempty" yaml:"warn_hours,omitempty"`
+	Events                []string `json:"events,omitempty" yaml:"events,omitempty"`
+	RadarPollHistory      bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
+	ContextWindowMessages int      `json:"context_window_messages,omitempty" yaml:"context_window_messages,omitempty"`
+}
+
+const maxChannelContextWindowMessages = 10
+
+// EffectiveContextWindowMessages returns ContextWindowMessages clamped to [0, 10].
+func (f FeishuChannelConfig) EffectiveContextWindowMessages() int {
+	if f.ContextWindowMessages <= 0 {
+		return 0
+	}
+	if f.ContextWindowMessages > maxChannelContextWindowMessages {
+		return maxChannelContextWindowMessages
+	}
+	return f.ContextWindowMessages
 }
 
 // TelegramChannelConfig configures the optional built-in pure-Go Telegram Bot API Channel adapter.
@@ -206,23 +220,53 @@ type TelegramChannelConfig struct {
 
 // DingTalkChannelConfig configures the optional built-in DingTalk Channel backed strictly by `dws` CLI.
 type DingTalkChannelConfig struct {
-	Enabled           bool     `json:"enabled" yaml:"enabled"`
-	CLIBin            string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
-	Profile           string   `json:"profile,omitempty" yaml:"profile,omitempty"`
-	ListenKind        string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
-	Events            []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
-	TargetChatID      string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
-	TargetUserID      string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
-	DefaultChatID     string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
-	SendAs            string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
-	RobotCode         string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
-	ReplyMode         string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
-	AITag             *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
-	MaxCommandAge     string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
-	StreamIdleTimeout string   `json:"stream_idle_timeout,omitempty" yaml:"stream_idle_timeout,omitempty"`
-	StreamMaxAge      string   `json:"stream_max_age,omitempty" yaml:"stream_max_age,omitempty"`
-	CheckEventBus     bool     `json:"check_event_bus,omitempty" yaml:"check_event_bus,omitempty"`
-	RadarPollHistory  bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
+	Enabled               bool     `json:"enabled" yaml:"enabled"`
+	CLIBin                string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Profile               string   `json:"profile,omitempty" yaml:"profile,omitempty"`
+	ListenKind            string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
+	Events                []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
+	TargetChatID          string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
+	TargetUserID          string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
+	DefaultChatID         string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	SendAs                string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
+	RobotCode             string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
+	ReplyMode             string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
+	AITag                 *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
+	MaxCommandAge         string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
+	StreamIdleTimeout     string   `json:"stream_idle_timeout,omitempty" yaml:"stream_idle_timeout,omitempty"`
+	StreamMaxAge          string   `json:"stream_max_age,omitempty" yaml:"stream_max_age,omitempty"`
+	CheckEventBus         bool     `json:"check_event_bus,omitempty" yaml:"check_event_bus,omitempty"`
+	RadarPollHistory      bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
+	DisableAutoRadarPoll  *bool    `json:"disable_auto_radar_poll,omitempty" yaml:"disable_auto_radar_poll,omitempty"`
+	ContextWindowMessages int      `json:"context_window_messages,omitempty" yaml:"context_window_messages,omitempty"`
+}
+
+// ShouldPollRadarHistory reports whether DingTalk history polling is active for pending draft_reply approvals.
+// When ListenKind is empty or "at-me" (which never delivers unmentioned Owner group replies over stream),
+// on-demand polling for pending drafts is enabled by default unless DisableAutoRadarPoll is set to true.
+func (d DingTalkChannelConfig) ShouldPollRadarHistory() bool {
+	if d.RadarPollHistory {
+		return true
+	}
+	kind := strings.ToLower(strings.TrimSpace(d.ListenKind))
+	if kind == "" {
+		kind = "at-me"
+	}
+	if kind == "at-me" {
+		return d.DisableAutoRadarPoll == nil || !*d.DisableAutoRadarPoll
+	}
+	return false
+}
+
+// EffectiveContextWindowMessages returns ContextWindowMessages clamped to [0, 10].
+func (d DingTalkChannelConfig) EffectiveContextWindowMessages() int {
+	if d.ContextWindowMessages <= 0 {
+		return 0
+	}
+	if d.ContextWindowMessages > maxChannelContextWindowMessages {
+		return maxChannelContextWindowMessages
+	}
+	return d.ContextWindowMessages
 }
 
 const (
@@ -1216,7 +1260,13 @@ func (c *Config) Validate() error {
 	if err := c.validateRepos(); err != nil {
 		return err
 	}
+	if c.Channels.Feishu != nil && c.Channels.Feishu.ContextWindowMessages < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("channels.feishu.context_window_messages must be >= 0")
+	}
 	if c.Channels.DingTalk != nil {
+		if c.Channels.DingTalk.ContextWindowMessages < 0 {
+			return errcode.ErrConfigInvalid.WithMsg("channels.dingtalk.context_window_messages must be >= 0")
+		}
 		if err := validatePositiveDuration("channels.dingtalk.max_command_age", c.Channels.DingTalk.MaxCommandAge); err != nil {
 			return err
 		}
