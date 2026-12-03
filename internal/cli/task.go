@@ -176,6 +176,12 @@ func (a *app) newTaskCmd() *cobra.Command {
 				return errcode.ErrParamInvalid.WithMsg("at least one field (--status, --repo, --pr-number, --pr-url, --worktree, --source-ref, --external-id) must be provided")
 			}
 
+			prevTask, err := deps.store.GetTask(ctx, taskID)
+			if err != nil {
+				return err
+			}
+			wasTerminal := prevTask.Status == store.TaskStatusClosed || prevTask.Status == store.TaskStatusMerged
+
 			task, err := deps.store.UpdateTask(ctx, taskID, patch)
 			if err != nil {
 				return err
@@ -193,7 +199,7 @@ func (a *app) newTaskCmd() *cobra.Command {
 				"task":         task,
 				"task_updated": true,
 			}
-			if (task.Status == store.TaskStatusClosed || task.Status == store.TaskStatusMerged) &&
+			if !wasTerminal && (task.Status == store.TaskStatusClosed || task.Status == store.TaskStatusMerged) &&
 				deps.cfg != nil && deps.cfg.Knowledge.Enabled && deps.cfg.Knowledge.AutoCurateOnClose {
 				if vaults, vErr := resolveRuntimeKBVaults(deps); vErr == nil && len(vaults) > 0 {
 					syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)

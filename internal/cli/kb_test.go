@@ -1351,6 +1351,15 @@ knowledge:
 		t.Fatalf("expected redacted auto-curated draft on task close:\n%s", updOut)
 	}
 
+	// Updating metadata on an ALREADY-closed task must NOT create a second duplicate auto-curated draft!
+	updAgainOut, err := runCLIForTest(t, "task", "update", "--workspace", ws, "T-001", "--pr-url", "https://forge.example/pr/99")
+	if err != nil {
+		t.Fatalf("task update on already-closed task failed: %v\nout=%s", err, updAgainOut)
+	}
+	if strings.Contains(updAgainOut, `"curated_draft"`) {
+		t.Fatalf("expected no duplicate curated_draft when updating already-closed task, got:\n%s", updAgainOut)
+	}
+
 	auditOut, err := runCLIForTest(t, "audit", "list", "--workspace", ws, "--limit", "20")
 	if err != nil || !strings.Contains(auditOut, `"kb.graduate"`) {
 		t.Fatalf("expected kb.graduate audit record, got err=%v out=%s", err, auditOut)

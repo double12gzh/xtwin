@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,10 @@ import (
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
+
+func OpenRawSQLiteForTest(path string) (*sql.DB, error) {
+	return sql.Open("sqlite", "file:"+path)
+}
 
 func TestSQLiteOnlineBackupRestoreAndCorruptionSnapshot(t *testing.T) {
 	ctx := context.Background()
@@ -115,5 +120,91 @@ func TestSQLiteOnlineBackupRestoreAndCorruptionSnapshot(t *testing.T) {
 	snapInfo, err := os.Lstat(snapshots[0])
 	if err != nil || snapInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions on forensic snapshot, got %v err=%v", snapInfo.Mode().Perm(), err)
+	}
+}
+
+func TestLegacyAuditLogsMigrationAndMidQueryCorruptionSnapshot(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. Pre-create a legacy SQLite DB whose audit_logs table lacks request_id; Open must migrate cleanly!
+	legacyDir := filepath.Join(tmp, "legacy")
+	if err := os.MkdirAll(legacyDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	legacyDBPath := filepath.Join(legacyDir, "xtwin.db")
+	rawLegacy, err := OpenRawSQLiteForTest(legacyDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawLegacy.ExecContext(ctx, `
+		CREATE TABLE audit_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			actor TEXT NOT NULL,
+			action TEXT NOT NULL,
+			target TEXT NOT NULL,
+			status TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);
+	`)
+	_ = rawLegacy.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := Open(ctx, legacyDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("expected legacy audit_logs DB without request_id to migrate cleanly, got %v", err)
+	}
+	_ = migrated.Close()
+
+	// 2. Open a healthy SQLite DB, insert enough rows to span multiple B-tree pages, then corrupt page 2..N at runtime
+	// while header (page 1) remains intact, and verify query-time SQLITE_CORRUPT snapshots .corrupt.<unix> with ExitCode=3!
+	liveDir := filepath.Join(tmp, "live")
+	st, err := Open(ctx, liveDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	for i := 0; i < 120; i++ {
+		if _, cErr := st.CreateTask(ctx, strings.Repeat("payload-task-", 25), "assistant", TaskStatusOpen, "cli", "", "req-p"); cErr != nil {
+			t.Fatal(cErr)
+		}
+	}
+	// Checkpoint WAL into main db file so B-tree pages reside in xtwin.db, then corrupt bytes after page 1 (4096..).
+	_, _ = st.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	dbBytes, err := os.ReadFile(st.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dbBytes) <= 8192 {
+		t.Fatalf("expected multi-page sqlite db (>8192 bytes), got %d", len(dbBytes))
+	}
+	for i := 4096; i < len(dbBytes); i++ {
+		dbBytes[i] = 0xff
+	}
+	if err := os.WriteFile(st.DBPath(), dbBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.db.ExecContext(ctx, `PRAGMA shrink_memory`)
+
+	_, qErr := st.ListTasks(ctx, 200)
+	if qErr == nil {
+		t.Fatal("expected ListTasks on mid-file B-tree corrupted SQLite DB to fail")
+	}
+	var ec *errcode.ErrCode
+	if !errors.As(qErr, &ec) || ec.EffectiveExitCode() != 3 {
+		t.Fatalf("expected query-time SQLite corruption to return ExitCode=3 (ErrStoreCorrupt), got %v", qErr)
+	}
+	entries, _ := os.ReadDir(liveDir)
+	snapCount := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "xtwin.db.corrupt.") {
+			snapCount++
+		}
+	}
+	if snapCount != 1 {
+		t.Fatalf("expected 1 forensic .corrupt.<unix> snapshot on query-time corruption, got %d", snapCount)
 	}
 }

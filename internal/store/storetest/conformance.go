@@ -915,6 +915,76 @@ func testQueryAuditsAndWhyTrace(ctx context.Context, t *testing.T, repo store.Re
 		t.Fatalf("QueryAudits expected 1 matching entry with auto-populated request_id, got %+v err=%v", filtered, err)
 	}
 
+	// QueryAudits must escape LIKE wildcards (%, _, \) so trailing backslash never crashes Postgres and _ matches literally.
+	if err := repo.RecordAudit(ctx, store.AuditEntry{
+		RequestID: "req-like-esc",
+		Actor:     "ops-lead",
+		Action:    "tool.invoke",
+		Target:    "task__handoff",
+		Status:    "ok",
+		Summary:   `invoked task__handoff at path C:\work\100%`,
+	}); err != nil {
+		t.Fatalf("RecordAudit(like-esc) failed: %v", err)
+	}
+	if err := repo.RecordAudit(ctx, store.AuditEntry{
+		RequestID: "req-like-decoy",
+		Actor:     "ops-lead",
+		Action:    "tool.invoke",
+		Target:    "taskXXhandoff",
+		Status:    "ok",
+		Summary:   "decoy without underscores",
+	}); err != nil {
+		t.Fatalf("RecordAudit(decoy) failed: %v", err)
+	}
+	escHits, err := repo.QueryAudits(ctx, store.AuditFilter{Query: "task__handoff", Limit: 10})
+	if err != nil || len(escHits) != 1 || escHits[0].RequestID != "req-like-esc" {
+		t.Fatalf("expected literal underscore match for task__handoff (excluding taskXXhandoff), got %+v err=%v", escHits, err)
+	}
+	backslashHits, err := repo.QueryAudits(ctx, store.AuditFilter{Query: `C:\work\`, Limit: 10})
+	if err != nil || len(backslashHits) != 1 || backslashHits[0].RequestID != "req-like-esc" {
+		t.Fatalf("expected trailing backslash QueryAudits to succeed and match 1 row, got %+v err=%v", backslashHits, err)
+	}
+
+	// Deferred event -> replayed task multi-hop TraceWhy correlation by DEF-<id>.
+	defEv, _, err := repo.EnqueueDeferredEvent(ctx, "feishu", "req-def-hop-1", `{"text":"deploy order-api"}`, "gate_paused", time.Hour, 10)
+	if err != nil {
+		t.Fatalf("EnqueueDeferredEvent failed: %v", err)
+	}
+	defTask, err := repo.CreateTask(ctx, "Deferred replay task", "ops-bot", store.TaskStatusOpen, "feishu", "", "req-def-hop-1")
+	if err != nil {
+		t.Fatalf("CreateTask(defTask) failed: %v", err)
+	}
+	defTrace, err := repo.TraceWhy(ctx, defEv.ID)
+	if err != nil {
+		t.Fatalf("TraceWhy(%q) failed: %v", defEv.ID, err)
+	}
+	if len(defTrace.DeferredEvents) != 1 || len(defTrace.Tasks) != 1 || defTrace.Tasks[0].ID != defTask.ID {
+		t.Fatalf("expected TraceWhy(%q) to correlate deferred event to task %s, got deferred=%d tasks=%+v",
+			defEv.ID, defTask.ID, len(defTrace.DeferredEvents), defTrace.Tasks)
+	}
+
+	// Record handoff metadata on task before TraceWhy so TraceWhy verifies hop_count/coder_agent/reviewed_by/review_sha preservation.
+	if _, err := repo.HandoffTask(ctx, store.TaskHandoffRequest{
+		TaskID:     task.ID,
+		ActorAgent: "ops-bot",
+		ToAgent:    "reviewer-bot",
+		Role:       "implement",
+		CommitSHA:  "sha-why-1",
+		MaxHops:    4,
+	}); err != nil {
+		t.Fatalf("HandoffTask on why task failed: %v", err)
+	}
+	if _, err := repo.HandoffTask(ctx, store.TaskHandoffRequest{
+		TaskID:     task.ID,
+		ActorAgent: "reviewer-bot",
+		ToAgent:    "release-bot",
+		Role:       "review",
+		CommitSHA:  "sha-why-1",
+		MaxHops:    4,
+	}); err != nil {
+		t.Fatalf("HandoffTask(review) on why task failed: %v", err)
+	}
+
 	// TraceWhy must resolve identically whether queried by request_id, task_id, approval_id, or effect_id!
 	for _, ref := range []string{"req-why-alpha", task.ID, apr.ID, eff.ID} {
 		trace, traceErr := repo.TraceWhy(ctx, ref)
@@ -923,6 +993,10 @@ func testQueryAuditsAndWhyTrace(ctx context.Context, t *testing.T, repo store.Re
 		}
 		if len(trace.Tasks) == 0 || trace.Tasks[0].ID != task.ID {
 			t.Fatalf("TraceWhy(%q) missing task %s: %+v", ref, task.ID, trace.Tasks)
+		}
+		if trace.Tasks[0].HopCount != 2 || trace.Tasks[0].CoderAgent != "ops-bot" ||
+			trace.Tasks[0].ReviewedBy != "reviewer-bot" || trace.Tasks[0].ReviewSHA != "sha-why-1" {
+			t.Fatalf("TraceWhy(%q) lost task handoff metadata: %+v", ref, trace.Tasks[0])
 		}
 		if len(trace.Approvals) == 0 || trace.Approvals[0].ID != apr.ID {
 			t.Fatalf("TraceWhy(%q) missing approval %s: %+v", ref, apr.ID, trace.Approvals)
@@ -1017,6 +1091,48 @@ func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testin
 		t.Fatalf("CompleteScheduledActionPostCheck failed: %+v err=%v", donePC, err)
 	}
 
+	// Head-of-line post-check starvation guard + BindScheduledActionCardRef timestamp preservation:
+	// 3 consumed actions with 7200s delay ahead of 1 consumed action with 30s delay must NOT starve the 30s action when limit=1!
+	for i := 0; i < 3; i++ {
+		longAct, cErr := repo.CreateScheduledAction(ctx, store.ScheduledAction{
+			Kind:              "agent_dispatch",
+			TargetAgent:       "ops-bot",
+			Prompt:            "Long post-check",
+			RunAt:             now.Add(-2 * time.Minute).Format(time.RFC3339),
+			PostCheckDelaySec: 7200,
+			CreatedBy:         "ops-user",
+		})
+		if cErr != nil {
+			t.Fatalf("CreateScheduledAction(longAct) failed: %v", cErr)
+		}
+		_ = longAct
+	}
+	if _, cErr := repo.ClaimDueScheduledActions(ctx, now, 10); cErr != nil {
+		t.Fatalf("ClaimDueScheduledActions(longActs) failed: %v", cErr)
+	}
+	shortAct, err := repo.CreateScheduledAction(ctx, store.ScheduledAction{
+		Kind:              "agent_dispatch",
+		TargetAgent:       "ops-bot",
+		Prompt:            "Short post-check",
+		RunAt:             now.Add(1 * time.Second).Format(time.RFC3339),
+		PostCheckDelaySec: 30,
+		CreatedBy:         "ops-user",
+	})
+	if err != nil {
+		t.Fatalf("CreateScheduledAction(shortAct) failed: %v", err)
+	}
+	if _, cErr := repo.ClaimDueScheduledActions(ctx, now.Add(2*time.Second), 10); cErr != nil {
+		t.Fatalf("ClaimDueScheduledActions(shortAct) failed: %v", cErr)
+	}
+	if bErr := repo.BindScheduledActionCardRef(ctx, shortAct.ID, "card-short-bound"); bErr != nil {
+		t.Fatalf("BindScheduledActionCardRef failed: %v", bErr)
+	}
+	dueShort, err := repo.ClaimDuePostChecks(ctx, now.Add(35*time.Second), 1)
+	if err != nil || len(dueShort) != 1 || dueShort[0].ID != shortAct.ID || dueShort[0].CardRef != "card-short-bound" {
+		t.Fatalf("expected due short post-check %s with limit=1 (not starved by 7200s items), got %+v err=%v", shortAct.ID, dueShort, err)
+	}
+	_, _ = repo.CompleteScheduledActionPostCheck(ctx, shortAct.ID, store.PostCheckStatusPassed)
+
 	// Task handoff conformance (hop_count, coder_agent, distinct reviewer, maxHops gate).
 	ht, err := repo.CreateTask(ctx, "Handoff conformance task", "coder-a", store.TaskStatusOpen, "cli", "", "req-conf-ho")
 	if err != nil {
@@ -1055,22 +1171,39 @@ func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testin
 		t.Fatalf("expected ErrGateBlocked at maxHops=2, got %v", err)
 	}
 
-	// AgentUsageProfiles conformance (Task 18).
+	// AgentUsageProfiles conformance (Task 18) including dominant-model selection over lexicographical MAX(model).
+	for i := 0; i < 3; i++ {
+		if err := repo.RecordUsage(ctx, store.UsageEntry{
+			RequestID:           fmt.Sprintf("req-prof-%d", i+1),
+			Actor:               "u1",
+			AgentName:           "ops-recommender-agent",
+			Executor:            "openai",
+			Model:               "alpha-flagship",
+			PromptTokens:        10000,
+			CompletionTokens:    1000,
+			CacheReadTokens:     8000,
+			CacheCreationTokens: 500,
+			TotalTokens:         11000,
+			CostUSD:             0.045,
+			CreatedAt:           "2026-10-15T12:00:00Z",
+		}); err != nil {
+			t.Fatalf("RecordUsage(profile) failed: %v", err)
+		}
+	}
 	if err := repo.RecordUsage(ctx, store.UsageEntry{
-		RequestID:           "req-prof-1",
-		Actor:               "u1",
-		AgentName:           "ops-recommender-agent",
-		Executor:            "openai",
-		Model:               "model-pro",
-		PromptTokens:        10000,
-		CompletionTokens:    1000,
-		CacheReadTokens:     8000,
-		CacheCreationTokens: 500,
-		TotalTokens:         11000,
-		CostUSD:             0.045,
-		CreatedAt:           "2026-10-15T12:00:00Z",
+		RequestID:        "req-prof-mini",
+		Actor:            "u1",
+		AgentName:        "ops-recommender-agent",
+		Executor:         "openai",
+		Model:            "zeta-mini",
+		PromptTokens:     2000,
+		CompletionTokens: 200,
+		CacheReadTokens:  1000,
+		TotalTokens:      2200,
+		CostUSD:          0.001,
+		CreatedAt:        "2026-10-16T12:00:00Z",
 	}); err != nil {
-		t.Fatalf("RecordUsage(profile) failed: %v", err)
+		t.Fatalf("RecordUsage(profile mini) failed: %v", err)
 	}
 	profiles, err := repo.AgentUsageProfiles(ctx, "2026-10")
 	if err != nil || len(profiles) != 1 {
@@ -1078,12 +1211,13 @@ func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testin
 	}
 	prof := profiles[0]
 	if prof.AgentName != "ops-recommender-agent" ||
-		prof.Calls != 1 ||
-		prof.TotalPromptTokens != 10000 ||
-		prof.TotalCompletionTokens != 1000 ||
-		prof.TotalCacheReadTokens != 8000 ||
-		prof.TotalCacheCreationTokens != 500 ||
-		prof.ActualCostUSD != 0.045 {
+		prof.PrimaryModel != "alpha-flagship" ||
+		prof.Calls != 4 ||
+		prof.TotalPromptTokens != 32000 ||
+		prof.TotalCompletionTokens != 3200 ||
+		prof.TotalCacheReadTokens != 25000 ||
+		prof.TotalCacheCreationTokens != 1500 ||
+		prof.ActualCostUSD != 0.136 {
 		t.Fatalf("unexpected AgentUsageProfile: %+v", prof)
 	}
 }

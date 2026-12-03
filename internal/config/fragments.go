@@ -47,7 +47,11 @@ func ExpandPromptFragments(raw string, fragmentDirs ...string) (string, error) {
 		last = m[1]
 	}
 	b.WriteString(raw[last:])
-	return b.String(), nil
+	out := b.String()
+	if strings.Contains(out, "{{fragment:") {
+		return "", errcode.ErrPluginInvalid.WithMsg("unterminated or malformed {{fragment:...}} directive in prompt file")
+	}
+	return out, nil
 }
 
 func loadSinglePromptFragment(name string, fragmentDirs []string) (string, error) {

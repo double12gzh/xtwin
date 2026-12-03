@@ -121,4 +121,17 @@ func TestWebWhyEndpointAndRouteDryRunSandbox(t *testing.T) {
 		!strings.Contains(metRec.Body.String(), "http_request_duration_p95_ms") {
 		t.Fatalf("expected latency p50/p95 in /metrics, got %d body=%s", metRec.Code, metRec.Body.String())
 	}
+
+	// 4. Client-aborted /healthz request must NOT poison the 60s health cache for subsequent callers!
+	srv2.expireHealthCacheForTest()
+	abortCtx, abortCancel := context.WithCancel(context.Background())
+	abortCancel()
+	abortReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil).WithContext(abortCtx)
+	srv2.Handler().ServeHTTP(httptest.NewRecorder(), abortReq)
+
+	followRec := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(followRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil))
+	if followRec.Code != http.StatusOK || !strings.Contains(followRec.Body.String(), `"ok"`) {
+		t.Fatalf("expected healthy 200 after client-aborted /healthz (no cache poisoning), got %d body=%s", followRec.Code, followRec.Body.String())
+	}
 }

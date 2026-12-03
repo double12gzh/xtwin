@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS slots (
 
 CREATE TABLE IF NOT EXISTS audit_logs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	request_id TEXT NOT NULL,
+	request_id TEXT NOT NULL DEFAULT '',
 	actor TEXT NOT NULL,
 	action TEXT NOT NULL,
 	target TEXT NOT NULL,
@@ -49,7 +49,6 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id);
 
 CREATE TABLE IF NOT EXISTS sync_cursors (
 	key TEXT PRIMARY KEY,

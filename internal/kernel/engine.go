@@ -595,6 +595,9 @@ const (
 )
 
 func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.Executor, req sdk.DispatchRequest, interactive bool) (sdk.DispatchResult, error) {
+	if strings.TrimSpace(req.AgentName) != "" {
+		ctx = sdk.WithAgentName(ctx, req.AgentName)
+	}
 	var b *SubprocessBudget
 	if e != nil {
 		e.procBudgetMu.RLock()

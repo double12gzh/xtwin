@@ -72,12 +72,18 @@ func loadDeclarativePack(m sdk.PluginManifest, wsRoot string) (DeclarativePack, 
 				return DeclarativePack{}, err
 			}
 			pack.SoulContent = expanded
-		} else if content, err := readPackFile(baseDir, "SOUL.md", false); err == nil && content != "" {
-			expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
-			if expErr != nil {
-				return DeclarativePack{}, expErr
+		} else {
+			content, err := readPackFile(baseDir, "SOUL.md", false)
+			if err != nil {
+				return DeclarativePack{}, err
 			}
-			pack.SoulContent = expanded
+			if content != "" {
+				expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
+				if expErr != nil {
+					return DeclarativePack{}, expErr
+				}
+				pack.SoulContent = expanded
+			}
 		}
 
 		// Load explicit skill_files or auto-discover SKILL.md in the pack directory.
@@ -95,12 +101,18 @@ func loadDeclarativePack(m sdk.PluginManifest, wsRoot string) (DeclarativePack, 
 					pack.SkillContents = append(pack.SkillContents, expanded)
 				}
 			}
-		} else if content, err := readPackFile(baseDir, "SKILL.md", false); err == nil && content != "" {
-			expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
-			if expErr != nil {
-				return DeclarativePack{}, expErr
+		} else {
+			content, err := readPackFile(baseDir, "SKILL.md", false)
+			if err != nil {
+				return DeclarativePack{}, err
 			}
-			pack.SkillContents = append(pack.SkillContents, expanded)
+			if content != "" {
+				expanded, expErr := config.ExpandPromptFragments(content, fragDirs...)
+				if expErr != nil {
+					return DeclarativePack{}, expErr
+				}
+				pack.SkillContents = append(pack.SkillContents, expanded)
+			}
 		}
 	}
 	return pack, nil
@@ -120,11 +132,18 @@ func readPackFile(baseDir, relPath string, required bool) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("declarative pack file %q escapes plugin directory", relPath))
 	}
-	raw, err := os.ReadFile(target) // #nosec G304 -- path verified to stay strictly within cleanBase
-	if err != nil {
-		if os.IsNotExist(err) && !required {
+	info, lErr := os.Lstat(target)
+	if lErr != nil {
+		if os.IsNotExist(lErr) && !required {
 			return "", nil
 		}
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("failed reading pack file %q: %v", relPath, lErr)).Wrap(lErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("declarative pack file %q must be a regular non-symlink file", relPath))
+	}
+	raw, err := os.ReadFile(target) // #nosec G304 -- Lstat-verified regular file strictly within cleanBase
+	if err != nil {
 		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("failed reading pack file %q: %v", relPath, err)).Wrap(err)
 	}
 	return strings.TrimSpace(string(raw)), nil

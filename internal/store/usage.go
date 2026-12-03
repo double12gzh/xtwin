@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -227,10 +228,12 @@ type AgentUsageProfile struct {
 
 // AgentUsageProfiles returns per-agent token & cache profiles for yearMonth ("YYYY-MM", defaults to current UTC month).
 func (s *Store) AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error) {
-	return QueryAgentUsageProfiles(ctx, s.db, false, yearMonth, time.Now().UTC())
+	items, err := QueryAgentUsageProfiles(ctx, s.db, false, yearMonth, time.Now().UTC())
+	return items, s.wrapSQLiteErr(err)
 }
 
-// QueryAgentUsageProfiles queries per-agent token, cache, and cost totals across SQLite or PostgreSQL.
+// QueryAgentUsageProfiles queries per-agent token, cache, and cost totals across SQLite or PostgreSQL,
+// selecting each agent's dominant PrimaryModel by call count (tie-broken by spend, then model ASC).
 func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yearMonth string, now time.Time) ([]AgentUsageProfile, error) {
 	ym := strings.TrimSpace(yearMonth)
 	if ym == "" {
@@ -245,7 +248,7 @@ func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yea
 
 	q := `
 		SELECT agent_name,
-		       COALESCE(MAX(model), '') AS primary_model,
+		       COALESCE(model, '') AS model,
 		       COUNT(*) AS calls,
 		       COALESCE(SUM(prompt_tokens), 0),
 		       COALESCE(SUM(completion_tokens), 0),
@@ -254,12 +257,11 @@ func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yea
 		       COALESCE(SUM(cost_usd), 0)
 		FROM usage_logs
 		WHERE created_at >= ? AND created_at < ?
-		GROUP BY agent_name
-		ORDER BY SUM(cost_usd) DESC, SUM(prompt_tokens) DESC, agent_name ASC`
+		GROUP BY agent_name, model`
 	if postgres {
 		q = `
 		SELECT agent_name,
-		       COALESCE(MAX(model), '') AS primary_model,
+		       COALESCE(model, '') AS model,
 		       COUNT(*) AS calls,
 		       COALESCE(SUM(prompt_tokens), 0),
 		       COALESCE(SUM(completion_tokens), 0),
@@ -268,8 +270,7 @@ func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yea
 		       COALESCE(SUM(cost_usd), 0)
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
-		GROUP BY agent_name
-		ORDER BY SUM(cost_usd) DESC, SUM(prompt_tokens) DESC, agent_name ASC`
+		GROUP BY agent_name, model`
 	}
 
 	rows, err := db.QueryContext(ctx, q, monthStart.Format(time.RFC3339), monthEnd.Format(time.RFC3339))
@@ -278,26 +279,87 @@ func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yea
 	}
 	defer rows.Close()
 
-	out := make([]AgentUsageProfile, 0, 8)
+	type agentAgg struct {
+		profile   AgentUsageProfile
+		rawCost   float64
+		bestCalls int
+		bestCost  float64
+	}
+	byAgent := make(map[string]*agentAgg, 8)
 	for rows.Next() {
-		var p AgentUsageProfile
-		var cost float64
+		var (
+			agentName  string
+			model      string
+			calls      int
+			promptTok  int
+			compTok    int
+			cacheRead  int
+			cacheWrite int
+			cost       float64
+		)
 		if scanErr := rows.Scan(
-			&p.AgentName,
-			&p.PrimaryModel,
-			&p.Calls,
-			&p.TotalPromptTokens,
-			&p.TotalCompletionTokens,
-			&p.TotalCacheReadTokens,
-			&p.TotalCacheCreationTokens,
+			&agentName,
+			&model,
+			&calls,
+			&promptTok,
+			&compTok,
+			&cacheRead,
+			&cacheWrite,
 			&cost,
 		); scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}
-		p.ActualCostUSD = round6(cost)
-		out = append(out, p)
+		agg, exists := byAgent[agentName]
+		if !exists {
+			agg = &agentAgg{
+				profile: AgentUsageProfile{AgentName: agentName},
+			}
+			byAgent[agentName] = agg
+		}
+		agg.profile.Calls += calls
+		agg.profile.TotalPromptTokens += promptTok
+		agg.profile.TotalCompletionTokens += compTok
+		agg.profile.TotalCacheReadTokens += cacheRead
+		agg.profile.TotalCacheCreationTokens += cacheWrite
+		agg.rawCost += cost
+
+		cleanModel := strings.TrimSpace(model)
+		if cleanModel != "" {
+			better := agg.profile.PrimaryModel == "" ||
+				calls > agg.bestCalls ||
+				(calls == agg.bestCalls && cost > agg.bestCost) ||
+				(calls == agg.bestCalls && cost == agg.bestCost && cleanModel < agg.profile.PrimaryModel)
+			if better {
+				agg.profile.PrimaryModel = cleanModel
+				agg.bestCalls = calls
+				agg.bestCost = cost
+			}
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+
+	list := make([]*agentAgg, 0, len(byAgent))
+	for _, agg := range byAgent {
+		agg.profile.ActualCostUSD = round6(agg.rawCost)
+		list = append(list, agg)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].rawCost != list[j].rawCost {
+			return list[i].rawCost > list[j].rawCost
+		}
+		if list[i].profile.TotalPromptTokens != list[j].profile.TotalPromptTokens {
+			return list[i].profile.TotalPromptTokens > list[j].profile.TotalPromptTokens
+		}
+		return list[i].profile.AgentName < list[j].profile.AgentName
+	})
+
+	out := make([]AgentUsageProfile, len(list))
+	for i, agg := range list {
+		out[i] = agg.profile
+	}
+	return out, nil
 }
 
 func round6(v float64) float64 {

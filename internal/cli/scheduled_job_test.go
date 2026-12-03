@@ -138,4 +138,18 @@ executor:
 	if err != nil || !strings.Contains(prOKOut, `"number": 77`) {
 		t.Fatalf("expected forge pr create to succeed after distinct review, got err=%v out=%s", err, prOKOut)
 	}
+
+	// L1 declarative pack agent must also be accepted by `xtwin job schedule --agent <pack-agent>`!
+	packDir := filepath.Join(ws, "plugins", "triage-pack")
+	if err := os.MkdirAll(packDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	packManifest := "api_version: xtwin.io/v1alpha1\nname: triage-pack\nversion: 0.1.0\nkind: pack\ntransport: declarative\nagent_name: triage-bot\nroute_prefix: /triage\n"
+	if err := os.WriteFile(filepath.Join(packDir, "plugin.yaml"), []byte(packManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	schedPackOut, err := runCLIForTest(t, "job", "schedule", "--workspace", ws, "--at", "+15m", "--agent", "triage-bot", "--prompt", "Run triage sweep")
+	if err != nil || !strings.Contains(schedPackOut, `"target_agent": "triage-bot"`) {
+		t.Fatalf("expected job schedule to accept L1 declarative agent triage-bot, got err=%v out=%s", err, schedPackOut)
+	}
 }

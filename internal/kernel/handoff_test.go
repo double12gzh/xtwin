@@ -103,4 +103,68 @@ func TestTaskHandoffBuiltinToolAndDistinctReviewerGate(t *testing.T) {
 	if !errors.Is(hopErr, errcode.ErrGateBlocked) {
 		t.Fatalf("expected ErrGateBlocked on exceeding max_handoff_hops=3, got %v", hopErr)
 	}
+
+	// 5. Review without commit_sha must NOT record review_recorded=true!
+	taskNoSHA, err := st.CreateTask(ctx, "Check empty review sha", "coder", store.TaskStatusOpen, "cli", "", "req-ho-k2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tp.CallTool(coderCtx, ToolNameTaskHandoff, `{"task_id":"`+taskNoSHA.ID+`","to_agent":"reviewer","summary":"impl","commit_sha":"sha-a","role":"implement"}`); err != nil {
+		t.Fatal(err)
+	}
+	resEmptySHA, err := tp.CallTool(revCtx, ToolNameTaskHandoff, `{"task_id":"`+taskNoSHA.ID+`","to_agent":"release","summary":"forgot sha","role":"review"}`)
+	if err != nil || !strings.Contains(resEmptySHA.Content, `"review_recorded":false`) {
+		t.Fatalf("expected review without commit_sha to report review_recorded=false, got %+v err=%v", resEmptySHA, err)
+	}
+
+	// 6. Approved action execution (Engine.HandleAction) propagates sdk.AgentNameFromContext to custom executors!
+	var capturedAgent string
+	reg := sdk.NewRegistry()
+	reg.RegisterExecutor(&agentCapturingExecutor{
+		name: "cap-exec",
+		onExec: func(execCtx context.Context) {
+			capturedAgent = sdk.AgentNameFromContext(execCtx)
+		},
+	})
+	cfg.Executor.Type = "cap-exec"
+	if _, err := st.SetExecutorType(ctx, "cap-exec", "test"); err != nil {
+		t.Fatal(err)
+	}
+	host2, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng2 := NewEngine(cfg, st, host2)
+	apr, err := eng2.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "reviewer", "Run review dispatch", ApprovalPayload{Prompt: "inspect diff"}, "cli", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng2.HandleAction(WithTrustedControlPlane(ctx), sdk.ActionEvent{
+		ApprovalID: apr.ID,
+		Action:     "approve",
+		ActorID:    "cli-operator",
+		Channel:    "cli",
+		Metadata:   map[string]string{MetaTrustedControlPlane: "true"},
+	}); err != nil {
+		t.Fatalf("HandleAction failed: %v", err)
+	}
+	if capturedAgent != "reviewer" {
+		t.Fatalf("expected executeApprovedAction to propagate sdk.AgentNameFromContext='reviewer', got %q", capturedAgent)
+	}
+}
+
+type agentCapturingExecutor struct {
+	name   string
+	onExec func(context.Context)
+}
+
+func (e *agentCapturingExecutor) Name() string { return e.name }
+func (e *agentCapturingExecutor) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: e.name, Kind: "executor", State: sdk.HealthHealthy}
+}
+func (e *agentCapturingExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	if e.onExec != nil {
+		e.onExec(ctx)
+	}
+	return sdk.DispatchResult{Executor: e.name, AgentName: req.AgentName, Output: "ok"}, nil
 }

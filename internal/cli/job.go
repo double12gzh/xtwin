@@ -137,7 +137,9 @@ func (a *app) newJobCmd() *cobra.Command {
 			if agentName == "" {
 				agentName = deps.cfg.Roles.Default
 			}
-			if _, ok := deps.cfg.Agents[agentName]; !ok {
+			if resolvedAgent, _, ok := deps.newEngine().Router().ResolveAgent(agentName); ok {
+				agentName = resolvedAgent
+			} else {
 				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown target agent %q", agentName))
 			}
 			if strings.TrimSpace(schedPrompt) == "" {
