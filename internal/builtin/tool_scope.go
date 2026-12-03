@@ -9,6 +9,11 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
+const (
+	intrinsicToolResourceReadChunk  = "resource__read_chunk"
+	intrinsicToolSkillReadReference = "skill__read_reference"
+)
+
 type toolMatcher struct {
 	allowAll bool
 	exact    map[string]struct{}
@@ -16,12 +21,18 @@ type toolMatcher struct {
 }
 
 func compileToolMatcher(allowlist []string) toolMatcher {
-	var m toolMatcher
+	norm := make([]string, 0, len(allowlist))
 	for _, raw := range allowlist {
-		pat := strings.TrimSpace(raw)
-		if pat == "" {
-			continue
+		if pat := strings.TrimSpace(raw); pat != "" {
+			norm = append(norm, pat)
 		}
+	}
+	if len(norm) == 0 {
+		return toolMatcher{}
+	}
+
+	var m toolMatcher
+	for _, pat := range norm {
 		if pat == "*" {
 			m.allowAll = true
 			continue
@@ -31,9 +42,16 @@ func compileToolMatcher(allowlist []string) toolMatcher {
 			continue
 		}
 		if m.exact == nil {
-			m.exact = make(map[string]struct{}, len(allowlist))
+			m.exact = make(map[string]struct{}, len(norm)+2)
 		}
 		m.exact[pat] = struct{}{}
+	}
+	if !m.allowAll {
+		if m.exact == nil {
+			m.exact = make(map[string]struct{}, 2)
+		}
+		m.exact[intrinsicToolResourceReadChunk] = struct{}{}
+		m.exact[intrinsicToolSkillReadReference] = struct{}{}
 	}
 	return m
 }

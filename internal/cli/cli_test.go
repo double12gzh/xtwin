@@ -782,3 +782,121 @@ func TestDeferredListStatusDeadLetterCLI(t *testing.T) {
 		t.Fatalf("expected dead-letter event in CLI output, got %s", dlOut)
 	}
 }
+
+func TestHelperProcessCLIDoctorNodeStdio(t *testing.T) {
+	if os.Getenv("XTWIN_CLI_TEST_NODE_STDIO") != "1" {
+		return
+	}
+	root := os.Getenv("XTWIN_CLI_TEST_NODE_ROOT")
+	cmd := NewRootCmd()
+	cmd.SetIn(os.Stdin)
+	cmd.SetOut(os.Stdout)
+	cmd.SetErr(os.Stderr)
+	cmd.SetArgs([]string{"node", "--stdio", "--allowed-root", root, "--readonly"})
+	if err := cmd.Execute(); err != nil {
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func TestDoctorProbesConfiguredRemoteNodes(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "node-doc-ws")
+	allowedRoot := filepath.Join(t.TempDir(), "remote-allowed")
+	if err := os.MkdirAll(allowedRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `version: "1"
+preset: team
+workspace:
+  name: node-doc-ws
+  task_id_prefix: N
+  data_dir: ./data
+  log_dir: ./logs
+  plugins_dir: ./plugins
+gate:
+  mode: AUTO
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+executor:
+  type: echo
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: ` + vaultDir + `
+remote_nodes:
+  edge-ok:
+    allowed_root: ` + allowedRoot + `
+    readonly: true
+    command:
+      - /usr/bin/env
+      - XTWIN_CLI_TEST_NODE_STDIO=1
+      - XTWIN_CLI_TEST_NODE_ROOT=` + allowedRoot + `
+      - ` + testBin + `
+      - -test.run=^TestHelperProcessCLIDoctorNodeStdio$
+  edge-down:
+    allowed_root: ` + allowedRoot + `
+    readonly: true
+    command:
+      - /nonexistent/xtwin-unreachable-node-binary
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	docOut, err := runCLIForTest(t, "doctor", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("doctor failed: %v\nout=%s", err, docOut)
+	}
+	var docResp struct {
+		OK           bool               `json:"ok"`
+		OverallState sdk.HealthState    `json:"overall_state"`
+		Checks       []sdk.HealthReport `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(docOut), &docResp); err != nil {
+		t.Fatalf("invalid doctor JSON: %v\nout=%s", err, docOut)
+	}
+
+	byName := make(map[string]sdk.HealthReport, len(docResp.Checks))
+	for _, chk := range docResp.Checks {
+		if _, dup := byName[chk.Name]; dup {
+			t.Fatalf("duplicate doctor check %q in %+v", chk.Name, docResp.Checks)
+		}
+		if strings.HasPrefix(chk.Name, "kb_vault_") {
+			t.Fatalf("unexpected duplicate raw vault tool check %q alongside kb_index_freshness: %+v", chk.Name, chk)
+		}
+		byName[chk.Name] = chk
+	}
+
+	okNode, hasOK := byName["node:edge-ok"]
+	if !hasOK {
+		t.Fatalf("expected doctor checks to contain \"node:edge-ok\", got %+v", docResp.Checks)
+	}
+	if okNode.State != sdk.HealthHealthy || !strings.Contains(okNode.Detail, "readonly=true") {
+		t.Fatalf("expected healthy node:edge-ok with readonly=true, got %+v", okNode)
+	}
+
+	downNode, hasDown := byName["node:edge-down"]
+	if !hasDown {
+		t.Fatalf("expected doctor checks to contain \"node:edge-down\", got %+v", docResp.Checks)
+	}
+	if downNode.State != sdk.HealthWarning {
+		t.Fatalf("expected warning state for unreachable node:edge-down, got %+v", downNode)
+	}
+}

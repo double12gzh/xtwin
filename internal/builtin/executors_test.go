@@ -180,6 +180,66 @@ func TestScopeToolProvider(t *testing.T) {
 			t.Fatalf("unexpected FilterToolDefinitions result: %#v", filtered)
 		}
 	})
+
+	t.Run("non-empty allowlist permits read-only context intrinsics while empty slice blocks all", func(t *testing.T) {
+		base := &recordingToolProvider{
+			defs: []sdk.ToolDefinition{
+				{Server: "danger", Name: "exec", QualifiedName: "danger__exec", Description: "Run shell"},
+				{Server: "kb", Name: "search", QualifiedName: "kb__search", Description: "Search KB"},
+				{Server: "resource", Name: "read_chunk", QualifiedName: "resource__read_chunk", Description: "Read archived chunk"},
+				{Server: "skill", Name: "read_reference", QualifiedName: "skill__read_reference", Description: "Read skill reference"},
+			},
+		}
+
+		// 1. Non-empty narrow allowlist (["kb__*"]) automatically allows resource__read_chunk & skill__read_reference,
+		// while still blocking danger__exec.
+		scopedNarrow := ScopeToolProvider(base, []string{"kb__*"})
+		listed, err := scopedNarrow.ListTools(ctx)
+		if err != nil {
+			t.Fatalf("ListTools failed: %v", err)
+		}
+		var names []string
+		for _, d := range listed {
+			names = append(names, d.QualifiedName)
+		}
+		wantNarrow := []string{"kb__search", "resource__read_chunk", "skill__read_reference"}
+		if !reflect.DeepEqual(names, wantNarrow) {
+			t.Fatalf("narrow allowlist ListTools = %v, want %v", names, wantNarrow)
+		}
+		for _, allowedTool := range wantNarrow {
+			if _, callErr := scopedNarrow.CallTool(ctx, allowedTool, `{}`); callErr != nil {
+				t.Fatalf("expected %q permitted under narrow allowlist, got %v", allowedTool, callErr)
+			}
+		}
+		if _, dangerErr := scopedNarrow.CallTool(ctx, "danger__exec", `{}`); !errors.Is(dangerErr, errcode.ErrUnauthorized) {
+			t.Fatalf("expected danger__exec blocked with ErrUnauthorized, got %v", dangerErr)
+		}
+
+		preloaded, _ := base.ListTools(ctx)
+		filteredDefs := FilterToolDefinitions(preloaded, []string{"kb__*"})
+		var filteredNames []string
+		for _, d := range filteredDefs {
+			filteredNames = append(filteredNames, d.QualifiedName)
+		}
+		if !reflect.DeepEqual(filteredNames, wantNarrow) {
+			t.Fatalf("FilterToolDefinitions = %v, want %v", filteredNames, wantNarrow)
+		}
+
+		// 2. Explicit empty slice (tools: []) STILL blocks 100% of tools including intrinsics!
+		scopedEmpty := ScopeToolProvider(base, []string{})
+		emptyListed, err := scopedEmpty.ListTools(ctx)
+		if err != nil || len(emptyListed) != 0 {
+			t.Fatalf("expected 0 tools for explicit empty allowlist, got %v err=%v", emptyListed, err)
+		}
+		for _, blockedTool := range []string{"kb__search", "resource__read_chunk", "skill__read_reference", "danger__exec"} {
+			if _, callErr := scopedEmpty.CallTool(ctx, blockedTool, `{}`); !errors.Is(callErr, errcode.ErrUnauthorized) {
+				t.Fatalf("expected %q blocked on explicit empty allowlist, got %v", blockedTool, callErr)
+			}
+		}
+		if emptyFiltered := FilterToolDefinitions(preloaded, []string{}); len(emptyFiltered) != 0 {
+			t.Fatalf("expected 0 preloaded tools for explicit empty allowlist, got %v", emptyFiltered)
+		}
+	})
 }
 
 func TestOpenAIExecutorToolsAllowlistEnforcement(t *testing.T) {
