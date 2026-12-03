@@ -2,11 +2,15 @@ package cli
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
+	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -74,6 +78,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 		createBody        string
 		createDraft       bool
 		createTaskID      string
+		createHeadSHA     string
 		createWorktree    string
 		createSourceRef   string
 		createSyncTracker bool
@@ -97,10 +102,35 @@ func (a *app) newForgeCmd() *cobra.Command {
 			if taskID == "" && (createSyncTracker || strings.TrimSpace(createWorktree) != "" || strings.TrimSpace(createSourceRef) != "") {
 				return errcode.ErrParamInvalid.WithMsg("--worktree, --source-ref, and --sync-tracker require --task-id")
 			}
+			if repoCfg.RequireDistinctReviewer && !createDraft && taskID == "" {
+				return errcode.ErrGateBlocked.
+					WithMsg(fmt.Sprintf("repo %q sets require_distinct_reviewer=true; --task-id is required for non-draft PRs", name)).
+					WithHint("pass --task-id <id> with a distinct reviewer handoff or pass --draft")
+			}
 			if taskID != "" {
-				// Pre-validate task existence before mutating remote Forge state.
-				if _, getErr := deps.store.GetTask(ctx, taskID); getErr != nil {
+				// Pre-validate task existence (and optional distinct-reviewer gate) before mutating remote Forge state.
+				existingTask, getErr := deps.store.GetTask(ctx, taskID)
+				if getErr != nil {
 					return getErr
+				}
+				if repoCfg.RequireDistinctReviewer && !createDraft {
+					headSHA := strings.TrimSpace(createHeadSHA)
+					if headSHA == "" {
+						for _, dir := range []string{strings.TrimSpace(createWorktree), strings.TrimSpace(existingTask.Worktree), strings.TrimSpace(repoCfg.Path)} {
+							if dir == "" {
+								continue
+							}
+							revCmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD") // #nosec G204 -- configured repo/worktree dir
+							revCmd.Env = gitutil.CleanGitEnv(os.Environ())
+							if outBytes, revErr := revCmd.Output(); revErr == nil {
+								headSHA = strings.TrimSpace(string(outBytes))
+								break
+							}
+						}
+					}
+					if revGateErr := kernel.VerifyTaskReviewGate(existingTask, headSHA); revGateErr != nil {
+						return revGateErr
+					}
 				}
 			}
 			base := strings.TrimSpace(createBase)
@@ -177,6 +207,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&createBody, "body", "", "Pull Request body")
 	createCmd.Flags().BoolVar(&createDraft, "draft", false, "Open as draft PR")
 	createCmd.Flags().StringVar(&createTaskID, "task-id", "", "Optional local task ID to automatically bind as pr_open with repo/PR metadata")
+	createCmd.Flags().StringVar(&createHeadSHA, "head-sha", "", "Optional explicit HEAD commit SHA for require_distinct_reviewer verification")
 	createCmd.Flags().StringVar(&createWorktree, "worktree", "", "Optional Git worktree path to record on --task-id")
 	createCmd.Flags().StringVar(&createSourceRef, "source-ref", "", "Optional external tracker record ID to record on --task-id")
 	createCmd.Flags().BoolVar(&createSyncTracker, "sync-tracker", false, "Sync bound --task-id to mounted trackers after PR creation")

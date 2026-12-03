@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -9,6 +11,9 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/scheduler"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -40,6 +45,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
 	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))
 	runner.Register(scheduler.NewRadarAutoResolveJob(deps.cfg, deps.store, deps.host.Channels()))
+	runner.Register(scheduler.NewScheduledActionsJob(deps.cfg, deps.store, deps.host.Channels(), sink))
 
 	for _, customJob := range sdk.DefaultRegistry().Jobs() {
 		runner.Register(customJob)
@@ -98,6 +104,144 @@ func (a *app) newJobCmd() *cobra.Command {
 	}
 	runCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview job behavior without mutating state or sending notifications")
 
-	jobCmd.AddCommand(runCmd)
+	var (
+		schedAt         string
+		schedAgent      string
+		schedPrompt     string
+		schedKind       string
+		schedChannel    string
+		schedThreadID   string
+		schedCardRef    string
+		schedPostAfter  string
+		schedActor      string
+		schedListStatus string
+		schedListLimit  int
+		cancelActor     string
+	)
+	scheduleCmd := &cobra.Command{
+		Use:   "schedule",
+		Short: "Schedule a one-shot future agent action (and optional delayed post-check)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			runAt, err := store.ParseScheduleTime(schedAt, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			agentName := strings.TrimSpace(schedAgent)
+			if agentName == "" {
+				agentName = deps.cfg.Roles.Default
+			}
+			if _, ok := deps.cfg.Agents[agentName]; !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown target agent %q", agentName))
+			}
+			if strings.TrimSpace(schedPrompt) == "" {
+				return errcode.ErrParamMissing.WithMsg("--prompt is required")
+			}
+			postDelaySec := 0
+			if rawAfter := strings.TrimSpace(schedPostAfter); rawAfter != "" {
+				dur, dErr := time.ParseDuration(strings.TrimPrefix(rawAfter, "+"))
+				if dErr != nil || dur <= 0 {
+					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid --post-check-after duration %q (expected e.g. 5m)", schedPostAfter))
+				}
+				postDelaySec = int(dur.Seconds())
+			}
+
+			created, err := deps.store.CreateScheduledAction(ctx, store.ScheduledAction{
+				Kind:              schedKind,
+				TargetAgent:       agentName,
+				Channel:           schedChannel,
+				ThreadID:          schedThreadID,
+				Prompt:            schedPrompt,
+				RunAt:             runAt.Format(time.RFC3339),
+				PostCheckDelaySec: postDelaySec,
+				CardRef:           schedCardRef,
+				CreatedBy:         schedActor,
+			})
+			if err != nil {
+				return err
+			}
+			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     schedActor,
+				Action:    "job.schedule",
+				Target:    created.ID,
+				Status:    "ok",
+				Summary:   fmt.Sprintf("scheduled %s for %s at %s", created.Kind, created.TargetAgent, created.RunAt),
+			})
+			return response.OK(ctx, map[string]any{"action": created})
+		},
+	}
+	scheduleCmd.Flags().StringVar(&schedAt, "at", "", "Execution time: +15m, +2h, HH:MM, or RFC3339")
+	scheduleCmd.Flags().StringVar(&schedAgent, "agent", "", "Target agent name (defaults to workspace default role)")
+	scheduleCmd.Flags().StringVar(&schedPrompt, "prompt", "", "Instruction prompt to dispatch at run_at")
+	scheduleCmd.Flags().StringVar(&schedKind, "kind", "agent_dispatch", "Scheduled action kind")
+	scheduleCmd.Flags().StringVar(&schedChannel, "channel", "", "Optional channel name for replies / card updates")
+	scheduleCmd.Flags().StringVar(&schedThreadID, "thread", "", "Optional channel thread/chat ID")
+	scheduleCmd.Flags().StringVar(&schedCardRef, "card-ref", "", "Optional progress/interactive card ref to flip on post-check")
+	scheduleCmd.Flags().StringVar(&schedPostAfter, "post-check-after", "", "Optional delayed read-only post-verification delay (e.g. 5m)")
+	scheduleCmd.Flags().StringVar(&schedActor, "actor", "cli-operator", "Operator ID recorded in audit logs")
+	_ = scheduleCmd.MarkFlagRequired("at")
+	_ = scheduleCmd.MarkFlagRequired("prompt")
+
+	scheduledCmd := &cobra.Command{
+		Use:   "scheduled",
+		Short: "List one-shot scheduled actions",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			items, err := deps.store.ListScheduledActions(ctx, schedListStatus, schedListLimit)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"count": len(items),
+				"items": items,
+			})
+		},
+	}
+	scheduledCmd.Flags().StringVar(&schedListStatus, "status", "", "Optional status filter: pending | consumed | cancelled | failed")
+	scheduledCmd.Flags().IntVar(&schedListLimit, "limit", 50, "Maximum number of scheduled actions to list")
+
+	cancelCmd := &cobra.Command{
+		Use:   "cancel <SCH-ID>",
+		Short: "Cancel a pending one-shot scheduled action before execution",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			cancelled, err := deps.store.CancelScheduledAction(ctx, args[0], cancelActor)
+			if err != nil {
+				return err
+			}
+			_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     cancelActor,
+				Action:    "job.cancel_scheduled",
+				Target:    cancelled.ID,
+				Status:    "ok",
+				Summary:   "cancelled pending scheduled action via CLI",
+			})
+			return response.OK(ctx, map[string]any{"action": cancelled})
+		},
+	}
+	cancelCmd.Flags().StringVar(&cancelActor, "actor", "cli-operator", "Operator ID recorded in audit logs")
+
+	jobCmd.AddCommand(runCmd, scheduleCmd, scheduledCmd, cancelCmd)
 	return jobCmd
 }

@@ -1,0 +1,304 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+const pgScheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
+
+func scanPGScheduledAction(scanner interface{ Scan(dest ...any) error }) (store.ScheduledAction, error) {
+	var a store.ScheduledAction
+	err := scanner.Scan(
+		&a.ID,
+		&a.Kind,
+		&a.TargetAgent,
+		&a.Channel,
+		&a.ThreadID,
+		&a.Prompt,
+		&a.PayloadJSON,
+		&a.RunAt,
+		&a.Status,
+		&a.PostCheckDelaySec,
+		&a.PostCheckStatus,
+		&a.CardRef,
+		&a.CreatedBy,
+		&a.CreatedAt,
+		&a.UpdatedAt,
+	)
+	return a, err
+}
+
+// CreateScheduledAction inserts a new pending scheduled action in PostgreSQL.
+func (s *Store) CreateScheduledAction(ctx context.Context, action store.ScheduledAction) (store.ScheduledAction, error) {
+	norm, err := store.NormalizeScheduledActionForInsert(action, nowRFC3339())
+	if err != nil {
+		return store.ScheduledAction{}, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO scheduled_actions (`+pgScheduledActionColumns+`)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+		norm.ID, norm.Kind, norm.TargetAgent, norm.Channel, norm.ThreadID,
+		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.Status,
+		norm.PostCheckDelaySec, norm.PostCheckStatus, norm.CardRef,
+		norm.CreatedBy, norm.CreatedAt, norm.UpdatedAt,
+	)
+	if err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return norm, nil
+}
+
+// GetScheduledAction loads one scheduled action by ID from PostgreSQL.
+func (s *Store) GetScheduledAction(ctx context.Context, id string) (store.ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return store.ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
+	}
+	row := s.db.QueryRowContext(ctx, `SELECT `+pgScheduledActionColumns+` FROM scheduled_actions WHERE id = $1`, cleanID)
+	act, err := scanPGScheduledAction(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action %q not found", cleanID))
+	}
+	if err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return act, nil
+}
+
+// ListScheduledActions returns scheduled actions filtered optionally by status in PostgreSQL.
+func (s *Store) ListScheduledActions(ctx context.Context, statusFilter string, limit int) ([]store.ScheduledAction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	status := strings.TrimSpace(statusFilter)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if status != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+pgScheduledActionColumns+` FROM scheduled_actions WHERE status = $1 ORDER BY run_at ASC, id ASC LIMIT $2`,
+			status, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+pgScheduledActionColumns+` FROM scheduled_actions ORDER BY created_at DESC, id DESC LIMIT $1`,
+			limit)
+	}
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]store.ScheduledAction, 0, 8)
+	for rows.Next() {
+		a, scanErr := scanPGScheduledAction(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ClaimDueScheduledActions atomically claims due `pending` actions using `FOR UPDATE SKIP LOCKED` in PostgreSQL.
+func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, limit int) ([]store.ScheduledAction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	rows, err := s.db.QueryContext(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM scheduled_actions
+			WHERE status = $1 AND run_at <= $2
+			ORDER BY run_at ASC, id ASC
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE scheduled_actions sa
+		SET status = $4, updated_at = $5
+		FROM due
+		WHERE sa.id = due.id
+		RETURNING sa.id, sa.kind, sa.target_agent, sa.channel, sa.thread_id, sa.prompt, sa.payload_json,
+		          sa.run_at, sa.status, sa.post_check_delay_sec, sa.post_check_status, sa.card_ref,
+		          sa.created_by, sa.created_at, sa.updated_at`,
+		store.ScheduledActionStatusPending, nowStr, limit, store.ScheduledActionStatusConsumed, nowStr,
+	)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	claimed := make([]store.ScheduledAction, 0, 4)
+	for rows.Next() {
+		a, scanErr := scanPGScheduledAction(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		claimed = append(claimed, a)
+	}
+	return claimed, rows.Err()
+}
+
+// CancelScheduledAction cancels a `pending` scheduled action cleanly before execution in PostgreSQL.
+func (s *Store) CancelScheduledAction(ctx context.Context, id, _ string) (store.ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return store.ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
+	}
+	nowStr := nowRFC3339()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = $1,
+		    post_check_status = CASE WHEN post_check_status = $2 THEN $3 ELSE post_check_status END,
+		    updated_at = $4
+		WHERE id = $5 AND status = $6`,
+		store.ScheduledActionStatusCancelled, store.PostCheckStatusPending, store.PostCheckStatusNone, nowStr, cleanID, store.ScheduledActionStatusPending)
+	if err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		existing, getErr := s.GetScheduledAction(ctx, cleanID)
+		if getErr != nil {
+			return store.ScheduledAction{}, getErr
+		}
+		return store.ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action %s cannot be cancelled from status %q", cleanID, existing.Status))
+	}
+	return s.GetScheduledAction(ctx, cleanID)
+}
+
+// MarkScheduledActionFailed transitions a scheduled action to `failed` in PostgreSQL.
+func (s *Store) MarkScheduledActionFailed(ctx context.Context, id string) (store.ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	nowStr := nowRFC3339()
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET status = $1, post_check_status = CASE WHEN post_check_status = $2 THEN $3 ELSE post_check_status END, updated_at = $4 WHERE id = $5`,
+		store.ScheduledActionStatusFailed, store.PostCheckStatusPending, store.PostCheckStatusFailed, nowStr, cleanID); err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return s.GetScheduledAction(ctx, cleanID)
+}
+
+// BindScheduledActionCardRef updates card_ref on a scheduled action in PostgreSQL.
+func (s *Store) BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET card_ref = $1, updated_at = $2 WHERE id = $3`,
+		strings.TrimSpace(cardRef), nowRFC3339(), strings.TrimSpace(id))
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	return nil
+}
+
+// ClaimDuePostChecks returns `consumed` scheduled actions whose `post_check_delay_sec` has elapsed and `post_check_status == 'pending'`.
+func (s *Store) ClaimDuePostChecks(ctx context.Context, now time.Time, limit int) ([]store.ScheduledAction, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+pgScheduledActionColumns+` FROM scheduled_actions WHERE status = $1 AND post_check_delay_sec > 0 AND post_check_status = $2 ORDER BY updated_at ASC, id ASC LIMIT $3`,
+		store.ScheduledActionStatusConsumed, store.PostCheckStatusPending, limit)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	due := make([]store.ScheduledAction, 0, 4)
+	for rows.Next() {
+		a, scanErr := scanPGScheduledAction(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		if store.IsPostCheckDue(a, now) {
+			due = append(due, a)
+		}
+	}
+	return due, rows.Err()
+}
+
+// CompleteScheduledActionPostCheck updates post_check_status (`passed` | `failed`) on a scheduled action in PostgreSQL.
+func (s *Store) CompleteScheduledActionPostCheck(ctx context.Context, id, postCheckStatus string) (store.ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	status := strings.TrimSpace(postCheckStatus)
+	switch status {
+	case store.PostCheckStatusPassed, store.PostCheckStatusFailed, store.PostCheckStatusNone:
+	default:
+		return store.ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid post_check_status %q", postCheckStatus))
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET post_check_status = $1, updated_at = $2 WHERE id = $3`,
+		status, nowRFC3339(), cleanID); err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	return s.GetScheduledAction(ctx, cleanID)
+}
+
+// HandoffTask atomically increments hop_count and updates coder_agent / distinct-reviewer metadata under FOR UPDATE lock in PostgreSQL.
+func (s *Store) HandoffTask(ctx context.Context, req store.TaskHandoffRequest) (store.Task, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		return store.Task{}, errcode.ErrParamMissing.WithMsg("task_id is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cur store.Task
+	var prNum, hopCnt int32
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref,
+		       hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+		FROM tasks WHERE id = $1 FOR UPDATE`, taskID).Scan(
+		&cur.ID, &cur.Title, &cur.AgentName, &cur.Status, &cur.Channel, &cur.ExternalID, &cur.RequestID,
+		&cur.Repo, &prNum, &cur.PRURL, &cur.Worktree, &cur.SourceRef,
+		&hopCnt, &cur.CoderAgent, &cur.ReviewedBy, &cur.ReviewSHA, &cur.CreatedAt, &cur.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
+	}
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	cur.PRNumber = int(prNum)
+	cur.HopCount = int(hopCnt)
+
+	next, ruleErr := store.ApplyTaskHandoffRules(cur, req)
+	if ruleErr != nil {
+		return store.Task{}, ruleErr
+	}
+	nowStr := nowRFC3339()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET agent_name = $1, hop_count = $2, coder_agent = $3, reviewed_by = $4, review_sha = $5, updated_at = $6
+		WHERE id = $7`,
+		next.AgentName, int32(next.HopCount), next.CoderAgent, next.ReviewedBy, next.ReviewSHA, nowStr, taskID); err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	qtx := s.queries.WithTx(tx)
+	updatedRow, err := qtx.GetTask(ctx, taskID)
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	return taskFromSQLC(updatedRow), nil
+}

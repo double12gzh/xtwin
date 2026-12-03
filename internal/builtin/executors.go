@@ -186,6 +186,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", envName))
 	}
 
+	ctx = sdk.WithAgentName(ctx, req.AgentName)
 	scopedTools := ScopeToolProvider(o.tools, req.ToolsAllowlist)
 	toolSpecs := discoverToolSpecs(ctx, scopedTools, req.Tools, req.ToolsAllowlist)
 	msgs := make([]chatMessage, 0, 4)

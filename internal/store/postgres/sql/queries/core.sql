@@ -33,18 +33,18 @@ INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
 
 -- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
 FROM tasks
 WHERE id = $1;
 
 -- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT $1;
 
 -- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
 FROM tasks
 WHERE status = $1
 ORDER BY updated_at ASC
@@ -65,13 +65,18 @@ WHERE id = sqlc.arg(id)::text;
 
 -- name: UpdateTaskMetadata :execrows
 UPDATE tasks
-SET status = CASE WHEN sqlc.arg(status)::text != '' THEN sqlc.arg(status)::text ELSE status END,
+SET agent_name = CASE WHEN sqlc.arg(agent_name)::text != '' THEN sqlc.arg(agent_name)::text ELSE agent_name END,
+    status = CASE WHEN sqlc.arg(status)::text != '' THEN sqlc.arg(status)::text ELSE status END,
     repo = CASE WHEN sqlc.arg(repo)::text != '' THEN sqlc.arg(repo)::text ELSE repo END,
     pr_number = CASE WHEN sqlc.arg(pr_number)::integer > 0 THEN sqlc.arg(pr_number)::integer ELSE pr_number END,
     pr_url = CASE WHEN sqlc.arg(pr_url)::text != '' THEN sqlc.arg(pr_url)::text ELSE pr_url END,
     worktree = CASE WHEN sqlc.arg(worktree)::text != '' THEN sqlc.arg(worktree)::text ELSE worktree END,
     source_ref = CASE WHEN sqlc.arg(source_ref)::text != '' THEN sqlc.arg(source_ref)::text ELSE source_ref END,
     external_id = CASE WHEN sqlc.arg(external_id)::text != '' THEN sqlc.arg(external_id)::text ELSE external_id END,
+    hop_count = CASE WHEN sqlc.arg(set_hop_count)::integer != 0 THEN sqlc.arg(hop_count)::integer ELSE hop_count END,
+    coder_agent = CASE WHEN sqlc.arg(coder_agent)::text != '' THEN sqlc.arg(coder_agent)::text ELSE coder_agent END,
+    reviewed_by = CASE WHEN sqlc.arg(reviewed_by)::text != '' THEN sqlc.arg(reviewed_by)::text ELSE reviewed_by END,
+    review_sha = CASE WHEN sqlc.arg(review_sha)::text != '' THEN sqlc.arg(review_sha)::text ELSE review_sha END,
     updated_at = sqlc.arg(updated_at)::text
 WHERE id = sqlc.arg(id)::text;
 

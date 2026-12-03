@@ -1,0 +1,194 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+func TestParseScheduleTimeFormats(t *testing.T) {
+	base := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
+
+	t1, err := ParseScheduleTime("+15m", base)
+	if err != nil || !t1.Equal(base.Add(15*time.Minute)) {
+		t.Fatalf("expected +15m -> %s, got %s err=%v", base.Add(15*time.Minute), t1, err)
+	}
+
+	t2, err := ParseScheduleTime("+2h", base)
+	if err != nil || !t2.Equal(base.Add(2*time.Hour)) {
+		t.Fatalf("expected +2h -> %s, got %s err=%v", base.Add(2*time.Hour), t2, err)
+	}
+
+	// HH:MM later today stays on same day; HH:MM earlier than base rolls to tomorrow.
+	t3, err := ParseScheduleTime("16:45", base)
+	if err != nil || !t3.Equal(time.Date(2026, 5, 10, 16, 45, 0, 0, time.UTC)) {
+		t.Fatalf("expected 16:45 same day, got %s err=%v", t3, err)
+	}
+	t4, err := ParseScheduleTime("09:15", base)
+	if err != nil || !t4.Equal(time.Date(2026, 5, 11, 9, 15, 0, 0, time.UTC)) {
+		t.Fatalf("expected 09:15 next day, got %s err=%v", t4, err)
+	}
+
+	t5, err := ParseScheduleTime("2026-05-12T08:00:00Z", base)
+	if err != nil || !t5.Equal(time.Date(2026, 5, 12, 8, 0, 0, 0, time.UTC)) {
+		t.Fatalf("expected RFC3339 parse, got %s err=%v", t5, err)
+	}
+
+	if _, err := ParseScheduleTime("not-a-time", base); err == nil {
+		t.Fatal("expected invalid schedule time to fail")
+	}
+}
+
+func TestScheduledActionsAtomicClaimCancelAndTaskHandoff(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 5, 10, 10, 0, 0, 0, time.UTC)
+	act1, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:              "agent_dispatch",
+		TargetAgent:       "ops-bot",
+		Channel:           "feishu",
+		ThreadID:          "oc_ops",
+		Prompt:            "Check order-api canary metrics",
+		RunAt:             now.Add(10 * time.Minute).Format(time.RFC3339),
+		PostCheckDelaySec: 300,
+		CardRef:           "card-ops-1",
+		CreatedBy:         "ops-lead",
+	})
+	if err != nil {
+		t.Fatalf("CreateScheduledAction failed: %v", err)
+	}
+	if act1.Status != ScheduledActionStatusPending || act1.PostCheckStatus != PostCheckStatusPending {
+		t.Fatalf("unexpected initial scheduled action state: %+v", act1)
+	}
+
+	actCancel, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:        "agent_dispatch",
+		TargetAgent: "ops-bot",
+		Prompt:      "Cancel me before execution",
+		RunAt:       now.Add(20 * time.Minute).Format(time.RFC3339),
+		CreatedBy:   "ops-lead",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := st.CancelScheduledAction(ctx, actCancel.ID, "ops-lead")
+	if err != nil || cancelled.Status != ScheduledActionStatusCancelled {
+		t.Fatalf("expected cancelled status, got %+v err=%v", cancelled, err)
+	}
+
+	// Before run_at, ClaimDueScheduledActions claims nothing.
+	early, err := st.ClaimDueScheduledActions(ctx, now.Add(5*time.Minute), 10)
+	if err != nil || len(early) != 0 {
+		t.Fatalf("expected 0 due actions before run_at, got %+v err=%v", early, err)
+	}
+
+	// Concurrent workers racing at run_at must claim act1 AT MOST ONCE!
+	claimAt := now.Add(11 * time.Minute)
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		claimed []ScheduledAction
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, cErr := st.ClaimDueScheduledActions(ctx, claimAt, 10)
+			if cErr != nil {
+				t.Errorf("ClaimDueScheduledActions error: %v", cErr)
+				return
+			}
+			if len(got) > 0 {
+				mu.Lock()
+				claimed = append(claimed, got...)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(claimed) != 1 || claimed[0].ID != act1.ID || claimed[0].Status != ScheduledActionStatusConsumed {
+		t.Fatalf("expected exactly 1 atomic claim for %s, got %+v", act1.ID, claimed)
+	}
+
+	// Cancelling an already-consumed action must fail cleanly.
+	if _, err := st.CancelScheduledAction(ctx, act1.ID, "ops-lead"); err == nil {
+		t.Fatal("expected CancelScheduledAction on consumed action to fail")
+	}
+
+	// Delayed post_check is not due before +300s, then claimed once at +301s!
+	if duePC, err := st.ClaimDuePostChecks(ctx, claimAt.Add(120*time.Second), 10); err != nil || len(duePC) != 0 {
+		t.Fatalf("expected 0 due post-checks before delay, got %+v err=%v", duePC, err)
+	}
+	duePC, err := st.ClaimDuePostChecks(ctx, claimAt.Add(301*time.Second), 10)
+	if err != nil || len(duePC) != 1 || duePC[0].ID != act1.ID {
+		t.Fatalf("expected 1 due post-check after delay, got %+v err=%v", duePC, err)
+	}
+	donePC, err := st.CompleteScheduledActionPostCheck(ctx, act1.ID, PostCheckStatusPassed)
+	if err != nil || donePC.PostCheckStatus != PostCheckStatusPassed {
+		t.Fatalf("expected passed post-check status, got %+v err=%v", donePC, err)
+	}
+
+	// Task handoff columns & atomic hop_count / distinct-reviewer invariants.
+	task, err := st.CreateTask(ctx, "Fix payment-worker retry jitter", "coder-bot", TaskStatusOpen, "cli", "", "req-ho-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     task.ID,
+		ActorAgent: "coder-bot",
+		ToAgent:    "reviewer-bot",
+		Role:       "implement",
+		CommitSHA:  "abc1111",
+		MaxHops:    3,
+	})
+	if err != nil || t1.HopCount != 1 || t1.CoderAgent != "coder-bot" || t1.AgentName != "reviewer-bot" {
+		t.Fatalf("unexpected task after implement handoff: %+v err=%v", t1, err)
+	}
+
+	// Self-review by coder-bot must NOT record reviewed_by / review_sha!
+	t2, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     task.ID,
+		ActorAgent: "coder-bot",
+		ToAgent:    "reviewer-bot",
+		Role:       "review",
+		CommitSHA:  "abc1111",
+		MaxHops:    3,
+	})
+	if err != nil || t2.HopCount != 2 || t2.ReviewedBy != "" || t2.ReviewSHA != "" {
+		t.Fatalf("expected self-review NOT to populate reviewed_by/review_sha, got %+v err=%v", t2, err)
+	}
+
+	// Distinct reviewer-bot records reviewed_by + review_sha!
+	t3, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     task.ID,
+		ActorAgent: "reviewer-bot",
+		ToAgent:    "release-bot",
+		Role:       "review",
+		CommitSHA:  "abc1111",
+		MaxHops:    3,
+	})
+	if err != nil || t3.HopCount != 3 || t3.ReviewedBy != "reviewer-bot" || t3.ReviewSHA != "abc1111" {
+		t.Fatalf("expected distinct reviewer recorded, got %+v err=%v", t3, err)
+	}
+
+	// Exceeding maxHops (3) rejects with ErrGateBlocked!
+	if _, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     task.ID,
+		ActorAgent: "release-bot",
+		ToAgent:    "coder-bot",
+		Role:       "implement",
+		CommitSHA:  "abc2222",
+		MaxHops:    3,
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when hop_count >= maxHops, got %v", err)
+	}
+}

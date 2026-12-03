@@ -161,6 +161,24 @@ type KbTelemetry struct {
 	CreatedAt string
 }
 
+type ScheduledAction struct {
+	ID                string
+	Kind              string
+	TargetAgent       string
+	Channel           string
+	ThreadID          string
+	Prompt            string
+	PayloadJson       string
+	RunAt             string
+	Status            string
+	PostCheckDelaySec int64
+	PostCheckStatus   string
+	CardRef           string
+	CreatedBy         string
+	CreatedAt         string
+	UpdatedAt         string
+}
+
 type Slot struct {
 	Resource  string
 	Holder    string
@@ -189,6 +207,10 @@ type Task struct {
 	PrUrl      string
 	Worktree   string
 	SourceRef  string
+	HopCount   int64
+	CoderAgent string
+	ReviewedBy string
+	ReviewSha  string
 	CreatedAt  string
 	UpdatedAt  string
 }

@@ -235,6 +235,7 @@ type Engine struct {
 	stormCoalescer      *StormCoalescer
 	resourceTools       *ResourceToolProvider
 	taskTools           *TaskHandbackToolProvider
+	handoffTools        *TaskHandoffToolProvider
 	menuRegistry        *MenuIntentRegistry
 	metricsMu           sync.Mutex
 	eventCounts         map[EventMetricKey]int64
@@ -286,7 +287,12 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		stormCoalescer = NewStormCoalescer(cfg.Admission.StormWindowDuration())
 		defaultAgent = cfg.Roles.Default
 	}
+	var maxHops int
+	if cfg != nil {
+		maxHops = cfg.Gate.EffectiveMaxHandoffHops()
+	}
 	taskTools := NewTaskHandbackToolProvider(st, defaultAgent, st)
+	handoffTools := NewTaskHandoffToolProvider(st, st, maxHops)
 	return &Engine{
 		cfg:                 cfg,
 		store:               st,
@@ -300,6 +306,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		stormCoalescer:      stormCoalescer,
 		resourceTools:       resTools,
 		taskTools:           taskTools,
+		handoffTools:        handoffTools,
 		menuRegistry:        NewMenuIntentRegistry(),
 		eventCounts:         make(map[EventMetricKey]int64),
 		admissionDropCounts: make(map[string]int64),
@@ -350,16 +357,19 @@ func (e *Engine) StormCoalescer() *StormCoalescer {
 	return e.stormCoalescer
 }
 
-// BuiltinToolProvider composes Engine's built-in resource__read_chunk and task__handback_followup
-// providers with optional extra providers (e.g. KB + MCP).
+// BuiltinToolProvider composes Engine's built-in resource__read_chunk, task__handback_followup,
+// and task__handoff providers with optional extra providers (e.g. KB + MCP).
 func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider {
-	all := make([]sdk.ToolProvider, 0, len(extra)+2)
+	all := make([]sdk.ToolProvider, 0, len(extra)+3)
 	if e != nil {
 		if e.resourceTools != nil {
 			all = append(all, e.resourceTools)
 		}
 		if e.taskTools != nil {
 			all = append(all, e.taskTools)
+		}
+		if e.handoffTools != nil {
+			all = append(all, e.handoffTools)
 		}
 	}
 	all = append(all, extra...)
@@ -1322,7 +1332,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	)
 
 	interactiveExec := IsInteractiveExecution(ctx) && !isDeferredReplayContext(ctx)
-	dispRes, err := e.executeWithSubprocessBudget(ctx, execImpl, req, interactiveExec)
+	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
 	if err != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)

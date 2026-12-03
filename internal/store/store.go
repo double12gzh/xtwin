@@ -62,6 +62,10 @@ type Task struct {
 	PRURL      string `json:"pr_url,omitempty"`
 	Worktree   string `json:"worktree,omitempty"`
 	SourceRef  string `json:"source_ref,omitempty"`
+	HopCount   int    `json:"hop_count"`
+	CoderAgent string `json:"coder_agent,omitempty"`
+	ReviewedBy string `json:"reviewed_by,omitempty"`
+	ReviewSHA  string `json:"review_sha,omitempty"`
 	CreatedAt  string `json:"created_at"`
 	UpdatedAt  string `json:"updated_at"`
 }
@@ -307,6 +311,10 @@ func taskFromSQLC(row sqlcgen.Task) Task {
 		PRURL:      row.PrUrl,
 		Worktree:   row.Worktree,
 		SourceRef:  row.SourceRef,
+		HopCount:   int(row.HopCount),
+		CoderAgent: row.CoderAgent,
+		ReviewedBy: row.ReviewedBy,
+		ReviewSHA:  row.ReviewSha,
 		CreatedAt:  row.CreatedAt,
 		UpdatedAt:  row.UpdatedAt,
 	}
