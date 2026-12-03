@@ -1176,6 +1176,12 @@ func (v *GitVault) runGit(ctx context.Context, dir string, args ...string) (stri
 		return "", err
 	}
 
+	release, acqErr := sdk.AcquireSubprocess(ctx)
+	if acqErr != nil {
+		return "", acqErr
+	}
+	defer release()
+
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-c", gitHooksDisableArg)
 	fullArgs = append(fullArgs, args...)

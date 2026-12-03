@@ -171,12 +171,17 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		parsed   parsedStream
 		parseErr error
 	)
+	release, acqErr := sdk.AcquireSubprocess(runCtx)
+	if acqErr != nil {
+		return sdk.DispatchResult{}, acqErr
+	}
 	stderr, runErr := e.runner.Run(runCtx, spec, func(stdout io.Reader) error {
 		parsed, parseErr = parseJSONLStream(stdout, func(status string) {
 			sdk.ReportProgress(runCtx, status)
 		})
 		return parseErr
 	})
+	release()
 	if parseErr != nil {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("failed reading %s JSONL stream: %s", dialect, logger.RedactSecrets(parseErr.Error()))).

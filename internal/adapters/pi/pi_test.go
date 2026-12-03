@@ -498,3 +498,24 @@ func TestGroupTopicChainSessionKeyIsolationAndReset(t *testing.T) {
 		t.Fatal("legacy session row was prematurely deleted when upgraded subprocess execution failed")
 	}
 }
+
+func TestPiExecutorAcquiresSubprocessSlot(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{
+		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+	}
+	var acquires, releases int
+	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), func(_ context.Context, interactive bool) (func(), error) {
+		if !interactive {
+			t.Error("expected interactive=true")
+		}
+		acquires++
+		return func() { releases++ }, nil
+	})
+	if _, err := ex.Execute(ctx, sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"}); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if acquires != 1 || releases != 1 {
+		t.Fatalf("expected 1 subprocess acquire/release in PiExecutor, got acquires=%d releases=%d", acquires, releases)
+	}
+}

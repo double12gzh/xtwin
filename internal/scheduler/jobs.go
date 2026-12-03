@@ -241,9 +241,7 @@ func cleanConfinedWorktree(ctx context.Context, wsRoot, repoPath, worktreePath s
 	}
 
 	cleanEnv := gitutil.CleanGitEnv(os.Environ())
-	listCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "list", "--porcelain") // #nosec G204 -- local repo path from workspace config
-	listCmd.Env = cleanEnv
-	listOut, err := listCmd.Output()
+	listOut, err := runConfinedWorktreeGit(ctx, cleanEnv, false, "-C", repoPath, "worktree", "list", "--porcelain")
 	if err != nil {
 		return worktreeCleanupOutcome{}
 	}
@@ -274,9 +272,7 @@ func cleanConfinedWorktree(ctx context.Context, wsRoot, repoPath, worktreePath s
 		}
 	}
 
-	statusCmd := exec.CommandContext(ctx, "git", "-C", evalTarget, "status", "--porcelain") // #nosec G204 -- strictly confined registered worktree
-	statusCmd.Env = cleanEnv
-	statusOut, err := statusCmd.CombinedOutput()
+	statusOut, err := runConfinedWorktreeGit(ctx, cleanEnv, true, "-C", evalTarget, "status", "--porcelain")
 	if err != nil {
 		return worktreeCleanupOutcome{
 			Dirty:  true,
@@ -291,12 +287,25 @@ func cleanConfinedWorktree(ctx context.Context, wsRoot, repoPath, worktreePath s
 		}
 	}
 
-	rmCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "remove", "--", evalTarget) // #nosec G204 -- strictly confined clean worktree
-	rmCmd.Env = cleanEnv
-	if err := rmCmd.Run(); err != nil {
+	if _, err := runConfinedWorktreeGit(ctx, cleanEnv, false, "-C", repoPath, "worktree", "remove", "--", evalTarget); err != nil {
 		return worktreeCleanupOutcome{}
 	}
 	return worktreeCleanupOutcome{Removed: true}
+}
+
+func runConfinedWorktreeGit(ctx context.Context, cleanEnv []string, combined bool, args ...string) ([]byte, error) {
+	release, err := sdk.AcquireSubprocess(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- strictly confined git worktree arguments
+	cmd.Env = cleanEnv
+	if combined {
+		return cmd.CombinedOutput()
+	}
+	return cmd.Output()
 }
 
 // TrackerEventSink handles canonical events emitted by TrackerWatcherJob.

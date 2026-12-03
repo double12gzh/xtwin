@@ -536,7 +536,7 @@ func sanitizeMetricChannel(ch string) string {
 	switch strings.ToLower(strings.TrimSpace(ch)) {
 	case "":
 		return RouteModeDefault
-	case "cli", "web", metricChannelFeishu, "telegram", "dingtalk", "slack", "discord", "webhook", RouteModeDefault, "deferred":
+	case controlChannelCLI, controlChannelWeb, metricChannelFeishu, "telegram", "dingtalk", "slack", "discord", "webhook", RouteModeDefault, "deferred":
 		return strings.ToLower(strings.TrimSpace(ch))
 	default:
 		return metricOtherLabel
@@ -579,7 +579,7 @@ func (e *Engine) Router() *Router {
 	return e.router
 }
 
-// SetSubprocessBudget attaches an optional SubprocessBudget semaphore for subprocess-backed executors.
+// SetSubprocessBudget attaches an optional SubprocessBudget semaphore for OS child subprocess call sites.
 func (e *Engine) SetSubprocessBudget(b *SubprocessBudget) {
 	if e == nil {
 		return
@@ -589,29 +589,53 @@ func (e *Engine) SetSubprocessBudget(b *SubprocessBudget) {
 	e.procBudgetMu.Unlock()
 }
 
-const (
-	executorNameEcho   = "echo"
-	executorNameOpenAI = "openai"
-)
+// SubprocessBudget returns the Engine's configured SubprocessBudget, or nil when unset.
+func (e *Engine) SubprocessBudget() *SubprocessBudget {
+	if e == nil {
+		return nil
+	}
+	e.procBudgetMu.RLock()
+	b := e.procBudget
+	e.procBudgetMu.RUnlock()
+	return b
+}
+
+func (e *Engine) withSubprocessContext(ctx context.Context, interactive bool) context.Context {
+	ctx = sdk.WithInteractiveExecution(ctx, interactive)
+	if b := e.SubprocessBudget(); b != nil {
+		ctx = sdk.WithSubprocessLimiter(ctx, b.Acquire)
+	}
+	return ctx
+}
+
+// AttachSubprocessContext attaches the Engine's SubprocessBudget limiter (when unset on ctx)
+// and classifies interactive vs background execution for ev when ctx has no explicit flag.
+func (e *Engine) AttachSubprocessContext(ctx context.Context, ev sdk.Event) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if b := e.SubprocessBudget(); b != nil && sdk.SubprocessLimiterFromContext(ctx) == nil {
+		ctx = sdk.WithSubprocessLimiter(ctx, b.Acquire)
+	}
+	if isDeferredReplayContext(ctx) {
+		return sdk.WithInteractiveExecution(ctx, false)
+	}
+	if !sdk.HasInteractiveExecution(ctx) {
+		var r *Router
+		if e != nil {
+			r = e.router
+		}
+		interactive := IsInteractiveEvent(ev) || ClassifyEventLane(r, ev) != LaneWork
+		ctx = sdk.WithInteractiveExecution(ctx, interactive)
+	}
+	return ctx
+}
 
 func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.Executor, req sdk.DispatchRequest, interactive bool) (sdk.DispatchResult, error) {
 	if strings.TrimSpace(req.AgentName) != "" {
 		ctx = sdk.WithAgentName(ctx, req.AgentName)
 	}
-	var b *SubprocessBudget
-	if e != nil {
-		e.procBudgetMu.RLock()
-		b = e.procBudget
-		e.procBudgetMu.RUnlock()
-	}
-	name := strings.ToLower(strings.TrimSpace(execImpl.Name()))
-	if b != nil && name != executorNameEcho && name != executorNameOpenAI {
-		release, err := b.Acquire(ctx, interactive)
-		if err != nil {
-			return sdk.DispatchResult{}, err
-		}
-		defer release()
-	}
+	ctx = e.withSubprocessContext(ctx, interactive)
 	return execImpl.Execute(ctx, req)
 }
 
@@ -648,6 +672,7 @@ func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 
 // ShouldSkipProgressContext evaluates ShouldSkipProgress using the caller's context.
 func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bool {
+	ctx = e.AttachSubprocessContext(ctx, ev)
 	preview, err := e.PreviewAdmission(ev)
 	if err == nil && (preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow) {
 		return true
@@ -729,6 +754,7 @@ func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Ev
 	if ch == nil {
 		return errcode.ErrParamMissing.WithMsg("channel is required")
 	}
+	ctx = e.AttachSubprocessContext(ctx, ev)
 	if e.outbox == nil {
 		return ch.Send(ctx, ev.ThreadID, text, meta)
 	}
@@ -802,6 +828,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		e.recordEventMetric(ev.Channel, status)
 	}()
 	ctx, reqID := logger.EnsureRequestID(ctx, "evt")
+	ctx = e.AttachSubprocessContext(ctx, ev)
 	if ev.RequestID == "" {
 		ev.RequestID = reqID
 	}

@@ -91,7 +91,7 @@ func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
 	if ev.Metadata != nil && (strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "") {
 		return LaneInteractive
 	}
-	if ev.Kind == "action" {
+	if ev.Kind == eventKindAction {
 		return LaneInteractive
 	}
 	r := router
@@ -121,6 +121,7 @@ type IngressHandlerFunc func(ctx context.Context, channel sdk.ServeableChannel, 
 type IngressDispatcherOptions struct {
 	Router             *Router
 	VisionEnricher     *VisionEnricher
+	SubprocessLimiter  sdk.SubprocessAcquireFunc
 	DeferredStore      store.DeferredEventStore
 	DeferredTTL        time.Duration
 	DeferredMaxItems   int
@@ -165,14 +166,15 @@ type threadMailbox struct {
 // IngressDispatcher schedules inbound channel events across bounded control_ro, interactive, and work lanes
 // with pre-lock enrichment, per-(channel, threadID) FIFO serialization, overflow deferral, and graceful shutdown drain.
 type IngressDispatcher struct {
-	router           *Router
-	vision           *VisionEnricher
-	deferred         store.DeferredEventStore
-	deferredTTL      time.Duration
-	deferredMaxItems int
-	submitTimeout    time.Duration
-	eventTimeout     time.Duration
-	handler          IngressHandlerFunc
+	router            *Router
+	vision            *VisionEnricher
+	subprocessLimiter sdk.SubprocessAcquireFunc
+	deferred          store.DeferredEventStore
+	deferredTTL       time.Duration
+	deferredMaxItems  int
+	submitTimeout     time.Duration
+	eventTimeout      time.Duration
+	handler           IngressHandlerFunc
 
 	controlLane     *ingressLanePool
 	interactiveLane *ingressLanePool
@@ -226,21 +228,22 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 	abortCtx, abortCancel := context.WithCancel(context.Background())
 
 	d := &IngressDispatcher{
-		router:           opts.Router,
-		vision:           opts.VisionEnricher,
-		deferred:         defStore,
-		deferredTTL:      defTTL,
-		deferredMaxItems: defMax,
-		submitTimeout:    submitWait,
-		eventTimeout:     evTimeout,
-		handler:          opts.Handler,
-		controlLane:      newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
-		interactiveLane:  newIngressLanePool(LaneInteractive, intWorkers, intQueue),
-		workLane:         newIngressLanePool(LaneWork, workWorkers, workQueue),
-		drainCh:          make(chan struct{}),
-		threads:          make(map[string]*threadMailbox),
-		abortCtx:         abortCtx,
-		abortCancel:      abortCancel,
+		router:            opts.Router,
+		vision:            opts.VisionEnricher,
+		subprocessLimiter: opts.SubprocessLimiter,
+		deferred:          defStore,
+		deferredTTL:       defTTL,
+		deferredMaxItems:  defMax,
+		submitTimeout:     submitWait,
+		eventTimeout:      evTimeout,
+		handler:           opts.Handler,
+		controlLane:       newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
+		interactiveLane:   newIngressLanePool(LaneInteractive, intWorkers, intQueue),
+		workLane:          newIngressLanePool(LaneWork, workWorkers, workQueue),
+		drainCh:           make(chan struct{}),
+		threads:           make(map[string]*threadMailbox),
+		abortCtx:          abortCtx,
+		abortCancel:       abortCancel,
 	}
 
 	d.startLane(d.controlLane)
@@ -483,7 +486,7 @@ func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) 
 
 func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 	task.ev.Metadata = SanitizeInboundMetadata(task.ev.Metadata)
-	if task.ev.Kind == "action" && task.ev.Metadata["approval_id"] != "" {
+	if task.ev.Kind == eventKindAction && task.ev.Metadata["approval_id"] != "" {
 		return
 	}
 	var chEnricher sdk.EventEnricher
@@ -495,7 +498,7 @@ func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 		return
 	}
 
-	hCtx, cleanup := d.newTaskContext(task.ctx, task.lane)
+	hCtx, cleanup := d.newTaskContext(task.ctx, task.lane, task.ev)
 	defer cleanup()
 
 	if chEnricher != nil {
@@ -595,7 +598,7 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	if d.handler == nil {
 		return
 	}
-	hCtx, cleanup := d.newTaskContext(task.ctx, lane)
+	hCtx, cleanup := d.newTaskContext(task.ctx, lane, task.ev)
 	defer cleanup()
 	hCtx = withPreEnriched(hCtx)
 	if task.visionDone {
@@ -621,9 +624,13 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	}
 }
 
-func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane) (context.Context, func()) {
+func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane, ev sdk.Event) (context.Context, func()) {
 	base := context.WithoutCancel(parent)
-	base = WithInteractiveExecution(base, lane != LaneWork)
+	interactive := (lane != LaneWork || IsInteractiveEvent(ev)) && !isDeferredReplayContext(parent)
+	base = WithInteractiveExecution(base, interactive)
+	if d.subprocessLimiter != nil {
+		base = sdk.WithSubprocessLimiter(base, d.subprocessLimiter)
+	}
 	hCtx, cancel := context.WithTimeout(base, d.eventTimeout)
 	stopAbort := context.AfterFunc(d.abortCtx, cancel)
 	return hCtx, func() {

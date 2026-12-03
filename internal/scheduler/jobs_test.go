@@ -352,3 +352,42 @@ func TestRadarAutoResolveJobResolvesOwnerAnsweredDrafts(t *testing.T) {
 		t.Fatalf("expected DM callback card updated to resolved_by_owner, got %+v", mockCh.updated)
 	}
 }
+
+func TestCleanConfinedWorktreeAcquiresSubprocessSlots(t *testing.T) {
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoDir, "init")
+	runTestGit(t, repoDir, "config", "user.email", "ops-bot@example.com")
+	runTestGit(t, repoDir, "config", "user.name", "Ops Bot")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoDir, "add", "README.md")
+	runTestGit(t, repoDir, "commit", "-m", "init")
+
+	wtDir := filepath.Join(wsRoot, ".worktrees", "T-1")
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoDir, "worktree", "add", "-b", "xtwin/T-1", wtDir, "HEAD")
+
+	var acquires, releases int
+	var sawInteractive bool
+	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), false), func(_ context.Context, interactive bool) (func(), error) {
+		if interactive {
+			sawInteractive = true
+		}
+		acquires++
+		return func() { releases++ }, nil
+	})
+	out := cleanConfinedWorktree(ctx, wsRoot, repoDir, wtDir)
+	if !out.Removed {
+		t.Fatalf("expected cleanConfinedWorktree to remove clean worktree, got %+v", out)
+	}
+	if sawInteractive || acquires < 3 || acquires != releases {
+		t.Fatalf("expected >=3 non-interactive git subprocess acquires/releases, got interactive=%v acquires=%d releases=%d", sawInteractive, acquires, releases)
+	}
+}

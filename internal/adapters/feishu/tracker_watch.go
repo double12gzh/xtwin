@@ -32,7 +32,7 @@ func (b *BaseTracker) PollRecords(ctx context.Context, limit int) ([]sdk.Tracker
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	res, err := runLarkJSON(ctx, b.bin, b.execFn, []string{
+	res, err := runLarkJSON(b.withFallbackLimiter(ctx), b.bin, b.execFn, []string{
 		"base", "+record-list", "--as", "user",
 		"--base-token", b.cfg.BaseToken,
 		"--table-id", b.cfg.TableID,

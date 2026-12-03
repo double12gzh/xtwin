@@ -338,6 +338,7 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 		fc := feishu.NewChannel(*cfg.Channels.Feishu)
 		fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
 		fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+		fc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
 		host.MountChannel(fc, "adapter")
 	}
 	if cfg.Channels.Telegram != nil && cfg.Channels.Telegram.Enabled {
@@ -348,13 +349,16 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 	if cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled {
 		dc := dingtalk.NewChannel(*cfg.Channels.DingTalk)
 		dc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+		dc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
 		if st != nil {
 			dc.SetAuditStore(st)
 		}
 		host.MountChannel(dc, "adapter")
 	}
 	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
-		host.MountTracker(feishu.NewBaseTracker(*cfg.Trackers.FeishuBase), "adapter")
+		bt := feishu.NewBaseTracker(*cfg.Trackers.FeishuBase)
+		bt.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
+		host.MountTracker(bt, "adapter")
 	}
 	seenForges := make(map[string]struct{})
 	for _, repo := range cfg.Repos {

@@ -34,13 +34,14 @@ type RunnerStore interface {
 
 // Runner executes registered sdk.Jobs periodically or on-demand via CLI.
 type Runner struct {
-	store         RunnerStore
-	channels      []sdk.Channel
-	ownerIDs      []string
-	alertCooldown time.Duration
-	mu            sync.RWMutex
-	jobs          map[string]sdk.Job
-	running       sync.Map // map[string]*sync.Mutex for single-flight overlap protection
+	store             RunnerStore
+	channels          []sdk.Channel
+	ownerIDs          []string
+	alertCooldown     time.Duration
+	mu                sync.RWMutex
+	jobs              map[string]sdk.Job
+	subprocessLimiter sdk.SubprocessAcquireFunc
+	running           sync.Map // map[string]*sync.Mutex for single-flight overlap protection
 }
 
 // NewRunner constructs a Scheduler Runner.
@@ -58,6 +59,30 @@ func NewRunner(st RunnerStore, channels []sdk.Channel, ownerIDs []string, alertC
 		alertCooldown: alertCooldown,
 		jobs:          make(map[string]sdk.Job),
 	}
+}
+
+// SetSubprocessLimiter configures the OS child subprocess slot limiter attached to background job contexts.
+func (r *Runner) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.subprocessLimiter = fn
+	r.mu.Unlock()
+}
+
+func (r *Runner) backgroundJobContext(ctx context.Context) context.Context {
+	ctx = sdk.WithInteractiveExecution(ctx, false)
+	if r == nil {
+		return ctx
+	}
+	r.mu.RLock()
+	fn := r.subprocessLimiter
+	r.mu.RUnlock()
+	if fn != nil {
+		ctx = sdk.WithSubprocessLimiter(ctx, fn)
+	}
+	return ctx
 }
 
 // Register adds a Job to the Runner.
@@ -133,7 +158,7 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 	}
 
 	start := time.Now()
-	jobCtx, reqID := logger.EnsureRequestID(ctx, "job-"+key)
+	jobCtx, reqID := logger.EnsureRequestID(r.backgroundJobContext(ctx), "job-"+key)
 	res, err := job.Run(jobCtx, dryRun)
 	res.JobName = key
 	res.DryRun = dryRun
@@ -184,6 +209,7 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 
 // Start launches periodic ticker goroutines for all registered jobs until ctx is canceled.
 func (r *Runner) Start(ctx context.Context) {
+	ctx = r.backgroundJobContext(ctx)
 	r.mu.RLock()
 	jobs := make([]sdk.Job, 0, len(r.jobs))
 	for _, j := range r.jobs {

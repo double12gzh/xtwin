@@ -90,6 +90,8 @@ type Channel struct {
 	sentMu              sync.Mutex
 	sentMsgOrder        []string
 	sentMsgIDs          map[string]struct{}
+	limiterMu           sync.RWMutex
+	subprocessLimiter   sdk.SubprocessAcquireFunc
 }
 
 // NewChannel constructs a DingTalk Channel bound to cfg.
@@ -132,6 +134,31 @@ func (c *Channel) SetAuditStore(st AuditRecorder) {
 		return
 	}
 	c.auditStore = st
+}
+
+// SetSubprocessLimiter configures a fallback OS subprocess slot limiter used when ctx carries none.
+func (c *Channel) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
+	if c == nil {
+		return
+	}
+	c.limiterMu.Lock()
+	c.subprocessLimiter = fn
+	c.limiterMu.Unlock()
+}
+
+func (c *Channel) acquireSubprocess(ctx context.Context) (func(), error) {
+	if sdk.SubprocessLimiterFromContext(ctx) != nil {
+		return sdk.AcquireSubprocess(ctx)
+	}
+	if c != nil {
+		c.limiterMu.RLock()
+		fn := c.subprocessLimiter
+		c.limiterMu.RUnlock()
+		if fn != nil {
+			return sdk.AcquireSubprocess(sdk.WithSubprocessLimiter(ctx, fn))
+		}
+	}
+	return func() {}, nil
 }
 
 // Health checks `dws` availability and runs read-only `dws auth status --readonly --format json`.
@@ -1122,6 +1149,12 @@ func (c *Channel) runJSON(ctx context.Context, args []string) (map[string]any, e
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
+	release, acqErr := c.acquireSubprocess(ctx)
+	if acqErr != nil {
+		return nil, acqErr
+	}
+	defer release()
+
 	var (
 		stdout string
 		stderr string
@@ -1716,6 +1749,17 @@ func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.
 		args = append(args, "--open-conversation-id", convID)
 	}
 	args = appendProfileFlag(args, c.cfg.Profile)
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	release, acqErr := c.acquireSubprocess(ctx)
+	if acqErr != nil {
+		return nil, "", acqErr
+	}
+	defer release()
 
 	if c.execFn != nil {
 		if _, _, runErr := c.execFn(ctx, c.bin, args); runErr != nil {

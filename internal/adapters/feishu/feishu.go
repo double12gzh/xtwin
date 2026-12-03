@@ -48,13 +48,15 @@ type SlashCommand struct {
 
 // Channel implements sdk.ServeableChannel for Feishu using the native Go lark-cli sidecar.
 type Channel struct {
-	cfg         config.FeishuChannelConfig
-	bin         string
-	isNative    bool
-	replyPrefix string
-	execFn      ExecFunc
-	ownerMu     sync.RWMutex
-	ownerSet    map[string]struct{}
+	cfg               config.FeishuChannelConfig
+	bin               string
+	isNative          bool
+	replyPrefix       string
+	execFn            ExecFunc
+	ownerMu           sync.RWMutex
+	ownerSet          map[string]struct{}
+	limiterMu         sync.RWMutex
+	subprocessLimiter sdk.SubprocessAcquireFunc
 }
 
 // NewChannel creates a Feishu Channel bound to cfg.
@@ -84,6 +86,29 @@ func (c *Channel) SetOwnerIDs(ids []string) {
 	c.ownerMu.Lock()
 	c.ownerSet = set
 	c.ownerMu.Unlock()
+}
+
+// SetSubprocessLimiter configures a fallback OS subprocess slot limiter used when ctx carries none.
+func (c *Channel) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
+	if c == nil {
+		return
+	}
+	c.limiterMu.Lock()
+	c.subprocessLimiter = fn
+	c.limiterMu.Unlock()
+}
+
+func (c *Channel) withFallbackLimiter(ctx context.Context) context.Context {
+	if c == nil || sdk.SubprocessLimiterFromContext(ctx) != nil {
+		return ctx
+	}
+	c.limiterMu.RLock()
+	fn := c.subprocessLimiter
+	c.limiterMu.RUnlock()
+	if fn != nil {
+		return sdk.WithSubprocessLimiter(ctx, fn)
+	}
+	return ctx
 }
 
 func (c *Channel) ownerIDSet() map[string]struct{} {
@@ -772,7 +797,7 @@ func DynamicSlashCommands(cfg *config.Config) []SlashCommand {
 }
 
 func (c *Channel) runJSON(ctx context.Context, args []string, stdin string) (map[string]any, error) {
-	return runLarkJSON(ctx, c.bin, c.execFn, args, stdin)
+	return runLarkJSON(c.withFallbackLimiter(ctx), c.bin, c.execFn, args, stdin)
 }
 
 // HasActorActivitySince implements sdk.ThreadActivityReader via read-only `lark-cli im +chat-messages-list`
@@ -987,7 +1012,7 @@ func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.
 		"--output", relOut,
 		"--json",
 	}
-	if _, err := runLarkJSONInDir(ctx, c.bin, tmpDir, c.execFn, args, ""); err != nil {
+	if _, err := runLarkJSONInDir(c.withFallbackLimiter(ctx), c.bin, tmpDir, c.execFn, args, ""); err != nil {
 		return nil, "", err
 	}
 	target := resolveDownloadedTempFile(tmpDir, relOut)
@@ -1025,15 +1050,40 @@ func resolveDownloadedTempFile(tmpDir, preferredRel string) string {
 
 // BaseTracker implements sdk.Tracker for Feishu Bitable / Smart Table via lark-cli.
 type BaseTracker struct {
-	cfg    config.FeishuBaseTrackerConfig
-	bin    string
-	execFn ExecFunc
+	cfg               config.FeishuBaseTrackerConfig
+	bin               string
+	execFn            ExecFunc
+	limiterMu         sync.RWMutex
+	subprocessLimiter sdk.SubprocessAcquireFunc
 }
 
 // NewBaseTracker constructs a Feishu Base sdk.Tracker.
 func NewBaseTracker(cfg config.FeishuBaseTrackerConfig) *BaseTracker {
 	bin, _ := ResolveNativeLarkCLI(cfg.CLIBin)
 	return &BaseTracker{cfg: cfg, bin: bin}
+}
+
+// SetSubprocessLimiter configures a fallback OS subprocess slot limiter used when ctx carries none.
+func (b *BaseTracker) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
+	if b == nil {
+		return
+	}
+	b.limiterMu.Lock()
+	b.subprocessLimiter = fn
+	b.limiterMu.Unlock()
+}
+
+func (b *BaseTracker) withFallbackLimiter(ctx context.Context) context.Context {
+	if b == nil || sdk.SubprocessLimiterFromContext(ctx) != nil {
+		return ctx
+	}
+	b.limiterMu.RLock()
+	fn := b.subprocessLimiter
+	b.limiterMu.RUnlock()
+	if fn != nil {
+		return sdk.WithSubprocessLimiter(ctx, fn)
+	}
+	return ctx
 }
 
 // Name returns "feishu_base".
@@ -1075,7 +1125,7 @@ func (b *BaseTracker) SyncTask(ctx context.Context, taskID, status string, field
 		args = append(args, "--record-id", recordID)
 	}
 	args = append(args, "--json", string(raw))
-	_, err = runLarkJSON(ctx, b.bin, b.execFn, args, "")
+	_, err = runLarkJSON(b.withFallbackLimiter(ctx), b.bin, b.execFn, args, "")
 	return err
 }
 
@@ -1119,6 +1169,12 @@ func runLarkJSONInDir(ctx context.Context, bin, dir string, execFn ExecFunc, arg
 		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 	}
+	release, acqErr := sdk.AcquireSubprocess(ctx)
+	if acqErr != nil {
+		return nil, acqErr
+	}
+	defer release()
+
 	var stdout, stderr string
 	var err error
 	if execFn != nil {

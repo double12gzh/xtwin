@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1398,5 +1399,182 @@ done
 	case <-wDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Listen hung when wedged child ignored SIGTERM")
+	}
+}
+
+func TestDingTalkSubprocessBudgetProtectsInteractiveCardAndDMFromBackgroundSaturation(t *testing.T) {
+	// Bounded semaphore: total=3, reservedInteractive=1 -> maxBackground=2.
+	var (
+		mu        sync.Mutex
+		inTotal   int
+		inBg      int
+		notify    = make(chan struct{})
+		maxSeenBg atomic.Int32
+	)
+	broadcast := func() {
+		close(notify)
+		notify = make(chan struct{})
+	}
+	limiter := func(ctx context.Context, interactive bool) (func(), error) {
+		mu.Lock()
+		for {
+			canAcquire := (interactive && inTotal < 3) || (!interactive && inBg < 2 && inTotal < 3)
+			if canAcquire {
+				break
+			}
+			waitCh := notify
+			mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-waitCh:
+				mu.Lock()
+			}
+		}
+		inTotal++
+		if !interactive {
+			inBg++
+			if int32(inBg) > maxSeenBg.Load() {
+				maxSeenBg.Store(int32(inBg))
+			}
+		}
+		mu.Unlock()
+		return func() {
+			mu.Lock()
+			inTotal--
+			if !interactive {
+				inBg--
+			}
+			broadcast()
+			mu.Unlock()
+		}, nil
+	}
+
+	// Real short-lived helper script acting as `dws`: background calls block until releaseGate file exists;
+	// interactive card/DM calls return immediately.
+	tmp := t.TempDir()
+	releaseFile := filepath.Join(tmp, "release-bg")
+	fakeDWS := filepath.Join(tmp, "dws-budget.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"cid_bg"*|*"+messages-resource-download"*)
+    if [ "$2" = "+messages-resource-download" ]; then
+      printf '\211PNG\r\n\032\nbg' > resource.bin
+    fi
+    while [ ! -f %q ]; do
+      sleep 0.02
+    done
+    printf '{"success":true,"messages":[]}'
+    ;;
+  *)
+    printf '{"success":true,"bizId":"biz_fast_1","messageId":"m_fast_1"}'
+    ;;
+esac
+`, releaseFile)
+	if err := os.WriteFile(fakeDWS, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:          true,
+		CLIBin:           fakeDWS,
+		SendAs:           "bot",
+		RobotCode:        "ding_robot_1",
+		ReplyMode:        "send",
+		RadarPollHistory: true,
+	})
+
+	bgCtx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), false), limiter)
+	intCtx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), limiter)
+
+	// Launch 3 background dws subprocess calls (2 group polling/sends + 1 attachment download).
+	// Only 2 may enter concurrently; the 3rd must wait on the background semaphore.
+	var bgWG sync.WaitGroup
+	bgErrs := make(chan error, 3)
+	for i := 0; i < 2; i++ {
+		bgWG.Add(1)
+		go func(idx int) {
+			defer bgWG.Done()
+			_, _, err := ch.HasActorActivitySince(bgCtx, "cid_bg", "m_bg_0", time.Now().Add(-time.Minute), []string{"DdOwner1"})
+			bgErrs <- err
+			_ = idx
+		}(i)
+	}
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		_, _, err := ch.DownloadAttachment(bgCtx, sdk.Event{
+			ID:       "ev_bg_dl",
+			ThreadID: "cid_bg",
+			Metadata: map[string]string{"message_id": "m_bg_1", "conversation_id": "cid_bg"},
+		}, sdk.AttachmentRef{Kind: "image", FileID: "media_bg_1"}, 1024*1024)
+		bgErrs <- err
+	}()
+
+	// Wait until both background slots are saturated.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		saturated := inBg == 2
+		mu.Unlock()
+		if saturated {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	gotBg := inBg
+	gotTot := inTotal
+	mu.Unlock()
+	if gotBg != 2 || gotTot != 2 || maxSeenBg.Load() > 2 {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		bgWG.Wait()
+		t.Fatalf("expected background dws subprocesses capped at 2 (leaving 1 reserved interactive slot), got inBg=%d inTotal=%d maxSeenBg=%d", gotBg, gotTot, maxSeenBg.Load())
+	}
+
+	// While background is 100% saturated (2 running + 1 queued), interactive card + DM dws calls MUST succeed immediately!
+	fastCardCtx, cardCancel := context.WithTimeout(intCtx, 1500*time.Millisecond)
+	defer cardCancel()
+	bizID, err := ch.SendApprovalCard(fastCardCtx, "dm:DdOwner1", sdk.ApprovalCard{
+		ApprovalID: "APR-URGENT-1",
+		Title:      "Urgent Approval",
+		Subject:    "Approve hotfix",
+		Summary:    "Ready",
+	})
+	if err != nil || bizID == "" {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		bgWG.Wait()
+		t.Fatalf("interactive SendApprovalCard starved under background saturation: bizID=%q err=%v", bizID, err)
+	}
+
+	fastDMCtx, dmCancel := context.WithTimeout(intCtx, 1500*time.Millisecond)
+	defer dmCancel()
+	if err := ch.Send(fastDMCtx, "dm:DdOwner1", "interactive DM reply", map[string]string{
+		sdk.MetaKeyChatType: "direct",
+		metaKeySenderOpenID: "DdOwner1",
+	}); err != nil {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		bgWG.Wait()
+		t.Fatalf("interactive DM Send starved under background saturation: %v", err)
+	}
+
+	// Release background gate and verify all 3 background calls finish cleanly with 0 leaked slots.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bgWG.Wait()
+	close(bgErrs)
+	for e := range bgErrs {
+		if e != nil {
+			t.Fatalf("background dws call failed after release: %v", e)
+		}
+	}
+	mu.Lock()
+	finalTot, finalBg := inTotal, inBg
+	mu.Unlock()
+	if finalTot != 0 || finalBg != 0 || maxSeenBg.Load() > 2 {
+		t.Fatalf("expected 0 leaked slots and maxSeenBg<=2, got total=%d bg=%d maxSeenBg=%d", finalTot, finalBg, maxSeenBg.Load())
 	}
 }

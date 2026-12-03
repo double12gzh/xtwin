@@ -160,13 +160,19 @@ func (e *Executor) Health(_ context.Context) sdk.HealthReport {
 }
 
 func (e *Executor) runCLI(ctx context.Context, args []string) (string, string, error) {
-	if e.execFn != nil {
-		return e.execFn(ctx, e.cfg.CLIBin, args)
-	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
+	}
+	release, acqErr := sdk.AcquireSubprocess(ctx)
+	if acqErr != nil {
+		return "", "", acqErr
+	}
+	defer release()
+
+	if e.execFn != nil {
+		return e.execFn(ctx, e.cfg.CLIBin, args)
 	}
 	cmd := exec.CommandContext(ctx, e.cfg.CLIBin, args...) // #nosec G204 -- user-configured multica CLI
 	var outBuf, errBuf bytes.Buffer

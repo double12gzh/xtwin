@@ -1267,4 +1267,21 @@ func TestGitVault_ConcurrentSeparateInstancesShareRootLock(t *testing.T) {
 	if err2 := <-done; err2 != nil || !acquired.Load() {
 		t.Fatalf("expected second lock holder to succeed after release, err=%v acquired=%v", err2, acquired.Load())
 	}
+
+	// 4. GitVault runGit acquires and releases subprocess limiter slots.
+	var gitAcquires, gitReleases atomic.Int32
+	gvLim, err := NewGitVault(vaultCfg, WithGitStore(st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	limCtx := sdk.WithSubprocessLimiter(ctx, func(_ context.Context, _ bool) (func(), error) {
+		gitAcquires.Add(1)
+		return func() { gitReleases.Add(1) }, nil
+	})
+	if _, err := gvLim.PrepareInboundSync(limCtx, true); err != nil {
+		t.Fatalf("PrepareInboundSync with limiter failed: %v", err)
+	}
+	if gitAcquires.Load() == 0 || gitAcquires.Load() != gitReleases.Load() {
+		t.Fatalf("expected GitVault git commands to acquire and release subprocess slots equally, acquires=%d releases=%d", gitAcquires.Load(), gitReleases.Load())
+	}
 }

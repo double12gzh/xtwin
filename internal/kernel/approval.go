@@ -138,6 +138,7 @@ func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject
 func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.ActionOutcome, error) {
 	start := time.Now()
 	ctx, _ = logger.EnsureRequestID(ctx, "act")
+	ctx = e.withSubprocessContext(ctx, true)
 
 	if !e.isAuthorizedApprover(ctx, act) {
 		e.recordAudit(ctx, act.ActorID, "approval."+act.Action, act.ApprovalID, approvalAuditDenied, "unauthorized operator", time.Since(start).Milliseconds())

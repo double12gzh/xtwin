@@ -53,15 +53,17 @@ func (a *app) newServeCmd() *cobra.Command {
 			}
 
 			eng := deps.newEngine()
-			eng.SetSubprocessBudget(kernel.DefaultSubprocessBudget())
+			budget := kernel.DefaultSubprocessBudget()
+			eng.SetSubprocessBudget(budget)
 			evTimeout := deps.cfg.EventTimeoutDuration()
 			dispatcher := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
-				Router:           eng.Router(),
-				VisionEnricher:   eng.VisionEnricher(),
-				DeferredStore:    deps.store,
-				DeferredTTL:      deps.cfg.Outbox.DeferredTTLDuration(),
-				DeferredMaxItems: deps.cfg.Outbox.DeferredMaxItems,
-				EventTimeout:     evTimeout,
+				Router:            eng.Router(),
+				VisionEnricher:    eng.VisionEnricher(),
+				SubprocessLimiter: budget.Acquire,
+				DeferredStore:     deps.store,
+				DeferredTTL:       deps.cfg.Outbox.DeferredTTLDuration(),
+				DeferredMaxItems:  deps.cfg.Outbox.DeferredMaxItems,
+				EventTimeout:      evTimeout,
 				Handler: func(hCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
 					handleServeChannelEvent(hCtx, evTimeout, eng, channel, ev)
 					return nil
@@ -181,6 +183,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	defer cancel()
 	hCtx = kernel.WithSourceChannel(hCtx, channel)
 	ev.Metadata = sanitizeInboundActionMetadata(ev.Metadata)
+	hCtx = eng.AttachSubprocessContext(hCtx, ev)
 	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" && ev.Metadata["menu_intent_id"] == "" && ev.Metadata["intent_id"] == "" {
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
