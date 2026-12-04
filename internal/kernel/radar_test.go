@@ -87,6 +87,19 @@ func (m *mockRadarPlainChannel) Health(_ context.Context) sdk.HealthReport {
 	return sdk.HealthReport{Name: m.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
 }
 
+func (m *mockRadarPlainChannel) OwnerDMThreadID(ownerID string) (string, bool) {
+	id := strings.TrimSpace(ownerID)
+	if id == "" {
+		return "", false
+	}
+	if strings.HasPrefix(id, "dm:") || strings.HasPrefix(id, "cid") {
+		return id, true
+	}
+	return "dm:" + id, true
+}
+
+func (m *mockRadarPlainChannel) DefaultThreadID() string { return "" }
+
 func (m *mockRadarPlainChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
