@@ -125,9 +125,9 @@ func (e *Engine) SetActionConfirmURLMinter(fn ActionConfirmURLMinter) {
 	if e == nil {
 		return
 	}
-	e.actConfirmMu.Lock()
-	e.actConfirmMinter = fn
-	e.actConfirmMu.Unlock()
+	e.actions.mu.Lock()
+	e.actions.minter = fn
+	e.actions.mu.Unlock()
 }
 
 // MintActionConfirmURL returns a signed `/act/{token}` confirmation URL (24h TTL) when a Web Console minter
@@ -136,9 +136,9 @@ func (e *Engine) MintActionConfirmURL(apr store.Approval) string {
 	if e == nil || strings.TrimSpace(apr.ID) == "" {
 		return ""
 	}
-	e.actConfirmMu.RLock()
-	fn := e.actConfirmMinter
-	e.actConfirmMu.RUnlock()
+	e.actions.mu.RLock()
+	fn := e.actions.minter
+	e.actions.mu.RUnlock()
 	if fn != nil {
 		return strings.TrimSpace(fn(apr, DefaultActionConfirmTTL))
 	}
