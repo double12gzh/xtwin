@@ -1253,6 +1253,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
+	if e.plugins == nil {
+		return HandleResult{}, errcode.ErrExecutorFailed.
+			WithMsg("executor plugin host is not configured").
+			WithHint("initialize the kernel with a plugin host or register a builtin executor")
+	}
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		return HandleResult{}, errcode.ErrExecutorFailed.
@@ -1329,7 +1334,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 			leaderDisp, leaderReply, leaderThreadID, leaderErr := stormFlight.Outcome()
 			if leaderErr != nil {
-				return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(leaderErr.Error()).Wrap(leaderErr)
+				return HandleResult{}, errcode.ErrExecutorFailed.
+					WithMsg(logger.RedactSecrets(leaderErr.Error())).
+					Wrap(leaderErr)
 			}
 			executed = true
 			durationMS := time.Since(start).Milliseconds()
