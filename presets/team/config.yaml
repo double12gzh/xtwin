@@ -16,7 +16,7 @@ identity:
 gate:
   mode: ALL_MANUAL # Safe enterprise default: require human approval before mutating work
   paused: false
-  owner_ids: [] # Populate allowed operator IDs (e.g. from .env XTWIN_OWNER_IDS)
+  owner_ids: [] # Populate allowed operator IDs (e.g. from .env XTWIN_OWNER_IDS); with no owners, channel actors never auto-pass and only the web/CLI control plane may approve
 
 roles:
   default: triage
