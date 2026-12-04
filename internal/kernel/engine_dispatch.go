@@ -184,42 +184,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	ev, text, meta = p.ev, p.text, p.meta
 
 	// Stage 1b: deterministic admission is now enforced inside stageAdmission.
-	// Stage 1b: before_route governance hooks.
-	var overrideAgent string
-	if e.plugins != nil {
-		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
-			Stage:     sdk.HookStageBeforeRoute,
-			RequestID: ev.RequestID,
-			Channel:   ev.Channel,
-			ActorID:   ev.ActorID,
-			Text:      text,
-			Metadata:  meta,
-		})
-		if err != nil {
-			return HandleResult{}, err
-		}
-		if !dec.Allow {
-			reason := nonEmpty(dec.DenyReason, "blocked at before_route")
-			e.recordAudit(ctx, ev.ActorID, auditActionBeforeRoute, ev.Channel, "denied", reason, time.Since(start).Milliseconds())
-			return HandleResult{}, errcode.ErrHookDenied.WithMsg(reason)
-		}
-		if dec.MutatedText != "" {
-			text = dec.MutatedText
-		}
-		mergeMap(meta, dec.ExtraMeta)
-		overrideAgent = strings.TrimSpace(dec.OverrideAgent)
-		if dec.ShortCircuit {
-			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
-			durationMS := time.Since(start).Milliseconds()
-			e.recordAudit(ctx, ev.ActorID, auditActionBeforeRoute, nonEmpty(ev.Channel, "cli"), status, "short-circuited by before_route hook", durationMS)
-			return HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     status,
-				Reply:      dec.ShortCircuitReply,
-				DurationMS: durationMS,
-			}, nil
-		}
+	if ex := e.stageBeforeRoute(ctx, p); ex != nil {
+		return ex.result, ex.err
 	}
+	ev, text, meta = p.ev, p.text, p.meta
 
 	// Stage 2: deterministic zero-token event-aware routing.
 	evForRoute := ev
@@ -252,8 +220,8 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}, nil
 	}
 
-	if overrideAgent != "" {
-		if resolvedName, resolvedLabel, ok := e.resolveKnownAgent(overrideAgent); ok {
+	if p.overrideAgent != "" {
+		if resolvedName, resolvedLabel, ok := e.resolveKnownAgent(p.overrideAgent); ok {
 			prevAgent := route.AgentName
 			route.AgentName = resolvedName
 			route.Label = resolvedLabel
@@ -262,11 +230,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 				time.Since(start).Milliseconds())
 		} else {
 			logger.Warn(ctx, "ignoring unknown override_agent from before_route hook",
-				zap.String("override_agent", overrideAgent),
+				zap.String("override_agent", p.overrideAgent),
 				zap.String("fallback_agent", route.AgentName),
 			)
-			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, overrideAgent, "ignored",
-				fmt.Sprintf("unknown override_agent %q; keeping %q", overrideAgent, route.AgentName),
+			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, p.overrideAgent, "ignored",
+				fmt.Sprintf("unknown override_agent %q; keeping %q", p.overrideAgent, route.AgentName),
 				time.Since(start).Milliseconds())
 		}
 	}
@@ -776,5 +744,49 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 	}
 
 	p.ev, p.text, p.meta = ev, text, meta
+	return nil
+}
+
+// stageBeforeRoute implements Stage 1b: before_route governance hooks. It may mutate
+// p.text/p.meta and records p.overrideAgent for the router override later in the pipeline.
+// A non-nil stageExit short-circuits HandleEvent (denied, error, or hook-requested fast reply).
+func (e *Engine) stageBeforeRoute(ctx context.Context, p *dispatchPipeline) *stageExit {
+	if e.plugins == nil {
+		return nil
+	}
+	text, meta := p.text, p.meta
+	dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
+		Stage:     sdk.HookStageBeforeRoute,
+		RequestID: p.ev.RequestID,
+		Channel:   p.ev.Channel,
+		ActorID:   p.ev.ActorID,
+		Text:      text,
+		Metadata:  meta,
+	})
+	if err != nil {
+		return &stageExit{err: err}
+	}
+	if !dec.Allow {
+		reason := nonEmpty(dec.DenyReason, "blocked at before_route")
+		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, p.ev.Channel, "denied", reason, time.Since(p.start).Milliseconds())
+		return &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
+	}
+	if dec.MutatedText != "" {
+		p.text = dec.MutatedText
+	}
+	mergeMap(meta, dec.ExtraMeta)
+	p.meta = meta
+	p.overrideAgent = strings.TrimSpace(dec.OverrideAgent)
+	if dec.ShortCircuit {
+		status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+		durationMS := time.Since(p.start).Milliseconds()
+		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, nonEmpty(p.ev.Channel, "cli"), status, "short-circuited by before_route hook", durationMS)
+		return &stageExit{result: HandleResult{
+			RequestID:  p.ev.RequestID,
+			Status:     status,
+			Reply:      dec.ShortCircuitReply,
+			DurationMS: durationMS,
+		}}
+	}
 	return nil
 }
