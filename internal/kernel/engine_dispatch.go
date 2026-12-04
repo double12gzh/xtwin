@@ -290,18 +290,25 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if ex := e.stageGate(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
-	gate := p.gate
-
 	if ex := e.stageBeforeDispatch(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
-	untrusted := p.untrusted
 
 	execImpl, ex := e.stageExecutor(ctx, p)
 	if ex != nil {
 		return ex.result, ex.err
 	}
 
+	return e.runDispatch(ctx, p, execImpl)
+}
+
+// runDispatch executes the post-admission pipeline: knowledge lookup, prompt composition,
+// storm coalescing, worktree preparation, executor invocation, after_result hooks, and DM-draft interception.
+func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor) (res HandleResult, retErr error) {
+	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
+	_ = text
+	gate := p.gate
+	untrusted := p.untrusted
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 
 	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
@@ -414,7 +421,6 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}, nil
 }
 
-// HasSeenEventFor returns true if (channel, id) has already been recorded in persistent inbound_dedup (or fallback cache).
 func (e *Engine) HasSeenEventFor(ctx context.Context, channel, id string) bool {
 	evID := strings.TrimSpace(id)
 	if evID == "" {
