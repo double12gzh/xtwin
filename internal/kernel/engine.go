@@ -1169,7 +1169,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
-	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
+	if gate.Mode == config.GateAllManual && !e.isConfiguredOwner(ev.ActorID) {
 		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
 		prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
@@ -1639,6 +1639,19 @@ func (e *Engine) checkBudget(ctx context.Context, actor, target string, start ti
 		return errcode.ErrBudgetExceeded.WithMsg(msg)
 	}
 	return nil
+}
+
+// hasConfiguredOwners reports whether any non-empty gate.owner_ids entry exists.
+func (e *Engine) hasConfiguredOwners() bool {
+	if e == nil || e.cfg == nil {
+		return false
+	}
+	for _, id := range e.cfg.Gate.OwnerIDs {
+		if strings.TrimSpace(id) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) resolveExecutorName(agentName, gateExecutor string) string {

@@ -439,7 +439,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 }
 
 func (e *Engine) isAuthorizedApprover(ctx context.Context, act sdk.ActionEvent) bool {
-	if e.router.IsOwnerAllowed(act.ActorID) {
+	if e.hasConfiguredOwners() && e.router.IsOwnerAllowed(act.ActorID) {
 		return true
 	}
 	if !IsTrustedControlPlane(ctx) {
