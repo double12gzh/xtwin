@@ -608,3 +608,19 @@ func TestPresetsLoadAndUncommentedRFC004(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateRejectsUnknownRenderMode(t *testing.T) {
+	cfg := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": {}},
+		Executor: ExecutorConfig{RenderMode: "html"},
+	}
+	if err := cfg.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for unknown render_mode, got %v", err)
+	}
+	cfg.Executor.RenderMode = "compact"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected compact render_mode to validate, got %v", err)
+	}
+}

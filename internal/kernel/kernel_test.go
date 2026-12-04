@@ -452,8 +452,11 @@ func TestEngineControlAliasesEngineSwitchAndDynamicHelp(t *testing.T) {
 	if err != nil || dispRes.Reply != "alt:check" {
 		t.Fatalf("expected dispatch on alt executor, got %#v err=%v", dispRes, err)
 	}
-	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_base_token"] != "app_demo" || alt.lastMeta["default_table_id"] != "tbl_demo" || alt.lastMeta["radar_mode"] != "AUTO_LOW_RISK" || alt.lastMeta["thread_id"] != "oc_demo_thread" {
+	if alt.lastMeta["reply_prefix"] != "[XTwin]" || alt.lastMeta["default_table_id"] != "tbl_demo" || alt.lastMeta["radar_mode"] != "AUTO_LOW_RISK" || alt.lastMeta["thread_id"] != "oc_demo_thread" {
 		t.Fatalf("expected enriched metadata on dispatch, got %#v", alt.lastMeta)
+	}
+	if _, leaked := alt.lastMeta["default_base_token"]; leaked {
+		t.Fatalf("live tracker credential must never be injected into model-visible metadata, got %#v", alt.lastMeta)
 	}
 }
 

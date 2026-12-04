@@ -934,9 +934,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta["reply_prefix"] = e.cfg.Identity.ReplyPrefix
 	}
 	if e.cfg.Trackers.FeishuBase != nil && e.cfg.Trackers.FeishuBase.Enabled {
-		if e.cfg.Trackers.FeishuBase.BaseToken != "" && meta["default_base_token"] == "" {
-			meta["default_base_token"] = e.cfg.Trackers.FeishuBase.BaseToken
-		}
+		// Never place live credentials (base tokens) into model-visible prompt metadata.
 		if e.cfg.Trackers.FeishuBase.TableID != "" && meta["default_table_id"] == "" {
 			meta["default_table_id"] = e.cfg.Trackers.FeishuBase.TableID
 		}

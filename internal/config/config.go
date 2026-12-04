@@ -1226,6 +1226,11 @@ func (c *Config) Validate() error {
 	default:
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported gate.mode %q (expected AUTO, AUTO_LOW_RISK, or ALL_MANUAL)", c.Gate.Mode))
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Executor.RenderMode)) {
+	case "", "markdown", "compact":
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.render_mode %q is invalid (expected markdown or compact)", c.Executor.RenderMode))
+	}
 	if len(c.Agents) == 0 {
 		return errcode.ErrConfigInvalid.WithMsg("at least one agent must be configured under agents")
 	}
