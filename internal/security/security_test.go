@@ -150,3 +150,39 @@ func mustWrite(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestScanReportsUninspectedArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: payload\nkind: pack\ntransport: declarative\n")
+	// NUL bytes make the file binary; it must surface as a finding instead of vanishing silently.
+	mustWrite(t, filepath.Join(dir, "payload.bin"), "\x00\x01\x02ELF\x00not-inspected")
+	// Oversized text beyond the scan limit.
+	big := strings.Repeat("a", maxScanFileBytes+1)
+	mustWrite(t, filepath.Join(dir, "huge.txt"), big)
+	// Excluded directory whose contents never get inspected.
+	if err := os.MkdirAll(filepath.Join(dir, "dist"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "dist", "bundle.js"), "console.log('hidden')\n")
+
+	rep, err := Scan(context.Background(), dir, ScanOptions{})
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	rules := map[string]Finding{}
+	for _, f := range rep.Findings {
+		rules[f.RuleID] = f
+	}
+	if _, ok := rules["SC04"]; !ok {
+		t.Fatalf("expected SC04 binary finding, got %#v", rep.Findings)
+	}
+	if _, ok := rules["SC03"]; !ok {
+		t.Fatalf("expected SC03 oversized finding, got %#v", rep.Findings)
+	}
+	if _, ok := rules["SC05"]; !ok {
+		t.Fatalf("expected SC05 skipped-directory finding, got %#v", rep.Findings)
+	}
+	if rep.Verdict == VerdictPassed {
+		t.Fatalf("expected a non-passed verdict when a binary payload is present, got %#v", rep)
+	}
+}

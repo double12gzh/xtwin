@@ -282,11 +282,33 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 
 		if d.Size() > maxScanFileBytes {
 			stats.FilesSkipped++
+			findings = append(findings, Finding{
+				RuleID:           "SC03",
+				Category:         "supply_chain",
+				OriginalSeverity: SeverityMedium,
+				Severity:         SeverityMedium,
+				File:             relPath,
+				FileRole:         classifyFileRole(relPath, d.Mode()),
+				Message:          fmt.Sprintf("file is %d bytes and exceeds the %d-byte scan limit; contents were not inspected", d.Size(), maxScanFileBytes),
+			})
 			return
 		}
 		raw, readErr := os.ReadFile(fullPath) // #nosec G304 -- confined within validated target root
-		if readErr != nil || isBinaryData(raw) {
+		if readErr != nil {
 			stats.FilesSkipped++
+			return
+		}
+		if isBinaryData(raw) {
+			stats.FilesSkipped++
+			findings = append(findings, Finding{
+				RuleID:           "SC04",
+				Category:         "supply_chain",
+				OriginalSeverity: SeverityHigh,
+				Severity:         SeverityHigh,
+				File:             relPath,
+				FileRole:         classifyFileRole(relPath, d.Mode()),
+				Message:          "binary or compiled artifact was not inspected; unverifiable payloads are high risk",
+			})
 			return
 		}
 
@@ -309,6 +331,15 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 					rel = filepath.ToSlash(rel)
 					if d.IsDir() {
 						if path != rootReal && shouldSkipDir(d.Name()) {
+							stats.FilesSkipped++
+							findings = append(findings, Finding{
+								RuleID:           "SC05",
+								Category:         "supply_chain",
+								OriginalSeverity: SeverityLow,
+								Severity:         SeverityLow,
+								File:             rel + "/",
+								Message:          fmt.Sprintf("directory %q is excluded from the static scan; contents were not inspected", d.Name()),
+							})
 							return filepath.SkipDir
 						}
 					} else if fi, infoErr := d.Info(); infoErr == nil {
