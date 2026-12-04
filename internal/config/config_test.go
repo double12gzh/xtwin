@@ -624,3 +624,54 @@ func TestValidateRejectsUnknownRenderMode(t *testing.T) {
 		t.Fatalf("expected compact render_mode to validate, got %v", err)
 	}
 }
+
+func TestEnvOverridesBeatYAMLForSecretBearingFields(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+workspace:
+  name: envtest
+roles:
+  default: buddy
+agents:
+  buddy: {}
+executor:
+  type: echo
+channels:
+  feishu:
+    enabled: true
+    app_id: yaml-app
+    default_chat_id: yaml-chat
+trackers:
+  feishu_base:
+    enabled: true
+    base_token: yaml-token
+    table_id: yaml-table
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FEISHU_APP_ID", "env-app")
+	t.Setenv("FEISHU_DEFAULT_CHAT_ID", "env-chat")
+	t.Setenv("FEISHU_DEFAULT_BASE_TOKEN", "env-token")
+
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Channels.Feishu == nil {
+		t.Fatal("expected feishu channel config")
+	}
+	if cfg.Channels.Feishu.AppID != "env-app" {
+		t.Fatalf("expected env FEISHU_APP_ID to win, got %q", cfg.Channels.Feishu.AppID)
+	}
+	if cfg.Channels.Feishu.DefaultChatID != "env-chat" {
+		t.Fatalf("expected env FEISHU_DEFAULT_CHAT_ID to win, got %q", cfg.Channels.Feishu.DefaultChatID)
+	}
+	if cfg.Trackers.FeishuBase == nil || cfg.Trackers.FeishuBase.BaseToken != "env-token" {
+		t.Fatalf("expected env FEISHU_DEFAULT_BASE_TOKEN to win, got %#v", cfg.Trackers.FeishuBase)
+	}
+	if cfg.Trackers.FeishuBase.TableID != "yaml-table" {
+		t.Fatalf("expected YAML table_id preserved when env is unset, got %q", cfg.Trackers.FeishuBase.TableID)
+	}
+}
