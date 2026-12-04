@@ -519,3 +519,42 @@ func TestPiExecutorAcquiresSubprocessSlot(t *testing.T) {
 		t.Fatalf("expected 1 subprocess acquire/release in PiExecutor, got acquires=%d releases=%d", acquires, releases)
 	}
 }
+
+func TestPiRejectsTruncatedStreamWithoutSettled(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{
+		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"partial"}]}}`,
+	}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "agent_settled") {
+		t.Fatalf("expected truncated-stream error mentioning agent_settled, got %v", err)
+	}
+}
+
+func TestPiRejectsUnparseableStream(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{stream: "not-json\n{{{\n"}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "no parseable JSONL events") {
+		t.Fatalf("expected unparseable-stream error, got %v", err)
+	}
+}
+
+func TestPiSessionLocksAreReclaimed(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	for _, key := range []string{"a", "b", "c"} {
+		unlock := ex.lockSession(key)
+		ex.mu.Lock()
+		if len(ex.keyLocks) == 0 {
+			ex.mu.Unlock()
+			t.Fatalf("expected an active lock entry for %q", key)
+		}
+		ex.mu.Unlock()
+		unlock()
+	}
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	if len(ex.keyLocks) != 0 {
+		t.Fatalf("expected idle session locks reclaimed, still have %d entries", len(ex.keyLocks))
+	}
+}
