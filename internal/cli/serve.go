@@ -267,14 +267,16 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 				menuMeta["menu_buttons_json"] = buttonsJSON
 			}
 			if ev.Metadata != nil {
-				if biz := strings.TrimSpace(ev.Metadata["biz_id"]); biz != "" {
-					menuMeta["existing_biz_id"] = biz
+				if explicit := strings.TrimSpace(ev.Metadata["existing_message_id"]); explicit != "" {
+					menuMeta["existing_message_id"] = explicit
 				}
-				if existingMsgID := resolveExistingMenuMessageID(ev); existingMsgID != "" {
-					menuMeta["existing_message_id"] = existingMsgID
+				if v := strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]); v != "" {
+					menuMeta[sdk.MetaKeyChatType] = v
 				}
-				for _, k := range []string{sdk.MetaKeyChatType, "sender_open_dingtalk_id", "event_type"} {
-					if v := strings.TrimSpace(ev.Metadata[k]); v != "" {
+			}
+			if ctxCh, ok := channel.(sdk.MenuCardContextChannel); ok {
+				for k, v := range ctxCh.MenuCardContext(ev) {
+					if strings.TrimSpace(v) != "" {
 						menuMeta[k] = v
 					}
 				}
@@ -299,32 +301,6 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			)
 		}
 	}
-}
-
-func resolveExistingMenuMessageID(ev sdk.Event) string {
-	if ev.Metadata == nil {
-		return ""
-	}
-	if explicit := strings.TrimSpace(ev.Metadata["existing_message_id"]); explicit != "" {
-		return explicit
-	}
-	isActionOrCard := strings.EqualFold(strings.TrimSpace(ev.Kind), "action") ||
-		strings.EqualFold(strings.TrimSpace(ev.Kind), "card") ||
-		strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" ||
-		strings.TrimSpace(ev.Metadata["intent_id"]) != ""
-	if !isActionOrCard {
-		return ""
-	}
-	if mid := strings.TrimSpace(ev.Metadata["message_id"]); strings.HasPrefix(mid, "om_") {
-		return mid
-	}
-	if cbTok := strings.TrimSpace(ev.Metadata[sdk.MetaKeyCallbackToken]); cbTok != "" {
-		return cbTok
-	}
-	if mid := strings.TrimSpace(ev.Metadata["message_id"]); mid != "" {
-		return mid
-	}
-	return strings.TrimSpace(ev.Metadata["biz_id"])
 }
 
 func replyMeta(ev sdk.Event) map[string]string {
