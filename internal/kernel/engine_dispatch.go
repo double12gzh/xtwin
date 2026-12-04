@@ -239,6 +239,8 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
+	p.route = route
+
 	// Stage 3b: route-level observe shadow mode (zero LLM execution, zero approvals, zero external reply).
 	if e.resolveAgentAdmissionMode(route.AgentName) == config.AdmissionModeObserve {
 		durationMS := time.Since(start).Milliseconds()
@@ -264,45 +266,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 	gate := p.gate
 
-	// Stage 5: before_dispatch governance hooks.
-
-	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
-	if e.plugins != nil {
-		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
-			Stage:     sdk.HookStageBeforeDispatch,
-			RequestID: ev.RequestID,
-			Channel:   ev.Channel,
-			ActorID:   ev.ActorID,
-			AgentName: route.AgentName,
-			Text:      untrusted,
-			Metadata:  meta,
-		})
-		if err != nil {
-			return HandleResult{}, err
-		}
-		if !dec.Allow {
-			reason := nonEmpty(dec.DenyReason, "blocked at before_dispatch")
-			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, "denied", reason, time.Since(start).Milliseconds())
-			return HandleResult{}, errcode.ErrHookDenied.WithMsg(reason)
-		}
-		if dec.MutatedText != "" {
-			untrusted = dec.MutatedText
-		}
-		mergeMap(meta, dec.ExtraMeta)
-		if dec.ShortCircuit {
-			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
-			durationMS := time.Since(start).Milliseconds()
-			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, status, "short-circuited by before_dispatch hook", durationMS)
-			return HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     status,
-				Route:      route,
-				Reply:      dec.ShortCircuitReply,
-				GateState:  &gate,
-				DurationMS: durationMS,
-			}, nil
-		}
+	if ex := e.stageBeforeDispatch(ctx, p); ex != nil {
+		return ex.result, ex.err
 	}
+	untrusted := p.untrusted
 
 	// Stage 6: budget hard-stop guardrail, secure prompt composition & executor resolution.
 	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
@@ -820,5 +787,54 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 
 	p.meta = meta
 	p.route = route
+	return nil
+}
+
+// stageBeforeDispatch implements Stage 5: before_dispatch governance hooks. It composes the
+// fenced untrusted content (p.untrusted) and applies hook mutations/denials.
+func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+
+	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	if e.plugins != nil {
+		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
+			Stage:     sdk.HookStageBeforeDispatch,
+			RequestID: ev.RequestID,
+			Channel:   ev.Channel,
+			ActorID:   ev.ActorID,
+			AgentName: route.AgentName,
+			Text:      untrusted,
+			Metadata:  meta,
+		})
+		if err != nil {
+			return &stageExit{err: err}
+		}
+		if !dec.Allow {
+			reason := nonEmpty(dec.DenyReason, "blocked at before_dispatch")
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, "denied", reason, time.Since(start).Milliseconds())
+			return &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
+		}
+		if dec.MutatedText != "" {
+			untrusted = dec.MutatedText
+		}
+		mergeMap(meta, dec.ExtraMeta)
+		if dec.ShortCircuit {
+			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, status, "short-circuited by before_dispatch hook", durationMS)
+			return &stageExit{
+				result: HandleResult{
+					RequestID:  ev.RequestID,
+					Status:     status,
+					Route:      route,
+					Reply:      dec.ShortCircuitReply,
+					GateState:  &p.gate,
+					DurationMS: durationMS,
+				},
+			}
+		}
+	}
+	p.untrusted = untrusted
+	p.meta = meta
 	return nil
 }
