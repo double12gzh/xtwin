@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -140,7 +141,6 @@ const (
 	auditActionBeforeDispatch   = "event.before_dispatch"
 	auditActionRouteOverride    = "event.route_override"
 	metricOtherLabel            = "other"
-	metricChannelFeishu         = "feishu"
 	metricStatusDenied          = "denied"
 	metricStatusDuplicate       = "duplicate"
 	metricStatusError           = "error"
@@ -534,15 +534,20 @@ func (e *Engine) recordObserveShadowMetric() {
 	e.metricsMu.Unlock()
 }
 
+// reMetricChannelLabel bounds metric label cardinality without enumerating vendors:
+// registered channel names are short lowercase identifiers, anything else collapses
+// to the generic "other" bucket.
+var reMetricChannelLabel = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
 func sanitizeMetricChannel(ch string) string {
-	switch strings.ToLower(strings.TrimSpace(ch)) {
-	case "":
+	lower := strings.ToLower(strings.TrimSpace(ch))
+	if lower == "" {
 		return RouteModeDefault
-	case controlChannelCLI, controlChannelWeb, metricChannelFeishu, "telegram", "dingtalk", "slack", "discord", "webhook", RouteModeDefault, "deferred":
-		return strings.ToLower(strings.TrimSpace(ch))
-	default:
-		return metricOtherLabel
 	}
+	if reMetricChannelLabel.MatchString(lower) {
+		return lower
+	}
+	return metricOtherLabel
 }
 
 func sanitizeMetricStatus(st string) string {
@@ -1866,8 +1871,8 @@ func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Appro
 		return
 	}
 	tok := strings.TrimSpace(apr.ExternalRef)
-	if strings.EqualFold(ch.Name(), "telegram") && !strings.Contains(tok, ":") && strings.TrimSpace(apr.ThreadID) != "" {
-		tok = strings.TrimSpace(apr.ThreadID) + ":" + tok
+	if ref, ok := ch.(sdk.CardRefChannel); ok {
+		tok = ref.ResolveCallbackRef(tok, strings.TrimSpace(apr.ThreadID))
 	}
 	if err := ic.UpdateCallbackCard(ctx, tok, outcome, actorID); err != nil {
 		logger.Warn(ctx, "failed updating interactive callback card after /edit",
@@ -1949,7 +1954,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	if plainCh == nil {
 		return
 	}
-	plainThread := e.resolveOwnerDMThread(plainCh.Name())
+	plainThread := e.resolveOwnerDMThread(ctx, plainCh.Name())
 	if plainThread == "" {
 		plainThread = targetThread
 	}
