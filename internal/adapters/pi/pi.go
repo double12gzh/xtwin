@@ -204,6 +204,15 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			WithHint(hint).
 			Wrap(runErr)
 	}
+	if parsed.EventsParsed == 0 {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s produced no parseable JSONL events (%d malformed lines)", dialect, parsed.MalformedLines)).
+			WithHint(fmt.Sprintf("verify %q emits the expected JSON event stream", e.cfg.CLIBin))
+	}
+	if !parsed.Settled {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s stream ended before agent_settled; response may be truncated", dialect))
+	}
 	if parsed.Aborted {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s run was aborted before completion", dialect))

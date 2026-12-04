@@ -311,7 +311,7 @@ func TestPiExecutorSanitizesGitEnvAndRejectsDangerousRepoConfig(t *testing.T) {
 
 	wsDir := t.TempDir()
 	runner := &stubRunner{
-		stream: `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+		stream: `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}` + "\n" + `{"type":"agent_settled","aborted":false}`,
 	}
 	ex := New(config.PiExecutorConfig{Enabled: true, CLIBin: "pi"}, wsDir, nil)
 	ex.runner = runner
@@ -502,7 +502,7 @@ func TestGroupTopicChainSessionKeyIsolationAndReset(t *testing.T) {
 func TestPiExecutorAcquiresSubprocessSlot(t *testing.T) {
 	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
 	ex.runner = &stubRunner{
-		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}` + "\n" + `{"type":"agent_settled","aborted":false}`,
 	}
 	var acquires, releases int
 	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), func(_ context.Context, interactive bool) (func(), error) {
