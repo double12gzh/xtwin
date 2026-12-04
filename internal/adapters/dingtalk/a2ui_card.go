@@ -1005,6 +1005,53 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 	return out
 }
 
+// Compile-time proof of the optional channel seams implemented by this adapter.
+var (
+	_ sdk.MenuCardContextChannel = (*Channel)(nil)
+	_ sdk.OwnerDMChannel         = (*Channel)(nil)
+	_ sdk.CardRefChannel         = (*Channel)(nil)
+)
+
+// MenuCardContext implements sdk.MenuCardContextChannel with the DingTalk identifiers
+// needed to update a previously delivered menu card in place.
+func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
+	out := map[string]string{}
+	if ev.Metadata == nil {
+		return out
+	}
+	if biz := strings.TrimSpace(ev.Metadata["biz_id"]); biz != "" {
+		out["existing_biz_id"] = biz
+		out["biz_id"] = biz
+	}
+	if v := strings.TrimSpace(ev.Metadata["sender_open_dingtalk_id"]); v != "" {
+		out["sender_open_dingtalk_id"] = v
+	}
+	if v := strings.TrimSpace(ev.Metadata["event_type"]); v != "" {
+		out["event_type"] = v
+	}
+	return out
+}
+
+// OwnerDMThreadID implements sdk.OwnerDMChannel: bare open IDs become dm:<id> threads.
+func (c *Channel) OwnerDMThreadID(ownerID string) (string, bool) {
+	id := strings.TrimSpace(ownerID)
+	if id == "" {
+		return "", false
+	}
+	if strings.HasPrefix(id, "dm:") || strings.HasPrefix(id, "cid") {
+		return id, true
+	}
+	return "dm:" + id, true
+}
+
+// DefaultThreadID implements sdk.OwnerDMChannel.
+func (c *Channel) DefaultThreadID() string { return strings.TrimSpace(c.cfg.DefaultChatID) }
+
+// ResolveCallbackRef implements sdk.CardRefChannel: DingTalk tracks cards by biz ID.
+func (c *Channel) ResolveCallbackRef(externalRef, _ string) string {
+	return strings.TrimSpace(externalRef)
+}
+
 func sanitizeSurfaceID(raw string) string {
 	var b strings.Builder
 	for _, r := range strings.TrimSpace(raw) {
