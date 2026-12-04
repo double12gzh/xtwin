@@ -307,7 +307,11 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 			return sdk.ActionOutcome{}, err
 		}
 		var pendingPayload ApprovalPayload
-		_ = json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload)
+		if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
+			return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+				fmt.Sprintf("approval %s carries corrupt payload json: %v", current.ID, decodeErr),
+			)
+		}
 		if strings.TrimSpace(act.SelectedOption) == "" && act.Metadata != nil {
 			if mSel := strings.TrimSpace(act.Metadata["selected_option"]); mSel != "" {
 				act.SelectedOption = mSel
@@ -330,7 +334,11 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 				return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("knowledge engine is disabled or kb_promote handler is not configured")
 			}
 			var pendingPayload ApprovalPayload
-			_ = json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload)
+			if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
+				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+					fmt.Sprintf("approval %s carries corrupt payload json: %v", current.ID, decodeErr),
+				)
+			}
 			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
 			promoteReq := buildKBPromoteRequest(current, pendingPayload, act.ActorID, allowOverwrite)
 			if verifyErr := promoter.VerifyDraft(ctx, promoteReq); verifyErr != nil {
@@ -342,7 +350,11 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}
 		if strings.EqualFold(current.Kind, ApprovalKindKBGraduate) && targetStatus == store.ApprovalApproved {
 			var pendingPayload ApprovalPayload
-			_ = json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload)
+			if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
+				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+					fmt.Sprintf("approval %s carries corrupt payload json: %v", current.ID, decodeErr),
+				)
+			}
 			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
 			gradReq := e.buildKBGraduateRequest(current, pendingPayload, act.ActorID, allowOverwrite)
 			if verifyErr := e.verifyKBGraduate(ctx, gradReq); verifyErr != nil {
@@ -371,7 +383,11 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	defer e.InvalidateMenuCache()
 
 	var payload ApprovalPayload
-	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+	if decodeErr := json.Unmarshal([]byte(apr.PayloadJSON), &payload); decodeErr != nil {
+		return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+			fmt.Sprintf("approval %s carries corrupt payload json: %v", apr.ID, decodeErr),
+		)
+	}
 
 	switch action {
 	case actionSendDraftReply:
@@ -708,6 +724,10 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		gateExec = gs.ExecutorType
 	}
 	execName := e.resolveExecutorName(apr.TargetAgent, gateExec)
+	if e.plugins == nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg("executor plugin host is not configured")
+	}
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
@@ -841,7 +861,12 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		}
 		if out.Cached {
 			if out.ResultJSON != "" {
-				_ = json.Unmarshal([]byte(out.ResultJSON), &dispRes)
+				if decodeErr := json.Unmarshal([]byte(out.ResultJSON), &dispRes); decodeErr != nil {
+					_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+					return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+						fmt.Sprintf("cached effect result for approval %s is corrupt: %v", apr.ID, decodeErr),
+					)
+				}
 			}
 			if dispRes.Executor == "" {
 				dispRes.Executor = execImpl.Name()
@@ -975,7 +1000,12 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 			return sdk.ActionOutcome{}, execErr
 		}
 		if out.Cached && out.ResultJSON != "" {
-			_ = json.Unmarshal([]byte(out.ResultJSON), &promoteRes)
+			if decodeErr := json.Unmarshal([]byte(out.ResultJSON), &promoteRes); decodeErr != nil {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+					fmt.Sprintf("cached effect result for approval %s is corrupt: %v", apr.ID, decodeErr),
+				)
+			}
 		}
 	} else {
 		var execErr error
@@ -1112,7 +1142,12 @@ func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payl
 			return sdk.ActionOutcome{}, execErr
 		}
 		if out.Cached && out.ResultJSON != "" {
-			_ = json.Unmarshal([]byte(out.ResultJSON), &gradRes)
+			if decodeErr := json.Unmarshal([]byte(out.ResultJSON), &gradRes); decodeErr != nil {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+					fmt.Sprintf("cached effect result for approval %s is corrupt: %v", apr.ID, decodeErr),
+				)
+			}
 		}
 	} else {
 		var execErr error

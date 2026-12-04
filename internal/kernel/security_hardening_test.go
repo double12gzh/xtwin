@@ -115,3 +115,25 @@ func TestAllManualGateFailsClosedWithoutOwners(t *testing.T) {
 		t.Fatalf("expected ErrUnauthorized when no owners are configured, got %v", err)
 	}
 }
+
+func TestEngineWithoutPluginHostReturnsErrorInsteadOfPanicking(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "N", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, nil)
+
+	if _, err := eng.HandleEvent(ctx, sdk.Event{ID: "n-1", Channel: "cli", ActorID: "u1", Text: "hi"}); !errors.Is(err, errcode.ErrExecutorFailed) {
+		t.Fatalf("expected ErrExecutorFailed for nil plugin host, got %v", err)
+	}
+}
