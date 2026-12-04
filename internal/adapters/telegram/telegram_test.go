@@ -571,3 +571,27 @@ func TestTelegramInteractiveMenuCardCallbackAndEditInPlace(t *testing.T) {
 		t.Fatalf("unexpected editMessageText target: %#v", secondPayload)
 	}
 }
+
+func TestTelegramChannelSeams(t *testing.T) {
+	ch := NewChannel(config.TelegramChannelConfig{DefaultChatID: "777"})
+
+	if got := ch.ResolveCallbackRef("42", ""); got != "777:42" {
+		t.Fatalf("expected default-chat prefix, got %q", got)
+	}
+	if got := ch.ResolveCallbackRef("42", "999"); got != "999:42" {
+		t.Fatalf("expected thread prefix, got %q", got)
+	}
+	if got := ch.ResolveCallbackRef("1:2", "999"); got != "1:2" {
+		t.Fatalf("expected already-qualified ref preserved, got %q", got)
+	}
+	if ch.DefaultThreadID() != "777" {
+		t.Fatalf("unexpected default thread %q", ch.DefaultThreadID())
+	}
+	ev := sdk.Event{Kind: "action", Metadata: map[string]string{sdk.MetaKeyCallbackToken: "1:2"}}
+	if got := ch.MenuCardContext(ev)["existing_message_id"]; got != "1:2" {
+		t.Fatalf("expected callback token as existing message, got %q", got)
+	}
+	if got := ch.MenuCardContext(sdk.Event{Kind: "message", Metadata: map[string]string{sdk.MetaKeyCallbackToken: "1:2"}}); len(got) != 0 {
+		t.Fatalf("expected no context for plain messages, got %#v", got)
+	}
+}
