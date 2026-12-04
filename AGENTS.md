@@ -21,6 +21,9 @@
 - `internal/mcp/` — Pure-Go MCP Client runtime (`stdio` & Streamable HTTP / SSE) wired into `OpenAIExecutor` multi-turn tool calling
 - `internal/store/` — Pure-Go SQLite state store (`tasks`, `slots`, `gate`, `approvals`, `alert_cooldowns`, `audit_logs`, `sync_cursors`, `usage_logs`)
 - `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
+- `internal/knowledge/` — Knowledge vault subsystem (local & git-backed vaults, incremental sync, graduated drafts, hybrid search, embedder, lint/govern)
+- `internal/node/` — Confined remote-node agent (NDJSON-RPC over SSH, allowlisted FS/git operations with symlink containment)
+- `internal/gitutil/` — Sanitized git invocation helpers (dangerous env/config detection, worktree-safe plumbing)
 - `internal/doctor/` — Actionable health, budget status, live MCP probe, and sync freshness diagnostics with secret redaction
 - `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai` with multi-turn MCP tool calling + cache-token tracking, `cli`)
 - `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `telegram` pure-Go Bot API InteractiveChannel, `dingtalk` `dws`-backed ServeableChannel, `multica`, `orca`, `forge` for GitHub & GitCode)
