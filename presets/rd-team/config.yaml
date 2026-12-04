@@ -16,7 +16,7 @@ identity:
 gate:
   mode: ALL_MANUAL
   paused: false
-  owner_ids: []
+  owner_ids: [] # With no owners configured, channel actors never auto-pass ALL_MANUAL and only web/CLI may approve
 
 roles:
   default: triage
