@@ -767,6 +767,12 @@ func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 	if target == "" {
 		target = s.opts.Config.Workspace.PluginsDir
 	}
+	confined, err := s.confineScanTarget(target)
+	if err != nil {
+		writeFail(ctx, w, http.StatusBadRequest, err)
+		return
+	}
+	target = confined
 	opts := security.ScanOptions{WithLLM: req.WithLLM}
 	if req.WithLLM {
 		envName := strings.TrimSpace(s.opts.Config.Executor.APIKeyEnv)
@@ -786,6 +792,45 @@ func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{"report": report})
+}
+
+// confineScanTarget keeps the audit endpoint from becoming an arbitrary filesystem read
+// primitive: the target must resolve inside the workspace (or plugins dir as a fallback).
+func (s *Server) confineScanTarget(raw string) (string, error) {
+	root := ""
+	if s.opts.Config != nil {
+		root = strings.TrimSpace(s.opts.Config.WorkspaceRoot)
+		if root == "" {
+			root = strings.TrimSpace(s.opts.Config.Workspace.PluginsDir)
+		}
+	}
+	if root == "" {
+		return "", errcode.ErrConfigInvalid.WithMsg("workspace root is not configured")
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", errcode.ErrParamInvalid.Wrap(err)
+	}
+	target := raw
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(absRoot, target)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", errcode.ErrParamInvalid.Wrap(err)
+	}
+	resolvedRoot, resolvedTarget := absRoot, absTarget
+	if rp, evalErr := filepath.EvalSymlinks(absRoot); evalErr == nil {
+		resolvedRoot = rp
+	}
+	if rp, evalErr := filepath.EvalSymlinks(absTarget); evalErr == nil {
+		resolvedTarget = rp
+	}
+	rel, relErr := filepath.Rel(resolvedRoot, resolvedTarget)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errcode.ErrParamInvalid.WithMsg("security scan path must stay inside the workspace")
+	}
+	return absTarget, nil
 }
 
 func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
