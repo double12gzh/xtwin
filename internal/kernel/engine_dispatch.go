@@ -177,55 +177,13 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta[sdk.MetaKeyQuotedText] = extractedQuote
 	}
 
-	// Stage 1a: deterministic pure-Go RE2 admission filter (before any hooks or LLM execution).
-	if e.admission != nil {
-		adm := e.admission.EvaluateEvent(ev)
-		if adm.Decision == AdmissionDecisionIgnore {
-			durationMS := time.Since(start).Milliseconds()
-			e.recordAdmissionDropMetric(adm.Reason)
-			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
-				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
-			return HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     "ignored",
-				Route:      adm.Route,
-				DurationMS: durationMS,
-			}, nil
-		}
-		if adm.Truncated {
-			inlineOut := adm.Text
-			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
-				resID := sanitizeRequestID(ev.RequestID)
-				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, resID, text); ok {
-					meta["admission_archive_path"] = archivePath
-					meta["admission_resource_id"] = resID
-					inlineOut = e.admission.TruncateWithResource(text, adm.Route, resID)
-				}
-			}
-			text = inlineOut
-			ev.Text = inlineOut
-			meta["admission_truncated"] = metaFlagTrue
-		}
+	p := &dispatchPipeline{start: start, ev: ev, text: text, meta: meta}
+	if ex := e.stageAdmission(ctx, p); ex != nil {
+		return ex.result, ex.err
 	}
-	if e.cfg != nil && e.cfg.Admission.Enabled && ev.UntrustedPayload != "" {
-		maxInline := e.cfg.Admission.MaxInlineChars
-		if maxInline <= 0 {
-			maxInline = defaultAdmissionMaxInlineChars
-		}
-		if bounded, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
-			if strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
-				payloadResID := sanitizeRequestID(ev.RequestID) + "-payload"
-				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
-					meta["admission_payload_archive_path"] = archivePath
-					meta["admission_payload_resource_id"] = payloadResID
-					bounded, _, _, _ = TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
-				}
-			}
-			ev.UntrustedPayload = bounded
-			meta["admission_payload_truncated"] = metaFlagTrue
-		}
-	}
+	ev, text, meta = p.ev, p.text, p.meta
 
+	// Stage 1b: deterministic admission is now enforced inside stageAdmission.
 	// Stage 1b: before_route governance hooks.
 	var overrideAgent string
 	if e.plugins != nil {
@@ -743,4 +701,80 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 // or mention-radar DM_DRAFT / passive owner activity will not post a reply in the source thread.
 func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 	return e.ShouldSkipProgressContext(context.Background(), ev)
+}
+
+// dispatchPipeline carries the mutable state threaded through the dispatch stages.
+type dispatchPipeline struct {
+	ev            sdk.Event
+	text          string
+	meta          map[string]string
+	route         RouteResult
+	gate          store.GateState
+	untrusted     string
+	knowledgeCtx  string
+	overrideAgent string
+	stormFlight   *StormFlight
+	start         time.Time
+}
+
+// stageExit carries a terminal pipeline outcome that short-circuits HandleEvent.
+type stageExit struct {
+	result HandleResult
+	err    error
+}
+
+// stageAdmission implements Stage 1a (deterministic admission filter) and the oversized-payload truncation.
+func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, text, meta := p.ev, p.text, p.meta
+
+	if e.admission != nil {
+		adm := e.admission.EvaluateEvent(ev)
+		if adm.Decision == AdmissionDecisionIgnore {
+			durationMS := time.Since(p.start).Milliseconds()
+			e.recordAdmissionDropMetric(adm.Reason)
+			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
+				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
+			return &stageExit{HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     "ignored",
+				Route:      adm.Route,
+				DurationMS: durationMS,
+			}, nil}
+		}
+		if adm.Truncated {
+			inlineOut := adm.Text
+			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+				resID := sanitizeRequestID(ev.RequestID)
+				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, resID, text); ok {
+					meta["admission_archive_path"] = archivePath
+					meta["admission_resource_id"] = resID
+					inlineOut = e.admission.TruncateWithResource(text, adm.Route, resID)
+				}
+			}
+			text = inlineOut
+			ev.Text = inlineOut
+			meta["admission_truncated"] = metaFlagTrue
+		}
+	}
+	if e.cfg != nil && e.cfg.Admission.Enabled && ev.UntrustedPayload != "" {
+		maxInline := e.cfg.Admission.MaxInlineChars
+		if maxInline <= 0 {
+			maxInline = defaultAdmissionMaxInlineChars
+		}
+		if bounded, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
+			if strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+				payloadResID := sanitizeRequestID(ev.RequestID) + "-payload"
+				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
+					meta["admission_payload_archive_path"] = archivePath
+					meta["admission_payload_resource_id"] = payloadResID
+					bounded, _, _, _ = TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
+				}
+			}
+			ev.UntrustedPayload = bounded
+			meta["admission_payload_truncated"] = metaFlagTrue
+		}
+	}
+
+	p.ev, p.text, p.meta = ev, text, meta
+	return nil
 }
