@@ -153,13 +153,13 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 					Summary: "skipped: job already running on another cluster node",
 				}, nil
 			}
-			defer func() { _ = release(ctx) }()
+			defer func() { _ = release(context.WithoutCancel(ctx)) }()
 		}
 	}
 
 	start := time.Now()
 	jobCtx, reqID := logger.EnsureRequestID(r.backgroundJobContext(ctx), "job-"+key)
-	res, err := job.Run(jobCtx, dryRun)
+	res, err := runJobSafely(jobCtx, job, dryRun)
 	res.JobName = key
 	res.DryRun = dryRun
 	res.DurationMS = time.Since(start).Milliseconds()
@@ -208,6 +208,17 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 }
 
 // Start launches periodic ticker goroutines for all registered jobs until ctx is canceled.
+// runJobSafely isolates a panicking job into a structured error so one faulty
+// reconciler cannot crash the daemon from its ticker goroutine.
+func runJobSafely(ctx context.Context, job sdk.Job, dryRun bool) (res sdk.JobResult, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = errcode.ErrInternal.WithMsg(fmt.Sprintf("background job %q panicked: %s", job.Name(), logger.RedactSecrets(fmt.Sprint(rec))))
+		}
+	}()
+	return job.Run(ctx, dryRun)
+}
+
 func (r *Runner) Start(ctx context.Context) {
 	ctx = r.backgroundJobContext(ctx)
 	r.mu.RLock()
@@ -231,15 +242,25 @@ func (r *Runner) Start(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					res, err := r.RunOnce(ctx, job.Name(), false)
-					if err == nil && res.Changed > 0 {
-						logger.Info(ctx, "background job completed with changes",
-							zap.String("job", job.Name()),
-							zap.Int("checked", res.Checked),
-							zap.Int("changed", res.Changed),
-							zap.String("summary", res.Summary),
-						)
-					}
+					func() {
+						defer func() {
+							if rec := recover(); rec != nil {
+								logger.Error(ctx, "background job tick panicked",
+									zap.String("job", job.Name()),
+									zap.String("panic", logger.RedactSecrets(fmt.Sprint(rec))),
+								)
+							}
+						}()
+						res, err := r.RunOnce(ctx, job.Name(), false)
+						if err == nil && res.Changed > 0 {
+							logger.Info(ctx, "background job completed with changes",
+								zap.String("job", job.Name()),
+								zap.Int("checked", res.Checked),
+								zap.Int("changed", res.Changed),
+								zap.String("summary", res.Summary),
+							)
+						}
+					}()
 				}
 			}
 		}(j)
