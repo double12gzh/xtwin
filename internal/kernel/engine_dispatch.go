@@ -624,7 +624,7 @@ func (e *Engine) stageBeforeRoute(ctx context.Context, p *dispatchPipeline) *sta
 // stageGate implements Stage 4 (pause/gate enforcement, radar mode, Stage-2 intent
 // classification, and ALL_MANUAL approval queueing). Sets p.gate.
 func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit {
-	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 
 	gate, err := e.store.GetGateState(ctx)
 	if err != nil {
@@ -649,97 +649,11 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 		meta["radar_mode"] = gate.RadarMode
 	}
 
-	// Stage 4b: optional Stage-2 lightweight intent gate (ambiguous non-command group messages, Fail-Open).
-	// Runs after pause check and before ALL_MANUAL approval queueing so off-topic chatter (`ignore`) and
-	// incomplete reports (`missing_clue`) never spam operators with manual task_dispatch approvals.
-	evForRoute := ev
-	evForRoute.Text = text
-	evForRoute.Metadata = meta
-	utteranceOnly, _ := SplitQuotedUtterance(evForRoute)
-	if cls := e.intentClassifier(); cls != nil && cls.Enabled() &&
-		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
-		route.Prefix == "" {
-		hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
-		clsInput := utteranceOnly
-		if ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText]); ocrSnippet != "" && !strings.Contains(clsInput, ocrSnippet) {
-			clsInput = strings.TrimSpace(clsInput) + "\n[Image OCR]\n" + truncateRunes(ocrSnippet, 1000)
-		}
-		verdict := cls.Classify(ctx, clsInput, hasClue)
-		if !verdict.FellOpen {
-			switch verdict.Intent {
-			case IntentIgnore:
-				durationMS := time.Since(start).Milliseconds()
-				e.recordAdmissionDropMetric("stage2_ignore")
-				e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
-					fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence), durationMS)
-				route.Action = "admission_stage2_ignore"
-				p.route = route
-				return &stageExit{
-					result: HandleResult{
-						RequestID:           ev.RequestID,
-						Status:              "ignored",
-						Route:               route,
-						SuppressSourceReply: true,
-						GateState:           &gate,
-						DurationMS:          durationMS,
-					},
-				}
-			case IntentMissingClue:
-				durationMS := time.Since(start).Milliseconds()
-				fastPrompt := fmt.Sprintf("%s Could you share the concrete error log, screenshot, or request ID so I can investigate?", e.cfg.Identity.ReplyPrefix)
-				e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
-					fmt.Sprintf("intent=missing_clue confidence=%.2f", verdict.Confidence), durationMS)
-				return &stageExit{
-					result: HandleResult{
-						RequestID:  ev.RequestID,
-						Status:     defaultShortCircuitStatus,
-						Route:      route,
-						Reply:      fastPrompt,
-						GateState:  &gate,
-						DurationMS: durationMS,
-					},
-				}
-			default:
-				meta["intent"] = verdict.Intent
-			}
-		}
+	if ex := e.classifyAmbiguousIntent(ctx, p); ex != nil {
+		return ex
 	}
-
-	if gate.Mode == config.GateAllManual && !e.isConfiguredOwner(ev.ActorID) {
-		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
-		prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
-		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
-			Prompt:   prompt,
-			Metadata: meta,
-		}, ev.Channel, ev.ThreadID)
-		if aprErr != nil {
-			e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
-			return &stageExit{
-				result: HandleResult{
-					RequestID:  ev.RequestID,
-					Status:     metricStatusGateBlocked,
-					Route:      route,
-					Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
-					GateState:  &gate,
-					DurationMS: time.Since(start).Milliseconds(),
-				},
-				err: errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate"),
-			}
-		}
-		e.deliverApprovalCard(ctx, apr, ev, prompt)
-		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
-		return &stageExit{
-			result: HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     metricStatusPendingApproval,
-				Route:      route,
-				Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
-				GateState:  &gate,
-				Approval:   &apr,
-				DurationMS: time.Since(start).Milliseconds(),
-			},
-			err: errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID)),
-		}
+	if ex := e.queueAllManualApproval(ctx, p); ex != nil {
+		return ex
 	}
 
 	p.meta = meta
@@ -747,8 +661,116 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 	return nil
 }
 
-// stageBeforeDispatch implements Stage 5: before_dispatch governance hooks. It composes the
-// fenced untrusted content (p.untrusted) and applies hook mutations/denials.
+// classifyAmbiguousIntent implements Stage 4b: the optional Stage-2 lightweight intent gate for
+// ambiguous non-command group messages (Fail-Open). Off-topic chatter (`ignore`) and incomplete
+// reports (`missing_clue`) short-circuit before spamming operators with manual approvals.
+func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
+
+	cls := e.intentClassifier()
+	if cls == nil || !cls.Enabled() ||
+		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
+		route.Prefix != "" {
+		return nil
+	}
+	evForRoute := ev
+	evForRoute.Text = text
+	evForRoute.Metadata = meta
+	utteranceOnly, _ := SplitQuotedUtterance(evForRoute)
+	hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
+	clsInput := utteranceOnly
+	if ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText]); ocrSnippet != "" && !strings.Contains(clsInput, ocrSnippet) {
+		clsInput = strings.TrimSpace(clsInput) + "\n[Image OCR]\n" + truncateRunes(ocrSnippet, 1000)
+	}
+	verdict := cls.Classify(ctx, clsInput, hasClue)
+	if verdict.FellOpen {
+		return nil
+	}
+	switch verdict.Intent {
+	case IntentIgnore:
+		durationMS := time.Since(start).Milliseconds()
+		e.recordAdmissionDropMetric("stage2_ignore")
+		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
+			fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence), durationMS)
+		route.Action = "admission_stage2_ignore"
+		p.route = route
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              "ignored",
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &p.gate,
+				DurationMS:          durationMS,
+			},
+		}
+	case IntentMissingClue:
+		durationMS := time.Since(start).Milliseconds()
+		fastPrompt := fmt.Sprintf("%s Could you share the concrete error log, screenshot, or request ID so I can investigate?", e.cfg.Identity.ReplyPrefix)
+		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
+			fmt.Sprintf("intent=missing_clue confidence=%.2f", verdict.Confidence), durationMS)
+		return &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     defaultShortCircuitStatus,
+				Route:      route,
+				Reply:      fastPrompt,
+				GateState:  &p.gate,
+				DurationMS: durationMS,
+			},
+		}
+	default:
+		meta["intent"] = verdict.Intent
+	}
+	p.meta = meta
+	return nil
+}
+
+// queueAllManualApproval implements the ALL_MANUAL gate: non-owner channel actors get their
+// dispatch queued as a pending human approval instead of executing.
+func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	gate := p.gate
+
+	if gate.Mode != config.GateAllManual || e.isConfiguredOwner(ev.ActorID) {
+		return nil
+	}
+	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
+		Prompt:   prompt,
+		Metadata: meta,
+	}, ev.Channel, ev.ThreadID)
+	if aprErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
+		return &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      route,
+				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			},
+			err: errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate"),
+		}
+	}
+	e.deliverApprovalCard(ctx, apr, ev, prompt)
+	e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
+	return &stageExit{
+		result: HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     metricStatusPendingApproval,
+			Route:      route,
+			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
+			GateState:  &gate,
+			Approval:   &apr,
+			DurationMS: time.Since(start).Milliseconds(),
+		},
+		err: errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID)),
+	}
+}
+
 func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 
