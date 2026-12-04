@@ -70,6 +70,17 @@ func execEmbeddedMigrationTx(ctx context.Context, tx *sql.Tx, filename, errMsg s
 	if _, err := tx.ExecContext(ctx, schemaMigrationsDDL); err != nil {
 		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
 	}
+	var applied int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, filename,
+	).Scan(&applied); err != nil {
+		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
+	}
+	if applied > 0 {
+		// Already applied: never replay the DDL, so a future non-idempotent
+		// statement inside a migration file cannot brick startup.
+		return nil
+	}
 	raw, err := embeddedMigrationsFS.ReadFile("sql/migrations/" + filename)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(fmt.Sprintf("%s: read %s", errMsg, filename)).Wrap(err)
