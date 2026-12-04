@@ -15,6 +15,32 @@ import (
 	"go.uber.org/zap"
 )
 
+// composeDispatch builds the fenced payload, rendered prompt, agent config, and system prompt for the executor.
+func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string) (string, string, config.AgentConfig, string) {
+	ev, meta, route := p.ev, p.meta, p.route
+	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
+	payload := PromptPayload{
+		SourceLabel:      nonEmpty(ev.Channel, "cli"),
+		UntrustedContent: untrusted,
+		KnowledgeContext: knowledgeCtx,
+		Instruction:      instruction,
+		Meta:             meta,
+	}
+	rendered := payload.Render(e.cfg.Executor.RenderMode)
+	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
+	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
+	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
+		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
+			if systemPrompt != "" {
+				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
+			} else {
+				systemPrompt = addendum
+			}
+		}
+	}
+	return rendered, instruction, agentCfg, systemPrompt
+}
+
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
 // before_dispatch hooks -> fenced prompt -> executor -> after_result hooks -> audit log -> on_audit hooks.
 func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResult, retErr error) {
@@ -23,12 +49,12 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		claimedDedupID    string
 		claimedStoreDedup bool
 		claimedMemDedup   bool
-		executed          bool
 		dedupTTL          time.Duration
+		p                 *dispatchPipeline
 	)
 	defer func() {
 		if claimedDedupID != "" {
-			shouldCommitDedup := executed || res.Approval != nil || retErr == nil
+			shouldCommitDedup := p != nil && p.executed || res.Approval != nil || retErr == nil
 			if shouldCommitDedup {
 				if claimedStoreDedup && e.store != nil {
 					promCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
@@ -177,7 +203,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta[sdk.MetaKeyQuotedText] = extractedQuote
 	}
 
-	p := &dispatchPipeline{start: start, ev: ev, text: text, meta: meta}
+	p = &dispatchPipeline{start: start, ev: ev, text: text, meta: meta}
 	if ex := e.stageAdmission(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
@@ -278,30 +304,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 
-	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
-	payload := PromptPayload{
-		SourceLabel:      nonEmpty(ev.Channel, "cli"),
-		UntrustedContent: untrusted,
-		KnowledgeContext: knowledgeCtx,
-		Instruction:      instruction,
-		Meta:             meta,
-	}
-	rendered := payload.Render(e.cfg.Executor.RenderMode)
-	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
-	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
-	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
-		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
-			if systemPrompt != "" {
-				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
-			} else {
-				systemPrompt = addendum
-			}
-		}
-	}
+	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
 	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
 	if ex != nil {
 		if ex.keepClaim {
-			executed = true
+			p.executed = true
 		}
 		return ex.result, ex.err
 	}
@@ -346,7 +353,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)
 	}
-	executed = true
+	p.executed = true
 	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
 
 	output := dispRes.Output
@@ -461,6 +468,7 @@ func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 
 // dispatchPipeline carries the mutable state threaded through the dispatch stages.
 type dispatchPipeline struct {
+	executed      bool
 	ev            sdk.Event
 	text          string
 	meta          map[string]string
