@@ -15,18 +15,19 @@ import (
 
 // parsedStream aggregates the authoritative outcome of a Pi / OMP JSONL event stream.
 type parsedStream struct {
-	SessionID    string
-	Model        string
-	Output       string
-	DeltaOutput  strings.Builder
-	Usage        sdk.UsageMetrics
-	HasUsage     bool
-	ToolsUsed    []string
-	ToolCount    int
-	Settled      bool
-	Aborted      bool
-	ErrorMessage string
-	EventsParsed int
+	SessionID      string
+	Model          string
+	Output         string
+	DeltaOutput    strings.Builder
+	Usage          sdk.UsageMetrics
+	HasUsage       bool
+	ToolsUsed      []string
+	ToolCount      int
+	Settled        bool
+	Aborted        bool
+	ErrorMessage   string
+	EventsParsed   int
+	MalformedLines int
 }
 
 type jsonEvent struct {
@@ -98,7 +99,11 @@ func parseJSONLStream(r io.Reader, onProgress func(string)) (parsedStream, error
 				if jErr := json.Unmarshal(trimmed, &ev); jErr == nil {
 					res.EventsParsed++
 					res.applyEvent(ev, throttle)
+				} else {
+					res.MalformedLines++
 				}
+			} else if len(trimmed) > 0 {
+				res.MalformedLines++
 			}
 		}
 		if err != nil {
