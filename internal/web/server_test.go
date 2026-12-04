@@ -193,6 +193,9 @@ func TestWebConsoleStaticAuthAndAPIEndpoints(t *testing.T) {
 	if rr := authReq(http.MethodPost, "/api/security/scan", map[string]any{"path": pluginsDir}); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"passed"`) {
 		t.Fatalf("unexpected security scan response: %d %s", rr.Code, rr.Body.String())
 	}
+	if rr := authReq(http.MethodPost, "/api/security/scan", map[string]any{"path": "/etc"}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for scan path outside the workspace, got %d %s", rr.Code, rr.Body.String())
+	}
 	if rr := authReq(http.MethodGet, "/api/audit?limit=10", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"items"`) {
 		t.Fatalf("unexpected audit response: %d %s", rr.Code, rr.Body.String())
 	}
