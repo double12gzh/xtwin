@@ -305,13 +305,13 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 // runDispatch executes the post-admission pipeline: knowledge lookup, prompt composition,
 // storm coalescing, worktree preparation, executor invocation, after_result hooks, and DM-draft interception.
 func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor) (res HandleResult, retErr error) {
-	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
-	_ = text
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	gate := p.gate
 	untrusted := p.untrusted
-	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 
+	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
+
 	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
 	if ex != nil {
 		if ex.keepClaim {
@@ -325,83 +325,17 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}()
 	}
 
-	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
-	if wtErr != nil {
-		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
-		return HandleResult{}, wtErr
-	}
-	defer releaseWT()
-
-	req := sdk.DispatchRequest{
-		RequestID:        ev.RequestID,
-		AgentName:        route.AgentName,
-		Channel:          ev.Channel,
-		ThreadID:         ev.ThreadID,
-		CWD:              resolvedCWD,
-		Model:            agentCfg.Model,
-		ToolsAllowlist:   agentCfg.Tools,
-		SystemPrompt:     systemPrompt,
-		Instruction:      instruction,
-		UntrustedContent: untrusted,
-		RenderedPrompt:   rendered,
-		RenderMode:       e.cfg.Executor.RenderMode,
-		Metadata:         meta,
+	dispRes, exit := e.runExecutor(ctx, p, execImpl, agentCfg, rendered, instruction, systemPrompt)
+	if exit != nil {
+		return exit.result, exit.err
 	}
 
-	logger.Info(ctx, "dispatching event to executor",
-		zap.String("agent", route.AgentName),
-		zap.String("executor", execImpl.Name()),
-		zap.String("channel", ev.Channel),
-	)
-
-	interactiveExec := IsInteractiveExecution(ctx) && !isDeferredReplayContext(ctx)
-	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
-	if err != nil {
-		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
-		return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)
+	dispRes, exit = e.applyAfterResultHooks(ctx, p, dispRes, meta)
+	if exit != nil {
+		return exit.result, exit.err
 	}
-	p.executed = true
-	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
-
+	dispRes = e.consolidateStormLeader(p, stormFlight, isLeader, dispRes)
 	output := dispRes.Output
-
-	// Stage 7: after_result hooks.
-	if e.plugins != nil {
-		dec, hookErr := e.plugins.EvaluateHooks(ctx, sdk.HookStageAfterResult, sdk.HookPayload{
-			Stage:      sdk.HookStageAfterResult,
-			RequestID:  ev.RequestID,
-			Channel:    ev.Channel,
-			ActorID:    ev.ActorID,
-			AgentName:  route.AgentName,
-			Output:     output,
-			Metadata:   meta,
-			DurationMS: time.Since(start).Milliseconds(),
-		})
-		if hookErr != nil {
-			return HandleResult{}, hookErr
-		}
-		if !dec.Allow {
-			reason := nonEmpty(dec.DenyReason, "response blocked by after_result hook")
-			e.recordAudit(ctx, ev.ActorID, "event.after_result", route.AgentName, "denied", reason, time.Since(start).Milliseconds())
-			return HandleResult{}, errcode.ErrHookDenied.WithMsg(reason)
-		}
-		if dec.MutatedText != "" {
-			output = dec.MutatedText
-			dispRes.Output = output
-		}
-	}
-
-	if isLeader && stormFlight != nil {
-		consolidated, followers := e.stormCoalescer.CompleteFlight(stormFlight, dispRes, output, nil)
-		output = consolidated
-		if len(followers) > 0 {
-			if dispRes.Metadata == nil {
-				dispRes.Metadata = make(map[string]string, 2)
-			}
-			dispRes.Metadata["storm_coalesced_count"] = fmt.Sprintf("%d", len(followers))
-			dispRes.Output = output
-		}
-	}
 
 	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
 		return e.interceptRadarDMDraft(ctx, ev, route, gate, dispRes, output, meta, start)
@@ -419,6 +353,99 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		GateState:  &gate,
 		DurationMS: durationMS,
 	}, nil
+}
+
+// runExecutor prepares an isolated worktree, invokes the executor under the subprocess budget,
+// and records usage. Returns a stageExit with a zero-cost result on failure.
+func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor, agentCfg config.AgentConfig, rendered, instruction, systemPrompt string) (sdk.DispatchResult, *stageExit) {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+
+	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	if wtErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
+		return sdk.DispatchResult{}, &stageExit{err: wtErr}
+	}
+	defer releaseWT()
+
+	req := sdk.DispatchRequest{
+		RequestID:        ev.RequestID,
+		AgentName:        route.AgentName,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		CWD:              resolvedCWD,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   agentCfg.Tools,
+		SystemPrompt:     systemPrompt,
+		Instruction:      instruction,
+		UntrustedContent: p.untrusted,
+		RenderedPrompt:   rendered,
+		RenderMode:       e.cfg.Executor.RenderMode,
+		Metadata:         meta,
+	}
+
+	logger.Info(ctx, "dispatching event to executor",
+		zap.String("agent", route.AgentName),
+		zap.String("executor", execImpl.Name()),
+		zap.String("channel", ev.Channel),
+	)
+
+	interactiveExec := IsInteractiveExecution(ctx) && !isDeferredReplayContext(ctx)
+	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
+	if err != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
+		return sdk.DispatchResult{}, &stageExit{err: errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)}
+	}
+	p.executed = true
+	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
+	return dispRes, nil
+}
+
+// applyAfterResultHooks runs after_result hooks and returns the (possibly mutated) DispatchResult.
+func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline, dispRes sdk.DispatchResult, meta map[string]string) (sdk.DispatchResult, *stageExit) {
+	ev, route, start := p.ev, p.route, p.start
+	if e.plugins == nil {
+		return dispRes, nil
+	}
+	output := dispRes.Output
+	dec, hookErr := e.plugins.EvaluateHooks(ctx, sdk.HookStageAfterResult, sdk.HookPayload{
+		Stage:      sdk.HookStageAfterResult,
+		RequestID:  ev.RequestID,
+		Channel:    ev.Channel,
+		ActorID:    ev.ActorID,
+		AgentName:  route.AgentName,
+		Output:     output,
+		Metadata:   meta,
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+	if hookErr != nil {
+		return dispRes, &stageExit{err: hookErr}
+	}
+	if !dec.Allow {
+		reason := nonEmpty(dec.DenyReason, "response blocked by after_result hook")
+		e.recordAudit(ctx, ev.ActorID, "event.after_result", route.AgentName, "denied", reason, time.Since(start).Milliseconds())
+		return dispRes, &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
+	}
+	if dec.MutatedText != "" {
+		dispRes.Output = dec.MutatedText
+	}
+	return dispRes, nil
+}
+
+// consolidateStormLeader applies the storm-coalescing leader outcome to the result.
+func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
+	if !isLeader || stormFlight == nil {
+		return dispRes
+	}
+	output := dispRes.Output
+	consolidated, followers := e.stormCoalescer.CompleteFlight(stormFlight, dispRes, output, nil)
+	dispRes.Output = consolidated
+	if len(followers) > 0 {
+		if dispRes.Metadata == nil {
+			dispRes.Metadata = make(map[string]string, 2)
+		}
+		dispRes.Metadata["storm_coalesced_count"] = fmt.Sprintf("%d", len(followers))
+	}
+	return dispRes
 }
 
 func (e *Engine) HasSeenEventFor(ctx context.Context, channel, id string) bool {
