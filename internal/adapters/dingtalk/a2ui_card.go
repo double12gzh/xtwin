@@ -943,39 +943,34 @@ func extractA2UIBizID(res map[string]any) string {
 }
 
 func buildApprovalMarkdown(card sdk.ApprovalCard) string {
+	view := sdk.BuildApprovalCardView(card)
 	lines := []string{
-		fmt.Sprintf("**ID**: `%s`", card.ApprovalID),
-		fmt.Sprintf("**Subject**: %s", card.Subject),
+		fmt.Sprintf("**%s**: `%s`", view.IDLabel, view.IDValue),
+		fmt.Sprintf("**Subject**: %s", view.Subject),
 	}
-	if card.AgentName != "" {
-		lines = append(lines, fmt.Sprintf("**Agent**: `%s`", card.AgentName))
+	if view.AgentName != "" {
+		lines = append(lines, fmt.Sprintf("**Agent**: `%s`", view.AgentName))
 	}
-	question := strings.TrimSpace(card.Question)
-	if question == "" && card.Metadata != nil {
-		question = strings.TrimSpace(card.Metadata["question"])
+	if view.SourceURL != "" {
+		lines = append(lines, fmt.Sprintf("**Source**: %s", view.SourceURL))
 	}
-	if question != "" {
-		lines = append(lines, "", "**Question**: "+question)
+	if view.OriginalText != "" {
+		lines = append(lines, "", "**Original Message**:", "> "+view.OriginalText)
 	}
-	if strings.TrimSpace(card.Summary) != "" {
-		lines = append(lines, "", strings.TrimSpace(card.Summary))
+	if view.Question != "" {
+		lines = append(lines, "", "**Question**: "+view.Question)
 	}
-	if card.Metadata != nil {
-		if confirmURL := strings.TrimSpace(card.Metadata[sdk.MetaKeyConfirmURL]); confirmURL != "" {
-			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
+	if view.Summary != "" {
+		if view.IsDraftReply {
+			lines = append(lines, "", "**Proposed Reply**:", view.Summary)
+		} else {
+			lines = append(lines, "", view.Summary)
 		}
+	}
+	if view.ConfirmURL != "" {
+		lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", view.ConfirmURL))
 	}
 	return strings.Join(lines, "\n")
-}
-
-func cleanCardOptions(raw []string) []string {
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		if t := strings.TrimSpace(item); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
 func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
@@ -990,69 +985,24 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") {
 		return nil
 	}
-	if opts := cleanCardOptions(card.Options); len(opts) > 0 {
-		out := make([]CardButtonSpec, 0, len(opts)+1)
-		for i, opt := range opts {
-			out = append(out, CardButtonSpec{
-				Label:   opt,
-				Action:  "approve",
-				Primary: i == 0,
-				Context: map[string]any{
-					sdk.MetaKeyApprovalID:     card.ApprovalID,
-					"action":                  "approve",
-					sdk.MetaKeySelectedOption: opt,
-				},
-			})
+	view := sdk.BuildApprovalCardView(card)
+	out := make([]CardButtonSpec, 0, len(view.Actions))
+	for _, act := range view.Actions {
+		ctx := map[string]any{
+			sdk.MetaKeyApprovalID: card.ApprovalID,
+			"action":              act.ID,
+		}
+		for k, v := range act.Metadata {
+			ctx[k] = v
 		}
 		out = append(out, CardButtonSpec{
-			Label:   "Reject",
-			Action:  "reject",
-			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "reject"},
+			Label:   act.Label,
+			Action:  act.ID,
+			Primary: act.Style == sdk.ApprovalCardStylePrimary,
+			Context: ctx,
 		})
-		return out
 	}
-	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
-		out := make([]CardButtonSpec, 0, 3)
-		if strings.TrimSpace(card.Summary) != "" {
-			out = append(out, CardButtonSpec{
-				Label:   "Send Reply",
-				Action:  "send_draft_reply",
-				Primary: true,
-				Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "send_draft_reply"},
-			})
-		}
-		out = append(out,
-			CardButtonSpec{
-				Label:   "Convert to Task",
-				Action:  "convert_draft_to_task",
-				Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "convert_draft_to_task"},
-			},
-			CardButtonSpec{
-				Label:   "Ignore",
-				Action:  "ignore_draft",
-				Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "ignore_draft"},
-			},
-		)
-		return out
-	}
-	return []CardButtonSpec{
-		{
-			Label:   "Approve",
-			Action:  "approve",
-			Primary: true,
-			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "approve"},
-		},
-		{
-			Label:   "Defer",
-			Action:  "defer",
-			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "defer"},
-		},
-		{
-			Label:   "Reject",
-			Action:  "reject",
-			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "reject"},
-		},
-	}
+	return out
 }
 
 func sanitizeSurfaceID(raw string) string {

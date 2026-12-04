@@ -413,75 +413,48 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	if target == "" {
 		return "", errcode.ErrParamMissing.WithMsg("SendApprovalCard requires threadID or channels.telegram.default_chat_id")
 	}
-	title := strings.TrimSpace(card.Title)
-	if title == "" {
-		title = fmt.Sprintf("Approval Required | %s", card.ApprovalID)
-	}
+	view := sdk.BuildApprovalCardView(card)
 	lines := []string{
-		title,
-		fmt.Sprintf("Approval ID: %s", card.ApprovalID),
-		fmt.Sprintf("Subject: %s", card.Subject),
+		view.Title,
+		fmt.Sprintf("%s: %s", view.IDLabel, view.IDValue),
+		fmt.Sprintf("Subject: %s", view.Subject),
 	}
-	if card.AgentName != "" {
-		lines = append(lines, fmt.Sprintf("Target Agent: %s", card.AgentName))
+	if view.AgentName != "" {
+		lines = append(lines, fmt.Sprintf("Target Agent: %s", view.AgentName))
 	}
-	question := strings.TrimSpace(card.Question)
-	if question == "" && card.Metadata != nil {
-		question = strings.TrimSpace(card.Metadata["question"])
+	if view.SourceURL != "" {
+		lines = append(lines, fmt.Sprintf("Source: %s", view.SourceURL))
 	}
-	if question != "" {
-		lines = append(lines, "", "Question: "+question)
+	if view.OriginalText != "" {
+		lines = append(lines, "", "Original Message:", view.OriginalText)
 	}
-	if strings.TrimSpace(card.Summary) != "" {
-		lines = append(lines, "", strings.TrimSpace(card.Summary))
+	if view.Question != "" {
+		lines = append(lines, "", "Question: "+view.Question)
 	}
-	if card.Metadata != nil {
-		if confirmURL := strings.TrimSpace(card.Metadata[sdk.MetaKeyConfirmURL]); confirmURL != "" {
-			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
+	if view.Summary != "" {
+		if view.IsDraftReply {
+			lines = append(lines, "", "Proposed Reply:", view.Summary)
+		} else {
+			lines = append(lines, "", view.Summary)
 		}
+	}
+	if view.ConfirmURL != "" {
+		lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", view.ConfirmURL))
 	}
 
 	var markup tgInlineMarkup
-	hasOptions := false
-	for _, rawOpt := range card.Options {
-		if strings.TrimSpace(rawOpt) != "" {
-			hasOptions = true
-			break
-		}
-	}
-	switch {
-	case hasOptions:
-		rows := make([][]tgInlineButton, 0, len(card.Options)+1)
-		for idx, rawOpt := range card.Options {
-			opt := strings.TrimSpace(rawOpt)
-			if opt == "" {
-				continue
+	if len(view.Actions) > 0 {
+		rows := make([][]tgInlineButton, 0, len(view.Actions))
+		optIdx := 0
+		for _, act := range view.Actions {
+			cbData := callbackPrefix + act.ID + ":" + card.ApprovalID
+			if act.Metadata != nil && act.Metadata[sdk.MetaKeySelectedOption] != "" {
+				cbData = fmt.Sprintf("opt:%d:%s", optIdx, card.ApprovalID)
+				optIdx++
 			}
-			cbData := fmt.Sprintf("opt:%d:%s", idx, card.ApprovalID)
-			rows = append(rows, []tgInlineButton{{Text: opt, CallbackData: cbData}})
+			rows = append(rows, []tgInlineButton{{Text: act.Label, CallbackData: cbData}})
 		}
-		rows = append(rows, []tgInlineButton{{Text: "Reject", CallbackData: callbackPrefix + "reject:" + card.ApprovalID}})
 		markup = tgInlineMarkup{InlineKeyboard: rows}
-	case strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply):
-		row := make([]tgInlineButton, 0, 3)
-		if strings.TrimSpace(card.Summary) != "" {
-			row = append(row, tgInlineButton{Text: "Send Reply", CallbackData: callbackPrefix + "send_draft_reply:" + card.ApprovalID})
-		}
-		row = append(row,
-			tgInlineButton{Text: "Convert to Task", CallbackData: callbackPrefix + "convert_draft_to_task:" + card.ApprovalID},
-			tgInlineButton{Text: "Ignore", CallbackData: callbackPrefix + "ignore_draft:" + card.ApprovalID},
-		)
-		markup = tgInlineMarkup{InlineKeyboard: [][]tgInlineButton{row}}
-	default:
-		markup = tgInlineMarkup{
-			InlineKeyboard: [][]tgInlineButton{
-				{
-					{Text: "Approve", CallbackData: callbackPrefix + "approve:" + card.ApprovalID},
-					{Text: "Defer", CallbackData: callbackPrefix + "defer:" + card.ApprovalID},
-					{Text: "Reject", CallbackData: callbackPrefix + "reject:" + card.ApprovalID},
-				},
-			},
-		}
 	}
 	rawRes, err := c.callAPI(ctx, c.client, "sendMessage", map[string]any{
 		"chat_id":      target,
