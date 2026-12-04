@@ -271,63 +271,12 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 	untrusted := p.untrusted
 
-	// Stage 6: budget hard-stop guardrail, secure prompt composition & executor resolution.
-	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
-		return HandleResult{
-			RequestID:  ev.RequestID,
-			Status:     metricStatusGateBlocked,
-			Route:      route,
-			Reply:      fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, err.Error()),
-			GateState:  &gate,
-			DurationMS: time.Since(start).Milliseconds(),
-		}, err
+	execImpl, ex := e.stageExecutor(ctx, p)
+	if ex != nil {
+		return ex.result, ex.err
 	}
 
-	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
-	if e.plugins == nil {
-		return HandleResult{}, errcode.ErrExecutorFailed.
-			WithMsg("executor plugin host is not configured").
-			WithHint("initialize the kernel with a plugin host or register a builtin executor")
-	}
-	execImpl, ok := e.plugins.ResolveExecutor(execName)
-	if !ok {
-		return HandleResult{}, errcode.ErrExecutorFailed.
-			WithMsg(fmt.Sprintf("executor %q is not registered", execName)).
-			WithHint("configure executor.type to echo, openai, cli, pi, or a loaded plugin name")
-	}
-
-	var knowledgeCtx string
-	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
-		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[metaVisionOCRText], untrusted)
-		if meta["intent"] == IntentKBQA {
-			if pubHit, pubErr := kr.RetrieveForDispatch(
-				ctx,
-				kbQuery,
-				e.cfg.Knowledge.Inject.TopK,
-				e.cfg.Knowledge.Inject.MaxChars,
-				false,
-			); pubErr == nil && strings.TrimSpace(pubHit) != "" {
-				knowledgeCtx = pubHit
-				meta["kb_published_hit"] = metaFlagTrue
-			}
-		}
-		if knowledgeCtx == "" {
-			retrieved, kbErr := kr.RetrieveForDispatch(
-				ctx,
-				kbQuery,
-				e.cfg.Knowledge.Inject.TopK,
-				e.cfg.Knowledge.Inject.MaxChars,
-				e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
-			)
-			if kbErr != nil {
-				logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
-					zap.String("error", logger.RedactSecrets(kbErr.Error())),
-				)
-			} else {
-				knowledgeCtx = retrieved
-			}
-		}
-	}
+	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 
 	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
 	payload := PromptPayload{
@@ -349,51 +298,17 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 	}
-	var (
-		stormFlight *StormFlight
-		isLeader    bool
-	)
-	if e.stormCoalescer != nil &&
-		e.stormCoalescer.Enabled() &&
-		strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
-		!e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
-		var coalesced bool
-		stormFlight, isLeader, coalesced = e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, meta)
-		if coalesced && stormFlight != nil {
-			if waitErr := stormFlight.Wait(ctx); waitErr != nil {
-				return HandleResult{}, waitErr
-			}
-			leaderDisp, leaderReply, leaderThreadID, leaderErr := stormFlight.Outcome()
-			if leaderErr != nil {
-				return HandleResult{}, errcode.ErrExecutorFailed.
-					WithMsg(logger.RedactSecrets(leaderErr.Error())).
-					Wrap(leaderErr)
-			}
+	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
+	if ex != nil {
+		if ex.keepClaim {
 			executed = true
-			durationMS := time.Since(start).Milliseconds()
-			sameThread := strings.TrimSpace(ev.ThreadID) != "" && ev.ThreadID == leaderThreadID
-			followerReply := leaderReply
-			if !sameThread {
-				followerReply = formatCrossThreadFollowerReply(leaderDisp.Output, ev)
-			}
-			e.recordAudit(ctx, ev.ActorID, "event.storm_coalesced", route.AgentName, metricStatusCoalesced,
-				fmt.Sprintf("leader_thread=%s same_thread=%v", leaderThreadID, sameThread), durationMS)
-			return HandleResult{
-				RequestID:           ev.RequestID,
-				Status:              metricStatusCoalesced,
-				Route:               route,
-				Reply:               followerReply,
-				SuppressSourceReply: sameThread,
-				Dispatch:            &leaderDisp,
-				GateState:           &gate,
-				DurationMS:          durationMS,
-			}, nil
 		}
-		if isLeader && stormFlight != nil {
-			defer func() {
-				e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
-			}()
-		}
+		return ex.result, ex.err
+	}
+	if isLeader && stormFlight != nil {
+		defer func() {
+			e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
+		}()
 	}
 
 	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
@@ -560,8 +475,9 @@ type dispatchPipeline struct {
 
 // stageExit carries a terminal pipeline outcome that short-circuits HandleEvent.
 type stageExit struct {
-	result HandleResult
-	err    error
+	result    HandleResult
+	err       error
+	keepClaim bool // terminal success that must keep the dedup claim (e.g. storm-coalesced follower)
 }
 
 // stageAdmission implements Stage 1a (deterministic admission filter) and the oversized-payload truncation.
@@ -575,12 +491,12 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 			e.recordAdmissionDropMetric(adm.Reason)
 			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
 				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
-			return &stageExit{HandleResult{
+			return &stageExit{result: HandleResult{
 				RequestID:  ev.RequestID,
 				Status:     "ignored",
 				Route:      adm.Route,
 				DurationMS: durationMS,
-			}, nil}
+			}}
 		}
 		if adm.Truncated {
 			inlineOut := adm.Text
@@ -837,4 +753,120 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 	p.untrusted = untrusted
 	p.meta = meta
 	return nil
+}
+
+// stageExecutor implements Stage 6 budget hard-stop plus executor resolution.
+func (e *Engine) stageExecutor(ctx context.Context, p *dispatchPipeline) (sdk.Executor, *stageExit) {
+	ev, route, gate, start := p.ev, p.route, p.gate, p.start
+
+	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
+		return nil, &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      route,
+				Reply:      fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, err.Error()),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			},
+			err: err,
+		}
+	}
+
+	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
+	if e.plugins == nil {
+		return nil, &stageExit{err: errcode.ErrExecutorFailed.
+			WithMsg("executor plugin host is not configured").
+			WithHint("initialize the kernel with a plugin host or register a builtin executor")}
+	}
+	execImpl, ok := e.plugins.ResolveExecutor(execName)
+	if !ok {
+		return nil, &stageExit{err: errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("executor %q is not registered", execName)).
+			WithHint("configure executor.type to echo, openai, cli, pi, or a loaded plugin name")}
+	}
+	return execImpl, nil
+}
+
+// retrieveKnowledge performs the fail-open pre-dispatch knowledge lookup, setting kb metadata on p.meta.
+func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, untrusted string) string {
+	ev, meta, route := p.ev, p.meta, p.route
+	_ = ev
+	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
+		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[metaVisionOCRText], untrusted)
+		if meta["intent"] == IntentKBQA {
+			if pubHit, pubErr := kr.RetrieveForDispatch(
+				ctx,
+				kbQuery,
+				e.cfg.Knowledge.Inject.TopK,
+				e.cfg.Knowledge.Inject.MaxChars,
+				false,
+			); pubErr == nil && strings.TrimSpace(pubHit) != "" {
+				meta["kb_published_hit"] = metaFlagTrue
+				return pubHit
+			}
+		}
+		retrieved, kbErr := kr.RetrieveForDispatch(
+			ctx,
+			kbQuery,
+			e.cfg.Knowledge.Inject.TopK,
+			e.cfg.Knowledge.Inject.MaxChars,
+			e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
+		)
+		if kbErr != nil {
+			logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
+				zap.String("error", logger.RedactSecrets(kbErr.Error())),
+			)
+			return ""
+		}
+		return retrieved
+	}
+	return ""
+}
+
+// stormStage performs storm-coalescing acquisition for group alerts. On a coalesced follower
+// it returns a terminal stageExit marked keepClaim (the follower's dedup claim must survive).
+func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted string) (*StormFlight, bool, *stageExit) {
+	ev, route, meta, gate, start := p.ev, p.route, p.meta, p.gate, p.start
+
+	if e.stormCoalescer == nil ||
+		!e.stormCoalescer.Enabled() ||
+		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
+		e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		return nil, false, nil
+	}
+	var coalesced bool
+	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, meta)
+	if coalesced && flight != nil {
+		if waitErr := flight.Wait(ctx); waitErr != nil {
+			return nil, false, &stageExit{err: waitErr}
+		}
+		leaderDisp, leaderReply, leaderThreadID, leaderErr := flight.Outcome()
+		if leaderErr != nil {
+			return nil, false, &stageExit{
+				err: errcode.ErrExecutorFailed.
+					WithMsg(logger.RedactSecrets(leaderErr.Error())).
+					Wrap(leaderErr),
+			}
+		}
+		durationMS := time.Since(start).Milliseconds()
+		sameThread := strings.TrimSpace(ev.ThreadID) != "" && ev.ThreadID == leaderThreadID
+		followerReply := leaderReply
+		if !sameThread {
+			followerReply = formatCrossThreadFollowerReply(leaderDisp.Output, ev)
+		}
+		e.recordAudit(ctx, ev.ActorID, "event.storm_coalesced", route.AgentName, metricStatusCoalesced,
+			fmt.Sprintf("leader_thread=%s same_thread=%v", leaderThreadID, sameThread), durationMS)
+		return nil, false, &stageExit{result: HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              metricStatusCoalesced,
+			Route:               route,
+			Reply:               followerReply,
+			SuppressSourceReply: sameThread,
+			Dispatch:            &leaderDisp,
+			GateState:           &gate,
+			DurationMS:          durationMS,
+		}, keepClaim: true}
+	}
+	return flight, isLeader, nil
 }
