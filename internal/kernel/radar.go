@@ -323,7 +323,7 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 		cardMeta["question"] = strings.TrimSpace(payload.Question)
 	}
 	if confirmURL != "" {
-		cardMeta["confirm_url"] = confirmURL
+		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
 	if ic, ok := ch.(sdk.InteractiveChannel); ok {
@@ -373,9 +373,9 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 	if e.outbox != nil {
 		idemKey := "approval_card:" + apr.ID
 		effPayload := map[string]string{
-			"approval_id": apr.ID,
-			"channel":     ch.Name(),
-			"thread_id":   dmThread,
+			sdk.MetaKeyApprovalID: apr.ID,
+			"channel":             ch.Name(),
+			"thread_id":           dmThread,
 		}
 		_, sendErr := e.outbox.Run(ctx, "channel.send_draft_notice", idemKey, effPayload, func(runCtx context.Context) (string, error) {
 			if err := ch.Send(runCtx, dmThread, body, nil); err != nil {

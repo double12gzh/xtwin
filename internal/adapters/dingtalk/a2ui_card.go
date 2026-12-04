@@ -961,7 +961,7 @@ func buildApprovalMarkdown(card sdk.ApprovalCard) string {
 		lines = append(lines, "", strings.TrimSpace(card.Summary))
 	}
 	if card.Metadata != nil {
-		if confirmURL := strings.TrimSpace(card.Metadata["confirm_url"]); confirmURL != "" {
+		if confirmURL := strings.TrimSpace(card.Metadata[sdk.MetaKeyConfirmURL]); confirmURL != "" {
 			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
 		}
 	}
@@ -998,16 +998,16 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 				Action:  "approve",
 				Primary: i == 0,
 				Context: map[string]any{
-					"approval_id":     card.ApprovalID,
-					"action":          "approve",
-					"selected_option": opt,
+					sdk.MetaKeyApprovalID:     card.ApprovalID,
+					"action":                  "approve",
+					sdk.MetaKeySelectedOption: opt,
 				},
 			})
 		}
 		out = append(out, CardButtonSpec{
 			Label:   "Reject",
 			Action:  "reject",
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "reject"},
+			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "reject"},
 		})
 		return out
 	}
@@ -1018,19 +1018,19 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 				Label:   "Send Reply",
 				Action:  "send_draft_reply",
 				Primary: true,
-				Context: map[string]any{"approval_id": card.ApprovalID, "action": "send_draft_reply"},
+				Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "send_draft_reply"},
 			})
 		}
 		out = append(out,
 			CardButtonSpec{
 				Label:   "Convert to Task",
 				Action:  "convert_draft_to_task",
-				Context: map[string]any{"approval_id": card.ApprovalID, "action": "convert_draft_to_task"},
+				Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "convert_draft_to_task"},
 			},
 			CardButtonSpec{
 				Label:   "Ignore",
 				Action:  "ignore_draft",
-				Context: map[string]any{"approval_id": card.ApprovalID, "action": "ignore_draft"},
+				Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "ignore_draft"},
 			},
 		)
 		return out
@@ -1040,17 +1040,17 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 			Label:   "Approve",
 			Action:  "approve",
 			Primary: true,
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "approve"},
+			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "approve"},
 		},
 		{
 			Label:   "Defer",
 			Action:  "defer",
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "defer"},
+			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "defer"},
 		},
 		{
 			Label:   "Reject",
 			Action:  "reject",
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "reject"},
+			Context: map[string]any{sdk.MetaKeyApprovalID: card.ApprovalID, "action": "reject"},
 		},
 	}
 }

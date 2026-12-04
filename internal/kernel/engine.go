@@ -1889,7 +1889,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 
 	cardMeta := map[string]string{}
 	if confirmURL != "" {
-		cardMeta["confirm_url"] = confirmURL
+		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 	if strings.TrimSpace(payload.Question) != "" {
 		cardMeta["question"] = strings.TrimSpace(payload.Question)
@@ -1979,9 +1979,9 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	if e.outbox != nil {
 		idemKey := "approval_card:" + apr.ID
 		effPayload := map[string]string{
-			"approval_id": apr.ID,
-			"channel":     plainCh.Name(),
-			"thread_id":   plainThread,
+			sdk.MetaKeyApprovalID: apr.ID,
+			"channel":             plainCh.Name(),
+			"thread_id":           plainThread,
 		}
 		if _, sendErr := e.outbox.Run(ctx, "channel.send_approval_notice", idemKey, effPayload, func(runCtx context.Context) (string, error) {
 			if err := plainCh.Send(runCtx, plainThread, body, nil); err != nil {
@@ -2012,10 +2012,10 @@ func (e *Engine) sendApprovalCardWithOutbox(ctx context.Context, targetCh sdk.In
 	}
 	var externalRef string
 	payload := map[string]string{
-		"approval_id": card.ApprovalID,
-		"kind":        card.Kind,
-		"channel":     targetCh.Name(),
-		"thread_id":   threadID,
+		sdk.MetaKeyApprovalID: card.ApprovalID,
+		"kind":                card.Kind,
+		"channel":             targetCh.Name(),
+		"thread_id":           threadID,
 	}
 	out, err := e.outbox.Run(ctx, "channel.send_card", "approval_card:"+card.ApprovalID, payload, func(runCtx context.Context) (string, error) {
 		ref, sendErr := targetCh.SendApprovalCard(runCtx, threadID, card)

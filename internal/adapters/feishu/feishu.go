@@ -375,15 +375,15 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 	if eventKey == "card.action.trigger" {
 		if act, ok := ParseCardActionEvent(rawLine); ok {
 			meta := map[string]string{
-				"action":         act.Action,
-				"callback_token": act.CallbackToken,
-				"event_key":      eventKey,
+				"action":                 act.Action,
+				sdk.MetaKeyCallbackToken: act.CallbackToken,
+				"event_key":              eventKey,
 			}
 			if strings.TrimSpace(act.ApprovalID) != "" {
-				meta["approval_id"] = act.ApprovalID
+				meta[sdk.MetaKeyApprovalID] = act.ApprovalID
 			}
 			if strings.TrimSpace(act.SelectedOption) != "" {
-				meta["selected_option"] = strings.TrimSpace(act.SelectedOption)
+				meta[sdk.MetaKeySelectedOption] = strings.TrimSpace(act.SelectedOption)
 			}
 			for k, v := range act.Metadata {
 				if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
