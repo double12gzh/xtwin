@@ -123,7 +123,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				cardMeta["question"] = strings.TrimSpace(question)
 			}
 			if confirmURL := eng.MintActionConfirmURL(apr); confirmURL != "" {
-				cardMeta["confirm_url"] = confirmURL
+				cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 			}
 			cardRef := ""
 			if channel != "" {

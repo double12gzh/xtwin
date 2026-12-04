@@ -346,14 +346,14 @@ func (a *app) newKBCmd() *cobra.Command {
 					draft = refreshed
 				}
 				return response.OK(ctx, map[string]any{
-					"draft_id":        draft.ID,
-					"approval_id":     draft.ApprovalID,
-					jsonKeyVaultID:    draft.VaultID,
-					"draft_rel_path":  draft.DraftRelPath,
-					"target_rel_path": draft.TargetRelPath,
-					"status":          draft.Status,
-					"draft":           draft,
-					"outcome":         out,
+					"draft_id":            draft.ID,
+					sdk.MetaKeyApprovalID: draft.ApprovalID,
+					jsonKeyVaultID:        draft.VaultID,
+					"draft_rel_path":      draft.DraftRelPath,
+					"target_rel_path":     draft.TargetRelPath,
+					"status":              draft.Status,
+					"draft":               draft,
+					"outcome":             out,
 				})
 			}
 
@@ -377,16 +377,16 @@ func (a *app) newKBCmd() *cobra.Command {
 				draft = refreshed
 			}
 			return response.OK(ctx, map[string]any{
-				"draft_id":        draft.ID,
-				"approval_id":     draft.ApprovalID,
-				jsonKeyVaultID:    res.VaultID,
-				"draft_rel_path":  res.DraftRelPath,
-				"target_rel_path": res.TargetRelPath,
-				"status":          draft.Status,
-				"rewritten_files": res.RewrittenFiles,
-				"deep_link":       res.DeepLink,
-				"draft":           draft,
-				"result":          res,
+				"draft_id":            draft.ID,
+				sdk.MetaKeyApprovalID: draft.ApprovalID,
+				jsonKeyVaultID:        res.VaultID,
+				"draft_rel_path":      res.DraftRelPath,
+				"target_rel_path":     res.TargetRelPath,
+				"status":              draft.Status,
+				"rewritten_files":     res.RewrittenFiles,
+				"deep_link":           res.DeepLink,
+				"draft":               draft,
+				"result":              res,
 			})
 		},
 	}
@@ -583,14 +583,14 @@ func (a *app) newKBCmd() *cobra.Command {
 				return err
 			}
 			return response.OK(ctx, map[string]any{
-				"task_id":         task.ID,
-				"draft_id":        res.DraftID,
-				jsonKeyVaultID:    res.VaultID,
-				"draft_rel_path":  res.DraftRelPath,
-				"target_rel_path": res.TargetRelPath,
-				"approval_id":     res.ApprovalID,
-				"status":          res.Status,
-				"overlap":         res.Overlap,
+				"task_id":             task.ID,
+				"draft_id":            res.DraftID,
+				jsonKeyVaultID:        res.VaultID,
+				"draft_rel_path":      res.DraftRelPath,
+				"target_rel_path":     res.TargetRelPath,
+				sdk.MetaKeyApprovalID: res.ApprovalID,
+				"status":              res.Status,
+				"overlap":             res.Overlap,
 			})
 		},
 	}

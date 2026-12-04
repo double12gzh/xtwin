@@ -486,7 +486,7 @@ func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) 
 
 func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 	task.ev.Metadata = SanitizeInboundMetadata(task.ev.Metadata)
-	if task.ev.Kind == eventKindAction && task.ev.Metadata["approval_id"] != "" {
+	if task.ev.Kind == eventKindAction && task.ev.Metadata[sdk.MetaKeyApprovalID] != "" {
 		return
 	}
 	var chEnricher sdk.EventEnricher

@@ -908,10 +908,10 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		meta["expected_fingerprint"] = expectedFP
 	}
 	if selectedOpt != "" {
-		meta["selected_option"] = selectedOpt
+		meta[sdk.MetaKeySelectedOption] = selectedOpt
 	}
 	if selectedOptIdx != "" {
-		meta["selected_option_index"] = selectedOptIdx
+		meta[sdk.MetaKeySelectedOptionIndex] = selectedOptIdx
 	}
 	if menuIntentID != "" {
 		meta["menu_intent_id"] = menuIntentID
@@ -963,7 +963,7 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		}, true
 	}
 
-	meta["approval_id"] = approvalID
+	meta[sdk.MetaKeyApprovalID] = approvalID
 	meta[eventKindAction] = action
 	fallbackID := fmt.Sprintf("dt:card:%s:%s", approvalID, action)
 	if bizID != "" {
