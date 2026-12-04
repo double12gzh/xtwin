@@ -42,99 +42,6 @@ type ChannelProvider interface {
 	Channels() []sdk.Channel
 }
 
-// KnowledgeRetriever retrieves bounded, formatted knowledge context for Pre-Dispatch prompt injection.
-type KnowledgeRetriever interface {
-	RetrieveForDispatch(ctx context.Context, query string, topK, maxChars int, includeCuratedDrafts bool) (string, error)
-}
-
-// KBPromoteRequest captures the verified approval target parameters for promoting a knowledge draft.
-type KBPromoteRequest struct {
-	ApprovalID        string
-	TargetFingerprint string
-	ActorID           string
-	VaultID           string
-	DraftID           string
-	DraftRelPath      string
-	TargetRelPath     string
-	DraftSHA256       string
-	Prompt            string
-	AllowOverwrite    bool
-}
-
-// KBPromoteResult summarizes the outcome of promoting a governed knowledge draft.
-type KBPromoteResult struct {
-	DraftID        string `json:"draft_id"`
-	VaultID        string `json:"vault_id"`
-	DraftRelPath   string `json:"draft_rel_path"`
-	TargetRelPath  string `json:"target_rel_path"`
-	Status         string `json:"status"`
-	RewrittenFiles int    `json:"rewritten_files"`
-	Ref            string `json:"ref,omitempty"`
-	Mode           string `json:"mode,omitempty"`
-	DeepLink       string `json:"deep_link,omitempty"`
-}
-
-// KBPromoter verifies and executes kb_promote approvals without importing internal/knowledge.
-type KBPromoter interface {
-	VerifyDraft(ctx context.Context, req KBPromoteRequest) error
-	Promote(ctx context.Context, req KBPromoteRequest) (KBPromoteResult, error)
-}
-
-// KBDraftProposeRequest carries parameters for deterministic zero-token knowledge draft capture (e.g. /remember).
-type KBDraftProposeRequest struct {
-	Title        string
-	MarkdownBody string
-	CreatedBy    string
-	Tags         []string
-}
-
-// KBDraftProposeResult summarizes a newly proposed knowledge draft awaiting kb_promote approval.
-type KBDraftProposeResult struct {
-	DraftID       string `json:"draft_id"`
-	VaultID       string `json:"vault_id"`
-	DraftRelPath  string `json:"draft_rel_path"`
-	TargetRelPath string `json:"target_rel_path,omitempty"`
-	ApprovalID    string `json:"approval_id,omitempty"`
-	Status        string `json:"status"`
-	OverlapCount  int    `json:"overlap_count,omitempty"`
-}
-
-// KBDraftProposer creates governed knowledge drafts without importing internal/knowledge.
-type KBDraftProposer interface {
-	ProposeDraft(ctx context.Context, req KBDraftProposeRequest) (KBDraftProposeResult, error)
-}
-
-// KBGraduateRequest carries verified approval target parameters for graduating a knowledge note to an L1 SKILL.md pack.
-type KBGraduateRequest struct {
-	ApprovalID     string
-	ActorID        string
-	VaultID        string
-	NoteID         string
-	RelPath        string
-	NoteSHA256     string
-	PackSlug       string
-	PluginsDir     string
-	Prompt         string
-	AllowOverwrite bool
-}
-
-// KBGraduateResult summarizes the L1 declarative plugin pack created by a kb_graduate approval.
-type KBGraduateResult struct {
-	VaultID      string `json:"vault_id,omitempty"`
-	NoteID       string `json:"note_id"`
-	RelPath      string `json:"rel_path,omitempty"`
-	PackSlug     string `json:"pack_slug"`
-	PackDir      string `json:"pack_dir"`
-	ManifestPath string `json:"manifest_path"`
-	SkillPath    string `json:"skill_path"`
-}
-
-// KBGraduator verifies and executes kb_graduate approvals without importing internal/knowledge.
-type KBGraduator interface {
-	VerifyGraduation(ctx context.Context, req KBGraduateRequest) error
-	Graduate(ctx context.Context, req KBGraduateRequest) (KBGraduateResult, error)
-}
-
 const (
 	defaultShortCircuitStatus   = "fast_reply"
 	auditActionBeforeRoute      = "event.before_route"
@@ -215,36 +122,23 @@ type EngineStore interface {
 
 // Engine executes the end-to-end XTwin microkernel pipeline.
 type Engine struct {
-	cfg                 *config.Config
-	store               EngineStore
-	router              *Router
-	admission           *AdmissionFilter
-	vision              *VisionEnricher
-	classifierMu        sync.RWMutex
-	classifier          IntentClassifier
-	plugins             PluginResolver
-	dedup               *IdempotencyCache
-	outbox              *EffectRunner
-	knowledgeMu         sync.RWMutex
-	knowledge           KnowledgeRetriever
-	kbPromoterMu        sync.RWMutex
-	kbPromoter          KBPromoter
-	kbDraftProposer     KBDraftProposer
-	kbGraduator         KBGraduator
-	procBudgetMu        sync.RWMutex
-	procBudget          *SubprocessBudget
-	actConfirmMu        sync.RWMutex
-	actConfirmMinter    ActionConfirmURLMinter
-	stormCoalescer      *StormCoalescer
-	resourceTools       *ResourceToolProvider
-	taskTools           *TaskHandbackToolProvider
-	handoffTools        *TaskHandoffToolProvider
-	skillRefTools       *pluginhost.SkillReferenceToolProvider
-	menuRegistry        *MenuIntentRegistry
-	metricsMu           sync.Mutex
-	eventCounts         map[EventMetricKey]int64
-	admissionDropCounts map[string]int64
-	observeShadowCount  int64
+	cfg            *config.Config
+	store          EngineStore
+	router         *Router
+	admission      *AdmissionFilter
+	vision         *VisionEnricher
+	classifierMu   sync.RWMutex
+	classifier     IntentClassifier
+	plugins        PluginResolver
+	dedup          *IdempotencyCache
+	outbox         *EffectRunner
+	stormCoalescer *StormCoalescer
+	procBudgetMu   sync.RWMutex
+	procBudget     *SubprocessBudget
+	knowledge      knowledgeDeps
+	actions        actionDeps
+	tools          toolDeps
+	metrics        metricsState
 }
 
 // NewEngine creates an Engine wired with workspace config, persistence store, and plugin host.
@@ -302,23 +196,27 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	taskTools := NewTaskHandbackToolProvider(st, defaultAgent, st)
 	handoffTools := NewTaskHandoffToolProvider(st, st, maxHops)
 	return &Engine{
-		cfg:                 cfg,
-		store:               st,
-		router:              r,
-		admission:           admFilter,
-		vision:              vision,
-		classifier:          classifier,
-		plugins:             plugins,
-		dedup:               NewIdempotencyCache(2000),
-		outbox:              outbox,
-		stormCoalescer:      stormCoalescer,
-		resourceTools:       resTools,
-		taskTools:           taskTools,
-		handoffTools:        handoffTools,
-		skillRefTools:       skillRefTools,
-		menuRegistry:        NewMenuIntentRegistry(),
-		eventCounts:         make(map[EventMetricKey]int64),
-		admissionDropCounts: make(map[string]int64),
+		cfg:            cfg,
+		store:          st,
+		router:         r,
+		admission:      admFilter,
+		vision:         vision,
+		classifier:     classifier,
+		plugins:        plugins,
+		dedup:          NewIdempotencyCache(2000),
+		outbox:         outbox,
+		stormCoalescer: stormCoalescer,
+		actions:        actionDeps{menu: NewMenuIntentRegistry()},
+		tools: toolDeps{
+			resource:  resTools,
+			tasks:     taskTools,
+			handoffs:  handoffTools,
+			skillRefs: skillRefTools,
+		},
+		metrics: metricsState{
+			eventCounts:    make(map[EventMetricKey]int64),
+			admissionDrops: make(map[string]int64),
+		},
 	}
 }
 
@@ -350,188 +248,12 @@ func (e *Engine) intentClassifier() IntentClassifier {
 	return c
 }
 
-// ResourceToolProvider returns the built-in resource__read_chunk ToolProvider when DataDir is configured.
-func (e *Engine) ResourceToolProvider() sdk.ToolProvider {
-	if e == nil || e.resourceTools == nil {
-		return nil
-	}
-	return e.resourceTools
-}
-
 // StormCoalescer returns Engine's active group alert StormCoalescer (may be nil when disabled).
 func (e *Engine) StormCoalescer() *StormCoalescer {
 	if e == nil {
 		return nil
 	}
 	return e.stormCoalescer
-}
-
-// BuiltinToolProvider composes Engine's built-in resource__read_chunk, task__handback_followup,
-// and task__handoff providers with optional extra providers (e.g. KB + MCP).
-func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider {
-	all := make([]sdk.ToolProvider, 0, len(extra)+4)
-	if e != nil {
-		if e.resourceTools != nil {
-			all = append(all, e.resourceTools)
-		}
-		if e.taskTools != nil {
-			all = append(all, e.taskTools)
-		}
-		if e.handoffTools != nil {
-			all = append(all, e.handoffTools)
-		}
-		if e.skillRefTools != nil {
-			all = append(all, e.skillRefTools)
-		}
-	}
-	all = append(all, extra...)
-	return ComposeToolProviders(all...)
-}
-
-// SetKnowledgeRetriever attaches an optional Pre-Dispatch knowledge retriever to Engine.
-func (e *Engine) SetKnowledgeRetriever(kr KnowledgeRetriever) {
-	if e == nil {
-		return
-	}
-	e.knowledgeMu.Lock()
-	e.knowledge = kr
-	e.knowledgeMu.Unlock()
-}
-
-func (e *Engine) knowledgeRetriever() KnowledgeRetriever {
-	if e == nil {
-		return nil
-	}
-	e.knowledgeMu.RLock()
-	kr := e.knowledge
-	e.knowledgeMu.RUnlock()
-	return kr
-}
-
-// SetKBPromoter attaches an optional governed knowledge draft promoter to Engine.
-func (e *Engine) SetKBPromoter(p KBPromoter) {
-	if e == nil {
-		return
-	}
-	e.kbPromoterMu.Lock()
-	e.kbPromoter = p
-	e.kbPromoterMu.Unlock()
-}
-
-func (e *Engine) getKBPromoter() KBPromoter {
-	if e == nil {
-		return nil
-	}
-	e.kbPromoterMu.RLock()
-	p := e.kbPromoter
-	e.kbPromoterMu.RUnlock()
-	return p
-}
-
-// SetKBDraftProposer attaches an optional governed knowledge draft proposer to Engine (for /remember).
-func (e *Engine) SetKBDraftProposer(p KBDraftProposer) {
-	if e == nil {
-		return
-	}
-	e.kbPromoterMu.Lock()
-	e.kbDraftProposer = p
-	e.kbPromoterMu.Unlock()
-}
-
-func (e *Engine) getKBDraftProposer() KBDraftProposer {
-	if e == nil {
-		return nil
-	}
-	e.kbPromoterMu.RLock()
-	p := e.kbDraftProposer
-	e.kbPromoterMu.RUnlock()
-	return p
-}
-
-// SetKBGraduator attaches an optional governed knowledge L1 skill graduator to Engine.
-func (e *Engine) SetKBGraduator(g KBGraduator) {
-	if e == nil {
-		return
-	}
-	e.kbPromoterMu.Lock()
-	e.kbGraduator = g
-	e.kbPromoterMu.Unlock()
-}
-
-func (e *Engine) getKBGraduator() KBGraduator {
-	if e == nil {
-		return nil
-	}
-	e.kbPromoterMu.RLock()
-	g := e.kbGraduator
-	e.kbPromoterMu.RUnlock()
-	return g
-}
-
-// MetricsSnapshot returns a zero-PII defensive copy of Engine runtime counters.
-func (e *Engine) MetricsSnapshot() EngineMetricsSnapshot {
-	if e == nil {
-		return EngineMetricsSnapshot{}
-	}
-	e.metricsMu.Lock()
-	defer e.metricsMu.Unlock()
-
-	evCopy := make(map[EventMetricKey]int64, len(e.eventCounts))
-	for k, v := range e.eventCounts {
-		evCopy[k] = v
-	}
-	dropCopy := make(map[string]int64, len(e.admissionDropCounts))
-	for k, v := range e.admissionDropCounts {
-		dropCopy[k] = v
-	}
-	return EngineMetricsSnapshot{
-		EventsByChannelStatus:  evCopy,
-		AdmissionDropsByReason: dropCopy,
-		ObserveShadowTotal:     e.observeShadowCount,
-	}
-}
-
-func (e *Engine) recordEventMetric(channel, status string) {
-	if e == nil {
-		return
-	}
-	key := EventMetricKey{
-		Channel: sanitizeMetricChannel(channel),
-		Status:  sanitizeMetricStatus(status),
-	}
-	e.metricsMu.Lock()
-	if e.eventCounts == nil {
-		e.eventCounts = make(map[EventMetricKey]int64)
-	}
-	e.eventCounts[key]++
-	e.metricsMu.Unlock()
-}
-
-func (e *Engine) recordAdmissionDropMetric(reason string) {
-	if e == nil {
-		return
-	}
-	r := sanitizeAdmissionReason(reason)
-	e.metricsMu.Lock()
-	if e.admissionDropCounts == nil {
-		e.admissionDropCounts = make(map[string]int64)
-	}
-	e.admissionDropCounts[r]++
-	e.metricsMu.Unlock()
-}
-
-// RecordObserveShadow increments Engine's observe-shadow runtime counter for external ingress shadow rollouts.
-func (e *Engine) RecordObserveShadow() {
-	e.recordObserveShadowMetric()
-}
-
-func (e *Engine) recordObserveShadowMetric() {
-	if e == nil {
-		return
-	}
-	e.metricsMu.Lock()
-	e.observeShadowCount++
-	e.metricsMu.Unlock()
 }
 
 // reMetricChannelLabel bounds metric label cardinality without enumerating vendors:
@@ -566,16 +288,6 @@ func sanitizeAdmissionReason(reason string) string {
 	default:
 		return metricOtherLabel
 	}
-}
-
-// Outbox returns the Engine's 3-phase EffectRunner (may be nil if constructed without a store).
-func (e *Engine) Outbox() *EffectRunner {
-	return e.outbox
-}
-
-// EffectRunner returns the Engine's 3-phase EffectRunner (alias for Outbox).
-func (e *Engine) EffectRunner() *EffectRunner {
-	return e.outbox
 }
 
 // Router returns the Engine's deterministic Router.
