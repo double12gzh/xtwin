@@ -1932,3 +1932,35 @@ func TestDownloadAttachmentRejectsNonVendorURL(t *testing.T) {
 		t.Fatalf("expected ErrParamInvalid for non-vendor attachment URL, got %v", err)
 	}
 }
+
+func TestDingTalkChannelSeams(t *testing.T) {
+	ch := NewChannel(config.DingTalkChannelConfig{DefaultChatID: "cid_default"})
+
+	menuEv := sdk.Event{Kind: "action", Metadata: map[string]string{
+		"biz_id":                  "biz_1",
+		"sender_open_dingtalk_id": "DdSender",
+		"event_type":              "card_action",
+	}}
+	ctx := ch.MenuCardContext(menuEv)
+	if ctx["existing_biz_id"] != "biz_1" || ctx["biz_id"] != "biz_1" {
+		t.Fatalf("expected biz identifiers, got %#v", ctx)
+	}
+	if ctx["sender_open_dingtalk_id"] != "DdSender" || ctx["event_type"] != "card_action" {
+		t.Fatalf("expected sender/event passthrough, got %#v", ctx)
+	}
+	if tid, ok := ch.OwnerDMThreadID("DdOwner"); !ok || tid != "dm:DdOwner" {
+		t.Fatalf("expected dm: prefix, got %q ok=%v", tid, ok)
+	}
+	if tid, ok := ch.OwnerDMThreadID("dm:DdOwner"); !ok || tid != "dm:DdOwner" {
+		t.Fatalf("expected existing dm: preserved, got %q ok=%v", tid, ok)
+	}
+	if tid, ok := ch.OwnerDMThreadID("cid_group"); !ok || tid != "cid_group" {
+		t.Fatalf("expected cid conversation preserved, got %q ok=%v", tid, ok)
+	}
+	if ch.DefaultThreadID() != "cid_default" {
+		t.Fatalf("unexpected default thread %q", ch.DefaultThreadID())
+	}
+	if got := ch.ResolveCallbackRef(" biz ", "cid_x"); got != "biz" {
+		t.Fatalf("expected identity callback ref, got %q", got)
+	}
+}

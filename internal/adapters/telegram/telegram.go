@@ -471,6 +471,67 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	return "", nil
 }
 
+// Compile-time proof of the optional channel seams implemented by this adapter.
+var (
+	_ sdk.MenuCardContextChannel = (*Channel)(nil)
+	_ sdk.OwnerDMChannel         = (*Channel)(nil)
+	_ sdk.CardRefChannel         = (*Channel)(nil)
+)
+
+// MenuCardContext implements sdk.MenuCardContextChannel: action/card events carry the
+// reference of the previously sent card so /menu updates it in place.
+func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
+	out := map[string]string{}
+	if ev.Metadata == nil || !isMenuActionEvent(ev) {
+		return out
+	}
+	if cb := strings.TrimSpace(ev.Metadata[sdk.MetaKeyCallbackToken]); cb != "" {
+		out["existing_message_id"] = cb
+		return out
+	}
+	if mid := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); mid != "" {
+		out["existing_message_id"] = mid
+	}
+	return out
+}
+
+func isMenuActionEvent(ev sdk.Event) bool {
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), "action") || strings.EqualFold(strings.TrimSpace(ev.Kind), "card") {
+		return true
+	}
+	if ev.Metadata == nil {
+		return false
+	}
+	return strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != ""
+}
+
+// OwnerDMThreadID implements sdk.OwnerDMChannel: Telegram chat IDs are used as-is.
+func (c *Channel) OwnerDMThreadID(ownerID string) (string, bool) {
+	if id := strings.TrimSpace(ownerID); id != "" {
+		return id, true
+	}
+	return "", false
+}
+
+// DefaultThreadID implements sdk.OwnerDMChannel.
+func (c *Channel) DefaultThreadID() string { return strings.TrimSpace(c.cfg.DefaultChatID) }
+
+// ResolveCallbackRef implements sdk.CardRefChannel, prefixing a bare message ID with
+// the thread (or default chat) so UpdateCallbackCard can parse chat_id:message_id.
+func (c *Channel) ResolveCallbackRef(externalRef, threadID string) string {
+	tok := strings.TrimSpace(externalRef)
+	if tok == "" || strings.Contains(tok, ":") {
+		return tok
+	}
+	if t := strings.TrimSpace(threadID); t != "" {
+		return t + ":" + tok
+	}
+	if d := strings.TrimSpace(c.cfg.DefaultChatID); d != "" {
+		return d + ":" + tok
+	}
+	return tok
+}
+
 // UpdateCallbackCard implements sdk.InteractiveChannel by replacing the inline keyboard message with the outcome.
 func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, outcome sdk.ActionOutcome, _ string) error {
 	tok := strings.TrimSpace(callbackToken)

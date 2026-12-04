@@ -40,6 +40,31 @@ type InteractiveChannel interface {
 	UpdateCallbackCard(ctx context.Context, callbackToken string, outcome ActionOutcome, operatorID string) error
 }
 
+// MenuCardContextChannel is an optional Channel extension that contributes the
+// channel-specific metadata (vendor IDs, existing card references) needed to
+// deliver or update an interactive menu card on that channel.
+type MenuCardContextChannel interface {
+	MenuCardContext(ev Event) map[string]string
+}
+
+// OwnerDMChannel is an optional Channel extension that resolves direct-message
+// threads for operators instead of relying on channel-vendor knowledge in the kernel.
+type OwnerDMChannel interface {
+	// OwnerDMThreadID maps a configured owner ID to a DM thread; ok=false means
+	// the ID is not a DM-able destination on this channel.
+	OwnerDMThreadID(ownerID string) (threadID string, ok bool)
+	// DefaultThreadID returns the channel fallback thread (its default chat), or "".
+	DefaultThreadID() string
+}
+
+// CardRefChannel is an optional Channel extension that normalizes a stored
+// approval card reference for later in-place updates.
+type CardRefChannel interface {
+	// ResolveCallbackRef maps a stored external ref plus thread context to the
+	// token UpdateCallbackCard expects.
+	ResolveCallbackRef(externalRef, threadID string) string
+}
+
 // EventEnricher is an optional Channel extension that fetches external context
 // (such as linked cloud documents or comment threads) before microkernel dispatch.
 // Returning ok=false drops self-reply loops or ignored notices safely.
