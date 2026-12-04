@@ -70,7 +70,14 @@ type Executor struct {
 	runner        Runner
 
 	mu       sync.Mutex
-	keyLocks map[string]*sync.Mutex
+	keyLocks map[string]*keyLock
+}
+
+// keyLock is a per-session mutex with a reference count so idle entries can be
+// removed; an unbounded map would leak one entry per conversation branch.
+type keyLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // New constructs a Pi/OMP Executor bound to workspace configuration and optional SQLite session storage.
@@ -89,7 +96,7 @@ func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStor
 		workspaceRoot: workspaceRoot,
 		sessions:      sessions,
 		runner:        &jsonRunner{},
-		keyLocks:      make(map[string]*sync.Mutex),
+		keyLocks:      make(map[string]*keyLock),
 	}
 }
 
@@ -472,12 +479,21 @@ func (e *Executor) lockSession(sessionKey string) func() {
 	e.mu.Lock()
 	lk, ok := e.keyLocks[sessionKey]
 	if !ok {
-		lk = &sync.Mutex{}
+		lk = &keyLock{}
 		e.keyLocks[sessionKey] = lk
 	}
+	lk.refs++
 	e.mu.Unlock()
-	lk.Lock()
-	return lk.Unlock
+	lk.mu.Lock()
+	return func() {
+		lk.mu.Unlock()
+		e.mu.Lock()
+		lk.refs--
+		if lk.refs == 0 {
+			delete(e.keyLocks, sessionKey)
+		}
+		e.mu.Unlock()
+	}
 }
 
 type jsonRunner struct{}
