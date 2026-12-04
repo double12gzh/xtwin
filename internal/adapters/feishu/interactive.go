@@ -55,8 +55,8 @@ func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 				"type": "primary",
 				"text": map[string]any{"tag": "plain_text", "content": "Approve"},
 				"value": map[string]any{
-					"action":      "approve",
-					"approval_id": card.ApprovalID,
+					"action":              "approve",
+					sdk.MetaKeyApprovalID: card.ApprovalID,
 				},
 			},
 			map[string]any{
@@ -64,8 +64,8 @@ func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 				"type": "default",
 				"text": map[string]any{"tag": "plain_text", "content": "Defer"},
 				"value": map[string]any{
-					"action":      "defer",
-					"approval_id": card.ApprovalID,
+					"action":              "defer",
+					sdk.MetaKeyApprovalID: card.ApprovalID,
 				},
 			},
 			map[string]any{
@@ -73,8 +73,8 @@ func BuildApprovalCard(card sdk.ApprovalCard) map[string]any {
 				"type": "danger",
 				"text": map[string]any{"tag": "plain_text", "content": "Reject"},
 				"value": map[string]any{
-					"action":      "reject",
-					"approval_id": card.ApprovalID,
+					"action":              "reject",
+					sdk.MetaKeyApprovalID: card.ApprovalID,
 				},
 			},
 		}
@@ -111,7 +111,7 @@ func resolveCardConfirmURL(card sdk.ApprovalCard) string {
 	if card.Metadata == nil {
 		return ""
 	}
-	return strings.TrimSpace(card.Metadata["confirm_url"])
+	return strings.TrimSpace(card.Metadata[sdk.MetaKeyConfirmURL])
 }
 
 func cleanFeishuOptions(raw []string) []string {
@@ -136,9 +136,9 @@ func buildFeishuOptionButtons(approvalID string, opts []string) []any {
 			"type": btnType,
 			"text": map[string]any{"tag": "plain_text", "content": opt},
 			"value": map[string]any{
-				"action":          "approve",
-				"approval_id":     approvalID,
-				"selected_option": opt,
+				"action":                  "approve",
+				sdk.MetaKeyApprovalID:     approvalID,
+				sdk.MetaKeySelectedOption: opt,
 			},
 		})
 	}
@@ -147,8 +147,8 @@ func buildFeishuOptionButtons(approvalID string, opts []string) []any {
 		"type": "danger",
 		"text": map[string]any{"tag": "plain_text", "content": "Reject"},
 		"value": map[string]any{
-			"action":      "reject",
-			"approval_id": approvalID,
+			"action":              "reject",
+			sdk.MetaKeyApprovalID: approvalID,
 		},
 	})
 	return actions
@@ -195,9 +195,9 @@ func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
 				"type": "primary",
 				"text": map[string]any{"tag": "plain_text", "content": "Send Reply"},
 				"value": map[string]any{
-					"action":      "send_draft_reply",
-					"approval_id": card.ApprovalID,
-					"draft_id":    card.ApprovalID,
+					"action":              "send_draft_reply",
+					sdk.MetaKeyApprovalID: card.ApprovalID,
+					"draft_id":            card.ApprovalID,
 				},
 			})
 		}
@@ -207,9 +207,9 @@ func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
 				"type": "default",
 				"text": map[string]any{"tag": "plain_text", "content": "Convert to Task"},
 				"value": map[string]any{
-					"action":      "convert_draft_to_task",
-					"approval_id": card.ApprovalID,
-					"draft_id":    card.ApprovalID,
+					"action":              "convert_draft_to_task",
+					sdk.MetaKeyApprovalID: card.ApprovalID,
+					"draft_id":            card.ApprovalID,
 				},
 			},
 			map[string]any{
@@ -217,9 +217,9 @@ func buildDraftReplyCard(card sdk.ApprovalCard) map[string]any {
 				"type": "danger",
 				"text": map[string]any{"tag": "plain_text", "content": "Ignore"},
 				"value": map[string]any{
-					"action":      "ignore_draft",
-					"approval_id": card.ApprovalID,
-					"draft_id":    card.ApprovalID,
+					"action":              "ignore_draft",
+					sdk.MetaKeyApprovalID: card.ApprovalID,
+					"draft_id":            card.ApprovalID,
 				},
 			},
 		)
@@ -467,7 +467,7 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		}
 	}
 	action, _ := valMap["action"].(string)
-	approvalID, _ := valMap["approval_id"].(string)
+	approvalID, _ := valMap[sdk.MetaKeyApprovalID].(string)
 	if strings.TrimSpace(approvalID) == "" {
 		approvalID, _ = valMap["draft_id"].(string)
 	}
@@ -486,11 +486,11 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		return sdk.ActionEvent{}, false
 	}
 
-	selectedOpt, _ := valMap["selected_option"].(string)
-	selectedOptIdx, _ := valMap["selected_option_index"].(string)
+	selectedOpt, _ := valMap[sdk.MetaKeySelectedOption].(string)
+	selectedOptIdx, _ := valMap[sdk.MetaKeySelectedOptionIndex].(string)
 	meta := make(map[string]string)
 	if strings.TrimSpace(selectedOptIdx) != "" {
-		meta["selected_option_index"] = strings.TrimSpace(selectedOptIdx)
+		meta[sdk.MetaKeySelectedOptionIndex] = strings.TrimSpace(selectedOptIdx)
 	}
 	if strings.TrimSpace(openMsgID) != "" {
 		meta["message_id"] = strings.TrimSpace(openMsgID)

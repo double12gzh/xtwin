@@ -436,7 +436,7 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 		lines = append(lines, "", strings.TrimSpace(card.Summary))
 	}
 	if card.Metadata != nil {
-		if confirmURL := strings.TrimSpace(card.Metadata["confirm_url"]); confirmURL != "" {
+		if confirmURL := strings.TrimSpace(card.Metadata[sdk.MetaKeyConfirmURL]); confirmURL != "" {
 			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
 		}
 	}
@@ -653,7 +653,7 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 				"intent_id":      menuIntentID,
 			}
 			if cbToken != "" {
-				meta["callback_token"] = cbToken
+				meta[sdk.MetaKeyCallbackToken] = cbToken
 			}
 			if msgIDStr != "" {
 				meta["message_id"] = msgIDStr
@@ -687,12 +687,12 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 			cbToken = fmt.Sprintf("%d:%d", cq.Message.Chat.ID, cq.Message.MessageID)
 		}
 		meta := map[string]string{
-			"approval_id":    approvalID,
-			"action":         action,
-			"callback_token": cbToken,
+			sdk.MetaKeyApprovalID:    approvalID,
+			"action":                 action,
+			sdk.MetaKeyCallbackToken: cbToken,
 		}
 		if selectedOptIdx != "" {
-			meta["selected_option_index"] = selectedOptIdx
+			meta[sdk.MetaKeySelectedOptionIndex] = selectedOptIdx
 		}
 		return sdk.Event{
 			ID:        fmt.Sprintf("tg:cb:%d", upd.UpdateID),

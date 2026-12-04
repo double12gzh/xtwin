@@ -27,6 +27,13 @@ const (
 	MetaKeyMentionedNames = "mentioned_names"
 	MetaKeyContextWindow  = "context_window"
 
+	// Approval-card contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
+	MetaKeyApprovalID          = "approval_id"
+	MetaKeyCallbackToken       = "callback_token"
+	MetaKeySelectedOption      = "selected_option"
+	MetaKeySelectedOptionIndex = "selected_option_index"
+	MetaKeyConfirmURL          = "confirm_url"
+
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"
 )

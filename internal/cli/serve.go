@@ -185,7 +185,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	hCtx = kernel.WithSourceChannel(hCtx, channel)
 	ev.Metadata = sanitizeInboundActionMetadata(ev.Metadata)
 	hCtx = eng.AttachSubprocessContext(hCtx, ev)
-	if ev.Kind == "action" && ev.Metadata["approval_id"] != "" && ev.Metadata["menu_intent_id"] == "" && ev.Metadata["intent_id"] == "" {
+	if ev.Kind == "action" && ev.Metadata[sdk.MetaKeyApprovalID] != "" && ev.Metadata["menu_intent_id"] == "" && ev.Metadata["intent_id"] == "" {
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
 	}
@@ -318,7 +318,7 @@ func resolveExistingMenuMessageID(ev sdk.Event) string {
 	if mid := strings.TrimSpace(ev.Metadata["message_id"]); strings.HasPrefix(mid, "om_") {
 		return mid
 	}
-	if cbTok := strings.TrimSpace(ev.Metadata["callback_token"]); cbTok != "" {
+	if cbTok := strings.TrimSpace(ev.Metadata[sdk.MetaKeyCallbackToken]); cbTok != "" {
 		return cbTok
 	}
 	if mid := strings.TrimSpace(ev.Metadata["message_id"]); mid != "" {
@@ -350,13 +350,13 @@ func sanitizeInboundActionMetadata(raw map[string]string) map[string]string {
 func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {
 	meta := sanitizeInboundActionMetadata(ev.Metadata)
 	act := sdk.ActionEvent{
-		ApprovalID:     ev.Metadata["approval_id"],
+		ApprovalID:     ev.Metadata[sdk.MetaKeyApprovalID],
 		Action:         ev.Metadata["action"],
 		ActorID:        ev.ActorID,
-		CallbackToken:  ev.Metadata["callback_token"],
+		CallbackToken:  ev.Metadata[sdk.MetaKeyCallbackToken],
 		Channel:        ch.Name(),
 		ThreadID:       ev.ThreadID,
-		SelectedOption: ev.Metadata["selected_option"],
+		SelectedOption: ev.Metadata[sdk.MetaKeySelectedOption],
 		Metadata:       meta,
 	}
 	outcome, err := eng.HandleAction(ctx, act)

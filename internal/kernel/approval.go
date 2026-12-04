@@ -313,9 +313,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 			)
 		}
 		if strings.TrimSpace(act.SelectedOption) == "" && act.Metadata != nil {
-			if mSel := strings.TrimSpace(act.Metadata["selected_option"]); mSel != "" {
+			if mSel := strings.TrimSpace(act.Metadata[sdk.MetaKeySelectedOption]); mSel != "" {
 				act.SelectedOption = mSel
-			} else if rawIdx := strings.TrimSpace(act.Metadata["selected_option_index"]); rawIdx != "" {
+			} else if rawIdx := strings.TrimSpace(act.Metadata[sdk.MetaKeySelectedOptionIndex]); rawIdx != "" {
 				idx, idxErr := strconv.Atoi(rawIdx)
 				if idxErr != nil || idx < 0 || idx >= len(pendingPayload.Options) {
 					return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("selected_option_index %q is out of range", rawIdx))
@@ -567,10 +567,10 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 	if e.outbox != nil {
 		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
 		effPayload := map[string]string{
-			"approval_id":        apr.ID,
-			"channel":            ch.Name(),
-			"target_fingerprint": apr.TargetFingerprint,
-			"is_comment":         strconv.FormatBool(isComment),
+			sdk.MetaKeyApprovalID: apr.ID,
+			"channel":             ch.Name(),
+			"target_fingerprint":  apr.TargetFingerprint,
+			"is_comment":          strconv.FormatBool(isComment),
 		}
 		var out EffectOutcome
 		out, deliveryErr = e.outbox.RunWithOptions(ctx, "approval.send_draft_reply", idemKey, effPayload, EffectRunOptions{
@@ -661,7 +661,7 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 	}, apr.Channel, followThread)
 	if aprErr == nil {
 		if confirmURL := e.MintActionConfirmURL(followApr); confirmURL != "" {
-			followMeta["confirm_url"] = confirmURL
+			followMeta[sdk.MetaKeyConfirmURL] = confirmURL
 		}
 		if ch := e.resolveChannel(nonEmpty(apr.Channel, act.Channel)); ch != nil {
 			if ic, ok := ch.(sdk.InteractiveChannel); ok {
@@ -726,7 +726,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 
 	meta := cloneMap(payload.Metadata)
 	delete(meta, MetaTrustedControlPlane)
-	meta["approval_id"] = apr.ID
+	meta[sdk.MetaKeyApprovalID] = apr.ID
 	meta["approved_by"] = act.ActorID
 	meta["request_id"] = logger.RequestIDFromContext(ctx)
 	if payload.TaskID != "" {
@@ -736,7 +736,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		meta["title"] = apr.Subject
 	}
 	if sel, ok := validateSelectedOption(act.SelectedOption, payload.Options); ok && sel != "" {
-		meta["selected_option"] = sel
+		meta[sdk.MetaKeySelectedOption] = sel
 	} else if !ok {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("selected_option %q is not in allowed options", act.SelectedOption))
@@ -817,11 +817,11 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		effKind := "approval." + nonEmpty(apr.Kind, defaultApprovalKind)
 		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
 		effPayload := map[string]string{
-			"approval_id":        apr.ID,
-			"kind":               apr.Kind,
-			"target_agent":       apr.TargetAgent,
-			"executor":           execImpl.Name(),
-			"target_fingerprint": apr.TargetFingerprint,
+			sdk.MetaKeyApprovalID: apr.ID,
+			"kind":                apr.Kind,
+			"target_agent":        apr.TargetAgent,
+			"executor":            execImpl.Name(),
+			"target_fingerprint":  apr.TargetFingerprint,
 		}
 		out, execErr := e.outbox.RunWithOptions(ctx, effKind, idemKey, effPayload, EffectRunOptions{
 			MaxAttempts:       3,
@@ -952,7 +952,7 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 	if e.outbox != nil {
 		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
 		effPayload := map[string]string{
-			"approval_id":                   apr.ID,
+			sdk.MetaKeyApprovalID:           apr.ID,
 			"kind":                          apr.Kind,
 			store.ApprovalMetaVaultID:       req.VaultID,
 			store.ApprovalMetaDraftID:       req.DraftID,
@@ -1097,7 +1097,7 @@ func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payl
 	if e.outbox != nil {
 		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
 		effPayload := map[string]string{
-			"approval_id":                 apr.ID,
+			sdk.MetaKeyApprovalID:         apr.ID,
 			"kind":                        apr.Kind,
 			store.ApprovalMetaVaultID:     req.VaultID,
 			store.ApprovalMetaNoteID:      req.NoteID,
