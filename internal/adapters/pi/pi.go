@@ -216,10 +216,6 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			WithMsg(fmt.Sprintf("%s produced no parseable JSONL events (%d malformed lines)", dialect, parsed.MalformedLines)).
 			WithHint(fmt.Sprintf("verify %q emits the expected JSON event stream", e.cfg.CLIBin))
 	}
-	if !parsed.Settled {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
-			WithMsg(fmt.Sprintf("%s stream ended before agent_settled; response may be truncated", dialect))
-	}
 	if parsed.Aborted {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s run was aborted before completion", dialect))
@@ -227,6 +223,13 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	if parsed.ErrorMessage != "" && strings.TrimSpace(parsed.Output) == "" {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s assistant error: %s", dialect, logger.RedactSecrets(parsed.ErrorMessage)))
+	}
+	if !parsed.Settled {
+		msg := fmt.Sprintf("%s stream ended before agent_settled; response may be truncated", dialect)
+		if parsed.ErrorMessage != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, logger.RedactSecrets(parsed.ErrorMessage))
+		}
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg(msg)
 	}
 
 	activeSessionID := parsed.SessionID
