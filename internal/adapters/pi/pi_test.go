@@ -311,7 +311,7 @@ func TestPiExecutorSanitizesGitEnvAndRejectsDangerousRepoConfig(t *testing.T) {
 
 	wsDir := t.TempDir()
 	runner := &stubRunner{
-		stream: `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+		stream: `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}` + "\n" + `{"type":"agent_settled","aborted":false}`,
 	}
 	ex := New(config.PiExecutorConfig{Enabled: true, CLIBin: "pi"}, wsDir, nil)
 	ex.runner = runner
@@ -502,7 +502,7 @@ func TestGroupTopicChainSessionKeyIsolationAndReset(t *testing.T) {
 func TestPiExecutorAcquiresSubprocessSlot(t *testing.T) {
 	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
 	ex.runner = &stubRunner{
-		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`,
+		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}` + "\n" + `{"type":"agent_settled","aborted":false}`,
 	}
 	var acquires, releases int
 	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), func(_ context.Context, interactive bool) (func(), error) {
@@ -517,5 +517,61 @@ func TestPiExecutorAcquiresSubprocessSlot(t *testing.T) {
 	}
 	if acquires != 1 || releases != 1 {
 		t.Fatalf("expected 1 subprocess acquire/release in PiExecutor, got acquires=%d releases=%d", acquires, releases)
+	}
+}
+
+func TestPiRejectsTruncatedStreamWithoutSettled(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{
+		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"partial"}]}}`,
+	}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "agent_settled") {
+		t.Fatalf("expected truncated-stream error mentioning agent_settled, got %v", err)
+	}
+}
+
+func TestPiRejectsUnparseableStream(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{stream: "not-json\n{{{\n"}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "no parseable JSONL events") {
+		t.Fatalf("expected unparseable-stream error, got %v", err)
+	}
+}
+
+func TestPiSessionLocksAreReclaimed(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	for _, key := range []string{"a", "b", "c"} {
+		unlock := ex.lockSession(key)
+		ex.mu.Lock()
+		if len(ex.keyLocks) == 0 {
+			ex.mu.Unlock()
+			t.Fatalf("expected an active lock entry for %q", key)
+		}
+		ex.mu.Unlock()
+		unlock()
+	}
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	if len(ex.keyLocks) != 0 {
+		t.Fatalf("expected idle session locks reclaimed, still have %d entries", len(ex.keyLocks))
+	}
+}
+
+func TestPiSurfacesAssistantErrorBeforeUnsettledStream(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{
+		stream: `{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"rate limit exceeded token=sk-secret-123456"}}`,
+	}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"})
+	if err == nil {
+		t.Fatal("expected assistant error when stream fails without agent_settled")
+	}
+	if !strings.Contains(err.Error(), "pi assistant error:") || !strings.Contains(err.Error(), "rate limit exceeded") {
+		t.Fatalf("expected surfaced assistant error instead of unsettled message, got %v", err)
+	}
+	if strings.Contains(err.Error(), "sk-secret-123456") {
+		t.Fatalf("expected secret token redacted from assistant error, got %v", err)
 	}
 }

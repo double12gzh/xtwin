@@ -54,14 +54,14 @@ make check
 Follow `<type>(<scope>): <subject>` with a **single** module scope (no omitted scope, no comma-separated scopes):
 
 - Allowed types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI updates)
-- Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+- Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `pi`, `forge`, `multica`, `orca`, `knowledge`, `node`, `cli`, `docs`, `ci`, `release`
 - Rules: concise imperative **English** `subject`, no trailing period, <= 72 characters; prefer single-line commits and add a body only for complex context or breaking changes.
 
 Examples:
 
 - `feat(security): add 3-stage plugin and skill security audit pipeline`
 - `fix(feishu): handle flat lark-cli events and guard against bot loops`
-- `docs(readme): add budget guardrail and multi-channel setup examples`
+- `docs(docs): add budget guardrail and multi-channel setup examples`
 - `chore(ci): build golangci-lint with Go 1.26 and add GHCR workflow`
 
 ## Reporting Security Issues

@@ -1,0 +1,934 @@
+package kernel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// composeDispatch builds the fenced payload, rendered prompt, agent config, and system prompt for the executor.
+func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string) (string, string, config.AgentConfig, string) {
+	ev, meta, route := p.ev, p.meta, p.route
+	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
+	payload := PromptPayload{
+		SourceLabel:      nonEmpty(ev.Channel, "cli"),
+		UntrustedContent: untrusted,
+		KnowledgeContext: knowledgeCtx,
+		Instruction:      instruction,
+		Meta:             meta,
+	}
+	rendered := payload.Render(e.cfg.Executor.RenderMode)
+	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
+	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
+	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
+		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
+			if systemPrompt != "" {
+				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
+			} else {
+				systemPrompt = addendum
+			}
+		}
+	}
+	return rendered, instruction, agentCfg, systemPrompt
+}
+
+// HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
+// before_dispatch hooks -> fenced prompt -> executor -> after_result hooks -> audit log -> on_audit hooks.
+func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResult, retErr error) {
+	start := time.Now()
+	var (
+		claimedDedupID    string
+		claimedStoreDedup bool
+		claimedMemDedup   bool
+		dedupTTL          time.Duration
+		p                 *dispatchPipeline
+	)
+	defer func() {
+		if claimedDedupID != "" {
+			shouldCommitDedup := p != nil && p.executed || res.Approval != nil || retErr == nil
+			if shouldCommitDedup {
+				if claimedStoreDedup && e.store != nil {
+					promCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+					if promErr := e.store.PromoteInboundDedup(promCtx, ev.Channel, claimedDedupID, store.InboundDedupAccepted, dedupTTL); promErr != nil {
+						logger.Warn(ctx, "failed promoting inbound dedup claim to accepted", zap.Error(promErr))
+					}
+					cancel()
+				}
+			} else {
+				if claimedStoreDedup && e.store != nil {
+					delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+					if delErr := e.store.DeleteInboundDedup(delCtx, ev.Channel, claimedDedupID); delErr != nil {
+						logger.Warn(ctx, "failed releasing inbound dedup claim after error", zap.Error(delErr))
+					}
+					cancel()
+				}
+				if claimedMemDedup && e.dedup != nil {
+					e.dedup.Delete(dedupFallbackKey(ev.Channel, claimedDedupID))
+				}
+			}
+		}
+		status := res.Status
+		if status == "" {
+			if retErr != nil {
+				if errors.Is(retErr, errcode.ErrHookDenied) || errors.Is(retErr, errcode.ErrUnauthorized) {
+					status = metricStatusDenied
+				} else {
+					status = metricStatusError
+				}
+			} else {
+				status = metricOtherLabel
+			}
+		}
+		e.recordEventMetric(ev.Channel, status)
+	}()
+	ctx, reqID := logger.EnsureRequestID(ctx, "evt")
+	ctx = e.AttachSubprocessContext(ctx, ev)
+	if ev.RequestID == "" {
+		ev.RequestID = reqID
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+
+	if evID := strings.TrimSpace(ev.ID); evID != "" {
+		var (
+			isDup            bool
+			existingDecision string
+		)
+		if e.store != nil {
+			if e.cfg != nil {
+				dedupTTL = e.cfg.Outbox.DedupTTLDuration()
+			}
+			dup, prevDec, dupErr := e.store.ClaimInboundDedup(ctx, ev.Channel, evID, store.InboundDedupInFlight, dedupTTL)
+			if dupErr != nil {
+				logger.Warn(ctx, "persistent inbound dedup failed; falling back to memory cache", zap.Error(dupErr))
+				isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
+				if !isDup {
+					claimedDedupID = evID
+					claimedMemDedup = true
+				}
+			} else {
+				isDup = dup
+				existingDecision = prevDec
+				if !isDup {
+					claimedDedupID = evID
+					claimedStoreDedup = true
+				}
+			}
+		} else {
+			isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
+			if !isDup {
+				claimedDedupID = evID
+				claimedMemDedup = true
+			}
+		}
+		if isDup {
+			if isDeferredReplayContext(ctx) && existingDecision == store.InboundDedupInFlight {
+				return HandleResult{
+					RequestID:  ev.RequestID,
+					Status:     metricStatusInFlight,
+					DurationMS: time.Since(start).Milliseconds(),
+				}, ErrEventInFlight
+			}
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusDuplicate,
+				DurationMS: time.Since(start).Milliseconds(),
+			}, nil
+		}
+	}
+
+	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
+		ev.Text = sdk.PlaceholderImageAttachment
+	}
+	if !isVisionEnriched(ctx) && e.vision != nil && e.vision.Enabled() && len(ev.Attachments) > 0 {
+		ev = e.vision.EnrichEvent(ctx, e.resolveChannelWithContext(ctx, ev.Channel), ev)
+		ctx = withVisionEnriched(ctx)
+	}
+
+	text := ev.Text
+	meta := cloneMap(ev.Metadata)
+	delete(meta, MetaTrustedControlPlane)
+
+	// Track A passive stream observation: auto-resolve pending group draft_reply items when owner replies or reacts in group.
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction") {
+		if e.isConfiguredOwner(ev.ActorID) {
+			if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
+				logger.Warn(ctx, "failed observing owner reaction for radar auto-resolve", zap.Error(obsErr))
+			}
+		}
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              "ignored",
+			SuppressSourceReply: true,
+			DurationMS:          time.Since(start).Milliseconds(),
+		}, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) {
+		if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
+			logger.Warn(ctx, "failed observing owner group activity for radar auto-resolve", zap.Error(obsErr))
+		}
+	}
+	meta["request_id"] = ev.RequestID
+	if ev.Channel != "" {
+		meta["channel"] = ev.Channel
+	}
+	if ev.ActorID != "" {
+		meta["actor_id"] = ev.ActorID
+	}
+	if ev.ThreadID != "" && meta["thread_id"] == "" {
+		meta["thread_id"] = ev.ThreadID
+	}
+	if e.cfg.Identity.ReplyPrefix != "" && meta["reply_prefix"] == "" {
+		meta["reply_prefix"] = e.cfg.Identity.ReplyPrefix
+	}
+	if e.cfg.Trackers.FeishuBase != nil && e.cfg.Trackers.FeishuBase.Enabled {
+		// Never place live credentials (base tokens) into model-visible prompt metadata.
+		if e.cfg.Trackers.FeishuBase.TableID != "" && meta["default_table_id"] == "" {
+			meta["default_table_id"] = e.cfg.Trackers.FeishuBase.TableID
+		}
+	}
+
+	_, extractedQuote := SplitQuotedUtterance(ev)
+	if extractedQuote != "" && strings.TrimSpace(meta[sdk.MetaKeyQuotedText]) == "" {
+		meta[sdk.MetaKeyQuotedText] = extractedQuote
+	}
+
+	p = &dispatchPipeline{start: start, ev: ev, text: text, meta: meta}
+	if ex := e.stageAdmission(ctx, p); ex != nil {
+		return ex.result, ex.err
+	}
+
+	// Stage 1b: deterministic admission is now enforced inside stageAdmission.
+	if ex := e.stageBeforeRoute(ctx, p); ex != nil {
+		return ex.result, ex.err
+	}
+	ev, text, meta = p.ev, p.text, p.meta
+
+	// Stage 2: deterministic zero-token event-aware routing.
+	evForRoute := ev
+	evForRoute.Text = text
+	evForRoute.Metadata = meta
+	route := e.router.RouteEvent(evForRoute)
+	if route.Mode == RouteModeIgnore {
+		return HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     "ignored",
+			Route:      route,
+			DurationMS: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume).
+	if route.Mode == RouteModeControl {
+		return e.handleControl(ctx, ev, route, start)
+	}
+
+	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) && !e.isBotAddressedInGroup(ev, route) {
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              "ignored",
+			Route:               route,
+			Reply:               "",
+			SuppressSourceReply: true,
+			DurationMS:          time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	if p.overrideAgent != "" {
+		if resolvedName, resolvedLabel, ok := e.resolveKnownAgent(p.overrideAgent); ok {
+			prevAgent := route.AgentName
+			route.AgentName = resolvedName
+			route.Label = resolvedLabel
+			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, route.AgentName, "ok",
+				fmt.Sprintf("before_route hook overrode agent from %q to %q", prevAgent, route.AgentName),
+				time.Since(start).Milliseconds())
+		} else {
+			logger.Warn(ctx, "ignoring unknown override_agent from before_route hook",
+				zap.String("override_agent", p.overrideAgent),
+				zap.String("fallback_agent", route.AgentName),
+			)
+			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, p.overrideAgent, "ignored",
+				fmt.Sprintf("unknown override_agent %q; keeping %q", p.overrideAgent, route.AgentName),
+				time.Since(start).Milliseconds())
+		}
+	}
+
+	p.route = route
+
+	// Stage 3b: route-level observe shadow mode (zero LLM execution, zero approvals, zero external reply).
+	if e.resolveAgentAdmissionMode(route.AgentName) == config.AdmissionModeObserve {
+		durationMS := time.Since(start).Milliseconds()
+		e.recordObserveShadowMetric()
+		matchedRule := "agent.admission_mode=observe"
+		if meta["admission_truncated"] == metaFlagTrue {
+			matchedRule = "max_inline_chars,agent.admission_mode=observe"
+		}
+		summary := fmt.Sprintf("agent=%s channel=%s reason=admission_mode_observe matched_rule=%s",
+			route.AgentName, nonEmpty(ev.Channel, "cli"), matchedRule)
+		e.recordAudit(ctx, ev.ActorID, auditActionObserveShadow, route.AgentName, "observe_shadow", summary, durationMS)
+		return HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     "observe_shadow",
+			Route:      route,
+			Reply:      "",
+			DurationMS: durationMS,
+		}, nil
+	}
+
+	if ex := e.stageGate(ctx, p); ex != nil {
+		return ex.result, ex.err
+	}
+	if ex := e.stageBeforeDispatch(ctx, p); ex != nil {
+		return ex.result, ex.err
+	}
+
+	execImpl, ex := e.stageExecutor(ctx, p)
+	if ex != nil {
+		return ex.result, ex.err
+	}
+
+	return e.runDispatch(ctx, p, execImpl)
+}
+
+// runDispatch executes the post-admission pipeline: knowledge lookup, prompt composition,
+// storm coalescing, worktree preparation, executor invocation, after_result hooks, and DM-draft interception.
+func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor) (res HandleResult, retErr error) {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	gate := p.gate
+	untrusted := p.untrusted
+
+	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
+	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
+
+	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
+	if ex != nil {
+		if ex.keepClaim {
+			p.executed = true
+		}
+		return ex.result, ex.err
+	}
+	if isLeader && stormFlight != nil {
+		defer func() {
+			e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
+		}()
+	}
+
+	dispRes, exit := e.runExecutor(ctx, p, execImpl, agentCfg, rendered, instruction, systemPrompt)
+	if exit != nil {
+		return exit.result, exit.err
+	}
+
+	dispRes, exit = e.applyAfterResultHooks(ctx, p, dispRes, meta)
+	if exit != nil {
+		return exit.result, exit.err
+	}
+	dispRes = e.consolidateStormLeader(p, stormFlight, isLeader, dispRes)
+	output := dispRes.Output
+
+	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		return e.interceptRadarDMDraft(ctx, ev, route, gate, dispRes, output, meta, start)
+	}
+
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "ok", fmt.Sprintf("executor=%s", dispRes.Executor), durationMS)
+
+	return HandleResult{
+		RequestID:  ev.RequestID,
+		Status:     "ok",
+		Route:      route,
+		Reply:      output,
+		Dispatch:   &dispRes,
+		GateState:  &gate,
+		DurationMS: durationMS,
+	}, nil
+}
+
+// runExecutor prepares an isolated worktree, invokes the executor under the subprocess budget,
+// and records usage. Returns a stageExit with a zero-cost result on failure.
+func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor, agentCfg config.AgentConfig, rendered, instruction, systemPrompt string) (sdk.DispatchResult, *stageExit) {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+
+	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	if wtErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
+		return sdk.DispatchResult{}, &stageExit{err: wtErr}
+	}
+	defer releaseWT()
+
+	req := sdk.DispatchRequest{
+		RequestID:        ev.RequestID,
+		AgentName:        route.AgentName,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		CWD:              resolvedCWD,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   agentCfg.Tools,
+		SystemPrompt:     systemPrompt,
+		Instruction:      instruction,
+		UntrustedContent: p.untrusted,
+		RenderedPrompt:   rendered,
+		RenderMode:       e.cfg.Executor.RenderMode,
+		Metadata:         meta,
+	}
+
+	logger.Info(ctx, "dispatching event to executor",
+		zap.String("agent", route.AgentName),
+		zap.String("executor", execImpl.Name()),
+		zap.String("channel", ev.Channel),
+	)
+
+	interactiveExec := IsInteractiveExecution(ctx) && !isDeferredReplayContext(ctx)
+	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
+	if err != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
+		return sdk.DispatchResult{}, &stageExit{err: errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)}
+	}
+	p.executed = true
+	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
+	return dispRes, nil
+}
+
+// applyAfterResultHooks runs after_result hooks and returns the (possibly mutated) DispatchResult.
+func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline, dispRes sdk.DispatchResult, meta map[string]string) (sdk.DispatchResult, *stageExit) {
+	ev, route, start := p.ev, p.route, p.start
+	if e.plugins == nil {
+		return dispRes, nil
+	}
+	output := dispRes.Output
+	dec, hookErr := e.plugins.EvaluateHooks(ctx, sdk.HookStageAfterResult, sdk.HookPayload{
+		Stage:      sdk.HookStageAfterResult,
+		RequestID:  ev.RequestID,
+		Channel:    ev.Channel,
+		ActorID:    ev.ActorID,
+		AgentName:  route.AgentName,
+		Output:     output,
+		Metadata:   meta,
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+	if hookErr != nil {
+		return dispRes, &stageExit{err: hookErr}
+	}
+	if !dec.Allow {
+		reason := nonEmpty(dec.DenyReason, "response blocked by after_result hook")
+		e.recordAudit(ctx, ev.ActorID, "event.after_result", route.AgentName, "denied", reason, time.Since(start).Milliseconds())
+		return dispRes, &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
+	}
+	if dec.MutatedText != "" {
+		dispRes.Output = dec.MutatedText
+	}
+	return dispRes, nil
+}
+
+// consolidateStormLeader applies the storm-coalescing leader outcome to the result.
+func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
+	if !isLeader || stormFlight == nil {
+		return dispRes
+	}
+	output := dispRes.Output
+	consolidated, followers := e.stormCoalescer.CompleteFlight(stormFlight, dispRes, output, nil)
+	dispRes.Output = consolidated
+	if len(followers) > 0 {
+		if dispRes.Metadata == nil {
+			dispRes.Metadata = make(map[string]string, 2)
+		}
+		dispRes.Metadata["storm_coalesced_count"] = fmt.Sprintf("%d", len(followers))
+	}
+	return dispRes
+}
+
+// HasSeenEventFor returns true if (channel, id) has already been recorded in persistent inbound_dedup (or fallback cache).
+func (e *Engine) HasSeenEventFor(ctx context.Context, channel, id string) bool {
+	evID := strings.TrimSpace(id)
+	if evID == "" {
+		return false
+	}
+	if e.store != nil {
+		chkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		seen, err := e.store.HasInboundDedup(chkCtx, channel, evID)
+		if err == nil {
+			return seen
+		}
+		logger.Warn(ctx, "persistent inbound dedup lookup failed; falling back to memory cache", zap.Error(err))
+	}
+	if strings.TrimSpace(channel) != "" {
+		return e.dedup.Has(dedupFallbackKey(channel, evID))
+	}
+	return e.dedup.Has(evID) || e.dedup.Has(dedupFallbackKey("", evID))
+}
+
+// HasSeenEvent returns true if an event ID has already been recorded in persistent inbound_dedup (or fallback cache).
+func (e *Engine) HasSeenEvent(id string) bool {
+	return e.HasSeenEventFor(context.Background(), "", id)
+}
+
+// ShouldSkipProgressContext evaluates ShouldSkipProgress using the caller's context.
+func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bool {
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction") {
+		return true
+	}
+	ctx = e.AttachSubprocessContext(ctx, ev)
+	preview, err := e.PreviewAdmission(ev)
+	if err == nil && (preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow) {
+		return true
+	}
+	if e != nil && e.stormCoalescer != nil && e.stormCoalescer.Enabled() &&
+		ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		symptom := composeUntrustedWithQuoted(ev.UntrustedPayload, preview.Route.Body, ev.Metadata[sdk.MetaKeyQuotedText])
+		if e.stormCoalescer.MatchesActiveFlight(ev, preview.Route.AgentName, symptom, ev.Metadata) {
+			return true
+		}
+	}
+	return e.shouldSkipRadarGroupProgress(ctx, ev)
+}
+
+// ShouldSkipProgress returns true when Stage-1 AdmissionFilter, observe shadow mode,
+// or mention-radar DM_DRAFT / passive owner activity will not post a reply in the source thread.
+func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
+	return e.ShouldSkipProgressContext(context.Background(), ev)
+}
+
+// dispatchPipeline carries the mutable state threaded through the dispatch stages.
+type dispatchPipeline struct {
+	executed      bool
+	ev            sdk.Event
+	text          string
+	meta          map[string]string
+	route         RouteResult
+	gate          store.GateState
+	untrusted     string
+	overrideAgent string
+	start         time.Time
+}
+
+// stageExit carries a terminal pipeline outcome that short-circuits HandleEvent.
+type stageExit struct {
+	result    HandleResult
+	err       error
+	keepClaim bool // terminal success that must keep the dedup claim (e.g. storm-coalesced follower)
+}
+
+// stageAdmission implements Stage 1a (deterministic admission filter) and the oversized-payload truncation.
+func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, text, meta := p.ev, p.text, p.meta
+
+	if e.admission != nil {
+		adm := e.admission.EvaluateEvent(ev)
+		if adm.Decision == AdmissionDecisionIgnore {
+			durationMS := time.Since(p.start).Milliseconds()
+			e.recordAdmissionDropMetric(adm.Reason)
+			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
+				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
+			return &stageExit{result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     "ignored",
+				Route:      adm.Route,
+				DurationMS: durationMS,
+			}}
+		}
+		if adm.Truncated {
+			inlineOut := adm.Text
+			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+				resID := sanitizeRequestID(ev.RequestID)
+				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, resID, text); ok {
+					meta["admission_archive_path"] = archivePath
+					meta["admission_resource_id"] = resID
+					inlineOut = e.admission.TruncateWithResource(text, adm.Route, resID)
+				}
+			}
+			text = inlineOut
+			ev.Text = inlineOut
+			meta["admission_truncated"] = metaFlagTrue
+		}
+	}
+	if e.cfg != nil && e.cfg.Admission.Enabled && ev.UntrustedPayload != "" {
+		maxInline := e.cfg.Admission.MaxInlineChars
+		if maxInline <= 0 {
+			maxInline = defaultAdmissionMaxInlineChars
+		}
+		if bounded, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
+			if strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+				payloadResID := sanitizeRequestID(ev.RequestID) + "-payload"
+				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
+					meta["admission_payload_archive_path"] = archivePath
+					meta["admission_payload_resource_id"] = payloadResID
+					bounded, _, _, _ = TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
+				}
+			}
+			ev.UntrustedPayload = bounded
+			meta["admission_payload_truncated"] = metaFlagTrue
+		}
+	}
+
+	p.ev, p.text, p.meta = ev, text, meta
+	return nil
+}
+
+// stageBeforeRoute implements Stage 1b: before_route governance hooks. It may mutate
+// p.text/p.meta and records p.overrideAgent for the router override later in the pipeline.
+// A non-nil stageExit short-circuits HandleEvent (denied, error, or hook-requested fast reply).
+func (e *Engine) stageBeforeRoute(ctx context.Context, p *dispatchPipeline) *stageExit {
+	if e.plugins == nil {
+		return nil
+	}
+	text, meta := p.text, p.meta
+	dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
+		Stage:     sdk.HookStageBeforeRoute,
+		RequestID: p.ev.RequestID,
+		Channel:   p.ev.Channel,
+		ActorID:   p.ev.ActorID,
+		Text:      text,
+		Metadata:  meta,
+	})
+	if err != nil {
+		return &stageExit{err: err}
+	}
+	if !dec.Allow {
+		reason := nonEmpty(dec.DenyReason, "blocked at before_route")
+		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, p.ev.Channel, "denied", reason, time.Since(p.start).Milliseconds())
+		return &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
+	}
+	if dec.MutatedText != "" {
+		p.text = dec.MutatedText
+	}
+	mergeMap(meta, dec.ExtraMeta)
+	p.meta = meta
+	p.overrideAgent = strings.TrimSpace(dec.OverrideAgent)
+	if dec.ShortCircuit {
+		status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+		durationMS := time.Since(p.start).Milliseconds()
+		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, nonEmpty(p.ev.Channel, "cli"), status, "short-circuited by before_route hook", durationMS)
+		return &stageExit{result: HandleResult{
+			RequestID:  p.ev.RequestID,
+			Status:     status,
+			Reply:      dec.ShortCircuitReply,
+			DurationMS: durationMS,
+		}}
+	}
+	return nil
+}
+
+// stageGate implements Stage 4 (pause/gate enforcement, radar mode, Stage-2 intent
+// classification, and ALL_MANUAL approval queueing). Sets p.gate.
+func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+
+	gate, err := e.store.GetGateState(ctx)
+	if err != nil {
+		return &stageExit{err: err}
+	}
+	p.gate = gate
+	if gate.Paused {
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "workspace is paused", time.Since(start).Milliseconds())
+		return &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      route,
+				Reply:      fmt.Sprintf("%s Workspace is currently paused. Run '/resume' to continue.", e.cfg.Identity.ReplyPrefix),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			},
+			err: errcode.ErrGateBlocked.WithMsg("workspace is paused"),
+		}
+	}
+	if gate.RadarMode != "" && meta["radar_mode"] == "" {
+		meta["radar_mode"] = gate.RadarMode
+	}
+
+	if ex := e.classifyAmbiguousIntent(ctx, p); ex != nil {
+		return ex
+	}
+	if ex := e.queueAllManualApproval(ctx, p); ex != nil {
+		return ex
+	}
+
+	p.meta = meta
+	p.route = route
+	return nil
+}
+
+// classifyAmbiguousIntent implements Stage 4b: the optional Stage-2 lightweight intent gate for
+// ambiguous non-command group messages (Fail-Open). Off-topic chatter (`ignore`) and incomplete
+// reports (`missing_clue`) short-circuit before spamming operators with manual approvals.
+func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
+
+	cls := e.intentClassifier()
+	if cls == nil || !cls.Enabled() ||
+		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
+		route.Prefix != "" {
+		return nil
+	}
+	evForRoute := ev
+	evForRoute.Text = text
+	evForRoute.Metadata = meta
+	utteranceOnly, _ := SplitQuotedUtterance(evForRoute)
+	hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
+	clsInput := utteranceOnly
+	if ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText]); ocrSnippet != "" && !strings.Contains(clsInput, ocrSnippet) {
+		clsInput = strings.TrimSpace(clsInput) + "\n[Image OCR]\n" + truncateRunes(ocrSnippet, 1000)
+	}
+	verdict := cls.Classify(ctx, clsInput, hasClue)
+	if verdict.FellOpen {
+		return nil
+	}
+	switch verdict.Intent {
+	case IntentIgnore:
+		durationMS := time.Since(start).Milliseconds()
+		e.recordAdmissionDropMetric("stage2_ignore")
+		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
+			fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence), durationMS)
+		route.Action = "admission_stage2_ignore"
+		p.route = route
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              "ignored",
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &p.gate,
+				DurationMS:          durationMS,
+			},
+		}
+	case IntentMissingClue:
+		durationMS := time.Since(start).Milliseconds()
+		fastPrompt := fmt.Sprintf("%s Could you share the concrete error log, screenshot, or request ID so I can investigate?", e.cfg.Identity.ReplyPrefix)
+		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
+			fmt.Sprintf("intent=missing_clue confidence=%.2f", verdict.Confidence), durationMS)
+		return &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     defaultShortCircuitStatus,
+				Route:      route,
+				Reply:      fastPrompt,
+				GateState:  &p.gate,
+				DurationMS: durationMS,
+			},
+		}
+	default:
+		meta["intent"] = verdict.Intent
+	}
+	p.meta = meta
+	return nil
+}
+
+// queueAllManualApproval implements the ALL_MANUAL gate: non-owner channel actors get their
+// dispatch queued as a pending human approval instead of executing.
+func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	gate := p.gate
+
+	if gate.Mode != config.GateAllManual || e.isConfiguredOwner(ev.ActorID) {
+		return nil
+	}
+	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
+		Prompt:   prompt,
+		Metadata: meta,
+	}, ev.Channel, ev.ThreadID)
+	if aprErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
+		return &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      route,
+				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			},
+			err: errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate"),
+		}
+	}
+	e.deliverApprovalCard(ctx, apr, ev, prompt)
+	e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
+	return &stageExit{
+		result: HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     metricStatusPendingApproval,
+			Route:      route,
+			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
+			GateState:  &gate,
+			Approval:   &apr,
+			DurationMS: time.Since(start).Milliseconds(),
+		},
+		err: errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID)),
+	}
+}
+
+func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+
+	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	if e.plugins != nil {
+		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
+			Stage:     sdk.HookStageBeforeDispatch,
+			RequestID: ev.RequestID,
+			Channel:   ev.Channel,
+			ActorID:   ev.ActorID,
+			AgentName: route.AgentName,
+			Text:      untrusted,
+			Metadata:  meta,
+		})
+		if err != nil {
+			return &stageExit{err: err}
+		}
+		if !dec.Allow {
+			reason := nonEmpty(dec.DenyReason, "blocked at before_dispatch")
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, "denied", reason, time.Since(start).Milliseconds())
+			return &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
+		}
+		if dec.MutatedText != "" {
+			untrusted = dec.MutatedText
+		}
+		mergeMap(meta, dec.ExtraMeta)
+		if dec.ShortCircuit {
+			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, status, "short-circuited by before_dispatch hook", durationMS)
+			return &stageExit{
+				result: HandleResult{
+					RequestID:  ev.RequestID,
+					Status:     status,
+					Route:      route,
+					Reply:      dec.ShortCircuitReply,
+					GateState:  &p.gate,
+					DurationMS: durationMS,
+				},
+			}
+		}
+	}
+	p.untrusted = untrusted
+	p.meta = meta
+	return nil
+}
+
+// stageExecutor implements Stage 6 budget hard-stop plus executor resolution.
+func (e *Engine) stageExecutor(ctx context.Context, p *dispatchPipeline) (sdk.Executor, *stageExit) {
+	ev, route, gate, start := p.ev, p.route, p.gate, p.start
+
+	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
+		return nil, &stageExit{
+			result: HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      route,
+				Reply:      fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, err.Error()),
+				GateState:  &gate,
+				DurationMS: time.Since(start).Milliseconds(),
+			},
+			err: err,
+		}
+	}
+
+	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
+	if e.plugins == nil {
+		return nil, &stageExit{err: errcode.ErrExecutorFailed.
+			WithMsg("executor plugin host is not configured").
+			WithHint("initialize the kernel with a plugin host or register a builtin executor")}
+	}
+	execImpl, ok := e.plugins.ResolveExecutor(execName)
+	if !ok {
+		return nil, &stageExit{err: errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("executor %q is not registered", execName)).
+			WithHint("configure executor.type to echo, openai, cli, pi, or a loaded plugin name")}
+	}
+	return execImpl, nil
+}
+
+// retrieveKnowledge performs the fail-open pre-dispatch knowledge lookup, setting kb metadata on p.meta.
+func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, untrusted string) string {
+	ev, meta, route := p.ev, p.meta, p.route
+	_ = ev
+	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
+		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[metaVisionOCRText], untrusted)
+		if meta["intent"] == IntentKBQA {
+			if pubHit, pubErr := kr.RetrieveForDispatch(
+				ctx,
+				kbQuery,
+				e.cfg.Knowledge.Inject.TopK,
+				e.cfg.Knowledge.Inject.MaxChars,
+				false,
+			); pubErr == nil && strings.TrimSpace(pubHit) != "" {
+				meta["kb_published_hit"] = metaFlagTrue
+				return pubHit
+			}
+		}
+		retrieved, kbErr := kr.RetrieveForDispatch(
+			ctx,
+			kbQuery,
+			e.cfg.Knowledge.Inject.TopK,
+			e.cfg.Knowledge.Inject.MaxChars,
+			e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
+		)
+		if kbErr != nil {
+			logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
+				zap.String("error", logger.RedactSecrets(kbErr.Error())),
+			)
+			return ""
+		}
+		return retrieved
+	}
+	return ""
+}
+
+// stormStage performs storm-coalescing acquisition for group alerts. On a coalesced follower
+// it returns a terminal stageExit marked keepClaim (the follower's dedup claim must survive).
+func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted string) (*StormFlight, bool, *stageExit) {
+	ev, route, meta, gate, start := p.ev, p.route, p.meta, p.gate, p.start
+
+	if e.stormCoalescer == nil ||
+		!e.stormCoalescer.Enabled() ||
+		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
+		e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		return nil, false, nil
+	}
+	var coalesced bool
+	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, meta)
+	if coalesced && flight != nil {
+		if waitErr := flight.Wait(ctx); waitErr != nil {
+			return nil, false, &stageExit{err: waitErr}
+		}
+		leaderDisp, leaderReply, leaderThreadID, leaderErr := flight.Outcome()
+		if leaderErr != nil {
+			return nil, false, &stageExit{
+				err: errcode.ErrExecutorFailed.
+					WithMsg(logger.RedactSecrets(leaderErr.Error())).
+					Wrap(leaderErr),
+			}
+		}
+		durationMS := time.Since(start).Milliseconds()
+		sameThread := strings.TrimSpace(ev.ThreadID) != "" && ev.ThreadID == leaderThreadID
+		followerReply := leaderReply
+		if !sameThread {
+			followerReply = formatCrossThreadFollowerReply(leaderDisp.Output, ev)
+		}
+		e.recordAudit(ctx, ev.ActorID, "event.storm_coalesced", route.AgentName, metricStatusCoalesced,
+			fmt.Sprintf("leader_thread=%s same_thread=%v", leaderThreadID, sameThread), durationMS)
+		return nil, false, &stageExit{result: HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              metricStatusCoalesced,
+			Route:               route,
+			Reply:               followerReply,
+			SuppressSourceReply: sameThread,
+			Dispatch:            &leaderDisp,
+			GateState:           &gate,
+			DurationMS:          durationMS,
+		}, keepClaim: true}
+	}
+	return flight, isLeader, nil
+}

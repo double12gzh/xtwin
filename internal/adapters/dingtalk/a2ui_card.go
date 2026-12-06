@@ -943,39 +943,34 @@ func extractA2UIBizID(res map[string]any) string {
 }
 
 func buildApprovalMarkdown(card sdk.ApprovalCard) string {
+	view := sdk.BuildApprovalCardView(card)
 	lines := []string{
-		fmt.Sprintf("**ID**: `%s`", card.ApprovalID),
-		fmt.Sprintf("**Subject**: %s", card.Subject),
+		fmt.Sprintf("**%s**: `%s`", view.IDLabel, view.IDValue),
+		fmt.Sprintf("**Subject**: %s", view.Subject),
 	}
-	if card.AgentName != "" {
-		lines = append(lines, fmt.Sprintf("**Agent**: `%s`", card.AgentName))
+	if view.AgentName != "" {
+		lines = append(lines, fmt.Sprintf("**Agent**: `%s`", view.AgentName))
 	}
-	question := strings.TrimSpace(card.Question)
-	if question == "" && card.Metadata != nil {
-		question = strings.TrimSpace(card.Metadata["question"])
+	if view.SourceURL != "" {
+		lines = append(lines, fmt.Sprintf("**Source**: %s", view.SourceURL))
 	}
-	if question != "" {
-		lines = append(lines, "", "**Question**: "+question)
+	if view.OriginalText != "" {
+		lines = append(lines, "", "**Original Message**:", "> "+view.OriginalText)
 	}
-	if strings.TrimSpace(card.Summary) != "" {
-		lines = append(lines, "", strings.TrimSpace(card.Summary))
+	if view.Question != "" {
+		lines = append(lines, "", "**Question**: "+view.Question)
 	}
-	if card.Metadata != nil {
-		if confirmURL := strings.TrimSpace(card.Metadata["confirm_url"]); confirmURL != "" {
-			lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", confirmURL))
+	if view.Summary != "" {
+		if view.IsDraftReply {
+			lines = append(lines, "", "**Proposed Reply**:", view.Summary)
+		} else {
+			lines = append(lines, "", view.Summary)
 		}
+	}
+	if view.ConfirmURL != "" {
+		lines = append(lines, "", fmt.Sprintf("[Open Confirm / Edit Page](%s)", view.ConfirmURL))
 	}
 	return strings.Join(lines, "\n")
-}
-
-func cleanCardOptions(raw []string) []string {
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		if t := strings.TrimSpace(item); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
 func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
@@ -990,69 +985,71 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") {
 		return nil
 	}
-	if opts := cleanCardOptions(card.Options); len(opts) > 0 {
-		out := make([]CardButtonSpec, 0, len(opts)+1)
-		for i, opt := range opts {
-			out = append(out, CardButtonSpec{
-				Label:   opt,
-				Action:  "approve",
-				Primary: i == 0,
-				Context: map[string]any{
-					"approval_id":     card.ApprovalID,
-					"action":          "approve",
-					"selected_option": opt,
-				},
-			})
+	view := sdk.BuildApprovalCardView(card)
+	out := make([]CardButtonSpec, 0, len(view.Actions))
+	for _, act := range view.Actions {
+		ctx := map[string]any{
+			sdk.MetaKeyApprovalID: card.ApprovalID,
+			"action":              act.ID,
+		}
+		for k, v := range act.Metadata {
+			ctx[k] = v
 		}
 		out = append(out, CardButtonSpec{
-			Label:   "Reject",
-			Action:  "reject",
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "reject"},
+			Label:   act.Label,
+			Action:  act.ID,
+			Primary: act.Style == sdk.ApprovalCardStylePrimary,
+			Context: ctx,
 		})
+	}
+	return out
+}
+
+// Compile-time proof of the optional channel seams implemented by this adapter.
+var (
+	_ sdk.MenuCardContextChannel = (*Channel)(nil)
+	_ sdk.OwnerDMChannel         = (*Channel)(nil)
+	_ sdk.CardRefChannel         = (*Channel)(nil)
+)
+
+// MenuCardContext implements sdk.MenuCardContextChannel with the DingTalk identifiers
+// needed to update a previously delivered menu card in place.
+func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
+	out := map[string]string{}
+	if ev.Metadata == nil {
 		return out
 	}
-	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) {
-		out := make([]CardButtonSpec, 0, 3)
-		if strings.TrimSpace(card.Summary) != "" {
-			out = append(out, CardButtonSpec{
-				Label:   "Send Reply",
-				Action:  "send_draft_reply",
-				Primary: true,
-				Context: map[string]any{"approval_id": card.ApprovalID, "action": "send_draft_reply"},
-			})
-		}
-		out = append(out,
-			CardButtonSpec{
-				Label:   "Convert to Task",
-				Action:  "convert_draft_to_task",
-				Context: map[string]any{"approval_id": card.ApprovalID, "action": "convert_draft_to_task"},
-			},
-			CardButtonSpec{
-				Label:   "Ignore",
-				Action:  "ignore_draft",
-				Context: map[string]any{"approval_id": card.ApprovalID, "action": "ignore_draft"},
-			},
-		)
-		return out
+	if biz := strings.TrimSpace(ev.Metadata["biz_id"]); biz != "" {
+		out["existing_biz_id"] = biz
+		out["biz_id"] = biz
 	}
-	return []CardButtonSpec{
-		{
-			Label:   "Approve",
-			Action:  "approve",
-			Primary: true,
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "approve"},
-		},
-		{
-			Label:   "Defer",
-			Action:  "defer",
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "defer"},
-		},
-		{
-			Label:   "Reject",
-			Action:  "reject",
-			Context: map[string]any{"approval_id": card.ApprovalID, "action": "reject"},
-		},
+	if v := strings.TrimSpace(ev.Metadata["sender_open_dingtalk_id"]); v != "" {
+		out["sender_open_dingtalk_id"] = v
 	}
+	if v := strings.TrimSpace(ev.Metadata["event_type"]); v != "" {
+		out["event_type"] = v
+	}
+	return out
+}
+
+// OwnerDMThreadID implements sdk.OwnerDMChannel: bare open IDs become dm:<id> threads.
+func (c *Channel) OwnerDMThreadID(ownerID string) (string, bool) {
+	id := strings.TrimSpace(ownerID)
+	if id == "" {
+		return "", false
+	}
+	if strings.HasPrefix(id, "dm:") || strings.HasPrefix(id, "cid") {
+		return id, true
+	}
+	return "dm:" + id, true
+}
+
+// DefaultThreadID implements sdk.OwnerDMChannel.
+func (c *Channel) DefaultThreadID() string { return strings.TrimSpace(c.cfg.DefaultChatID) }
+
+// ResolveCallbackRef implements sdk.CardRefChannel: DingTalk tracks cards by biz ID.
+func (c *Channel) ResolveCallbackRef(externalRef, _ string) string {
+	return strings.TrimSpace(externalRef)
 }
 
 func sanitizeSurfaceID(raw string) string {

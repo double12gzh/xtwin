@@ -91,11 +91,12 @@ budget:
       cache_read_per_1m: 0.25
 ```
 
-Inspect spend and linear month-end projections at any time:
+Inspect spend, linear month-end projections, and per-agent cheaper-model cost recommendations at any time:
 
 ```bash
 ./bin/xtwin usage summary --workspace ~/my-twin
 ./bin/xtwin usage summary --workspace ~/my-twin --month 2026-11
+./bin/xtwin usage recommend --workspace ~/my-twin
 ```
 
 ---
@@ -181,7 +182,7 @@ Generate and inspect the OS service manifest (`launchd` on macOS, `systemd --use
 
 ```bash
 ./bin/xtwin service install --dry-run --workspace ~/team-workspace
-./bin/xtwin service install --workspace ~/team-workspace
+./bin/xtwin service install --load --workspace ~/team-workspace
 ./bin/xtwin service status --workspace ~/team-workspace
 ```
 

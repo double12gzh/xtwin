@@ -95,38 +95,32 @@ func (e *Engine) hasOwnerDMTarget() bool {
 	return false
 }
 
-func (e *Engine) resolveOwnerDMThread(channelName string) string {
+func (e *Engine) resolveOwnerDMThread(ctx context.Context, channelName string) string {
 	if e == nil || e.cfg == nil {
 		return ""
 	}
 	if explicit := strings.TrimSpace(e.cfg.Gate.OwnerDMThreadID); explicit != "" {
 		return explicit
 	}
+	ch := e.resolveChannelWithContext(ctx, channelName)
+	var dm sdk.OwnerDMChannel
+	if ch != nil {
+		dm, _ = ch.(sdk.OwnerDMChannel)
+	}
 	for _, id := range e.cfg.Gate.OwnerIDs {
 		ownerID := strings.TrimSpace(id)
 		if ownerID == "" {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(channelName), "dingtalk") &&
-			!strings.HasPrefix(ownerID, "dm:") &&
-			!strings.HasPrefix(ownerID, "cid") {
-			return "dm:" + ownerID
+		if dm != nil {
+			if tid, ok := dm.OwnerDMThreadID(ownerID); ok {
+				return tid
+			}
 		}
 		return ownerID
 	}
-	switch strings.ToLower(strings.TrimSpace(channelName)) {
-	case metricChannelFeishu:
-		if e.cfg.Channels.Feishu != nil {
-			return strings.TrimSpace(e.cfg.Channels.Feishu.DefaultChatID)
-		}
-	case "telegram":
-		if e.cfg.Channels.Telegram != nil {
-			return strings.TrimSpace(e.cfg.Channels.Telegram.DefaultChatID)
-		}
-	case "dingtalk":
-		if e.cfg.Channels.DingTalk != nil {
-			return strings.TrimSpace(e.cfg.Channels.DingTalk.DefaultChatID)
-		}
+	if dm != nil {
+		return strings.TrimSpace(dm.DefaultThreadID())
 	}
 	return ""
 }
@@ -246,7 +240,7 @@ func (e *Engine) interceptRadarDMDraft(
 	start time.Time,
 ) (HandleResult, error) {
 	_, sourceKind := isRadarInterceptSource(ev)
-	dmThread := e.resolveOwnerDMThread(ev.Channel)
+	dmThread := e.resolveOwnerDMThread(ctx, ev.Channel)
 	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
 	if subject == "" {
 		subject = fmt.Sprintf("Draft reply for %s", nonEmpty(ev.ThreadID, ev.Channel))
@@ -323,7 +317,7 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 		cardMeta["question"] = strings.TrimSpace(payload.Question)
 	}
 	if confirmURL != "" {
-		cardMeta["confirm_url"] = confirmURL
+		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
 	if ic, ok := ch.(sdk.InteractiveChannel); ok {
@@ -373,9 +367,9 @@ func (e *Engine) deliverRadarDraftCard(ctx context.Context, apr *store.Approval,
 	if e.outbox != nil {
 		idemKey := "approval_card:" + apr.ID
 		effPayload := map[string]string{
-			"approval_id": apr.ID,
-			"channel":     ch.Name(),
-			"thread_id":   dmThread,
+			sdk.MetaKeyApprovalID: apr.ID,
+			"channel":             ch.Name(),
+			"thread_id":           dmThread,
 		}
 		_, sendErr := e.outbox.Run(ctx, "channel.send_draft_notice", idemKey, effPayload, func(runCtx context.Context) (string, error) {
 			if err := ch.Send(runCtx, dmThread, body, nil); err != nil {
@@ -499,8 +493,8 @@ func NotifyAutoResolvedCard(ctx context.Context, ch sdk.Channel, apr store.Appro
 		return
 	}
 	tok := strings.TrimSpace(apr.ExternalRef)
-	if strings.EqualFold(ch.Name(), "telegram") && !strings.Contains(tok, ":") && strings.TrimSpace(apr.ThreadID) != "" {
-		tok = strings.TrimSpace(apr.ThreadID) + ":" + tok
+	if ref, ok := ch.(sdk.CardRefChannel); ok {
+		tok = ref.ResolveCallbackRef(tok, strings.TrimSpace(apr.ThreadID))
 	}
 	outcome := sdk.ActionOutcome{
 		ApprovalID: apr.ID,

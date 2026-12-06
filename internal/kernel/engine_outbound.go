@@ -1,0 +1,227 @@
+package kernel
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+func (e *Engine) sendApprovalCardWithOutbox(ctx context.Context, targetCh sdk.InteractiveChannel, threadID string, card sdk.ApprovalCard) (string, error) {
+	if e.outbox == nil {
+		return targetCh.SendApprovalCard(ctx, threadID, card)
+	}
+	var externalRef string
+	payload := map[string]string{
+		sdk.MetaKeyApprovalID: card.ApprovalID,
+		"kind":                card.Kind,
+		"channel":             targetCh.Name(),
+		"thread_id":           threadID,
+	}
+	out, err := e.outbox.Run(ctx, "channel.send_card", "approval_card:"+card.ApprovalID, payload, func(runCtx context.Context) (string, error) {
+		ref, sendErr := targetCh.SendApprovalCard(runCtx, threadID, card)
+		if sendErr != nil {
+			return "", sendErr
+		}
+		externalRef = ref
+		raw, _ := json.Marshal(map[string]string{"external_ref": ref})
+		return string(raw), nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if out.Cached && externalRef == "" && out.ResultJSON != "" {
+		var parsed struct {
+			ExternalRef string `json:"external_ref"`
+		}
+		if json.Unmarshal([]byte(out.ResultJSON), &parsed) == nil {
+			externalRef = parsed.ExternalRef
+		}
+	}
+	return externalRef, nil
+}
+
+func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev sdk.Event, summary string) {
+	var payload ApprovalPayload
+	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+	confirmURL := e.MintActionConfirmURL(apr)
+
+	cardMeta := map[string]string{}
+	if confirmURL != "" {
+		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
+	}
+	if strings.TrimSpace(payload.Question) != "" {
+		cardMeta["question"] = strings.TrimSpace(payload.Question)
+	}
+
+	var targetCh sdk.InteractiveChannel
+	targetThread := strings.TrimSpace(ev.ThreadID)
+	if cp, ok := e.plugins.(ChannelProvider); ok && cp != nil {
+		for _, ch := range cp.Channels() {
+			ic, isIC := ch.(sdk.InteractiveChannel)
+			if !isIC {
+				continue
+			}
+			if ch.Name() == ev.Channel {
+				targetCh = ic
+				break
+			}
+			if targetCh == nil {
+				targetCh = ic
+			}
+		}
+	}
+	if targetCh == nil {
+		if ctxCh, isIC := sourceChannelFromContext(ctx).(sdk.InteractiveChannel); isIC {
+			targetCh = ctxCh
+		}
+	}
+	if targetCh != nil {
+		if targetCh.Name() != ev.Channel || targetThread == "" {
+			targetThread = ""
+			if len(e.cfg.Gate.OwnerIDs) > 0 {
+				targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+			}
+		}
+		var metaArg map[string]string
+		if len(cardMeta) > 0 {
+			metaArg = cardMeta
+		}
+		ref, err := e.sendApprovalCardWithOutbox(ctx, targetCh, targetThread, sdk.ApprovalCard{
+			ApprovalID: apr.ID,
+			Kind:       apr.Kind,
+			Subject:    apr.Subject,
+			AgentName:  apr.TargetAgent,
+			Summary:    truncateRunes(summary, 400),
+			Question:   payload.Question,
+			Options:    payload.Options,
+			Metadata:   metaArg,
+		})
+		if err != nil {
+			logger.Warn(ctx, "failed sending approval card", zap.String("approval_id", apr.ID), zap.String("channel", targetCh.Name()), zap.Error(err))
+			return
+		}
+		if ref != "" {
+			_ = e.store.SetApprovalExternalRef(ctx, apr.ID, ref)
+		}
+		return
+	}
+
+	// Plain-text fallback for non-interactive channels when mounted.
+	plainCh := e.resolveChannelWithContext(ctx, ev.Channel)
+	if plainCh == nil {
+		return
+	}
+	plainThread := e.resolveOwnerDMThread(ctx, plainCh.Name())
+	if plainThread == "" {
+		plainThread = targetThread
+	}
+	if plainThread == "" {
+		return
+	}
+	lines := []string{
+		fmt.Sprintf("%s Approval Pending | %s", e.cfg.Identity.ReplyPrefix, apr.ID),
+		fmt.Sprintf("Subject: %s (%s)", apr.Subject, apr.TargetAgent),
+	}
+	if strings.TrimSpace(payload.Question) != "" {
+		lines = append(lines, "Question: "+strings.TrimSpace(payload.Question))
+	}
+	if strings.TrimSpace(summary) != "" {
+		lines = append(lines, "", truncateRunes(summary, 400))
+	}
+	if confirmURL != "" {
+		lines = append(lines, "", "Confirm in Browser: "+confirmURL)
+	}
+	lines = append(lines, "", fmt.Sprintf("Run: xtwin approval approve %s", apr.ID))
+	body := strings.Join(lines, "\n")
+
+	if e.outbox != nil {
+		idemKey := "approval_card:" + apr.ID
+		effPayload := map[string]string{
+			sdk.MetaKeyApprovalID: apr.ID,
+			"channel":             plainCh.Name(),
+			"thread_id":           plainThread,
+		}
+		if _, sendErr := e.outbox.Run(ctx, "channel.send_approval_notice", idemKey, effPayload, func(runCtx context.Context) (string, error) {
+			if err := plainCh.Send(runCtx, plainThread, body, nil); err != nil {
+				return "", err
+			}
+			return outboxSentOKJSON, nil
+		}); sendErr != nil {
+			logger.Warn(ctx, "failed sending plain approval notice",
+				zap.String("approval_id", apr.ID),
+				zap.String("channel", plainCh.Name()),
+				zap.String("error", logger.RedactSecrets(sendErr.Error())),
+			)
+		}
+		return
+	}
+	if sendErr := plainCh.Send(ctx, plainThread, body, nil); sendErr != nil {
+		logger.Warn(ctx, "failed sending plain approval notice",
+			zap.String("approval_id", apr.ID),
+			zap.String("channel", plainCh.Name()),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
+	}
+}
+
+func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Approval, fallbackChannel string, outcome sdk.ActionOutcome, actorID string) {
+	if e == nil || strings.TrimSpace(apr.ExternalRef) == "" {
+		return
+	}
+	ch := e.resolveChannelWithContext(ctx, nonEmpty(apr.Channel, fallbackChannel))
+	if ch == nil {
+		return
+	}
+	ic, ok := ch.(sdk.InteractiveChannel)
+	if !ok {
+		return
+	}
+	tok := strings.TrimSpace(apr.ExternalRef)
+	if ref, ok := ch.(sdk.CardRefChannel); ok {
+		tok = ref.ResolveCallbackRef(tok, strings.TrimSpace(apr.ThreadID))
+	}
+	if err := ic.UpdateCallbackCard(ctx, tok, outcome, actorID); err != nil {
+		logger.Warn(ctx, "failed updating interactive callback card after /edit",
+			zap.String("approval_id", apr.ID),
+			zap.String("channel", ch.Name()),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+	}
+}
+
+// SendChannelReply delivers an outbound channel message protected by the Outbox EffectRunner.
+func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Event, text string, meta map[string]string) error {
+	if ch == nil {
+		return errcode.ErrParamMissing.WithMsg("channel is required")
+	}
+	ctx = e.AttachSubprocessContext(ctx, ev)
+	if e.outbox == nil {
+		return ch.Send(ctx, ev.ThreadID, text, meta)
+	}
+	chName := nonEmpty(strings.TrimSpace(ev.Channel), ch.Name())
+	msgID := nonEmpty(strings.TrimSpace(ev.ID), nonEmpty(strings.TrimSpace(ev.RequestID), logger.RequestIDFromContext(ctx)))
+	if msgID == "" {
+		return ch.Send(ctx, ev.ThreadID, text, meta)
+	}
+	idemKey := "reply:" + chName + ":" + msgID
+	payload := map[string]string{
+		"channel":   chName,
+		"thread_id": ev.ThreadID,
+		"event_id":  ev.ID,
+	}
+	_, err := e.outbox.Run(ctx, "channel.send", idemKey, payload, func(runCtx context.Context) (string, error) {
+		if sendErr := ch.Send(runCtx, ev.ThreadID, text, meta); sendErr != nil {
+			return "", sendErr
+		}
+		return outboxSentOKJSON, nil
+	})
+	return err
+}

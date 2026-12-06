@@ -610,10 +610,10 @@ func (e *Engine) InvalidateMenuCache() uint64 {
 }
 
 func (e *Engine) ensureMenuRegistry() *MenuIntentRegistry {
-	e.metricsMu.Lock()
-	defer e.metricsMu.Unlock()
-	if e.menuRegistry == nil {
-		e.menuRegistry = NewMenuIntentRegistry()
+	e.actions.mu.Lock()
+	defer e.actions.mu.Unlock()
+	if e.actions.menu == nil {
+		e.actions.menu = NewMenuIntentRegistry()
 	}
-	return e.menuRegistry
+	return e.actions.menu
 }

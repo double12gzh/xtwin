@@ -858,3 +858,35 @@ func TestFeishuInteractiveMenuCardCallbackAndInPlaceUpdate(t *testing.T) {
 		t.Fatalf("expected PATCH /open-apis/im/v1/messages/om_menu_card_1, got %v", calls[1].args)
 	}
 }
+
+func TestFeishuChannelSeams(t *testing.T) {
+	ch := NewChannel(config.FeishuChannelConfig{DefaultChatID: "oc_default"})
+
+	menuEv := sdk.Event{Kind: "action", Metadata: map[string]string{
+		sdk.MetaKeyMessageID:     "om_msg_1",
+		sdk.MetaKeyCallbackToken: "c_tok",
+	}}
+	if got := ch.MenuCardContext(menuEv)["existing_message_id"]; got != "om_msg_1" {
+		t.Fatalf("expected om_ message id preferred, got %q", got)
+	}
+	tokEv := sdk.Event{Kind: "action", Metadata: map[string]string{sdk.MetaKeyCallbackToken: "c_tok"}}
+	if got := ch.MenuCardContext(tokEv)["existing_message_id"]; got != "c_tok" {
+		t.Fatalf("expected callback token fallback, got %q", got)
+	}
+	plainEv := sdk.Event{Kind: "message", Metadata: map[string]string{sdk.MetaKeyMessageID: "om_msg_1"}}
+	if got := ch.MenuCardContext(plainEv); len(got) != 0 {
+		t.Fatalf("expected no existing message for plain messages, got %#v", got)
+	}
+	if tid, ok := ch.OwnerDMThreadID(" ou_1 "); !ok || tid != "ou_1" {
+		t.Fatalf("expected identity owner DM mapping, got %q ok=%v", tid, ok)
+	}
+	if _, ok := ch.OwnerDMThreadID(""); ok {
+		t.Fatal("expected empty owner ID to be unsupported")
+	}
+	if ch.DefaultThreadID() != "oc_default" {
+		t.Fatalf("unexpected default thread %q", ch.DefaultThreadID())
+	}
+	if got := ch.ResolveCallbackRef(" ref ", "thread"); got != "ref" {
+		t.Fatalf("expected identity callback ref, got %q", got)
+	}
+}

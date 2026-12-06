@@ -70,7 +70,14 @@ type Executor struct {
 	runner        Runner
 
 	mu       sync.Mutex
-	keyLocks map[string]*sync.Mutex
+	keyLocks map[string]*keyLock
+}
+
+// keyLock is a per-session mutex with a reference count so idle entries can be
+// removed; an unbounded map would leak one entry per conversation branch.
+type keyLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // New constructs a Pi/OMP Executor bound to workspace configuration and optional SQLite session storage.
@@ -89,7 +96,7 @@ func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStor
 		workspaceRoot: workspaceRoot,
 		sessions:      sessions,
 		runner:        &jsonRunner{},
-		keyLocks:      make(map[string]*sync.Mutex),
+		keyLocks:      make(map[string]*keyLock),
 	}
 }
 
@@ -204,6 +211,11 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			WithHint(hint).
 			Wrap(runErr)
 	}
+	if parsed.EventsParsed == 0 {
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s produced no parseable JSONL events (%d malformed lines)", dialect, parsed.MalformedLines)).
+			WithHint(fmt.Sprintf("verify %q emits the expected JSON event stream", e.cfg.CLIBin))
+	}
 	if parsed.Aborted {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s run was aborted before completion", dialect))
@@ -211,6 +223,13 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	if parsed.ErrorMessage != "" && strings.TrimSpace(parsed.Output) == "" {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s assistant error: %s", dialect, logger.RedactSecrets(parsed.ErrorMessage)))
+	}
+	if !parsed.Settled {
+		msg := fmt.Sprintf("%s stream ended before agent_settled; response may be truncated", dialect)
+		if parsed.ErrorMessage != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, logger.RedactSecrets(parsed.ErrorMessage))
+		}
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg(msg)
 	}
 
 	activeSessionID := parsed.SessionID
@@ -463,12 +482,21 @@ func (e *Executor) lockSession(sessionKey string) func() {
 	e.mu.Lock()
 	lk, ok := e.keyLocks[sessionKey]
 	if !ok {
-		lk = &sync.Mutex{}
+		lk = &keyLock{}
 		e.keyLocks[sessionKey] = lk
 	}
+	lk.refs++
 	e.mu.Unlock()
-	lk.Lock()
-	return lk.Unlock
+	lk.mu.Lock()
+	return func() {
+		lk.mu.Unlock()
+		e.mu.Lock()
+		lk.refs--
+		if lk.refs == 0 {
+			delete(e.keyLocks, sessionKey)
+		}
+		e.mu.Unlock()
+	}
 }
 
 type jsonRunner struct{}

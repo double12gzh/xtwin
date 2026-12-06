@@ -20,6 +20,7 @@ const (
 	errHintKnowledgeDisabled = "set knowledge.enabled: true and configure knowledge.vaults in config.yaml"
 	flagVault                = "vault"
 	jsonKeyVaultID           = "vault_id"
+	jsonKeyApprovalID        = "approval_id"
 	defaultCLIKBActor        = "cli-operator"
 )
 
@@ -347,7 +348,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				}
 				return response.OK(ctx, map[string]any{
 					"draft_id":        draft.ID,
-					"approval_id":     draft.ApprovalID,
+					jsonKeyApprovalID: draft.ApprovalID,
 					jsonKeyVaultID:    draft.VaultID,
 					"draft_rel_path":  draft.DraftRelPath,
 					"target_rel_path": draft.TargetRelPath,
@@ -378,7 +379,7 @@ func (a *app) newKBCmd() *cobra.Command {
 			}
 			return response.OK(ctx, map[string]any{
 				"draft_id":        draft.ID,
-				"approval_id":     draft.ApprovalID,
+				jsonKeyApprovalID: draft.ApprovalID,
 				jsonKeyVaultID:    res.VaultID,
 				"draft_rel_path":  res.DraftRelPath,
 				"target_rel_path": res.TargetRelPath,
@@ -588,7 +589,7 @@ func (a *app) newKBCmd() *cobra.Command {
 				jsonKeyVaultID:    res.VaultID,
 				"draft_rel_path":  res.DraftRelPath,
 				"target_rel_path": res.TargetRelPath,
-				"approval_id":     res.ApprovalID,
+				jsonKeyApprovalID: res.ApprovalID,
 				"status":          res.Status,
 				"overlap":         res.Overlap,
 			})

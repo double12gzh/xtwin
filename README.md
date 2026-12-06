@@ -22,7 +22,7 @@
   - **Production Reliability Kernel**: Persistent `inbound_dedup`, 3-phase SQLite Outbox (`effects`, manual `xtwin effect reconcile`), `deferred_events` replay queue, `target_fingerprint` approval drift guard (`ActorID`-only auth), Stage-1 deterministic noise filter, and per-agent `observe` shadow mode (`xtwin admission test`).
   - **Embedded Web Control Plane**: Single-binary Web UI (`xtwin serve --web`) with CSP/Host/CSRF hardening, 30s single-use `xtwin web login-url` tickets, and zero-PII Prometheus `/metrics`.
   - **Prompt Fencing**: Untrusted inputs are strictly isolated via dynamic-backtick / compact `PromptPayload` fences.
-  - **3-Stage Skill & Plugin Security Audit (`xtwin security scan`)**: Confined static scan (`SC01`/`PE01`/`EX01`/`PI01`/`CM01`), file-role contextual denoiser that never downgrades redlines, and optional budget-capped LLM intent review (`--with-llm`).
+  - **3-Stage Skill & Plugin Security Audit (`xtwin security scan`)**: Confined static scan (`SC01`–`SC05`/`PE01`/`EX01`/`PI01`/`CM01`), file-role contextual denoiser that never downgrades redlines or uninspected artifact findings, and optional budget-capped LLM intent review (`--with-llm`).
   - **Token Cost Ledger & Hard-Stop Budget (`xtwin usage summary`)**: Cache-aware USD pricing (`cache_read_per_1m` / `cache_write_per_1m`), linear month-end spend projection, `doctor` budget health cards, and automatic `ErrBudgetExceeded` circuit-breaking.
 - **Universal Knowledge & Memory Flywheel (`internal/knowledge`)**:
   - Markdown files remain the single source of truth across Mode A (local directory / Obsidian Vault with `obsidian://` deep links) and Mode B (isolated `git worktree` + Outbox `kb.git_publish` PR/MR writeback, never `--force`).
@@ -105,12 +105,16 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for budget guardrails, Feishu/Forge
 | `xtwin effect` | List Outbox side-effects and reconcile `running`/`unknown` entries with evidence (`list`, `reconcile`) |
 | `xtwin deferred` | Inspect and dry-run/replay deferred inbound events (`list`, `replay`) |
 | `xtwin admission` | Offline zero-token Stage-1 noise filter, routing, and `observe` mode preview (`test`) |
-| `xtwin web` | Mint 30s single-use Web Console login ticket URLs (`login-url`) |
+| `xtwin web` | Mint 30s single-use Web Console login ticket URLs (`login-url`) and inspect the workspace Bearer token (`token`) |
 | `xtwin kb` | Sync, hybrid-search, lint, govern drafts, promote, and archive Markdown/Obsidian/Git vaults |
 | `xtwin job` | List or dry-run/execute 0-Token background jobs (`forge_pr_reconciler`, `tracker_watcher`, `health_watchdog`, `deferred_replayer`, `data_retention_pruner`, `kb_vault_sync`) |
 | `xtwin service` | Generate, install (`--load`), inspect status, or uninstall OS services (`launchd` / `systemd`: `io.xtwin.<workspace>`) |
 | `xtwin security scan` | Run the 3-stage static + denoiser + optional `--with-llm` security audit on plugins/skills/PRs |
-| `xtwin usage summary` | Inspect monthly token consumption, cache-aware USD cost, per-agent spend, and month-end forecast |
+| `xtwin usage` | Inspect monthly token cost/forecasts (`summary`) and simulate cheaper per-agent models (`recommend`) |
+| `xtwin why` | Trace the chronological causal chain across `request_id`, tasks, approvals, Outbox effects, KB hits, and audits |
+| `xtwin store` | Create verified online SQLite backups (`backup`) and atomically restore a backup file (`restore`) |
+| `xtwin route` | Run offline zero-side-effect routing and admission benchmark suites (`eval`) |
+| `xtwin channel` / `xtwin node` | Inspect channels or sync native slash menus (`list`, `sync-commands`), and serve confined `stdio` remote-node RPC (`--stdio`) |
 | `xtwin plugin` / `xtwin mcp` | Inspect loaded L1/L2/L3 plugins and discover or invoke MCP server tools |
 | `xtwin gate` / `xtwin audit` | Control `AUTO` / `AUTO_LOW_RISK` / `ALL_MANUAL` gates, pause/resume, and inspect audit logs |
 | `xtwin task` / `xtwin forge` | Manage local tasks/concurrency slots and interact with GitHub, GitCode, or GitLab Pull/Merge Requests |
