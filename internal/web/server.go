@@ -755,6 +755,10 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if s.opts.Config == nil {
+		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrConfigInvalid.WithMsg("workspace config is not initialized"))
+		return
+	}
 	var req struct {
 		Path    string `json:"path"`
 		WithLLM bool   `json:"with_llm"`
@@ -811,6 +815,10 @@ func (s *Server) confineScanTarget(raw string) (string, error) {
 	if err != nil {
 		return "", errcode.ErrParamInvalid.Wrap(err)
 	}
+	resolvedRoot, evalErr := filepath.EvalSymlinks(absRoot)
+	if evalErr != nil {
+		return "", errcode.ErrParamInvalid.WithMsg("workspace root is not accessible").Wrap(evalErr)
+	}
 	target := raw
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(absRoot, target)
@@ -819,18 +827,18 @@ func (s *Server) confineScanTarget(raw string) (string, error) {
 	if err != nil {
 		return "", errcode.ErrParamInvalid.Wrap(err)
 	}
-	resolvedRoot, resolvedTarget := absRoot, absTarget
-	if rp, evalErr := filepath.EvalSymlinks(absRoot); evalErr == nil {
-		resolvedRoot = rp
+	if _, statErr := os.Lstat(absTarget); statErr != nil {
+		return "", errcode.ErrParamInvalid.WithMsg("security scan target is not accessible").Wrap(statErr)
 	}
-	if rp, evalErr := filepath.EvalSymlinks(absTarget); evalErr == nil {
-		resolvedTarget = rp
+	resolvedTarget, evalErr := filepath.EvalSymlinks(absTarget)
+	if evalErr != nil {
+		return "", errcode.ErrParamInvalid.WithMsg("security scan target is not accessible").Wrap(evalErr)
 	}
 	rel, relErr := filepath.Rel(resolvedRoot, resolvedTarget)
 	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", errcode.ErrParamInvalid.WithMsg("security scan path must stay inside the workspace")
 	}
-	return absTarget, nil
+	return resolvedTarget, nil
 }
 
 func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
