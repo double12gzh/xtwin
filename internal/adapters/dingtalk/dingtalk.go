@@ -1999,11 +1999,15 @@ func extractHistoryItems(res map[string]any) []map[string]any {
 // dingtalkMediaOrigins lists the vendor-controlled CDN suffixes that may serve inbound media.
 var dingtalkMediaOrigins = []string{".dingtalk.com", ".alicdn.com", ".aliyuncs.com"}
 
-// allowedDingTalkMediaURL rejects non-HTTPS, literal-IP, private-network, and non-vendor hosts
-// so an attacker-controlled picURL cannot turn the gateway into an SSRF probe.
+// allowedDingTalkMediaURL rejects non-HTTPS, userinfo, non-default ports, literal-IP,
+// private-network, and non-vendor hosts so an attacker-controlled picURL cannot turn the
+// gateway into an SSRF probe.
 func allowedDingTalkMediaURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
 		return false
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))

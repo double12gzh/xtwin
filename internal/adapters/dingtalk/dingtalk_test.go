@@ -1912,6 +1912,8 @@ func TestAllowedDingTalkMediaURLRejectsSSRFTargets(t *testing.T) {
 		{"https://10.0.0.5/a.png", false},
 		{"https://evil.example.com/a.png", false},
 		{"https://dingtalk.com.evil.com/a.png", false},
+		{"https://user:pass@down.dingtalk.com/a.png", false},
+		{"https://down.dingtalk.com:8443/a.png", false},
 		{"ftp://down.dingtalk.com/a.png", false},
 		{"not a url", false},
 	}
