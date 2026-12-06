@@ -22,7 +22,7 @@
   - **生产级可靠性底座**：持久化入站去重（`inbound_dedup`）、三段式 SQLite Outbox 副作用账本（`effects` 与人工 `xtwin effect reconcile` 核销）、远端故障暂存重放队列（`deferred_events`）、审批目标指纹防漂移（`target_fingerprint`，严格仅采信 `ActorID`）、Stage-1 确定性噪声快筛与路由级 `observe` 影子模式（`xtwin admission test`）。
   - **安全加固的嵌入式 Web 控制台**：单二进制 Web UI（`xtwin serve --web`），内建 CSP / Host 白名单 / CSRF 双提交校验、30 秒一次性登录票据（`xtwin web login-url`）以及零隐私 Prometheus `/metrics` 端点。
   - **防 Prompt 注入隔离**：所有外部不可信文本均经由 `PromptPayload` 动态反引号 / 紧凑围栏隔离。
-  - **三阶段插件/Skill 安全审计（`xtwin security scan`）**：受限路径静态规则扫描（`SC01`/`PE01`/`EX01`/`PI01`/`CM01`）+ 按文件角色上下文降噪（红线永不降级）+ 可选限额 LLM 意图一致性复核（`--with-llm`）。
+  - **三阶段插件/Skill 安全审计（`xtwin security scan`）**：受限路径静态规则扫描（`SC01`–`SC05`/`PE01`/`EX01`/`PI01`/`CM01`）+ 按文件角色上下文降噪（红线与未检二进制/超大构件永不降级）+ 可选限额 LLM 意图一致性复核（`--with-llm`）。
   - **Token 成本账本与预算硬熔断（`xtwin usage summary`）**：支持缓存命中折算计费（`cache_read_per_1m` / `cache_write_per_1m`）、按月进度线性预测月底账单、`doctor` 预算健康卡片以及超额硬熔断（`ErrBudgetExceeded`）。
 - **通用长期知识与记忆飞轮（`internal/knowledge`）**：
   - 以纯 Markdown 文件为唯一权威真源，支持 Mode A 本地目录 / Obsidian Vault（`obsidian://` 深链）与 Mode B 团队 Git 仓库（隔离 `git worktree` + Outbox `kb.git_publish` 开 PR/MR，物理禁止 `--force`）。
@@ -105,12 +105,16 @@ docker run --rm xtwin:local version
 | `xtwin effect` | 查看 Outbox 副作用账本并带证据核销 `running`/`unknown` 记录（`list`、`reconcile`） |
 | `xtwin deferred` | 查看与演练/重放远端不可达时暂存的入站事件（`list`、`replay`） |
 | `xtwin admission` | 离线零 Token 预演 Stage-1 噪声门禁、路由与 `observe` 影子模式（`test`） |
-| `xtwin web` | 签发 30 秒一次性 Web 控制台登录票据链接（`login-url`） |
+| `xtwin web` | 签发 30 秒一次性 Web 控制台登录票据（`login-url`）及查看脱敏 Bearer Token（`token`） |
 | `xtwin kb` | 同步、混合检索、巡检、管理草稿、审批晋升与归档 Markdown/Obsidian/Git 知识库 |
 | `xtwin job` | 列出、演练（`--dry-run`）或执行 0-Token 后台巡检任务（含 `deferred_replayer`、`data_retention_pruner`、`kb_vault_sync`） |
 | `xtwin service` | 生成、安装（`--load`）、查看状态或卸载系统级守护进程（`launchd` / `systemd`：`io.xtwin.<workspace>`） |
 | `xtwin security scan` | 对插件、技能包或代码目录执行三阶段安全审计（支持 `--with-llm` 复核） |
-| `xtwin usage summary` | 查询月度 Token 用量、缓存折算费用、按 Agent 归因与月底账单预测 |
+| `xtwin usage` | 查询月度 Token 成本与月底预测（`summary`），以及逐 Agent 低成本模型推荐模拟（`recommend`） |
+| `xtwin why` | 按 `request_id`、任务、审批、Outbox 副作用等关联回溯完整因果时间线（`why <ref>`） |
+| `xtwin store` | 在线校验并备份 SQLite 状态库（`backup`），或原子校验恢复指定备份文件（`restore`） |
+| `xtwin route` | 离线零副作用运行路由与准入基准评测集并输出 Precision/Recall/F1（`eval`） |
+| `xtwin channel` / `xtwin node` | 查看通道健康并同步原生 `/` 菜单（`list`、`sync-commands`），或以受限 `stdio` 启动远程节点服务（`--stdio`） |
 | `xtwin plugin` / `xtwin mcp` | 查看已加载的 L1/L2/L3 插件，或列出/调用 MCP Server 工具 |
 | `xtwin gate` / `xtwin audit` | 切换审批模式、一键暂停/恢复工作区并检索审计日志 |
 | `xtwin task` / `xtwin forge` | 管理本地任务/并发槽位以及 GitHub / GitCode / GitLab PR/MR |
