@@ -26,7 +26,7 @@
 - `internal/gitutil/` — Sanitized git invocation helpers (dangerous env/config detection, worktree-safe plumbing)
 - `internal/doctor/` — Actionable health, budget status, live MCP probe, and sync freshness diagnostics with secret redaction
 - `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai` with multi-turn MCP tool calling + cache-token tracking, `cli`)
-- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `telegram` pure-Go Bot API InteractiveChannel, `dingtalk` `dws`-backed ServeableChannel, `multica`, `orca`, `forge` for GitHub & GitCode)
+- `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `telegram` pure-Go Bot API InteractiveChannel, `dingtalk` `dws`-backed ServeableChannel, `pi` headless `pi`/`omp` JSONL executor, `multica`, `orca`, `forge` for GitHub & GitCode)
 - `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `approval`, `job`, `service`, `plugin`, `mcp`, `gate`, `audit`, `usage`, `security`, `task`, `forge`, `version`)
 - `presets/` — Out-of-the-box workspace templates (`solo`, `team`, `rd-team`)
 - `examples/plugins/` — Runnable L1 (`daily-brief-pack`), L2 (`webhook-guard`, `mcp-notes-server`), and L3 (`sdk-custom-build`) plugin examples
@@ -47,7 +47,7 @@ Format: `<type>(<scope>): <subject>` (**single `<scope>` required**; never omit 
 
 Types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI changes).
 
-Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
+Recommended scopes: `kernel`, `sdk`, `config`, `store`, `plugin`, `mcp`, `scheduler`, `service`, `security`, `budget`, `web`, `adapters`, `channels`, `feishu`, `telegram`, `dingtalk`, `pi`, `forge`, `multica`, `orca`, `cli`, `docs`, `ci`, `release`
 
 Examples:
 - `feat(telegram): add pure-Go Telegram Bot channel and inline approvals`
