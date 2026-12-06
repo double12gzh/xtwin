@@ -131,20 +131,28 @@ func snapshotCorruptSQLiteFile(dbPath string) (string, error) {
 
 // VerifyIntegrity runs PRAGMA integrity_check on the live SQLite database, snapshotting a forensic copy on corruption.
 func (s *Store) VerifyIntegrity(ctx context.Context) error {
-	if s == nil || s.db == nil {
+	db, err := s.openDB()
+	if err != nil {
+		return errcode.ErrConfigInvalid.WithMsg("sqlite store is not open")
+	}
+	return verifyIntegrityDB(ctx, db, s.dbPath)
+}
+
+func verifyIntegrityDB(ctx context.Context, db *sql.DB, dbPath string) error {
+	if db == nil {
 		return errcode.ErrConfigInvalid.WithMsg("sqlite store is not open")
 	}
 	var verdict string
-	err := s.db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&verdict)
+	err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&verdict)
 	if err != nil {
 		if IsSQLiteCorruptError(err) {
-			_, _ = snapshotCorruptSQLiteFile(s.dbPath)
-			return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite integrity check failed at %s", s.dbPath)).Wrap(err)
+			_, _ = snapshotCorruptSQLiteFile(dbPath)
+			return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite integrity check failed at %s", dbPath)).Wrap(err)
 		}
 		return errcode.ErrInternal.Wrap(err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(verdict), "ok") {
-		_, _ = snapshotCorruptSQLiteFile(s.dbPath)
+		_, _ = snapshotCorruptSQLiteFile(dbPath)
 		return errcode.ErrStoreCorrupt.WithMsg(fmt.Sprintf("sqlite integrity_check reported: %s", verdict))
 	}
 	return nil
@@ -153,7 +161,8 @@ func (s *Store) VerifyIntegrity(ctx context.Context) error {
 // Backup performs an online VACUUM INTO snapshot into destDir (0600, symlink-guarded),
 // verifies PRAGMA integrity_check on the produced backup, and prunes older backups keeping newest keep.
 func (s *Store) Backup(ctx context.Context, destDir string, keep int) (BackupResult, error) {
-	if s == nil || s.db == nil {
+	db, err := s.openDB()
+	if err != nil {
 		return BackupResult{}, errcode.ErrConfigInvalid.WithMsg("sqlite store is not open")
 	}
 	if keep <= 0 {
@@ -199,7 +208,7 @@ func (s *Store) Backup(ctx context.Context, destDir string, keep int) (BackupRes
 		return BackupResult{}, errcode.ErrInternal.WithMsg("backup target file already exists")
 	}
 
-	if _, vacErr := s.db.ExecContext(ctx, `VACUUM INTO ?`, backupPath); vacErr != nil {
+	if _, vacErr := db.ExecContext(ctx, `VACUUM INTO ?`, backupPath); vacErr != nil {
 		_ = os.Remove(backupPath)
 		if IsSQLiteCorruptError(vacErr) {
 			_, _ = snapshotCorruptSQLiteFile(s.dbPath)
@@ -247,10 +256,11 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 	unlock := acquireOpenLock(s.dbPath)
 	defer unlock()
 
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+
 	if s.db != nil {
 		_ = s.db.Close()
-		s.db = nil
-		s.queries = nil
 	}
 
 	if err := replaceSQLiteFileAtomically(srcFile, s.dbPath); err != nil {
@@ -263,12 +273,18 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	db.SetMaxOpenConns(1)
-	s.db = db
-	s.queries = sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: s.dbPath})
-	if err := s.VerifyIntegrity(ctx); err != nil {
+	q := sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: s.dbPath})
+	if err := verifyIntegrityDB(ctx, db, s.dbPath); err != nil {
+		_ = db.Close()
 		return err
 	}
-	return s.migrate(ctx, "", "")
+	if err := migrateDB(ctx, db, q, "", ""); err != nil {
+		_ = db.Close()
+		return err
+	}
+	s.db = db
+	s.queries = q
+	return nil
 }
 
 // RestoreSQLiteDatabaseFile validates srcFile and atomically replaces `<dataDir>/xtwin.db` even when the existing DB is corrupt.

@@ -24,6 +24,7 @@ import (
 
 // Store wraps an embedded SQLite database serving as XTwin's local source of truth.
 type Store struct {
+	dbMu         sync.RWMutex
 	db           *sql.DB
 	queries      *sqlcgen.Queries
 	dbPath       string
@@ -45,16 +46,25 @@ func (d *corruptDetectingDBTX) wrap(err error) error {
 }
 
 func (d *corruptDetectingDBTX) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if d == nil || d.db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
 	res, err := d.db.ExecContext(ctx, query, args...)
 	return res, d.wrap(err)
 }
 
 func (d *corruptDetectingDBTX) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	if d == nil || d.db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
 	stmt, err := d.db.PrepareContext(ctx, query)
 	return stmt, d.wrap(err)
 }
 
 func (d *corruptDetectingDBTX) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if d == nil || d.db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
 	rows, err := d.db.QueryContext(ctx, query, args...)
 	return rows, d.wrap(err)
 }
@@ -63,11 +73,60 @@ func (d *corruptDetectingDBTX) QueryRowContext(ctx context.Context, query string
 	return d.db.QueryRowContext(ctx, query, args...)
 }
 
-func (s *Store) q() *sqlcgen.Queries {
-	if s.queries != nil {
-		return s.queries
+func (s *Store) dbConn() *sql.DB {
+	if s == nil {
+		return nil
 	}
-	return sqlcgen.New(&corruptDetectingDBTX{db: s.db, dbPath: s.dbPath})
+	s.dbMu.RLock()
+	db := s.db
+	s.dbMu.RUnlock()
+	return db
+}
+
+func (s *Store) openDB() (*sql.DB, error) {
+	db := s.dbConn()
+	if db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	return db, nil
+}
+
+func (s *Store) openDBAndQueries() (*sql.DB, *sqlcgen.Queries, error) {
+	if s == nil {
+		return nil, nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	s.dbMu.RLock()
+	db := s.db
+	q := s.queries
+	dbPath := s.dbPath
+	s.dbMu.RUnlock()
+	if db == nil {
+		return nil, nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	if q == nil {
+		q = sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: dbPath})
+	}
+	return db, q, nil
+}
+
+func (s *Store) beginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	return db.BeginTx(ctx, opts)
+}
+
+func (s *Store) q() *sqlcgen.Queries {
+	s.dbMu.RLock()
+	q := s.queries
+	db := s.db
+	dbPath := s.dbPath
+	s.dbMu.RUnlock()
+	if q != nil {
+		return q
+	}
+	return sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: dbPath})
 }
 
 func (s *Store) wrapSQLiteErr(err error) error {
@@ -282,10 +341,16 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 
 // Close releases the underlying SQLite connection.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	s.dbMu.Lock()
+	db := s.db
+	s.dbMu.Unlock()
+	if db == nil {
+		return nil
+	}
+	return db.Close()
 }
 
 // DBPath returns the absolute path of the SQLite file.
@@ -304,6 +369,14 @@ func (s *Store) BackendInfo() string {
 }
 
 func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor string) error {
+	db, q, err := s.openDBAndQueries()
+	if err != nil {
+		return err
+	}
+	return migrateDB(ctx, db, q, defaultGateMode, defaultExecutor)
+}
+
+func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateMode, defaultExecutor string) error {
 	if defaultGateMode == "" {
 		defaultGateMode = "AUTO"
 	}
@@ -313,7 +386,7 @@ func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor st
 
 	const sqliteMigrationErrMsg = "sqlite migration failed"
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
@@ -322,7 +395,7 @@ func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor st
 	if err := execEmbeddedMigrationTx(ctx, tx, migrationCore, sqliteMigrationErrMsg); err != nil {
 		return err
 	}
-	if err := s.q().WithTx(tx).SeedGateState(ctx, sqlcgen.SeedGateStateParams{
+	if err := q.WithTx(tx).SeedGateState(ctx, sqlcgen.SeedGateStateParams{
 		Mode:         defaultGateMode,
 		ExecutorType: defaultExecutor,
 		UpdatedAt:    nowRFC3339(),
@@ -457,11 +530,15 @@ func (s *Store) SetRadarMode(ctx context.Context, radarMode, actor string) (Gate
 // so read-then-write invariants (slot ownership, cursor monotonicity, ID allocation)
 // stay atomic under concurrent writers.
 func (s *Store) withWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	db, q, err := s.openDBAndQueries()
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return s.wrapSQLiteErr(err)
 	}
-	if fnErr := fn(s.q().WithTx(tx)); fnErr != nil {
+	if fnErr := fn(q.WithTx(tx)); fnErr != nil {
 		_ = tx.Rollback()
 		return fnErr
 	}

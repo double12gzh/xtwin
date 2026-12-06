@@ -139,3 +139,50 @@ func TestAdvanceCursorConcurrentStaysMonotonic(t *testing.T) {
 		t.Fatalf("cursor regressed: got id %q want %q", got.CursorID, want)
 	}
 }
+
+func TestRestoreConcurrentWithReadsAndWritesIsRaceClean(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "R", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bak, err := st.Backup(ctx, t.TempDir(), 2)
+	if err != nil {
+		t.Fatalf("Backup failed: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; ; j++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, _ = st.GetGateState(ctx)
+				_, _ = st.CreateTask(ctx, fmt.Sprintf("w-%d-%d", id, j), "assistant", "", "cli", "", "")
+			}
+		}(i)
+	}
+
+	if err := st.Restore(ctx, bak.BackupPath); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("Restore failed: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	if _, err := st.GetGateState(ctx); err != nil {
+		t.Fatalf("GetGateState after Restore failed: %v", err)
+	}
+	if _, err := st.CreateTask(ctx, "post-restore", "assistant", "", "cli", "", ""); err != nil {
+		t.Fatalf("CreateTask after Restore failed: %v", err)
+	}
+}

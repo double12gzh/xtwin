@@ -174,7 +174,11 @@ func (s *Store) CreateScheduledAction(ctx context.Context, action ScheduledActio
 	if err != nil {
 		return ScheduledAction{}, err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	db, err := s.openDB()
+	if err != nil {
+		return ScheduledAction{}, err
+	}
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO scheduled_actions (`+scheduledActionColumns+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		norm.ID, norm.Kind, norm.TargetAgent, norm.Channel, norm.ThreadID,
@@ -194,7 +198,11 @@ func (s *Store) GetScheduledAction(ctx context.Context, id string) (ScheduledAct
 	if cleanID == "" {
 		return ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE id = ?`, cleanID)
+	db, err := s.openDB()
+	if err != nil {
+		return ScheduledAction{}, err
+	}
+	row := db.QueryRowContext(ctx, `SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE id = ?`, cleanID)
 	act, err := scanScheduledActionRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action %q not found", cleanID))
@@ -211,16 +219,17 @@ func (s *Store) ListScheduledActions(ctx context.Context, statusFilter string, l
 		limit = 50
 	}
 	status := strings.TrimSpace(statusFilter)
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	var rows *sql.Rows
 	if status != "" {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = db.QueryContext(ctx,
 			`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? ORDER BY run_at ASC, id ASC LIMIT ?`,
 			status, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx,
+		rows, err = db.QueryContext(ctx,
 			`SELECT `+scheduledActionColumns+` FROM scheduled_actions ORDER BY created_at DESC, id DESC LIMIT ?`,
 			limit)
 	}
@@ -250,7 +259,7 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -303,7 +312,11 @@ func (s *Store) CancelScheduledAction(ctx context.Context, id, _ string) (Schedu
 		return ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
 	}
 	nowStr := nowRFC3339()
-	res, err := s.db.ExecContext(ctx, `
+	db, err := s.openDB()
+	if err != nil {
+		return ScheduledAction{}, err
+	}
+	res, err := db.ExecContext(ctx, `
 		UPDATE scheduled_actions
 		SET status = ?,
 		    post_check_status = CASE WHEN post_check_status = ? THEN ? ELSE post_check_status END,
@@ -328,7 +341,11 @@ func (s *Store) CancelScheduledAction(ctx context.Context, id, _ string) (Schedu
 func (s *Store) MarkScheduledActionFailed(ctx context.Context, id string) (ScheduledAction, error) {
 	cleanID := strings.TrimSpace(id)
 	nowStr := nowRFC3339()
-	if _, err := s.db.ExecContext(ctx,
+	db, err := s.openDB()
+	if err != nil {
+		return ScheduledAction{}, err
+	}
+	if _, err := db.ExecContext(ctx,
 		`UPDATE scheduled_actions SET status = ?, post_check_status = CASE WHEN post_check_status = ? THEN ? ELSE post_check_status END, updated_at = ? WHERE id = ?`,
 		ScheduledActionStatusFailed, PostCheckStatusPending, PostCheckStatusFailed, nowStr, cleanID); err != nil {
 		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
@@ -338,7 +355,11 @@ func (s *Store) MarkScheduledActionFailed(ctx context.Context, id string) (Sched
 
 // BindScheduledActionCardRef updates card_ref on a scheduled action without overwriting updated_at (which anchors post_check_delay_sec).
 func (s *Store) BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error {
-	_, err := s.db.ExecContext(ctx,
+	db, err := s.openDB()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
 		`UPDATE scheduled_actions SET card_ref = ? WHERE id = ?`,
 		strings.TrimSpace(cardRef), strings.TrimSpace(id))
 	if err != nil {
@@ -356,7 +377,11 @@ func (s *Store) ClaimDuePostChecks(ctx context.Context, now time.Time, limit int
 		now = time.Now().UTC()
 	}
 	nowUnix := now.UTC().Unix()
-	rows, err := s.db.QueryContext(ctx,
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
 		`SELECT `+scheduledActionColumns+`
 		 FROM scheduled_actions
 		 WHERE status = ?
@@ -408,7 +433,11 @@ func (s *Store) CompleteScheduledActionPostCheck(ctx context.Context, id, postCh
 	default:
 		return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid post_check_status %q", postCheckStatus))
 	}
-	if _, err := s.db.ExecContext(ctx,
+	db, err := s.openDB()
+	if err != nil {
+		return ScheduledAction{}, err
+	}
+	if _, err := db.ExecContext(ctx,
 		`UPDATE scheduled_actions SET post_check_status = ?, updated_at = ? WHERE id = ?`,
 		status, nowRFC3339(), cleanID); err != nil {
 		return ScheduledAction{}, errcode.ErrInternal.Wrap(err)
@@ -470,7 +499,7 @@ func (s *Store) HandoffTask(ctx context.Context, req TaskHandoffRequest) (Task, 
 	if taskID == "" {
 		return Task{}, errcode.ErrParamMissing.WithMsg("task_id is required")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)
 	}

@@ -100,7 +100,7 @@ type DeferredEvent struct {
 const reliabilityMigrationErrMsg = "reliability migration failed"
 
 func (s *Store) migrateReliability(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(reliabilityMigrationErrMsg).Wrap(err)
 	}
@@ -175,7 +175,7 @@ func (s *Store) claimInboundDedupAt(ctx context.Context, channel, eventID, decis
 	expiresAt := nowUTC.Add(ttl).Format(time.RFC3339)
 	dedupKey := ch + ":" + evID
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return false, "", errcode.ErrInternal.Wrap(err)
 	}
@@ -245,7 +245,7 @@ func (s *Store) promoteInboundDedupAt(ctx context.Context, channel, eventID, dec
 	expiresAt := nowUTC.Add(ttl).Format(time.RFC3339)
 	dedupKey := ch + ":" + evID
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -303,7 +303,11 @@ func (s *Store) DeleteInboundDedup(ctx context.Context, channel, eventID string)
 		ch = defaultDedupChannel
 	}
 	dedupKey := ch + ":" + evID
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbound_dedup WHERE dedup_key = ?`, dedupKey); err != nil {
+	db, err := s.openDB()
+	if err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM inbound_dedup WHERE dedup_key = ?`, dedupKey); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil
@@ -317,17 +321,20 @@ func (s *Store) hasInboundDedupAt(ctx context.Context, channel, eventID string, 
 	nowStr := now.UTC().Format(time.RFC3339)
 	ch := strings.TrimSpace(channel)
 
+	db, err := s.openDB()
+	if err != nil {
+		return false, err
+	}
 	var marker int
-	var err error
 	if ch != "" {
-		err = s.db.QueryRowContext(
+		err = db.QueryRowContext(
 			ctx,
 			`SELECT 1 FROM inbound_dedup WHERE dedup_key = ? AND expires_at > ? LIMIT 1`,
 			ch+":"+evID,
 			nowStr,
 		).Scan(&marker)
 	} else {
-		err = s.db.QueryRowContext(
+		err = db.QueryRowContext(
 			ctx,
 			`SELECT 1 FROM inbound_dedup WHERE event_id = ? AND expires_at > ? LIMIT 1`,
 			evID,
@@ -349,7 +356,11 @@ func (s *Store) PruneExpiredDedup(ctx context.Context) (int64, error) {
 }
 
 func (s *Store) pruneExpiredDedupAt(ctx context.Context, now time.Time) (int64, error) {
-	res, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return 0, err
+	}
+	res, err := db.ExecContext(
 		ctx,
 		`DELETE FROM inbound_dedup WHERE expires_at <= ?`,
 		now.UTC().Format(time.RFC3339),
@@ -386,7 +397,7 @@ func (s *Store) reserveEffectAt(ctx context.Context, effectKind, idempotencyKey,
 	reqID := logger.RequestIDFromContext(ctx)
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return Effect{}, false, errcode.ErrInternal.Wrap(err)
 	}
@@ -514,7 +525,7 @@ func (s *Store) finalizeEffectAt(ctx context.Context, id, newStatus, resultJSON 
 	redactedResult := logger.RedactSecrets(resultJSON)
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return Effect{}, errcode.ErrInternal.Wrap(err)
 	}
@@ -562,7 +573,11 @@ func (s *Store) GetEffect(ctx context.Context, id string) (Effect, error) {
 	if effectID == "" {
 		return Effect{}, errcode.ErrParamMissing.WithMsg("effect id is required")
 	}
-	eff, err := scanEffectRow(s.db.QueryRowContext(
+	db, err := s.openDB()
+	if err != nil {
+		return Effect{}, err
+	}
+	eff, err := scanEffectRow(db.QueryRowContext(
 		ctx,
 		`SELECT `+effectSelectColumns+` FROM effects WHERE id = ?`,
 		effectID,
@@ -604,7 +619,11 @@ func (s *Store) ListEffects(ctx context.Context, statusFilter string, limit int)
 		return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported effect status filter %q", statusFilter))
 	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -651,7 +670,7 @@ func (s *Store) reconcileEffectAt(ctx context.Context, id, targetStatus, evidenc
 	redactedEvidence := logger.RedactSecrets(trimmedEvidence)
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return Effect{}, errcode.ErrInternal.Wrap(err)
 	}
@@ -815,7 +834,11 @@ func (s *Store) pruneTerminalEffectsAt(ctx context.Context, olderThan time.Durat
 		return 0, errcode.ErrParamInvalid.WithMsg("olderThan must be positive")
 	}
 	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339)
-	res, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return 0, err
+	}
+	res, err := db.ExecContext(
 		ctx,
 		`DELETE FROM effects
 		 WHERE status NOT IN ('running', 'unknown')
@@ -857,7 +880,7 @@ func (s *Store) enqueueDeferredEventAt(ctx context.Context, source, externalEven
 	expiresAt := nowUTC.Add(ttl).Format(time.RFC3339)
 	redactedReason := logger.RedactSecrets(strings.TrimSpace(deferReason))
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(err)
 	}
@@ -944,7 +967,11 @@ func (s *Store) listDeferredEventsByStatusAt(ctx context.Context, status string,
 		limit = 50
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
-	rows, err := s.db.QueryContext(
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(
 		ctx,
 		`SELECT `+deferredSelectColumns+` FROM deferred_events
 		 WHERE status = ? AND replayed_at = '' AND expires_at > ?
@@ -984,7 +1011,7 @@ func (s *Store) markDeferredReplayedAt(ctx context.Context, id string, now time.
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -1027,7 +1054,11 @@ func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string)
 	if defID == "" {
 		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
 	}
-	res, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return err
+	}
+	res, err := db.ExecContext(
 		ctx,
 		`UPDATE deferred_events
 		 SET attempts = attempts + 1,
@@ -1052,7 +1083,7 @@ func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string)
 	}
 	if affected == 0 {
 		var marker int
-		chkErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = ?`, defID).Scan(&marker)
+		chkErr := db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = ?`, defID).Scan(&marker)
 		if errors.Is(chkErr, sql.ErrNoRows) {
 			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
 		}
@@ -1069,7 +1100,11 @@ func (s *Store) PruneExpiredDeferredEvents(ctx context.Context) (int64, error) {
 }
 
 func (s *Store) pruneExpiredDeferredEventsAt(ctx context.Context, now time.Time) (int64, error) {
-	res, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return 0, err
+	}
+	res, err := db.ExecContext(
 		ctx,
 		`DELETE FROM deferred_events WHERE expires_at <= ?`,
 		now.UTC().Format(time.RFC3339),
@@ -1206,7 +1241,7 @@ func (s *Store) createWebLoginTicketAt(ctx context.Context, ttl time.Duration, n
 	nowStr := nowUTC.Format(time.RFC3339)
 	expiresAt = nowUTC.Add(ttl).Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return "", "", errcode.ErrInternal.Wrap(err)
 	}
@@ -1248,7 +1283,7 @@ func (s *Store) consumeWebLoginTicketAt(ctx context.Context, rawTicket string, n
 	ticketHash := sha256HexString(trimmed)
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return false, errcode.ErrInternal.Wrap(err)
 	}
@@ -1295,7 +1330,7 @@ func (s *Store) readWebMetricsAt(ctx context.Context, now time.Time) (WebMetrics
 		},
 	}
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.beginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return WebMetricsSnapshot{}, errcode.ErrInternal.Wrap(err)
 	}

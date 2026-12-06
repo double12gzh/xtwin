@@ -49,7 +49,11 @@ func EmbeddedMigrationFiles() ([]string, error) {
 
 // AppliedMigrations returns the sorted list of migration versions recorded in schema_migrations.
 func (s *Store) AppliedMigrations(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version ASC`)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version ASC`)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
