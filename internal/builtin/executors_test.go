@@ -545,6 +545,7 @@ func TestSubprocessBudgetOpenAIDoesNotAcquireWhileCLIExecutorAcquires(t *testing
 
 	// 2. CLIExecutor MUST block/fail on exhausted background slots, and succeed on interactive slots.
 	cliExec := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: t.TempDir(),
 		Executor: config.ExecutorConfig{
 			Type:    "cli",
 			Command: []string{"sh", "-c", "printf 'cli-ok'"},
@@ -572,5 +573,63 @@ func TestSubprocessBudgetOpenAIDoesNotAcquireWhileCLIExecutorAcquires(t *testing
 	defer mu.Unlock()
 	if acquires != 2 || releases != 1 || len(seenInteractive) != 2 || seenInteractive[0] || !seenInteractive[1] {
 		t.Fatalf("unexpected CLIExecutor subprocess acquire stats: acquires=%d releases=%d interactive=%v", acquires, releases, seenInteractive)
+	}
+}
+
+func TestCLIExecutorPrefersWorkspaceRootOverAmbientGitCheckout(t *testing.T) {
+	ambientRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ambientRepo, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(ambientRepo, ".git", "config"),
+		[]byte("[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic dGVzdA==\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(ambientRepo)
+
+	cleanWS := t.TempDir()
+	exWithWS := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: cleanWS,
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "pwd"},
+			Timeout: "5s",
+		},
+	})
+	res, err := exWithWS.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		RenderedPrompt: "ping",
+	})
+	if err != nil {
+		t.Fatalf("expected WorkspaceRoot to isolate CLIExecutor from ambient checkout, got err=%v", err)
+	}
+	gotDir, err := filepath.EvalSymlinks(res.Output)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", res.Output, err)
+	}
+	wantDir, err := filepath.EvalSymlinks(cleanWS)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", cleanWS, err)
+	}
+	if gotDir != wantDir {
+		t.Fatalf("expected CLIExecutor cmd.Dir to default to WorkspaceRoot %q, got %q", wantDir, gotDir)
+	}
+
+	exNoWS := NewCLIExecutor(&config.Config{
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "pwd"},
+			Timeout: "5s",
+		},
+	})
+	_, err = exNoWS.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		RenderedPrompt: "ping",
+	})
+	if !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk when falling back to ambient checkout with http.extraheader, got %v", err)
 	}
 }
