@@ -35,8 +35,9 @@ type toolDeps struct {
 
 // metricsState groups the bounded in-memory runtime counters.
 type metricsState struct {
-	mu             sync.Mutex
-	eventCounts    map[EventMetricKey]int64
-	admissionDrops map[string]int64
-	observeShadow  int64
+	mu               sync.Mutex
+	eventCounts      map[EventMetricKey]int64
+	distinctChannels map[string]struct{}
+	admissionDrops   map[string]int64
+	observeShadow    int64
 }

@@ -13,11 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
-	"gopkg.in/yaml.v3"
 )
 
 func buildKBPromoteRequest(apr store.Approval, payload ApprovalPayload, actorID string, allowOverwrite bool) KBPromoteRequest {

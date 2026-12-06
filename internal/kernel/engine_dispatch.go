@@ -7,12 +7,13 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
-	"go.uber.org/zap"
 )
 
 // composeDispatch builds the fenced payload, rendered prompt, agent config, and system prompt for the executor.
@@ -448,6 +449,7 @@ func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *StormF
 	return dispRes
 }
 
+// HasSeenEventFor returns true if (channel, id) has already been recorded in persistent inbound_dedup (or fallback cache).
 func (e *Engine) HasSeenEventFor(ctx context.Context, channel, id string) bool {
 	evID := strings.TrimSpace(id)
 	if evID == "" {
@@ -508,9 +510,7 @@ type dispatchPipeline struct {
 	route         RouteResult
 	gate          store.GateState
 	untrusted     string
-	knowledgeCtx  string
 	overrideAgent string
-	stormFlight   *StormFlight
 	start         time.Time
 }
 

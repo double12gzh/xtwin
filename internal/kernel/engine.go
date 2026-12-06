@@ -5,12 +5,13 @@ import (
 	"strings"
 	"sync"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
-	"go.uber.org/zap"
 )
 
 // PluginResolver provides Executors and Hooks from the unified L1/L2/L3 plugin host.
@@ -46,6 +47,7 @@ const (
 	metricStatusInFlight        = "in_flight"
 )
 
+// EngineMetricsSnapshot holds zero-PII runtime counters captured by Engine.
 type EngineMetricsSnapshot struct {
 	EventsByChannelStatus  map[EventMetricKey]int64
 	AdmissionDropsByReason map[string]int64
@@ -216,10 +218,7 @@ func (e *Engine) StormCoalescer() *StormCoalescer {
 	return e.stormCoalescer
 }
 
-// reMetricChannelLabel bounds metric label cardinality without enumerating vendors:
-// registered channel names are short lowercase identifiers, anything else collapses
-// to the generic "other" bucket.
-
+// Router returns the Engine's deterministic Router.
 func (e *Engine) Router() *Router {
 	if e == nil {
 		return nil
