@@ -285,8 +285,8 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 			findings = append(findings, Finding{
 				RuleID:           "SC03",
 				Category:         "supply_chain",
-				OriginalSeverity: SeverityMedium,
-				Severity:         SeverityMedium,
+				OriginalSeverity: SeverityHigh,
+				Severity:         SeverityHigh,
 				File:             relPath,
 				FileRole:         classifyFileRole(relPath, d.Mode()),
 				Message:          fmt.Sprintf("file is %d bytes and exceeds the %d-byte scan limit; contents were not inspected", d.Size(), maxScanFileBytes),
@@ -296,6 +296,15 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 		raw, readErr := os.ReadFile(fullPath) // #nosec G304 -- confined within validated target root
 		if readErr != nil {
 			stats.FilesSkipped++
+			findings = append(findings, Finding{
+				RuleID:           "SC03",
+				Category:         "supply_chain",
+				OriginalSeverity: SeverityHigh,
+				Severity:         SeverityHigh,
+				File:             relPath,
+				FileRole:         classifyFileRole(relPath, d.Mode()),
+				Message:          "file could not be read for static inspection",
+			})
 			return
 		}
 		if isBinaryData(raw) {
@@ -331,15 +340,17 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 					rel = filepath.ToSlash(rel)
 					if d.IsDir() {
 						if path != rootReal && shouldSkipDir(d.Name()) {
-							stats.FilesSkipped++
-							findings = append(findings, Finding{
-								RuleID:           "SC05",
-								Category:         "supply_chain",
-								OriginalSeverity: SeverityLow,
-								Severity:         SeverityLow,
-								File:             rel + "/",
-								Message:          fmt.Sprintf("directory %q is excluded from the static scan; contents were not inspected", d.Name()),
-							})
+							if isOpaquePayloadDir(d.Name()) {
+								stats.FilesSkipped++
+								findings = append(findings, Finding{
+									RuleID:           "SC05",
+									Category:         "supply_chain",
+									OriginalSeverity: SeverityHigh,
+									Severity:         SeverityHigh,
+									File:             rel + "/",
+									Message:          fmt.Sprintf("directory %q is excluded from the static scan; contents were not inspected", d.Name()),
+								})
+							}
 							return filepath.SkipDir
 						}
 					} else if fi, infoErr := d.Info(); infoErr == nil {
@@ -429,6 +440,9 @@ func scanContent(relPath string, role FileRole, content string) []Finding {
 func applyStage2Denoise(f *Finding) {
 	if f.Redline {
 		return // Redline findings are never downgraded.
+	}
+	if f.RuleID == "SC03" || f.RuleID == "SC04" || f.RuleID == "SC05" {
+		return // Uninspected artifact findings must not be downgraded to passed.
 	}
 	if f.FileRole != RoleDocumentation && f.FileRole != RoleExampleOrTest {
 		return
@@ -577,8 +591,21 @@ func isExampleOrTestPath(lowerPath, base string) bool {
 }
 
 func shouldSkipDir(name string) bool {
+	return isVCSOrCacheDir(name) || isOpaquePayloadDir(name)
+}
+
+func isVCSOrCacheDir(name string) bool {
 	switch name {
-	case ".git", "node_modules", "vendor", ".worktrees", "bin", "dist", ".venv", "__pycache__":
+	case ".git", ".worktrees", "__pycache__":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpaquePayloadDir(name string) bool {
+	switch name {
+	case "node_modules", "vendor", "bin", "dist", ".venv":
 		return true
 	default:
 		return false
