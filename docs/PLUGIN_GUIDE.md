@@ -71,7 +71,7 @@ mcp_servers:
 XTwin automatically:
 
 1. Probes MCP health during `xtwin doctor`.
-2. Exposes `xtwin mcp list` and `xtwin mcp call <server.tool> --args '{...}'`.
+2. Exposes `xtwin mcp list` and `xtwin mcp call --tool <server>__<tool> --args '{...}'`.
 3. Injects discovered tools into `executor.type: openai` and runs bounded multi-turn Tool Calling (up to 8 rounds).
 
 ### Option 2B: HTTP Webhook Governance Hooks
@@ -147,6 +147,8 @@ func main() {
 
 Compile your distribution cleanly with `CGO_ENABLED=0 go build`. See the full runnable module in [`examples/plugins/sdk-custom-build/`](../examples/plugins/sdk-custom-build/).
 
+`pkg/sdk` also provides optional channel seams (`ServeableChannel`, `InteractiveChannel`, `MenuCardContextChannel`, `OwnerDMChannel`, `CardRefChannel`, `ProgressChannel`) and `sdk.BuildApprovalCardView` so custom L3 channels share uniform approval card semantics without coupling vendor logic into `internal/kernel`.
+
 ---
 
 ## Pre-Install Security Verification
@@ -158,4 +160,4 @@ xtwin security scan ./plugins/some-community-pack
 xtwin security scan ./plugins/some-community-pack --with-llm --workspace ./my-twin
 ```
 
-Stage 1 checks supply-chain (`SC01`/`SC02`), privilege escalation (`PE01`), credential exfiltration (`EX01`), prompt injection (`PI01`), and reverse shell / dynamic exec (`CM01`). Stage 2 denoises non-redline mentions in documentation or tests while strictly preserving all redline alerts.
+Stage 1 checks supply-chain & uninspected artifact guards (`SC01`/`SC02` supply-chain, `SC03` oversized or unreadable files, `SC04` uninspected binary artifacts, `SC05` excluded payload dirs such as `bin`/`dist`/`vendor`/`node_modules`/`.venv`), privilege escalation (`PE01`), credential exfiltration (`EX01`), prompt injection (`PI01`), and reverse shell / dynamic exec (`CM01`). Stage 2 denoises non-redline mentions in documentation or tests while strictly preserving all redline alerts and uninspected artifact findings (`SC03`–`SC05`).
