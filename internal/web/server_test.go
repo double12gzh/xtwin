@@ -196,6 +196,25 @@ func TestWebConsoleStaticAuthAndAPIEndpoints(t *testing.T) {
 	if rr := authReq(http.MethodPost, "/api/security/scan", map[string]any{"path": "/etc"}); rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for scan path outside the workspace, got %d %s", rr.Code, rr.Body.String())
 	}
+	escapeLink := filepath.Join(pluginsDir, "escape-etc")
+	if symErr := os.Symlink("/etc", escapeLink); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if rr := authReq(http.MethodPost, "/api/security/scan", map[string]any{"path": escapeLink}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for workspace symlink escaping to /etc, got %d %s", rr.Code, rr.Body.String())
+	}
+	_ = os.Remove(escapeLink)
+	actRec := httptest.NewRecorder()
+	srv.renderActConfirmHTML(actRec, http.StatusOK, "tok", store.Approval{
+		ID:          "APR-CORRUPT",
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "assistant",
+		Status:      store.ApprovalPending,
+		PayloadJSON: "{corrupt",
+	}, nil, "")
+	if actRec.Code != http.StatusInternalServerError || strings.Contains(actRec.Body.String(), "<form") {
+		t.Fatalf("expected 500 without confirmation form for corrupt payload, got %d body=%s", actRec.Code, actRec.Body.String())
+	}
 	if rr := authReq(http.MethodGet, "/api/audit?limit=10", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"items"`) {
 		t.Fatalf("unexpected audit response: %d %s", rr.Code, rr.Body.String())
 	}
