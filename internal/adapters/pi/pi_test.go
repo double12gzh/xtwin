@@ -558,3 +558,20 @@ func TestPiSessionLocksAreReclaimed(t *testing.T) {
 		t.Fatalf("expected idle session locks reclaimed, still have %d entries", len(ex.keyLocks))
 	}
 }
+
+func TestPiSurfacesAssistantErrorBeforeUnsettledStream(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	ex.runner = &stubRunner{
+		stream: `{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"rate limit exceeded token=sk-secret-123456"}}`,
+	}
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"})
+	if err == nil {
+		t.Fatal("expected assistant error when stream fails without agent_settled")
+	}
+	if !strings.Contains(err.Error(), "pi assistant error:") || !strings.Contains(err.Error(), "rate limit exceeded") {
+		t.Fatalf("expected surfaced assistant error instead of unsettled message, got %v", err)
+	}
+	if strings.Contains(err.Error(), "sk-secret-123456") {
+		t.Fatalf("expected secret token redacted from assistant error, got %v", err)
+	}
+}
