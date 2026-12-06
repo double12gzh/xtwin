@@ -548,16 +548,34 @@ func isASCIIWhitespace(b byte) bool {
 // CLIExecutor wraps any local CLI agent (e.g. claude, codex, gemini, or a custom shell script)
 // by piping the fenced RenderedPrompt to stdin and capturing stdout.
 type CLIExecutor struct {
-	cfg config.ExecutorConfig
+	cfg           config.ExecutorConfig
+	workspaceRoot string
 }
 
 // NewCLIExecutor constructs a CLIExecutor.
 func NewCLIExecutor(cfg *config.Config) *CLIExecutor {
-	ec := config.ExecutorConfig{}
+	var (
+		ec config.ExecutorConfig
+		ws string
+	)
 	if cfg != nil {
 		ec = cfg.Executor
+		ws = strings.TrimSpace(cfg.WorkspaceRoot)
 	}
-	return &CLIExecutor{cfg: ec}
+	return &CLIExecutor{cfg: ec, workspaceRoot: ws}
+}
+
+func (c *CLIExecutor) resolveCWD(reqCWD string) string {
+	if s := strings.TrimSpace(reqCWD); s != "" {
+		return s
+	}
+	if c.workspaceRoot != "" {
+		return c.workspaceRoot
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return ""
 }
 
 // Name returns "cli".
@@ -571,12 +589,7 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 			WithHint("set executor.command in config.yaml, e.g. [\"claude\", \"-p\"]")
 	}
 	start := time.Now()
-	effectiveCWD := strings.TrimSpace(req.CWD)
-	if effectiveCWD == "" {
-		if wd, wdErr := os.Getwd(); wdErr == nil {
-			effectiveCWD = wd
-		}
-	}
+	effectiveCWD := c.resolveCWD(req.CWD)
 	if effectiveCWD != "" {
 		if err := gitutil.ScanDangerousRepoConfig(effectiveCWD); err != nil {
 			return sdk.DispatchResult{}, err
@@ -593,8 +606,8 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	defer release()
 
 	cmd := exec.CommandContext(runCtx, c.cfg.Command[0], c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
-	if strings.TrimSpace(req.CWD) != "" {
-		cmd.Dir = strings.TrimSpace(req.CWD)
+	if effectiveCWD != "" {
+		cmd.Dir = effectiveCWD
 	}
 	cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
 		"XTWIN_AGENT="+req.AgentName,
