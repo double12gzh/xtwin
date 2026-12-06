@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -183,5 +184,61 @@ func TestEngineWithoutPluginHostReturnsErrorInsteadOfPanicking(t *testing.T) {
 
 	if _, err := eng.HandleEvent(ctx, sdk.Event{ID: "n-1", Channel: "cli", ActorID: "u1", Text: "hi"}); !errors.Is(err, errcode.ErrExecutorFailed) {
 		t.Fatalf("expected ErrExecutorFailed for nil plugin host, got %v", err)
+	}
+}
+
+func TestCorruptApprovalPayloadFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "C", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	exec := &countingExec{}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents:   map[string]config.AgentConfig{"triage": {RoutePrefix: "/triage"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "triage", "ship it", ApprovalPayload{
+		Prompt: "ship it",
+	}, "cli", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawDB, err := sql.Open("sqlite", st.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, execErr := rawDB.ExecContext(ctx, `UPDATE approvals SET payload_json = '{corrupt' WHERE id = ?`, apr.ID)
+	_ = rawDB.Close()
+	if execErr != nil {
+		t.Fatal(execErr)
+	}
+
+	_, actErr := eng.HandleAction(WithTrustedControlPlane(ctx), sdk.ActionEvent{
+		ApprovalID: apr.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "web",
+		Metadata: map[string]string{
+			MetaTrustedControlPlane: metaFlagTrue,
+			"expected_fingerprint":  apr.TargetFingerprint,
+		},
+	})
+	if !errors.Is(actErr, errcode.ErrFingerprintMismatch) && !errors.Is(actErr, errcode.ErrStoreCorrupt) {
+		t.Fatalf("expected fail-closed error for corrupt payload_json, got %v", actErr)
+	}
+	if exec.calls != 0 {
+		t.Fatalf("expected 0 executor calls for corrupt payload, got %d", exec.calls)
+	}
+	after, err := st.GetApproval(ctx, apr.ID)
+	if err != nil || after.Status != store.ApprovalPending {
+		t.Fatalf("expected approval to remain pending on corrupt payload, got %#v err=%v", after, err)
 	}
 }
