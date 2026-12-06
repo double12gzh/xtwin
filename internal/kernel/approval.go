@@ -309,7 +309,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		var pendingPayload ApprovalPayload
 		if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
 			return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
-				fmt.Sprintf("approval %s carries corrupt payload json: %v", current.ID, decodeErr),
+				fmt.Sprintf("approval %s carries corrupt payload json: %s", current.ID, logger.RedactSecrets(decodeErr.Error())),
 			)
 		}
 		if strings.TrimSpace(act.SelectedOption) == "" && act.Metadata != nil {
@@ -333,12 +333,6 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 			if promoter == nil {
 				return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("knowledge engine is disabled or kb_promote handler is not configured")
 			}
-			var pendingPayload ApprovalPayload
-			if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
-				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
-					fmt.Sprintf("approval %s carries corrupt payload json: %v", current.ID, decodeErr),
-				)
-			}
 			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
 			promoteReq := buildKBPromoteRequest(current, pendingPayload, act.ActorID, allowOverwrite)
 			if verifyErr := promoter.VerifyDraft(ctx, promoteReq); verifyErr != nil {
@@ -349,12 +343,6 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 			}
 		}
 		if strings.EqualFold(current.Kind, ApprovalKindKBGraduate) && targetStatus == store.ApprovalApproved {
-			var pendingPayload ApprovalPayload
-			if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
-				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
-					fmt.Sprintf("approval %s carries corrupt payload json: %v", current.ID, decodeErr),
-				)
-			}
 			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
 			gradReq := e.buildKBGraduateRequest(current, pendingPayload, act.ActorID, allowOverwrite)
 			if verifyErr := e.verifyKBGraduate(ctx, gradReq); verifyErr != nil {
@@ -384,8 +372,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 
 	var payload ApprovalPayload
 	if decodeErr := json.Unmarshal([]byte(apr.PayloadJSON), &payload); decodeErr != nil {
+		_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, "")
 		return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
-			fmt.Sprintf("approval %s carries corrupt payload json: %v", apr.ID, decodeErr),
+			fmt.Sprintf("approval %s carries corrupt payload json: %s", apr.ID, logger.RedactSecrets(decodeErr.Error())),
 		)
 	}
 
