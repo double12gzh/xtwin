@@ -1462,7 +1462,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 }
 
 func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
-	authorized := e.router.IsOwnerAllowed(ev.ActorID) ||
+	authorized := e.isConfiguredOwner(ev.ActorID) ||
 		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI))
 	if route.Action != ActionStatus && route.Action != ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
@@ -1653,7 +1653,11 @@ func (e *Engine) hasConfiguredOwners() bool {
 	if e == nil || e.cfg == nil {
 		return false
 	}
-	for _, id := range e.cfg.Gate.OwnerIDs {
+	return hasConfiguredOwnerIDs(e.cfg.Gate.OwnerIDs)
+}
+
+func hasConfiguredOwnerIDs(ids []string) bool {
+	for _, id := range ids {
 		if strings.TrimSpace(id) != "" {
 			return true
 		}
