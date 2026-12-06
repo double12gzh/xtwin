@@ -71,7 +71,7 @@ type UsageSummary struct {
 const usageMigrationErrMsg = "usage migration failed"
 
 func (s *Store) migrateUsage(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(usageMigrationErrMsg).Wrap(err)
 	}
@@ -228,7 +228,11 @@ type AgentUsageProfile struct {
 
 // AgentUsageProfiles returns per-agent token & cache profiles for yearMonth ("YYYY-MM", defaults to current UTC month).
 func (s *Store) AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error) {
-	items, err := QueryAgentUsageProfiles(ctx, s.db, false, yearMonth, time.Now().UTC())
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	items, err := QueryAgentUsageProfiles(ctx, db, false, yearMonth, time.Now().UTC())
 	return items, s.wrapSQLiteErr(err)
 }
 

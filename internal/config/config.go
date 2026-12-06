@@ -1083,7 +1083,7 @@ func applyEnvOverrides(cfg *Config) {
 	if owners := strings.TrimSpace(os.Getenv("XTWIN_OWNER_IDS")); owners != "" {
 		cfg.Gate.OwnerIDs = ParseCSV(owners)
 	}
-	if dmThread := strings.TrimSpace(os.Getenv("XTWIN_OWNER_DM_THREAD_ID")); dmThread != "" && cfg.Gate.OwnerDMThreadID == "" {
+	if dmThread := strings.TrimSpace(os.Getenv("XTWIN_OWNER_DM_THREAD_ID")); dmThread != "" {
 		cfg.Gate.OwnerDMThreadID = dmThread
 	}
 	if mode := strings.TrimSpace(os.Getenv("XTWIN_GATE_MODE")); mode != "" {
@@ -1096,31 +1096,29 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Store.Driver = strings.ToLower(storeDriver)
 	}
 	if cfg.Channels.Feishu != nil {
-		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" && cfg.Channels.Feishu.AppID == "" {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" {
 			cfg.Channels.Feishu.AppID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_BOT_OPEN_ID")); v != "" && cfg.Channels.Feishu.BotOpenID == "" {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_BOT_OPEN_ID")); v != "" {
 			cfg.Channels.Feishu.BotOpenID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_TENANT_DOMAIN")); v != "" && cfg.Channels.Feishu.TenantDomain == "" {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_TENANT_DOMAIN")); v != "" {
 			cfg.Channels.Feishu.TenantDomain = v
 		}
-		if cfg.Channels.Feishu.DefaultChatID == "" {
-			if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_CHAT_ID")); v != "" {
-				cfg.Channels.Feishu.DefaultChatID = v
-			} else if v := strings.TrimSpace(os.Getenv("FEISHU_GROUP_CHAT_ID")); v != "" {
-				cfg.Channels.Feishu.DefaultChatID = v
-			}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_CHAT_ID")); v != "" {
+			cfg.Channels.Feishu.DefaultChatID = v
+		} else if v := strings.TrimSpace(os.Getenv("FEISHU_GROUP_CHAT_ID")); v != "" && cfg.Channels.Feishu.DefaultChatID == "" {
+			cfg.Channels.Feishu.DefaultChatID = v
 		}
 		if v := strings.TrimSpace(os.Getenv("LARK_CLI_COMMAND")); v != "" {
 			cfg.Channels.Feishu.CLIBin = v
 		}
 	}
 	if cfg.Channels.Telegram != nil {
-		if v := strings.TrimSpace(os.Getenv("TELEGRAM_DEFAULT_CHAT_ID")); v != "" && cfg.Channels.Telegram.DefaultChatID == "" {
+		if v := strings.TrimSpace(os.Getenv("TELEGRAM_DEFAULT_CHAT_ID")); v != "" {
 			cfg.Channels.Telegram.DefaultChatID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")); v != "" && cfg.Channels.Telegram.APIBase == "" {
+		if v := strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")); v != "" {
 			cfg.Channels.Telegram.APIBase = v
 		}
 	}
@@ -1128,26 +1126,26 @@ func applyEnvOverrides(cfg *Config) {
 		if v := strings.TrimSpace(os.Getenv("DWS_CLI_COMMAND")); v != "" {
 			cfg.Channels.DingTalk.CLIBin = v
 		}
-		if v := strings.TrimSpace(os.Getenv("DWS_PROFILE")); v != "" && cfg.Channels.DingTalk.Profile == "" {
+		if v := strings.TrimSpace(os.Getenv("DWS_PROFILE")); v != "" {
 			cfg.Channels.DingTalk.Profile = v
 		}
-		if v := strings.TrimSpace(os.Getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" && cfg.Channels.DingTalk.DefaultChatID == "" {
+		if v := strings.TrimSpace(os.Getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" {
 			cfg.Channels.DingTalk.DefaultChatID = v
 		}
 	}
 	if cfg.Trackers.FeishuBase != nil {
-		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" && cfg.Trackers.FeishuBase.BaseToken == "" {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" {
 			cfg.Trackers.FeishuBase.BaseToken = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_TABLE_ID")); v != "" && cfg.Trackers.FeishuBase.TableID == "" {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_TABLE_ID")); v != "" {
 			cfg.Trackers.FeishuBase.TableID = v
 		}
 	}
 	if cfg.Executors.Multica != nil {
-		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_ID")); v != "" && cfg.Executors.Multica.WorkspaceID == "" {
+		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_ID")); v != "" {
 			cfg.Executors.Multica.WorkspaceID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_SLUG")); v != "" && cfg.Executors.Multica.WorkspaceSlug == "" {
+		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_SLUG")); v != "" {
 			cfg.Executors.Multica.WorkspaceSlug = v
 		}
 		if v := strings.TrimSpace(os.Getenv("MULTICA_CLI_COMMAND")); v != "" {
@@ -1225,6 +1223,11 @@ func (c *Config) Validate() error {
 	case GateAuto, GateAutoLowRisk, GateAllManual:
 	default:
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported gate.mode %q (expected AUTO, AUTO_LOW_RISK, or ALL_MANUAL)", c.Gate.Mode))
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Executor.RenderMode)) {
+	case "", "markdown", "compact":
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.render_mode %q is invalid (expected markdown or compact)", c.Executor.RenderMode))
 	}
 	if len(c.Agents) == 0 {
 		return errcode.ErrConfigInvalid.WithMsg("at least one agent must be configured under agents")
@@ -1543,6 +1546,9 @@ func (c *Config) ValidateAgentSoulFragments() []string {
 }
 
 // LoadDotEnv parses a simple KEY=VALUE .env file without overwriting existing env vars.
+// It deliberately exports parsed keys into the process environment because executors and
+// CLI adapters resolve credentials by env-var name at dispatch time; real environment
+// variables always win over .env entries.
 func LoadDotEnv(path string) map[string]string {
 	loaded := make(map[string]string)
 	raw, err := os.ReadFile(path) // #nosec G304 -- explicit workspace .env file

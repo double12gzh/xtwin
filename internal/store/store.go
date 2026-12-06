@@ -24,6 +24,7 @@ import (
 
 // Store wraps an embedded SQLite database serving as XTwin's local source of truth.
 type Store struct {
+	dbMu         sync.RWMutex
 	db           *sql.DB
 	queries      *sqlcgen.Queries
 	dbPath       string
@@ -45,16 +46,25 @@ func (d *corruptDetectingDBTX) wrap(err error) error {
 }
 
 func (d *corruptDetectingDBTX) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if d == nil || d.db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
 	res, err := d.db.ExecContext(ctx, query, args...)
 	return res, d.wrap(err)
 }
 
 func (d *corruptDetectingDBTX) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	if d == nil || d.db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
 	stmt, err := d.db.PrepareContext(ctx, query)
 	return stmt, d.wrap(err)
 }
 
 func (d *corruptDetectingDBTX) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if d == nil || d.db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
 	rows, err := d.db.QueryContext(ctx, query, args...)
 	return rows, d.wrap(err)
 }
@@ -63,11 +73,60 @@ func (d *corruptDetectingDBTX) QueryRowContext(ctx context.Context, query string
 	return d.db.QueryRowContext(ctx, query, args...)
 }
 
-func (s *Store) q() *sqlcgen.Queries {
-	if s.queries != nil {
-		return s.queries
+func (s *Store) dbConn() *sql.DB {
+	if s == nil {
+		return nil
 	}
-	return sqlcgen.New(&corruptDetectingDBTX{db: s.db, dbPath: s.dbPath})
+	s.dbMu.RLock()
+	db := s.db
+	s.dbMu.RUnlock()
+	return db
+}
+
+func (s *Store) openDB() (*sql.DB, error) {
+	db := s.dbConn()
+	if db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	return db, nil
+}
+
+func (s *Store) openDBAndQueries() (*sql.DB, *sqlcgen.Queries, error) {
+	if s == nil {
+		return nil, nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	s.dbMu.RLock()
+	db := s.db
+	q := s.queries
+	dbPath := s.dbPath
+	s.dbMu.RUnlock()
+	if db == nil {
+		return nil, nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	if q == nil {
+		q = sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: dbPath})
+	}
+	return db, q, nil
+}
+
+func (s *Store) beginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	return db.BeginTx(ctx, opts)
+}
+
+func (s *Store) q() *sqlcgen.Queries {
+	s.dbMu.RLock()
+	q := s.queries
+	db := s.db
+	dbPath := s.dbPath
+	s.dbMu.RUnlock()
+	if q != nil {
+		return q
+	}
+	return sqlcgen.New(&corruptDetectingDBTX{db: db, dbPath: dbPath})
 }
 
 func (s *Store) wrapSQLiteErr(err error) error {
@@ -282,10 +341,16 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 
 // Close releases the underlying SQLite connection.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	s.dbMu.Lock()
+	db := s.db
+	s.dbMu.Unlock()
+	if db == nil {
+		return nil
+	}
+	return db.Close()
 }
 
 // DBPath returns the absolute path of the SQLite file.
@@ -304,6 +369,14 @@ func (s *Store) BackendInfo() string {
 }
 
 func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor string) error {
+	db, q, err := s.openDBAndQueries()
+	if err != nil {
+		return err
+	}
+	return migrateDB(ctx, db, q, defaultGateMode, defaultExecutor)
+}
+
+func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateMode, defaultExecutor string) error {
 	if defaultGateMode == "" {
 		defaultGateMode = "AUTO"
 	}
@@ -313,7 +386,7 @@ func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor st
 
 	const sqliteMigrationErrMsg = "sqlite migration failed"
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
@@ -322,7 +395,7 @@ func (s *Store) migrate(ctx context.Context, defaultGateMode, defaultExecutor st
 	if err := execEmbeddedMigrationTx(ctx, tx, migrationCore, sqliteMigrationErrMsg); err != nil {
 		return err
 	}
-	if err := s.q().WithTx(tx).SeedGateState(ctx, sqlcgen.SeedGateStateParams{
+	if err := q.WithTx(tx).SeedGateState(ctx, sqlcgen.SeedGateStateParams{
 		Mode:         defaultGateMode,
 		ExecutorType: defaultExecutor,
 		UpdatedAt:    nowRFC3339(),
@@ -453,18 +526,48 @@ func (s *Store) SetRadarMode(ctx context.Context, radarMode, actor string) (Gate
 	return s.GetGateState(ctx)
 }
 
+// withWriteTx runs fn inside one write transaction. SQLite uses _txlock=immediate,
+// so read-then-write invariants (slot ownership, cursor monotonicity, ID allocation)
+// stay atomic under concurrent writers.
+func (s *Store) withWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) error {
+	db, q, err := s.openDBAndQueries()
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return s.wrapSQLiteErr(err)
+	}
+	if fnErr := fn(q.WithTx(tx)); fnErr != nil {
+		_ = tx.Rollback()
+		return fnErr
+	}
+	if err := tx.Commit(); err != nil {
+		return s.wrapSQLiteErr(err)
+	}
+	return nil
+}
+
+// isSQLiteConstraintError reports SQLITE_CONSTRAINT (19) including extended unique codes.
+func isSQLiteConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) {
+		return coded.Code()&0xff == 19
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "constraint failed") || strings.Contains(msg, "unique constraint")
+}
+
 // CreateTask allocates the next configurable-prefix task ID (e.g. T-001) and persists the task.
 func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channel, externalID, requestID string) (Task, error) {
-	nextID, err := s.nextTaskID(ctx)
-	if err != nil {
-		return Task{}, err
-	}
 	if status == "" {
 		status = "open"
 	}
 	now := nowRFC3339()
 	t := Task{
-		ID:         nextID,
 		Title:      strings.TrimSpace(title),
 		AgentName:  strings.TrimSpace(agentName),
 		Status:     status,
@@ -474,18 +577,29 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
-	if err := s.q().CreateTask(ctx, sqlcgen.CreateTaskParams{
-		ID:         t.ID,
-		Title:      t.Title,
-		AgentName:  t.AgentName,
-		Status:     t.Status,
-		Channel:    t.Channel,
-		ExternalID: t.ExternalID,
-		RequestID:  t.RequestID,
-		CreatedAt:  t.CreatedAt,
-		UpdatedAt:  t.UpdatedAt,
-	}); err != nil {
-		return Task{}, errcode.ErrInternal.Wrap(err)
+	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		nextID, idErr := s.nextTaskID(ctx, q)
+		if idErr != nil {
+			return idErr
+		}
+		t.ID = nextID
+		if err := q.CreateTask(ctx, sqlcgen.CreateTaskParams{
+			ID:         t.ID,
+			Title:      t.Title,
+			AgentName:  t.AgentName,
+			Status:     t.Status,
+			Channel:    t.Channel,
+			ExternalID: t.ExternalID,
+			RequestID:  t.RequestID,
+			CreatedAt:  t.CreatedAt,
+			UpdatedAt:  t.UpdatedAt,
+		}); err != nil {
+			return s.wrapSQLiteErr(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return Task{}, err
 	}
 	return t, nil
 }
@@ -506,8 +620,8 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	return out, nil
 }
 
-func (s *Store) nextTaskID(ctx context.Context) (string, error) {
-	ids, err := s.q().ListTaskIDs(ctx)
+func (s *Store) nextTaskID(ctx context.Context, q *sqlcgen.Queries) (string, error) {
+	ids, err := q.ListTaskIDs(ctx)
 	if err != nil {
 		return "", s.wrapSQLiteErr(err)
 	}
@@ -524,31 +638,39 @@ func (s *Store) nextTaskID(ctx context.Context) (string, error) {
 
 // AcquireSlot takes an exclusive concurrency lock on resource for holder.
 func (s *Store) AcquireSlot(ctx context.Context, resource, holder, agentName, stage string) error {
-	existing, err := s.q().GetSlotHolder(ctx, resource)
-	if err == nil {
-		if existing == holder {
-			return s.q().UpdateSlot(ctx, sqlcgen.UpdateSlotParams{
-				AgentName: agentName,
-				Stage:     stage,
-				UpdatedAt: nowRFC3339(),
-				Resource:  resource,
-			})
+	return s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		existing, err := q.GetSlotHolder(ctx, resource)
+		if err == nil {
+			if existing == holder {
+				if updErr := q.UpdateSlot(ctx, sqlcgen.UpdateSlotParams{
+					AgentName: agentName,
+					Stage:     stage,
+					UpdatedAt: nowRFC3339(),
+					Resource:  resource,
+				}); updErr != nil {
+					return s.wrapSQLiteErr(updErr)
+				}
+				return nil
+			}
+			return errcode.ErrSlotLocked.WithMsg(fmt.Sprintf("resource %q locked by %q", resource, existing))
 		}
-		return errcode.ErrSlotLocked.WithMsg(fmt.Sprintf("resource %q locked by %q", resource, existing))
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return errcode.ErrInternal.Wrap(err)
-	}
-	if err := s.q().InsertSlot(ctx, sqlcgen.InsertSlotParams{
-		Resource:  resource,
-		Holder:    holder,
-		AgentName: agentName,
-		Stage:     stage,
-		UpdatedAt: nowRFC3339(),
-	}); err != nil {
-		return errcode.ErrInternal.Wrap(err)
-	}
-	return nil
+		if !errors.Is(err, sql.ErrNoRows) {
+			return s.wrapSQLiteErr(err)
+		}
+		if insErr := q.InsertSlot(ctx, sqlcgen.InsertSlotParams{
+			Resource:  resource,
+			Holder:    holder,
+			AgentName: agentName,
+			Stage:     stage,
+			UpdatedAt: nowRFC3339(),
+		}); insErr != nil {
+			if isSQLiteConstraintError(insErr) {
+				return errcode.ErrSlotLocked.WithMsg(fmt.Sprintf("resource %q locked concurrently", resource))
+			}
+			return s.wrapSQLiteErr(insErr)
+		}
+		return nil
+	})
 }
 
 // ReleaseSlot frees resource if it is currently held by holder.
@@ -617,24 +739,28 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
 
 // AdvanceCursor atomically advances a composite cursor only when (cursorTime, cursorID) strictly moves forward.
 func (s *Store) AdvanceCursor(ctx context.Context, key, cursorTime, cursorID string) (bool, error) {
-	prev, err := s.q().GetSyncCursor(ctx, key)
-	if err == nil {
-		if cursorTime < prev.CursorTime || (cursorTime == prev.CursorTime && cursorID <= prev.CursorID) {
-			return false, nil
+	advanced := false
+	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		prev, err := q.GetSyncCursor(ctx, key)
+		if err == nil {
+			if cursorTime < prev.CursorTime || (cursorTime == prev.CursorTime && cursorID <= prev.CursorID) {
+				return nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return s.wrapSQLiteErr(err)
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return false, errcode.ErrInternal.Wrap(err)
-	}
-
-	if err := s.q().UpsertSyncCursor(ctx, sqlcgen.UpsertSyncCursorParams{
-		Key:        key,
-		CursorTime: cursorTime,
-		CursorID:   cursorID,
-		UpdatedAt:  nowRFC3339(),
-	}); err != nil {
-		return false, errcode.ErrInternal.Wrap(err)
-	}
-	return true, nil
+		if upsErr := q.UpsertSyncCursor(ctx, sqlcgen.UpsertSyncCursorParams{
+			Key:        key,
+			CursorTime: cursorTime,
+			CursorID:   cursorID,
+			UpdatedAt:  nowRFC3339(),
+		}); upsErr != nil {
+			return s.wrapSQLiteErr(upsErr)
+		}
+		advanced = true
+		return nil
+	})
+	return advanced, err
 }
 
 // ListCursors returns all persisted sync cursors for freshness health reporting.

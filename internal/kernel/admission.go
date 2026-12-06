@@ -549,7 +549,7 @@ func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins Declara
 	route := adm.Route
 	channel := nonEmpty(strings.TrimSpace(ev.Channel), "cli")
 	actor := strings.TrimSpace(ev.ActorID)
-	ownerAllowed := router.IsOwnerAllowed(actor)
+	ownerAllowed := hasConfiguredOwnerIDs(cfg.Gate.OwnerIDs) && router.IsOwnerAllowed(actor)
 
 	truncated := adm.Truncated
 	matchedRule := adm.MatchedRule

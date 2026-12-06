@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1994,6 +1996,32 @@ func extractHistoryItems(res map[string]any) []map[string]any {
 	return nil
 }
 
+// dingtalkMediaOrigins lists the vendor-controlled CDN suffixes that may serve inbound media.
+var dingtalkMediaOrigins = []string{".dingtalk.com", ".alicdn.com", ".aliyuncs.com"}
+
+// allowedDingTalkMediaURL rejects non-HTTPS, userinfo, non-default ports, literal-IP,
+// private-network, and non-vendor hosts so an attacker-controlled picURL cannot turn the
+// gateway into an SSRF probe.
+func allowedDingTalkMediaURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	for _, origin := range dingtalkMediaOrigins {
+		if strings.HasSuffix(host, origin) {
+			return true
+		}
+	}
+	return false
+}
+
 // DownloadAttachment implements sdk.AttachmentDownloader for DingTalk image attachments
 // via direct URL or `dws chat +messages-resource-download` inside an isolated temporary directory.
 func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.AttachmentRef, maxBytes int64) ([]byte, string, error) {
@@ -2001,10 +2029,24 @@ func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.
 		maxBytes = 6 * 1024 * 1024
 	}
 	if u := strings.TrimSpace(att.URL); u != "" {
+		if !allowedDingTalkMediaURL(u) {
+			return nil, "", errcode.ErrParamInvalid.WithMsg("dingtalk attachment URL is not an allowed media origin")
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 		if err == nil {
-			cli := &http.Client{Timeout: 20 * time.Second}
-			resp, doErr := cli.Do(req) // #nosec G704 -- DingTalk attachment URL extracted from inbound event
+			cli := &http.Client{
+				Timeout: 20 * time.Second,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					if len(via) >= 3 {
+						return errcode.ErrParamInvalid.WithMsg("dingtalk attachment download exceeded redirect limit")
+					}
+					if !allowedDingTalkMediaURL(req.URL.String()) {
+						return errcode.ErrParamInvalid.WithMsg("dingtalk attachment redirect left the allowed media origins")
+					}
+					return nil
+				},
+			}
+			resp, doErr := cli.Do(req) // #nosec G704 -- URL constrained to DingTalk media origins by allowedDingTalkMediaURL
 			if doErr == nil {
 				data, rErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 				ct := strings.TrimSpace(resp.Header.Get("Content-Type"))

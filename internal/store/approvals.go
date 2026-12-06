@@ -181,7 +181,7 @@ func ComputeApprovalTargetFingerprintFromJSON(kind, targetAgent, payloadJSON str
 }
 
 func (s *Store) migrateControlLoop(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
 	}
@@ -264,7 +264,7 @@ func backfillApprovalTargetFingerprintsTx(ctx context.Context, tx *sql.Tx) error
 }
 
 func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -445,10 +445,6 @@ func (s *Store) ListTasksByStatus(ctx context.Context, status string, limit int)
 
 // CreateApproval inserts a new pending ApprovalRequest with a monotonic APR-NNN ID.
 func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, error) {
-	nextID, err := s.nextApprovalID(ctx)
-	if err != nil {
-		return Approval{}, err
-	}
 	now := nowRFC3339()
 	if req.Kind == "" {
 		req.Kind = defaultApprovalKind
@@ -464,33 +460,43 @@ func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, err
 	if req.RequestID == "" {
 		req.RequestID = logger.RequestIDFromContext(ctx)
 	}
-	req.ID = nextID
 	req.Status = ApprovalPending
 	req.CreatedAt = now
 	req.UpdatedAt = now
 
-	if err := s.q().CreateApproval(ctx, sqlcgen.CreateApprovalParams{
-		ID:                req.ID,
-		Kind:              req.Kind,
-		Status:            req.Status,
-		TargetAgent:       req.TargetAgent,
-		Subject:           req.Subject,
-		PayloadJson:       req.PayloadJSON,
-		TargetFingerprint: req.TargetFingerprint,
-		Channel:           req.Channel,
-		ThreadID:          req.ThreadID,
-		ExternalRef:       req.ExternalRef,
-		RequestID:         req.RequestID,
-		CreatedAt:         req.CreatedAt,
-		UpdatedAt:         req.UpdatedAt,
-	}); err != nil {
-		return Approval{}, errcode.ErrInternal.Wrap(err)
+	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		nextID, idErr := s.nextApprovalID(ctx, q)
+		if idErr != nil {
+			return idErr
+		}
+		req.ID = nextID
+		if createErr := q.CreateApproval(ctx, sqlcgen.CreateApprovalParams{
+			ID:                req.ID,
+			Kind:              req.Kind,
+			Status:            req.Status,
+			TargetAgent:       req.TargetAgent,
+			Subject:           req.Subject,
+			PayloadJson:       req.PayloadJSON,
+			TargetFingerprint: req.TargetFingerprint,
+			Channel:           req.Channel,
+			ThreadID:          req.ThreadID,
+			ExternalRef:       req.ExternalRef,
+			RequestID:         req.RequestID,
+			CreatedAt:         req.CreatedAt,
+			UpdatedAt:         req.UpdatedAt,
+		}); createErr != nil {
+			return s.wrapSQLiteErr(createErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return Approval{}, err
 	}
 	return req, nil
 }
 
-func (s *Store) nextApprovalID(ctx context.Context) (string, error) {
-	ids, err := s.q().ListApprovalIDs(ctx)
+func (s *Store) nextApprovalID(ctx context.Context, q *sqlcgen.Queries) (string, error) {
+	ids, err := q.ListApprovalIDs(ctx)
 	if err != nil {
 		return "", errcode.ErrInternal.Wrap(err)
 	}
@@ -589,7 +595,11 @@ func (s *Store) MarkApprovalUncertain(ctx context.Context, id, actor, externalRe
 	trimmedActor := strings.TrimSpace(actor)
 	trimmedRef := strings.TrimSpace(externalRef)
 
-	res, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return Approval{}, err
+	}
+	res, err := db.ExecContext(
 		ctx,
 		`UPDATE approvals
 		 SET status = ?,

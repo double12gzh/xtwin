@@ -70,6 +70,7 @@ func TestOpenAIExecutorSuccessAndErrorMapping(t *testing.T) {
 
 func TestCLIExecutor(t *testing.T) {
 	cfg := &config.Config{
+		WorkspaceRoot: t.TempDir(),
 		Executor: config.ExecutorConfig{
 			Type:    "cli",
 			Command: []string{"/bin/sh", "-c", "read line; printf 'cli:%s' \"$line\""},

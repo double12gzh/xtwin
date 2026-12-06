@@ -150,3 +150,111 @@ func mustWrite(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestScanReportsUninspectedArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: payload\nkind: pack\ntransport: declarative\n")
+	// NUL bytes make the file binary; it must surface as a finding instead of vanishing silently.
+	mustWrite(t, filepath.Join(dir, "payload.bin"), "\x00\x01\x02ELF\x00not-inspected")
+	// Oversized text beyond the scan limit.
+	big := strings.Repeat("a", maxScanFileBytes+1)
+	mustWrite(t, filepath.Join(dir, "huge.txt"), big)
+	// Excluded directory whose contents never get inspected.
+	if err := os.MkdirAll(filepath.Join(dir, "dist"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "dist", "bundle.js"), "console.log('hidden')\n")
+
+	rep, err := Scan(context.Background(), dir, ScanOptions{})
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	rules := map[string]Finding{}
+	for _, f := range rep.Findings {
+		rules[f.RuleID] = f
+	}
+	if _, ok := rules["SC04"]; !ok {
+		t.Fatalf("expected SC04 binary finding, got %#v", rep.Findings)
+	}
+	if _, ok := rules["SC03"]; !ok {
+		t.Fatalf("expected SC03 oversized finding, got %#v", rep.Findings)
+	}
+	if _, ok := rules["SC05"]; !ok {
+		t.Fatalf("expected SC05 skipped-directory finding, got %#v", rep.Findings)
+	}
+	if rep.Verdict == VerdictPassed {
+		t.Fatalf("expected a non-passed verdict when a binary payload is present, got %#v", rep)
+	}
+}
+
+func TestScanSingleUninspectedArtifactNeverPassesAndGitPasses(t *testing.T) {
+	t.Run("skipped_dist_dir_alone_fails_passed", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: dist-only\nkind: pack\ntransport: declarative\n")
+		if err := os.MkdirAll(filepath.Join(dir, "dist"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(dir, "dist", "bundle.js"), "console.log('hidden')\n")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict == VerdictPassed {
+			t.Fatalf("expected non-passed verdict for skipped dist dir, got %#v", rep)
+		}
+	})
+
+	t.Run("oversized_file_alone_fails_passed", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: big-only\nkind: pack\ntransport: declarative\n")
+		mustWrite(t, filepath.Join(dir, "huge.txt"), strings.Repeat("a", maxScanFileBytes+1))
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict == VerdictPassed {
+			t.Fatalf("expected non-passed verdict for oversized file, got %#v", rep)
+		}
+	})
+
+	t.Run("binary_disguised_as_docs_is_not_denoised", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: doc-bin\nkind: pack\ntransport: declarative\n")
+		if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(dir, "docs", "guide.md"), "\x00\x01\x02ELF\x00hidden")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict == VerdictPassed {
+			t.Fatalf("expected non-passed verdict for binary under docs/, got %#v", rep)
+		}
+		for _, f := range rep.Findings {
+			if f.RuleID == "SC04" && f.Denoised {
+				t.Fatalf("SC04 must not be denoised: %#v", f)
+			}
+		}
+	})
+
+	t.Run("git_metadata_dir_in_clean_pack_still_passes", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: clean-git\nkind: pack\ntransport: declarative\n")
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(dir, ".git", "HEAD"), "ref: refs/heads/main\n")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict != VerdictPassed || len(rep.Findings) != 0 {
+			t.Fatalf("expected clean pack with .git to pass with 0 findings, got %#v", rep)
+		}
+	})
+}

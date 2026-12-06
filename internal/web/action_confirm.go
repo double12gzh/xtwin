@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"net/http"
 	"path/filepath"
@@ -313,7 +314,12 @@ func (s *Server) handleActionConfirmPost(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			var storedPayload store.ApprovalPayload
-			_ = json.Unmarshal([]byte(apr.PayloadJSON), &storedPayload)
+			if decodeErr := json.Unmarshal([]byte(apr.PayloadJSON), &storedPayload); decodeErr != nil {
+				writeFail(ctx, w, http.StatusInternalServerError, errcode.ErrStoreCorrupt.WithMsg(
+					fmt.Sprintf("approval %s carries corrupt payload json", apr.ID),
+				))
+				return
+			}
 			orig := firstNonEmptyStr(storedPayload.DraftReply, storedPayload.Prompt)
 			if strings.TrimSpace(submitted) != orig {
 				editedDraft = submitted
@@ -351,7 +357,12 @@ func (s *Server) handleActionConfirmPost(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) renderActConfirmHTML(w http.ResponseWriter, status int, rawToken string, apr store.Approval, outcome *sdk.ActionOutcome, errMsg string) {
 	var payload store.ApprovalPayload
-	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+	payloadCorrupt := false
+	if decodeErr := json.Unmarshal([]byte(apr.PayloadJSON), &payload); decodeErr != nil {
+		payloadCorrupt = true
+		status = http.StatusInternalServerError
+		errMsg = "approval payload is corrupt; refusing to render confirmation actions"
+	}
 
 	shortFP := apr.TargetFingerprint
 	if len(shortFP) > 12 {
@@ -368,7 +379,7 @@ func (s *Server) renderActConfirmHTML(w http.ResponseWriter, status int, rawToke
 		CSRFToken:     s.computeActCSRF(rawToken),
 		Approval:      apr,
 		ShortFP:       shortFP,
-		IsPending:     apr.Status == store.ApprovalPending,
+		IsPending:     apr.Status == store.ApprovalPending && !payloadCorrupt,
 		IsDraftReply:  strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply),
 		DraftReply:    firstNonEmptyStr(payload.DraftReply, payload.Prompt),
 		OriginalText:  payload.OriginalText,

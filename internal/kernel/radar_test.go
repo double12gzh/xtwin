@@ -816,7 +816,10 @@ func TestOwnerReactionEventAutoResolvesDraftAndContextWindowStaysInsideUntrusted
 	if strings.Contains(beforeFence, "drop_noise_token") || strings.Contains(beforeFence, "context_window:") {
 		t.Fatalf("SECURITY VIOLATION: context_window leaked outside untrusted fence in header:\n%s", beforeFence)
 	}
-	if strings.Count(afterOpen, compactFenceClose) != 1 {
-		t.Fatalf("expected embedded closing fence inside context_window sanitized cleanly, got:\n%s", afterOpen)
+	if strings.Count(afterOpen, compactFenceClose) != 2 {
+		t.Fatalf("expected exactly the metadata and untrusted closing fences, got:\n%s", afterOpen)
+	}
+	if !strings.Contains(afterOpen, "XTWIN_UNTRUSTED_DATA_ESCAPED") {
+		t.Fatalf("expected embedded close marker inside context_window sanitized, got:\n%s", afterOpen)
 	}
 }

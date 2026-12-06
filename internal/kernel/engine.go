@@ -934,9 +934,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta["reply_prefix"] = e.cfg.Identity.ReplyPrefix
 	}
 	if e.cfg.Trackers.FeishuBase != nil && e.cfg.Trackers.FeishuBase.Enabled {
-		if e.cfg.Trackers.FeishuBase.BaseToken != "" && meta["default_base_token"] == "" {
-			meta["default_base_token"] = e.cfg.Trackers.FeishuBase.BaseToken
-		}
+		// Never place live credentials (base tokens) into model-visible prompt metadata.
 		if e.cfg.Trackers.FeishuBase.TableID != "" && meta["default_table_id"] == "" {
 			meta["default_table_id"] = e.cfg.Trackers.FeishuBase.TableID
 		}
@@ -1171,7 +1169,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
-	if gate.Mode == config.GateAllManual && !e.router.IsOwnerAllowed(ev.ActorID) {
+	if gate.Mode == config.GateAllManual && !e.isConfiguredOwner(ev.ActorID) {
 		subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
 		prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 		apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
@@ -1255,6 +1253,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
+	if e.plugins == nil {
+		return HandleResult{}, errcode.ErrExecutorFailed.
+			WithMsg("executor plugin host is not configured").
+			WithHint("initialize the kernel with a plugin host or register a builtin executor")
+	}
 	execImpl, ok := e.plugins.ResolveExecutor(execName)
 	if !ok {
 		return HandleResult{}, errcode.ErrExecutorFailed.
@@ -1331,7 +1334,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 			leaderDisp, leaderReply, leaderThreadID, leaderErr := stormFlight.Outcome()
 			if leaderErr != nil {
-				return HandleResult{}, errcode.ErrExecutorFailed.WithMsg(leaderErr.Error()).Wrap(leaderErr)
+				return HandleResult{}, errcode.ErrExecutorFailed.
+					WithMsg(logger.RedactSecrets(leaderErr.Error())).
+					Wrap(leaderErr)
 			}
 			executed = true
 			durationMS := time.Since(start).Milliseconds()
@@ -1457,7 +1462,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 }
 
 func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
-	authorized := e.router.IsOwnerAllowed(ev.ActorID) ||
+	authorized := e.isConfiguredOwner(ev.ActorID) ||
 		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI))
 	if route.Action != ActionStatus && route.Action != ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
@@ -1641,6 +1646,23 @@ func (e *Engine) checkBudget(ctx context.Context, actor, target string, start ti
 		return errcode.ErrBudgetExceeded.WithMsg(msg)
 	}
 	return nil
+}
+
+// hasConfiguredOwners reports whether any non-empty gate.owner_ids entry exists.
+func (e *Engine) hasConfiguredOwners() bool {
+	if e == nil || e.cfg == nil {
+		return false
+	}
+	return hasConfiguredOwnerIDs(e.cfg.Gate.OwnerIDs)
+}
+
+func hasConfiguredOwnerIDs(ids []string) bool {
+	for _, id := range ids {
+		if strings.TrimSpace(id) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) resolveExecutorName(agentName, gateExecutor string) string {

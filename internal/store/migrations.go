@@ -49,7 +49,11 @@ func EmbeddedMigrationFiles() ([]string, error) {
 
 // AppliedMigrations returns the sorted list of migration versions recorded in schema_migrations.
 func (s *Store) AppliedMigrations(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version ASC`)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version ASC`)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -69,6 +73,17 @@ func (s *Store) AppliedMigrations(ctx context.Context) ([]string, error) {
 func execEmbeddedMigrationTx(ctx context.Context, tx *sql.Tx, filename, errMsg string) error {
 	if _, err := tx.ExecContext(ctx, schemaMigrationsDDL); err != nil {
 		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
+	}
+	var applied int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, filename,
+	).Scan(&applied); err != nil {
+		return errcode.ErrInternal.WithMsg(errMsg).Wrap(err)
+	}
+	if applied > 0 {
+		// Already applied: never replay the DDL, so a future non-idempotent
+		// statement inside a migration file cannot brick startup.
+		return nil
 	}
 	raw, err := embeddedMigrationsFS.ReadFile("sql/migrations/" + filename)
 	if err != nil {

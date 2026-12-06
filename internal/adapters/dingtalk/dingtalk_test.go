@@ -1897,3 +1897,40 @@ func TestDingTalkPersistentCardPoolAcrossRestartAndSymlinkGuard(t *testing.T) {
 		t.Fatalf("symlink guard violated! victim file contents=%q err=%v", string(victimAfter), err)
 	}
 }
+
+func TestAllowedDingTalkMediaURLRejectsSSRFTargets(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"https://down.dingtalk.com/media/a.png", true},
+		{"https://img.alicdn.com/x.png", true},
+		{"https://oss.aliyuncs.com/x.png", true},
+		{"http://down.dingtalk.com/media/a.png", false},
+		{"https://127.0.0.1/a.png", false},
+		{"https://169.254.169.254/latest/meta-data", false},
+		{"https://10.0.0.5/a.png", false},
+		{"https://evil.example.com/a.png", false},
+		{"https://dingtalk.com.evil.com/a.png", false},
+		{"https://user:pass@down.dingtalk.com/a.png", false},
+		{"https://down.dingtalk.com:8443/a.png", false},
+		{"ftp://down.dingtalk.com/a.png", false},
+		{"not a url", false},
+	}
+	for _, tc := range cases {
+		if got := allowedDingTalkMediaURL(tc.raw); got != tc.want {
+			t.Fatalf("allowedDingTalkMediaURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestDownloadAttachmentRejectsNonVendorURL(t *testing.T) {
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+	_, _, err := ch.DownloadAttachment(context.Background(), sdk.Event{}, sdk.AttachmentRef{
+		Kind: "image",
+		URL:  "http://169.254.169.254/latest/meta-data",
+	}, 1024)
+	if !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for non-vendor attachment URL, got %v", err)
+	}
+}
