@@ -24,7 +24,7 @@ type AgentSession struct {
 const sessionsMigrationErrMsg = "agent_sessions migration failed"
 
 func (s *Store) migrateSessions(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(sessionsMigrationErrMsg).Wrap(err)
 	}

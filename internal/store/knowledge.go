@@ -136,7 +136,7 @@ type KBDraft struct {
 }
 
 func (s *Store) migrateKnowledge(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(knowledgeMigrationErrMsg).Wrap(err)
 	}
@@ -211,7 +211,7 @@ func (s *Store) UpsertKBNote(ctx context.Context, note KBNote, tokens KBNoteFTST
 	}
 	note.ID = KBNoteID(note.VaultID, note.RelPath)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return KBNote{}, errcode.ErrInternal.Wrap(err)
 	}
@@ -287,7 +287,11 @@ func (s *Store) GetKBNote(ctx context.Context, vaultID, relPath string) (KBNote,
 	if v == "" || r == "" {
 		return KBNote{}, false, errcode.ErrParamMissing.WithMsg("vault_id and rel_path are required")
 	}
-	row := s.db.QueryRowContext(
+	db, err := s.openDB()
+	if err != nil {
+		return KBNote{}, false, err
+	}
+	row := db.QueryRowContext(
 		ctx,
 		`SELECT `+kbNoteSelectColumns+` FROM kb_notes WHERE vault_id = ? AND rel_path = ?`,
 		v,
@@ -309,7 +313,11 @@ func (s *Store) GetKBNoteByID(ctx context.Context, noteID string) (KBNote, bool,
 	if id == "" {
 		return KBNote{}, false, errcode.ErrParamMissing.WithMsg("note_id is required")
 	}
-	row := s.db.QueryRowContext(
+	db, err := s.openDB()
+	if err != nil {
+		return KBNote{}, false, err
+	}
+	row := db.QueryRowContext(
 		ctx,
 		`SELECT `+kbNoteSelectColumns+` FROM kb_notes WHERE id = ?`,
 		id,
@@ -335,7 +343,11 @@ func (s *Store) ListKBNotes(ctx context.Context, vaultID string) ([]KBNote, erro
 	}
 	query += ` ORDER BY vault_id ASC, rel_path ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -386,7 +398,11 @@ func (s *Store) SearchKBNotesFTS(ctx context.Context, ftsQuery string, filter KB
 	ORDER BY bm25_score DESC, n.rel_path ASC
 	LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -433,7 +449,11 @@ func (s *Store) ListEligibleKBNotes(ctx context.Context, filter KBSearchFilter) 
 	WHERE ` + strings.Join(clauses, ` AND `) + `
 	ORDER BY n.vault_id ASC, n.rel_path ASC`
 
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -542,7 +562,7 @@ func (s *Store) DeleteMissingKBNotes(ctx context.Context, vaultID string, active
 		}
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return 0, errcode.ErrInternal.Wrap(err)
 	}
@@ -589,12 +609,15 @@ func (s *Store) DeleteMissingKBNotes(ctx context.Context, vaultID string, active
 
 // ClearKBNotesFTS deletes rows from kb_notes_fts for vaultID, or all rows when vaultID is empty.
 func (s *Store) ClearKBNotesFTS(ctx context.Context, vaultID string) error {
+	db, err := s.openDB()
+	if err != nil {
+		return err
+	}
 	v := strings.TrimSpace(vaultID)
-	var err error
 	if v != "" {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM kb_notes_fts WHERE vault_id = ?`, v)
+		_, err = db.ExecContext(ctx, `DELETE FROM kb_notes_fts WHERE vault_id = ?`, v)
 	} else {
-		_, err = s.db.ExecContext(ctx, `DELETE FROM kb_notes_fts`)
+		_, err = db.ExecContext(ctx, `DELETE FROM kb_notes_fts`)
 	}
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
@@ -618,7 +641,11 @@ func (s *Store) SaveKBEmbedding(ctx context.Context, emb KBEmbedding) error {
 		emb.IndexedAt = nowRFC3339()
 	}
 
-	_, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(
 		ctx,
 		`INSERT INTO kb_embeddings (note_id, model, content_sha256, dim, vector_blob, indexed_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
@@ -647,8 +674,12 @@ func (s *Store) GetKBEmbedding(ctx context.Context, noteID, model string) (KBEmb
 	if id == "" || m == "" {
 		return KBEmbedding{}, false, errcode.ErrParamMissing.WithMsg("note_id and model are required")
 	}
+	db, err := s.openDB()
+	if err != nil {
+		return KBEmbedding{}, false, err
+	}
 	var emb KBEmbedding
-	err := s.db.QueryRowContext(
+	err = db.QueryRowContext(
 		ctx,
 		`SELECT note_id, model, content_sha256, dim, vector_blob, indexed_at
 		 FROM kb_embeddings WHERE note_id = ? AND model = ?`,
@@ -671,8 +702,12 @@ func (s *Store) GetKBEmbeddingByHash(ctx context.Context, contentSHA256, model s
 	if sha == "" || m == "" {
 		return KBEmbedding{}, false, errcode.ErrParamMissing.WithMsg("content_sha256 and model are required")
 	}
+	db, err := s.openDB()
+	if err != nil {
+		return KBEmbedding{}, false, err
+	}
 	var emb KBEmbedding
-	err := s.db.QueryRowContext(
+	err = db.QueryRowContext(
 		ctx,
 		`SELECT note_id, model, content_sha256, dim, vector_blob, indexed_at
 		 FROM kb_embeddings WHERE content_sha256 = ? AND model = ? LIMIT 1`,
@@ -708,7 +743,11 @@ func (s *Store) ListKBEmbeddings(ctx context.Context, vaultID, model string) ([]
 	}
 	query += ` ORDER BY e.note_id ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -748,7 +787,7 @@ func (s *Store) RecordKBTelemetry(ctx context.Context, entries ...KBTelemetryEnt
 		normalized = append(normalized, e)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -790,7 +829,11 @@ func (s *Store) ListKBTelemetryCounts(ctx context.Context, vaultID string, since
 	}
 	query += ` GROUP BY rel_path`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -825,7 +868,11 @@ func (s *Store) ListKBNoteDistinctRequestHits(ctx context.Context, vaultID strin
 	}
 	query += ` GROUP BY n.id`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -871,7 +918,11 @@ func (s *Store) InsertKBDraft(ctx context.Context, draft KBDraft) (KBDraft, erro
 	draft.CreatedAt = firstNonEmpty(draft.CreatedAt, now)
 	draft.UpdatedAt = firstNonEmpty(draft.UpdatedAt, now)
 
-	_, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return KBDraft{}, err
+	}
+	_, err = db.ExecContext(
 		ctx,
 		`INSERT INTO kb_drafts (
 			id, vault_id, approval_id, draft_rel_path, target_rel_path,
@@ -901,7 +952,11 @@ func (s *Store) GetKBDraft(ctx context.Context, id string) (KBDraft, error) {
 	if draftID == "" {
 		return KBDraft{}, errcode.ErrParamMissing.WithMsg("draft id is required")
 	}
-	row := s.db.QueryRowContext(
+	db, err := s.openDB()
+	if err != nil {
+		return KBDraft{}, err
+	}
+	row := db.QueryRowContext(
 		ctx,
 		`SELECT `+kbDraftSelectColumns+` FROM kb_drafts WHERE id = ?`,
 		draftID,
@@ -941,7 +996,11 @@ func (s *Store) ListKBDrafts(ctx context.Context, vaultID, status string, limit 
 	query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -972,7 +1031,7 @@ func (s *Store) UpdateKBDraft(ctx context.Context, id, status, targetRelPath, ap
 		return KBDraft{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid kb_drafts status %q", status))
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return KBDraft{}, errcode.ErrInternal.Wrap(err)
 	}

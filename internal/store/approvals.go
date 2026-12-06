@@ -181,7 +181,7 @@ func ComputeApprovalTargetFingerprintFromJSON(kind, targetAgent, payloadJSON str
 }
 
 func (s *Store) migrateControlLoop(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.WithMsg(controlLoopMigrationErrMsg).Wrap(err)
 	}
@@ -264,7 +264,7 @@ func backfillApprovalTargetFingerprintsTx(ctx context.Context, tx *sql.Tx) error
 }
 
 func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTx(ctx, nil)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}
@@ -595,7 +595,11 @@ func (s *Store) MarkApprovalUncertain(ctx context.Context, id, actor, externalRe
 	trimmedActor := strings.TrimSpace(actor)
 	trimmedRef := strings.TrimSpace(externalRef)
 
-	res, err := s.db.ExecContext(
+	db, err := s.openDB()
+	if err != nil {
+		return Approval{}, err
+	}
+	res, err := db.ExecContext(
 		ctx,
 		`UPDATE approvals
 		 SET status = ?,
