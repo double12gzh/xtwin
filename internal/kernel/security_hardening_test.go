@@ -116,6 +116,54 @@ func TestAllManualGateFailsClosedWithoutOwners(t *testing.T) {
 	}
 }
 
+func TestControlCommandsFailClosedWithoutOwners(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "M", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents:   map[string]config.AgentConfig{"triage": {RoutePrefix: "/triage"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": mockExec{}}})
+
+	for _, cmdText := range []string{"/gate AUTO", "/pause"} {
+		if _, err := eng.HandleEvent(ctx, sdk.Event{
+			ID:      "g-ctrl-" + cmdText,
+			Channel: "feishu",
+			ActorID: "anyone",
+			Text:    cmdText,
+		}); !errors.Is(err, errcode.ErrUnauthorized) {
+			t.Fatalf("expected ErrUnauthorized for %q with no owners configured, got %v", cmdText, err)
+		}
+	}
+
+	if statusRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "g-ctrl-status",
+		Channel: "feishu",
+		ActorID: "anyone",
+		Text:    "/status",
+	}); err != nil || statusRes.Status != "control" {
+		t.Fatalf("expected /status to remain readable, got %#v err=%v", statusRes, err)
+	}
+
+	ctrlRes, err := eng.HandleEvent(WithTrustedControlPlane(ctx), sdk.Event{
+		ID:      "g-ctrl-cli",
+		Channel: "cli",
+		ActorID: "cli-user",
+		Text:    "/gate AUTO",
+	})
+	if err != nil || ctrlRes.Status != "control" {
+		t.Fatalf("expected trusted CLI control plane to execute /gate AUTO, got %#v err=%v", ctrlRes, err)
+	}
+}
+
 func TestEngineWithoutPluginHostReturnsErrorInsteadOfPanicking(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir(), "N", config.GateAuto, "echo")

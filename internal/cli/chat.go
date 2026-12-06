@@ -5,6 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -35,6 +36,9 @@ func (a *app) newChatCmd() *cobra.Command {
 			}
 			defer deps.close()
 
+			if !cmd.Flags().Changed("actor") && !cmd.Flags().Changed("channel") {
+				ctx = kernel.WithTrustedControlPlane(ctx)
+			}
 			eng := deps.newEngine()
 			res, err := eng.HandleEvent(ctx, sdk.Event{
 				ID:        eventID,
