@@ -208,7 +208,6 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if ex := e.stageAdmission(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
-	ev, text, meta = p.ev, p.text, p.meta
 
 	// Stage 1b: deterministic admission is now enforced inside stageAdmission.
 	if ex := e.stageBeforeRoute(ctx, p); ex != nil {
