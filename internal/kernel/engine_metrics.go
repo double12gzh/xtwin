@@ -41,19 +41,31 @@ func (e *Engine) recordAdmissionDropMetric(reason string) {
 	e.metrics.mu.Unlock()
 }
 
+const maxDistinctMetricChannels = 64
+
 func (e *Engine) recordEventMetric(channel, status string) {
 	if e == nil {
 		return
 	}
-	key := EventMetricKey{
-		Channel: sanitizeMetricChannel(channel),
-		Status:  sanitizeMetricStatus(status),
-	}
+	ch := sanitizeMetricChannel(channel)
+	st := sanitizeMetricStatus(status)
 	e.metrics.mu.Lock()
+	if ch != metricOtherLabel {
+		if e.metrics.distinctChannels == nil {
+			e.metrics.distinctChannels = make(map[string]struct{})
+		}
+		if _, seen := e.metrics.distinctChannels[ch]; !seen {
+			if len(e.metrics.distinctChannels) >= maxDistinctMetricChannels {
+				ch = metricOtherLabel
+			} else {
+				e.metrics.distinctChannels[ch] = struct{}{}
+			}
+		}
+	}
 	if e.metrics.eventCounts == nil {
 		e.metrics.eventCounts = make(map[EventMetricKey]int64)
 	}
-	e.metrics.eventCounts[key]++
+	e.metrics.eventCounts[EventMetricKey{Channel: ch, Status: st}]++
 	e.metrics.mu.Unlock()
 }
 

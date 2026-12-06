@@ -6,11 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
-	"go.uber.org/zap"
 )
 
 func (e *Engine) recordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {

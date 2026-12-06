@@ -7,10 +7,11 @@ import (
 	"regexp"
 	"strings"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
-	"go.uber.org/zap"
 )
 
 func buildKBRetrievalQuery(routeBody, quotedText, ocrPlain, untrustedFallback string) string {
@@ -162,10 +163,7 @@ type EventMetricKey struct {
 	Status  string
 }
 
-// EngineMetricsSnapshot holds zero-PII runtime counters captured by Engine.
-
+// reMetricChannelLabel validates channel metric labels as short lowercase identifiers.
 var reMetricChannelLabel = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-
-// Router returns the Engine's deterministic Router.
 
 const outboxSentOKJSON = `{"sent":true}`
