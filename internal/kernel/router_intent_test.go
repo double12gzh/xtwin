@@ -657,3 +657,110 @@ func TestStage1GroupNoiseIsolationAndStage2IntentClassifier(t *testing.T) {
 		t.Fatalf("expected embedded UNTRUSTED_UTTERANCE>>> escaped inside classifier request, got %q", gotClsBody)
 	}
 }
+
+func TestRouterDropUnmatchedGroupEvents(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+roles:
+  default: assistant
+router:
+  drop_unmatched_group_events: true
+agents:
+  assistant:
+    route_prefix: /ask
+  sre:
+    route_prefix: /sre
+    mention_aliases: ["oncall"]
+    match_keywords: ["(?i)\\b502\\b"]
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedCfg, err := config.Load(ws, "")
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !loadedCfg.Router.DropUnmatchedGroupEvents {
+		t.Fatal("expected router.drop_unmatched_group_events=true from config.Load")
+	}
+
+	r := NewRouter(loadedCfg)
+
+	// 1. Unmatched group @ event must return no_route_match instead of Roles.Default.
+	unmatchedGroupAt := r.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ThreadID: "cid_general",
+		Text:     "@other-bot please check lunch menu",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+		},
+	})
+	if unmatchedGroupAt.Mode != RouteModeIgnore || unmatchedGroupAt.Action != ActionNoRouteMatch || unmatchedGroupAt.AgentName != "" {
+		t.Fatalf("expected no_route_match ignore for unmatched group @ event, got %+v", unmatchedGroupAt)
+	}
+
+	// 2. Unmatched plain group event also returns no_route_match.
+	unmatchedGroupPlain := r.RouteEvent(sdk.Event{
+		Channel:  "feishu",
+		ThreadID: "oc_general",
+		Text:     "hello team",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if unmatchedGroupPlain.Mode != RouteModeIgnore || unmatchedGroupPlain.Action != ActionNoRouteMatch {
+		t.Fatalf("expected no_route_match ignore for unmatched group event, got %+v", unmatchedGroupPlain)
+	}
+
+	// 3. Dedicated agent route (mention alias / keyword / prefix) still matches in group.
+	matchedAlias := r.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ThreadID: "cid_general",
+		Text:     "@oncall check latency",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if matchedAlias.Mode != RouteModeDirect || matchedAlias.AgentName != "sre" {
+		t.Fatalf("expected dedicated @oncall route to sre, got %+v", matchedAlias)
+	}
+
+	// 4. Direct message (DM) still falls back to Roles.Default.
+	dmFallback := r.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ThreadID: "dm:user_1",
+		Text:     "summarize my notes",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	})
+	if dmFallback.Mode != RouteModeDefault || dmFallback.AgentName != "assistant" {
+		t.Fatalf("expected DM fallback to Roles.Default 'assistant', got %+v", dmFallback)
+	}
+
+	// 5. End-to-end Engine verification: dropped cleanly with 0 Stage-2 and 0 executor calls.
+	ctx := context.Background()
+	st, err := store.Open(ctx, loadedCfg.Workspace.DataDir, loadedCfg.Workspace.TaskIDPrefix, loadedCfg.Gate.Mode, loadedCfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	capExec := &capturePromptExecutor{}
+	eng := NewEngine(loadedCfg, st, &mockRadarHost{exec: capExec})
+	cls := &spyClassifier{}
+	eng.SetIntentClassifier(cls)
+
+	ev := sdk.Event{
+		ID:       "ev-no-route-grp",
+		Channel:  "dingtalk",
+		ActorID:  "u-grp",
+		ThreadID: "cid_general",
+		Text:     "@unknown-helper can you help?",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
+	}
+	res, err := eng.HandleEvent(ctx, ev)
+	if err != nil || res.Status != "ignored" || res.Route.Action != ActionNoRouteMatch || cls.calls != 0 || capExec.calls != 0 {
+		t.Fatalf("expected Engine to drop unmatched group event cleanly, got res=%+v cls=%d exec=%d err=%v",
+			res, cls.calls, capExec.calls, err)
+	}
+	preview, err := EvaluateAdmissionPreview(*loadedCfg, r, nil, ev)
+	if err != nil || preview.Decision != AdmissionDecisionIgnored || preview.Reason != ActionNoRouteMatch {
+		t.Fatalf("expected EvaluateAdmissionPreview ignored/no_route_match, got %+v err=%v", preview, err)
+	}
+}

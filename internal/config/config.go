@@ -323,11 +323,104 @@ func parseClampedStreamDuration(raw string, fallback time.Duration) time.Duratio
 	return parsed
 }
 
+// RouterConfig configures deterministic inbound event routing behavior.
+type RouterConfig struct {
+	DropUnmatchedGroupEvents bool `json:"drop_unmatched_group_events,omitempty" yaml:"drop_unmatched_group_events,omitempty"`
+}
+
+// DingTalkWebhookTargetConfig configures one HMAC-SHA256 signed DingTalk custom robot webhook target.
+type DingTalkWebhookTargetConfig struct {
+	GroupName      string `json:"group_name,omitempty" yaml:"group_name,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty" yaml:"conversation_id,omitempty"`
+	Route          string `json:"route,omitempty" yaml:"route,omitempty"`
+	WebhookURL     string `json:"webhook_url,omitempty" yaml:"webhook_url,omitempty"`
+	WebhookURLEnv  string `json:"webhook_url_env,omitempty" yaml:"webhook_url_env,omitempty"`
+	Secret         string `json:"secret,omitempty" yaml:"secret,omitempty"`         //nolint:gosec // G117: user-configured runtime secret field
+	SecretEnv      string `json:"secret_env,omitempty" yaml:"secret_env,omitempty"` //nolint:gosec // G101: env var name, not a secret
+}
+
+// ResolveEndpoint returns the webhook URL and signing secret from env vars (if configured) or direct fields.
+func (t DingTalkWebhookTargetConfig) ResolveEndpoint() (webhookURL, secret string) {
+	if envName := strings.TrimSpace(t.WebhookURLEnv); envName != "" {
+		webhookURL = strings.TrimSpace(os.Getenv(envName))
+	}
+	if webhookURL == "" {
+		webhookURL = strings.TrimSpace(t.WebhookURL)
+	}
+	if envName := strings.TrimSpace(t.SecretEnv); envName != "" {
+		secret = strings.TrimSpace(os.Getenv(envName))
+	}
+	if secret == "" {
+		secret = strings.TrimSpace(t.Secret)
+	}
+	return webhookURL, secret
+}
+
+// DingTalkBroadcastConfig configures signed custom DingTalk webhook outbound targets
+// for multi-group per-item confirmation broadcast cards.
+type DingTalkBroadcastConfig struct {
+	Enabled       bool                                   `json:"enabled" yaml:"enabled"`
+	WebhookURL    string                                 `json:"webhook_url,omitempty" yaml:"webhook_url,omitempty"`
+	WebhookURLEnv string                                 `json:"webhook_url_env,omitempty" yaml:"webhook_url_env,omitempty"`
+	Secret        string                                 `json:"secret,omitempty" yaml:"secret,omitempty"`         //nolint:gosec // G117: user-configured runtime secret field
+	SecretEnv     string                                 `json:"secret_env,omitempty" yaml:"secret_env,omitempty"` //nolint:gosec // G101: env var name, not a secret
+	Timeout       string                                 `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Targets       map[string]DingTalkWebhookTargetConfig `json:"targets,omitempty" yaml:"targets,omitempty"`
+}
+
+// TimeoutDuration parses DingTalkBroadcastConfig.Timeout with a 10s fallback.
+func (b DingTalkBroadcastConfig) TimeoutDuration() time.Duration {
+	return ParseDurationOr(b.Timeout, 10*time.Second)
+}
+
+// ResolveTarget resolves the webhook URL, signing secret, and target metadata for targetID.
+// When targetID matches a key in Targets (or matches ConversationID), that entry is preferred;
+// missing URL/secret fields fall back to the top-level DingTalkBroadcastConfig fields/env vars.
+func (b DingTalkBroadcastConfig) ResolveTarget(targetID string) (webhookURL, secret string, meta DingTalkWebhookTargetConfig, ok bool) {
+	needle := strings.TrimSpace(targetID)
+	if needle != "" && len(b.Targets) > 0 {
+		if t, exact := b.Targets[needle]; exact {
+			meta = t
+			ok = true
+		} else {
+			for _, cand := range b.Targets {
+				if strings.EqualFold(strings.TrimSpace(cand.ConversationID), needle) {
+					meta = cand
+					ok = true
+					break
+				}
+			}
+		}
+	}
+	webhookURL, secret = meta.ResolveEndpoint()
+	if webhookURL == "" {
+		if envName := strings.TrimSpace(b.WebhookURLEnv); envName != "" {
+			webhookURL = strings.TrimSpace(os.Getenv(envName))
+		}
+		if webhookURL == "" {
+			webhookURL = strings.TrimSpace(b.WebhookURL)
+		}
+	}
+	if secret == "" {
+		if envName := strings.TrimSpace(b.SecretEnv); envName != "" {
+			secret = strings.TrimSpace(os.Getenv(envName))
+		}
+		if secret == "" {
+			secret = strings.TrimSpace(b.Secret)
+		}
+	}
+	if webhookURL != "" && needle == "" {
+		ok = true
+	}
+	return webhookURL, secret, meta, ok && webhookURL != ""
+}
+
 // ChannelsConfig holds optional inbound/outbound IM channel adapter configurations.
 type ChannelsConfig struct {
-	Feishu   *FeishuChannelConfig   `json:"feishu,omitempty" yaml:"feishu,omitempty"`
-	Telegram *TelegramChannelConfig `json:"telegram,omitempty" yaml:"telegram,omitempty"`
-	DingTalk *DingTalkChannelConfig `json:"dingtalk,omitempty" yaml:"dingtalk,omitempty"`
+	Feishu            *FeishuChannelConfig     `json:"feishu,omitempty" yaml:"feishu,omitempty"`
+	Telegram          *TelegramChannelConfig   `json:"telegram,omitempty" yaml:"telegram,omitempty"`
+	DingTalk          *DingTalkChannelConfig   `json:"dingtalk,omitempty" yaml:"dingtalk,omitempty"`
+	DingTalkBroadcast *DingTalkBroadcastConfig `json:"dingtalk_broadcast,omitempty" yaml:"dingtalk_broadcast,omitempty"`
 }
 
 // FeishuBaseTrackerConfig configures optional Feishu Bitable / Smart Table task synchronization.
@@ -738,6 +831,7 @@ type Config struct {
 	Identity      IdentityConfig              `json:"identity" yaml:"identity"`
 	Gate          GateConfig                  `json:"gate" yaml:"gate"`
 	Roles         RolesConfig                 `json:"roles" yaml:"roles"`
+	Router        RouterConfig                `json:"router,omitempty" yaml:"router,omitempty"`
 	Agents        map[string]AgentConfig      `json:"agents" yaml:"agents"`
 	Executor      ExecutorConfig              `json:"executor" yaml:"executor"`
 	Executors     ExecutorsConfig             `json:"executors,omitempty" yaml:"executors,omitempty"`
@@ -1280,6 +1374,11 @@ func (c *Config) Validate() error {
 			return err
 		}
 		if err := validateOptionalStreamDuration("channels.dingtalk.stream_max_age", c.Channels.DingTalk.StreamMaxAge); err != nil {
+			return err
+		}
+	}
+	if c.Channels.DingTalkBroadcast != nil {
+		if err := validatePositiveDuration("channels.dingtalk_broadcast.timeout", c.Channels.DingTalkBroadcast.Timeout); err != nil {
 			return err
 		}
 	}

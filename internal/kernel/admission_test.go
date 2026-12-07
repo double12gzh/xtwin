@@ -631,3 +631,168 @@ func TestResourceReadChunkToolPaginationValidationAndSymlinkRejection(t *testing
 		t.Fatalf("expected archived UntrustedPayload readable via resource__read_chunk, got %s err=%v", resArchived.Content, err)
 	}
 }
+
+type spyClassifier struct {
+	calls int
+}
+
+func (s *spyClassifier) Enabled() bool { return true }
+
+func (s *spyClassifier) Threshold() float64 { return 0.75 }
+
+func (s *spyClassifier) Classify(_ context.Context, _ string, _ bool) IntentClassification {
+	s.calls++
+	return IntentClassification{Intent: IntentTriage, Confidence: 0.99}
+}
+
+func TestStage1BroadcastMentionFiltering(t *testing.T) {
+	routerCfg := &config.Config{
+		Roles: config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask", RouteLabel: "Assistant"},
+			"ops":       {RoutePrefix: "/ops", RouteLabel: "Ops", MentionAliases: []string{"ops"}},
+		},
+	}
+	router := NewRouter(routerCfg)
+	filter, err := NewAdmissionFilter(config.AdmissionConfig{Enabled: true}, router)
+	if err != nil {
+		t.Fatalf("NewAdmissionFilter failed: %v", err)
+	}
+
+	dropCases := []struct {
+		name string
+		ev   sdk.Event
+	}{
+		{
+			name: "cn_holiday_notice",
+			ev:   sdk.Event{Text: "@所有人 节日快乐"},
+		},
+		{
+			name: "cn_paren_notice",
+			ev:   sdk.Event{Text: "@所有人(所有人) 明天下午三点全员大会，请准时参加"},
+		},
+		{
+			name: "en_all_notice",
+			ev:   sdk.Event{Text: "@all happy Friday everyone!"},
+		},
+		{
+			name: "non_tech_url_notice",
+			ev:   sdk.Event{Text: "@所有人 端午福利领取链接 https://example.com/holiday-gift"},
+		},
+		{
+			name: "stripped_mentioned_names_notice",
+			ev: sdk.Event{
+				Text:     "节日快乐，祝大家周末愉快",
+				Metadata: map[string]string{sdk.MetaKeyMentionedNames: "@所有人"},
+			},
+		},
+	}
+	for _, tc := range dropCases {
+		t.Run("drop/"+tc.name, func(t *testing.T) {
+			res := filter.EvaluateEvent(tc.ev)
+			if res.Decision != AdmissionDecisionIgnore || res.Reason != "broadcast_notice" || res.MatchedRule != "broadcast_notice" {
+				t.Fatalf("expected broadcast_notice ignore, got %#v", res)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name string
+		ev   sdk.Event
+	}{
+		{
+			name: "cn_http_502_and_trace_id",
+			ev:   sdk.Event{Text: "@所有人 接口报 HTTP 502 trace_id=abc"},
+		},
+		{
+			name: "en_panic_stacktrace",
+			ev:   sdk.Event{Text: "@all checkout panic: nil pointer dereference at handler.go:42"},
+		},
+		{
+			name: "dlid_incident",
+			ev:   sdk.Event{Text: "@所有人 dlid=live_991 直播断流"},
+		},
+		{
+			name: "timeout_marker",
+			ev:   sdk.Event{Text: "@all upstream database timeout on prod"},
+		},
+		{
+			name: "exception_marker",
+			ev:   sdk.Event{Text: "@all NullPointerException in order-service"},
+		},
+		{
+			name: "observability_url",
+			ev:   sdk.Event{Text: "@所有人 请看下 https://grafana.example.com/d/abc/api-latency"},
+		},
+		{
+			name: "explicit_agent_mention_bypasses",
+			ev:   sdk.Event{Text: "@ops @所有人 节日快乐"},
+		},
+		{
+			name: "explicit_prefix_bypasses",
+			ev:   sdk.Event{Text: "/ops @所有人 节日快乐"},
+		},
+		{
+			name: "metadata_dlid_bypasses",
+			ev: sdk.Event{
+				Text:     "@所有人 请看下这个直播间",
+				Metadata: map[string]string{"dlid": "dl_12345"},
+			},
+		},
+	}
+	for _, tc := range allowCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			res := filter.EvaluateEvent(tc.ev)
+			if res.Decision != AdmissionDecisionAllow {
+				t.Fatalf("expected allow for fault/explicit broadcast, got %#v", res)
+			}
+		})
+	}
+
+	// End-to-end Engine verification: Stage-1 drops administrative broadcast before Stage-2 and Executor.
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "B", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	exec := &countingExec{}
+	cls := &spyClassifier{}
+	cfg := &config.Config{
+		Identity:  config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAuto},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Admission: config.AdmissionConfig{Enabled: true},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+	eng.SetIntentClassifier(cls)
+
+	resDrop, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-bcast-drop",
+		Channel:  "dingtalk",
+		ActorID:  "u-1",
+		ThreadID: "cid_grp",
+		Text:     "@所有人 节日快乐",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if err != nil || resDrop.Status != "ignored" || cls.calls != 0 || exec.calls != 0 {
+		t.Fatalf("expected Stage-1 broadcast drop with 0 Stage-2/executor calls, got res=%#v cls=%d exec=%d err=%v",
+			resDrop, cls.calls, exec.calls, err)
+	}
+
+	resKeep, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-bcast-keep",
+		Channel:  "dingtalk",
+		ActorID:  "u-1",
+		ThreadID: "cid_grp",
+		Text:     "@所有人 接口报 HTTP 502 trace_id=abc",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if err != nil || resKeep.Status != "ok" || exec.calls != 1 {
+		t.Fatalf("expected fault broadcast to pass Stage-1 and invoke executor, got res=%#v exec=%d err=%v",
+			resKeep, exec.calls, err)
+	}
+}

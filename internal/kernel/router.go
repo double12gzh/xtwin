@@ -28,21 +28,22 @@ const (
 
 // Control actions handled deterministically at zero token cost.
 const (
-	ActionStatus    = "status"
-	ActionHelp      = "help"
-	ActionDigest    = "digest"
-	ControlDigest   = ActionDigest
-	ActionMenu      = "menu"
-	ControlMenu     = ActionMenu
-	ActionGateSet   = "gate_set"
-	ActionEngineSet = "engine_set"
-	ActionRadarSet  = "radar_set"
-	ActionPause     = "pause"
-	ActionResume    = "resume"
-	ActionReset     = "reset"
-	ActionRemember  = "remember"
-	ActionEditDraft = "edit_draft"
-	ActionInvalid   = "invalid"
+	ActionStatus       = "status"
+	ActionHelp         = "help"
+	ActionDigest       = "digest"
+	ControlDigest      = ActionDigest
+	ActionMenu         = "menu"
+	ControlMenu        = ActionMenu
+	ActionGateSet      = "gate_set"
+	ActionEngineSet    = "engine_set"
+	ActionRadarSet     = "radar_set"
+	ActionPause        = "pause"
+	ActionResume       = "resume"
+	ActionReset        = "reset"
+	ActionRemember     = "remember"
+	ActionEditDraft    = "edit_draft"
+	ActionInvalid      = "invalid"
+	ActionNoRouteMatch = "no_route_match"
 )
 
 // RouteResult is the deterministic output of Router.RouteEvent / Router.Parse.
@@ -82,13 +83,14 @@ type compiledAgentMatcher struct {
 }
 
 type routerTable struct {
-	defaultAgent      string
-	coordinatorPrefix string
-	routes            map[string]prefixRoute
-	agents            map[string]prefixRoute
-	agentsLower       map[string]prefixRoute
-	ownerSet          map[string]struct{}
-	matchers          []compiledAgentMatcher
+	defaultAgent             string
+	coordinatorPrefix        string
+	dropUnmatchedGroupEvents bool
+	routes                   map[string]prefixRoute
+	agents                   map[string]prefixRoute
+	agentsLower              map[string]prefixRoute
+	ownerSet                 map[string]struct{}
+	matchers                 []compiledAgentMatcher
 }
 
 // Router classifies incoming events deterministically across 6 priority layers
@@ -351,13 +353,14 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 	}
 
 	return &routerTable{
-		defaultAgent:      cfg.Roles.Default,
-		coordinatorPrefix: coordPrefix,
-		routes:            routes,
-		agents:            agents,
-		agentsLower:       agentsLower,
-		ownerSet:          owners,
-		matchers:          matchers,
+		defaultAgent:             cfg.Roles.Default,
+		coordinatorPrefix:        coordPrefix,
+		dropUnmatchedGroupEvents: cfg.Router.DropUnmatchedGroupEvents,
+		routes:                   routes,
+		agents:                   agents,
+		agentsLower:              agentsLower,
+		ownerSet:                 owners,
+		matchers:                 matchers,
 	}, nil
 }
 
@@ -741,7 +744,15 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		}
 	}
 
-	// Layer 6: Roles.Default fallback.
+	// Layer 6: Roles.Default fallback (guarded against unmatched group events when configured).
+	if tbl.dropUnmatchedGroupEvents && isGroupEvent(ev) {
+		return RouteResult{
+			Mode:         RouteModeIgnore,
+			Action:       ActionNoRouteMatch,
+			Cleaned:      cleaned,
+			MatchedLayer: ActionNoRouteMatch,
+		}
+	}
 	return RouteResult{
 		Mode:         RouteModeDefault,
 		AgentName:    tbl.defaultAgent,
@@ -750,6 +761,13 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		Cleaned:      cleaned,
 		MatchedLayer: RouteModeDefault,
 	}
+}
+
+func isGroupEvent(ev sdk.Event) bool {
+	if ev.Metadata == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup)
 }
 
 func parseControlWithTable(cleaned string) (RouteResult, bool) {
