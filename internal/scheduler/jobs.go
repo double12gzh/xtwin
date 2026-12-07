@@ -47,6 +47,7 @@ type ForgePRReconcilerJob struct {
 	cfg          *config.Config
 	store        ReconcilerStore
 	trackers     []sdk.Tracker
+	channels     []sdk.Channel
 	interval     time.Duration
 	fetcher      PRFetcher
 	forgeFactory func(config.RepoConfig) (sdk.Forge, error)
@@ -73,6 +74,14 @@ func (j *ForgePRReconcilerJob) SetCurator(c ResolvedTaskCurator) {
 		return
 	}
 	j.curator = c
+}
+
+// SetChannels attaches mounted IM channels so curated 3-way runbook approvals can be pushed to owner DM.
+func (j *ForgePRReconcilerJob) SetChannels(channels []sdk.Channel) {
+	if j == nil {
+		return
+	}
+	j.channels = channels
 }
 
 // Name returns "forge_pr_reconciler".
@@ -313,6 +322,64 @@ func (j *ForgePRReconcilerJob) curateMergedTask(ctx context.Context, task store.
 		zap.String("vault_id", curated.VaultID),
 		zap.String("rel_path", curated.DraftRelPath),
 	)
+	j.notifyOwnerCuratedApproval(ctx, curated.ApprovalID)
+}
+
+func (j *ForgePRReconcilerJob) notifyOwnerCuratedApproval(ctx context.Context, approvalID string) {
+	aid := strings.TrimSpace(approvalID)
+	if aid == "" || len(j.channels) == 0 || j.cfg == nil {
+		return
+	}
+	aprStore, ok := j.store.(store.ApprovalStore)
+	if !ok {
+		return
+	}
+	apr, err := aprStore.GetApproval(ctx, aid)
+	if err != nil {
+		return
+	}
+	ownerTarget := strings.TrimSpace(j.cfg.Gate.OwnerDMThreadID)
+	if ownerTarget == "" && len(j.cfg.Gate.OwnerIDs) > 0 {
+		ownerTarget = strings.TrimSpace(j.cfg.Gate.OwnerIDs[0])
+	}
+	if ownerTarget == "" {
+		return
+	}
+	var payload store.ApprovalPayload
+	_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+	req := sdk.ApprovalCard{
+		ApprovalID: apr.ID,
+		Kind:       apr.Kind,
+		Subject:    apr.Subject,
+		AgentName:  apr.TargetAgent,
+		Summary:    payload.Prompt,
+		Question:   payload.Question,
+		Options:    payload.Options,
+		Metadata:   payload.Metadata,
+	}
+	for _, ch := range j.channels {
+		if ch == nil {
+			continue
+		}
+		target := ownerTarget
+		if dmCh, ok := ch.(sdk.OwnerDMChannel); ok {
+			for _, oid := range j.cfg.Gate.OwnerIDs {
+				if resolved, okDM := dmCh.OwnerDMThreadID(oid); okDM && strings.TrimSpace(resolved) != "" {
+					target = strings.TrimSpace(resolved)
+					break
+				}
+			}
+		}
+		if ic, ok := ch.(sdk.InteractiveChannel); ok {
+			if _, sendErr := ic.SendApprovalCard(ctx, target, req); sendErr == nil {
+				return
+			}
+		}
+		view := sdk.BuildApprovalCardView(req)
+		if sendErr := ch.Send(ctx, target, fmt.Sprintf("%s\n\n%s", view.Title, view.Summary), nil); sendErr == nil {
+			return
+		}
+	}
 }
 
 func (j *ForgePRReconcilerJob) syncTaskTrackers(ctx context.Context, task store.Task, repoName, status, prURL, prHead string, res *sdk.JobResult) {
@@ -1088,6 +1155,8 @@ const (
 	JobKBVaultSync = "kb_vault_sync"
 	// JobRadarAutoResolve is the registered name of the 0-Token mention-radar owner auto-resolve job.
 	JobRadarAutoResolve = "radar_auto_resolve"
+	// JobTaskSLAReminder is the registered name of the 8m/30m task SLA owner reminder job.
+	JobTaskSLAReminder = "task_sla_reminder"
 
 	defaultRetentionDays       = 30
 	defaultDeferredBatchLimit  = 200
@@ -1098,6 +1167,8 @@ const (
 	defaultKBVaultSyncEvery = 5 * time.Minute
 	// Keep <= 60m so sync_cursors["job:radar_auto_resolve"] does not trip doctor's >60m freshness check.
 	defaultRadarAutoResolveEvery = 3 * time.Minute
+	// Evaluate 8m/30m task SLA thresholds every minute.
+	defaultTaskSLAReminderEvery = 1 * time.Minute
 )
 
 // SourceHealthFunc overrides dependency health probing for a deferred event source in tests.
@@ -1341,14 +1412,25 @@ func (j *DataRetentionPrunerJob) Run(ctx context.Context, dryRun bool) (sdk.JobR
 	if j.cfg != nil && strings.TrimSpace(j.cfg.Workspace.DataDir) != "" {
 		resourcesDeleted = pruneExpiredResourceFiles(j.cfg.Workspace.DataDir, olderThan, time.Now().UTC())
 	}
+	var awaitingCluesExpired int64
+	if clueStore, ok := j.store.(store.AwaitingClueStore); ok {
+		prunedClues, clueErr := clueStore.PruneExpiredAwaitingClues(ctx, time.Now().UTC())
+		if clueErr != nil {
+			logger.Warn(ctx, "failed pruning expired awaiting_clues",
+				zap.String("error", logger.RedactSecrets(clueErr.Error())),
+			)
+		} else {
+			awaitingCluesExpired = prunedClues
+		}
+	}
 
-	totalDeleted := int(dedupDeleted + deferredDeleted + effectsDeleted + resourcesDeleted)
+	totalDeleted := int(dedupDeleted + deferredDeleted + effectsDeleted + resourcesDeleted + awaitingCluesExpired)
 	return sdk.JobResult{
-		Checked: 4,
+		Checked: 5,
 		Changed: totalDeleted,
 		Summary: fmt.Sprintf(
-			"pruned %d record(s) (dedup=%d, deferred=%d, terminal_effects=%d, resources=%d, retention_days=%d)",
-			totalDeleted, dedupDeleted, deferredDeleted, effectsDeleted, resourcesDeleted, retentionDays,
+			"pruned %d record(s) (dedup=%d, deferred=%d, terminal_effects=%d, resources=%d, awaiting_clues=%d, retention_days=%d)",
+			totalDeleted, dedupDeleted, deferredDeleted, effectsDeleted, resourcesDeleted, awaitingCluesExpired, retentionDays,
 		),
 	}, nil
 }
@@ -1502,6 +1584,9 @@ func (j *KBVaultSyncJob) previewDryRun(ctx context.Context, vaults []knowledge.V
 		}
 		seen := make(map[string]struct{}, len(files))
 		for _, vf := range files {
+			if knowledge.IsCatalogIndexPath(vf.RelPath) {
+				continue
+			}
 			res.Checked++
 			seen[vf.RelPath] = struct{}{}
 			prev, ok := existingMap[vf.RelPath]
@@ -1529,10 +1614,12 @@ type RadarAutoResolveStore interface {
 // RadarAutoResolveJob polls optional sdk.ThreadActivityReader channels for owner group replies
 // to auto-resolve pending draft_reply approvals, and optionally dispatches 8h-cooldown digests.
 type RadarAutoResolveJob struct {
-	cfg      *config.Config
-	store    RadarAutoResolveStore
-	channels []sdk.Channel
-	interval time.Duration
+	cfg        *config.Config
+	store      RadarAutoResolveStore
+	channels   []sdk.Channel
+	trackers   []sdk.Tracker
+	watermarks *kernel.FollowupWatermarkTracker
+	interval   time.Duration
 }
 
 // NewRadarAutoResolveJob builds the 0-Token mention-radar owner auto-resolve job.
@@ -1550,6 +1637,23 @@ func NewRadarAutoResolveJob(cfg *config.Config, st RadarAutoResolveStore, channe
 		channels: channels,
 		interval: config.ParseDurationOr(rawInterval, defaultRadarAutoResolveEvery),
 	}
+}
+
+// SetTrackers attaches mounted Trackers so owner-resolved approvals silently close external issues (`no_wake: true`).
+func (j *RadarAutoResolveJob) SetTrackers(trackers []sdk.Tracker) {
+	if j == nil {
+		return
+	}
+	j.trackers = trackers
+}
+
+// SetFollowupWatermarks attaches the engine's unread followup watermark tracker so background polling
+// respects unread_followup_ids before auto-resolving a pending approval.
+func (j *RadarAutoResolveJob) SetFollowupWatermarks(w *kernel.FollowupWatermarkTracker) {
+	if j == nil {
+		return
+	}
+	j.watermarks = w
 }
 
 // Name returns "radar_auto_resolve".
@@ -1615,6 +1719,31 @@ func (j *RadarAutoResolveJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 		if !active {
 			continue
 		}
+		nowUTC := time.Now().UTC()
+		if blocked, unreadIDs := kernel.HasBlockingUnreadFollowups(payload.Metadata, payload.SourceMessageID, nowUTC); blocked {
+			_ = j.store.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     strings.TrimSpace(matchedActor),
+				Action:    "approval.auto_resolve_blocked_unread_followup",
+				Target:    apr.ID,
+				Status:    store.ApprovalPending,
+				Summary:   fmt.Sprintf("history poll skipped auto-resolve due to unread_followup_ids=%s", strings.Join(unreadIDs, ",")),
+			})
+			continue
+		}
+		if j.watermarks != nil {
+			if blocked, unreadIDs := j.watermarks.HasBlockingUnread(sourceChatID, payload.SourceMessageID, nowUTC); blocked {
+				_ = j.store.RecordAudit(ctx, store.AuditEntry{
+					RequestID: logger.RequestIDFromContext(ctx),
+					Actor:     strings.TrimSpace(matchedActor),
+					Action:    "approval.auto_resolve_blocked_unread_followup",
+					Target:    apr.ID,
+					Status:    store.ApprovalPending,
+					Summary:   fmt.Sprintf("history poll skipped auto-resolve due to unread_followup_ids=%s", strings.Join(unreadIDs, ",")),
+				})
+				continue
+			}
+		}
 		res.Changed++
 		if dryRun {
 			continue
@@ -1627,6 +1756,9 @@ func (j *RadarAutoResolveJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 		if trErr != nil || !transitioned {
 			continue
 		}
+		if j.watermarks != nil {
+			j.watermarks.ConsumeFollowup(sourceChatID, payload.SourceMessageID)
+		}
 		_ = j.store.RecordAudit(ctx, store.AuditEntry{
 			RequestID: logger.RequestIDFromContext(ctx),
 			Actor:     actor,
@@ -1636,6 +1768,7 @@ func (j *RadarAutoResolveJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 			Summary:   fmt.Sprintf("history poll detected owner %s reply in %s", actor, sourceChatID),
 		})
 		kernel.NotifyAutoResolvedCard(ctx, ch, updated, actor)
+		j.silentCloseLinkedTask(ctx, payload, actor)
 	}
 
 	if !dryRun && j.cfg.Scheduler.RadarDigestEnabled && len(j.channels) > 0 {
@@ -1666,4 +1799,105 @@ func (j *RadarAutoResolveJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 		res.Summary = fmt.Sprintf("checked %d pending draft(s), auto-resolved %d", res.Checked, res.Changed)
 	}
 	return res, nil
+}
+
+func (j *RadarAutoResolveJob) silentCloseLinkedTask(ctx context.Context, payload store.ApprovalPayload, actor string) {
+	taskID := strings.TrimSpace(payload.TaskID)
+	if taskID == "" && payload.Metadata != nil {
+		taskID = strings.TrimSpace(payload.Metadata["task_id"])
+	}
+	extID := ""
+	if payload.Metadata != nil {
+		extID = strings.TrimSpace(payload.Metadata["external_id"])
+	}
+	sourceRef := ""
+	if taskStore, ok := j.store.(store.TaskStore); ok && taskID != "" {
+		if t, err := taskStore.GetTask(ctx, taskID); err == nil {
+			if extID == "" {
+				extID = strings.TrimSpace(t.ExternalID)
+			}
+			sourceRef = strings.TrimSpace(t.SourceRef)
+		}
+		_ = taskStore.UpdateTaskStatus(ctx, taskID, store.TaskStatusClosed, "", 0, "", "")
+	}
+	if len(j.trackers) == 0 || (extID == "" && sourceRef == "") {
+		return
+	}
+	fields := map[string]any{
+		sdk.TrackerSyncFieldNoWake: true,
+		"reason":                   store.ApprovalResolvedByOwner,
+		"actor_id":                 strings.TrimSpace(actor),
+	}
+	if extID != "" {
+		fields["external_id"] = extID
+	}
+	if sourceRef != "" {
+		fields["record_id"] = sourceRef
+		fields["source_ref"] = sourceRef
+	}
+	syncTargetID := taskID
+	if syncTargetID == "" {
+		syncTargetID = extID
+	}
+	for _, tr := range j.trackers {
+		if tr == nil {
+			continue
+		}
+		if syncErr := tr.SyncTask(ctx, syncTargetID, store.TaskStatusClosed, fields); syncErr != nil {
+			logger.Warn(ctx, "failed syncing silent close from radar_auto_resolve to tracker",
+				zap.String("task_id", syncTargetID),
+				zap.String("tracker", tr.Name()),
+				zap.String("error", logger.RedactSecrets(syncErr.Error())),
+			)
+		}
+	}
+}
+
+// SLAAlertEvaluator is implemented by *kernel.Engine to evaluate open external tasks against SLA thresholds.
+type SLAAlertEvaluator interface {
+	EvaluateTaskSLAAlerts(ctx context.Context, now time.Time, sendFn func(context.Context, kernel.SLAThresholdAlert) error) (kernel.SLAEvalResult, error)
+}
+
+// TaskSLAReminderJob periodically evaluates open external tasks against configured 8m/30m SLA thresholds
+// and delivers deduplicated owner DM reminders.
+type TaskSLAReminderJob struct {
+	cfg       *config.Config
+	evaluator SLAAlertEvaluator
+	interval  time.Duration
+}
+
+// NewTaskSLAReminderJob builds the 0-Token task SLA reminder background job.
+func NewTaskSLAReminderJob(cfg *config.Config, evaluator SLAAlertEvaluator) *TaskSLAReminderJob {
+	return &TaskSLAReminderJob{
+		cfg:       cfg,
+		evaluator: evaluator,
+		interval:  defaultTaskSLAReminderEvery,
+	}
+}
+
+// Name returns "task_sla_reminder".
+func (j *TaskSLAReminderJob) Name() string { return JobTaskSLAReminder }
+
+// Interval returns the SLA polling period.
+func (j *TaskSLAReminderJob) Interval() time.Duration { return j.interval }
+
+// Run checks active external tasks against configured SLA thresholds.
+func (j *TaskSLAReminderJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if j.evaluator == nil {
+		return sdk.JobResult{Summary: "sla evaluator not configured"}, nil
+	}
+	if dryRun {
+		return sdk.JobResult{
+			Summary: "dry-run: would evaluate active tasks against configured SLA reminder intervals",
+		}, nil
+	}
+	evalRes, err := j.evaluator.EvaluateTaskSLAAlerts(ctx, time.Now().UTC(), nil)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	return sdk.JobResult{
+		Checked: evalRes.Checked,
+		Changed: len(evalRes.Alerts),
+		Summary: fmt.Sprintf("checked %d open task(s), sent %d SLA reminder(s), skipped %d already alerted", evalRes.Checked, len(evalRes.Alerts), evalRes.SkippedAlreadyAlerted),
+	}, nil
 }

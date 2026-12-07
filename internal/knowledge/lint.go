@@ -149,6 +149,32 @@ func WithLintCodeRoots(roots ...string) LintOption {
 	}
 }
 
+// WithLintRemoteFiles configures cross-machine repository file inventories (project -> relative paths)
+// collected from remote nodes (e.g. via `node.Client.RepoInventory`) to verify referenced source files.
+func WithLintRemoteFiles(filesByProject map[string][]string) LintOption {
+	return func(l *Linter) {
+		if len(filesByProject) == 0 {
+			return
+		}
+		if l.remoteFiles == nil {
+			l.remoteFiles = make(map[string]struct{})
+		}
+		for proj, files := range filesByProject {
+			cleanProj := strings.Trim(strings.TrimSpace(proj), "/")
+			for _, f := range files {
+				norm, ok := normalizeCodeRefPath(f)
+				if !ok {
+					continue
+				}
+				l.remoteFiles[norm] = struct{}{}
+				if cleanProj != "" {
+					l.remoteFiles[cleanProj+"/"+norm] = struct{}{}
+				}
+			}
+		}
+	}
+}
+
 // Linter inspects Markdown knowledge vaults for broken wikilinks, invalid YAML frontmatter,
 // expired valid_until notes, code-reference drift, and zero-hit zombie notes.
 type Linter struct {
@@ -156,6 +182,7 @@ type Linter struct {
 	vaults          map[string]VaultProvider
 	vaultOrder      []string
 	codeRoots       []string
+	remoteFiles     map[string]struct{}
 	nowFn           func() time.Time
 	zombieThreshold time.Duration
 }
@@ -324,12 +351,12 @@ func (l *Linter) lintVault(ctx context.Context, vault VaultProvider, now time.Ti
 				})
 				summary.ExpiredNotes++
 			}
-			if len(l.codeRoots) > 0 &&
+			if (len(l.codeRoots) > 0 || len(l.remoteFiles) > 0) &&
 				!IsCatalogIndexPath(vf.RelPath) &&
 				doc.Frontmatter.Status != store.KBStatusArchived &&
 				doc.Frontmatter.Status != store.KBStatusSuperseded {
 				codeRefs := ExtractDocumentCodeRefs(doc)
-				for _, missingRef := range FindMissingCodeRefs(codeRefs, l.codeRoots) {
+				for _, missingRef := range findMissingCodeRefsWithRemote(codeRefs, l.codeRoots, l.remoteFiles) {
 					issues = append(issues, LintIssue{
 						Kind:     LintIssueCodeDrift,
 						Severity: LintSeverityWarning,
@@ -687,14 +714,24 @@ func ExtractDocumentCodeRefs(doc Document) []string {
 // FindMissingCodeRefs checks each normalized repo-relative code path against configured codeRoots.
 // When codeRoots is empty, it returns nil (no false positives in unconfigured workspaces).
 func FindMissingCodeRefs(refs, codeRoots []string) []string {
-	if len(refs) == 0 || len(codeRoots) == 0 {
+	return findMissingCodeRefsWithRemote(refs, codeRoots, nil)
+}
+
+func findMissingCodeRefsWithRemote(refs, codeRoots []string, remoteFiles map[string]struct{}) []string {
+	if len(refs) == 0 || (len(codeRoots) == 0 && len(remoteFiles) == 0) {
 		return nil
 	}
-	var missing []string
+	missing := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		if !codeRefExistsInAnyRoot(ref, codeRoots) {
-			missing = append(missing, ref)
+		if len(remoteFiles) > 0 {
+			if _, ok := remoteFiles[ref]; ok {
+				continue
+			}
 		}
+		if len(codeRoots) > 0 && codeRefExistsInAnyRoot(ref, codeRoots) {
+			continue
+		}
+		missing = append(missing, ref)
 	}
 	return missing
 }

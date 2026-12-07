@@ -18,6 +18,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -975,5 +976,112 @@ func TestForgePRReconcilerTriggersCurateOnMergedMRAndFailsOpen(t *testing.T) {
 	}
 	if !strings.Contains(string(rawDraft), "## 1. Applicable Scenarios & Trigger Signals") {
 		t.Fatalf("expected 5-section SRE runbook headings in auto-curated draft:\n%s", string(rawDraft))
+	}
+}
+
+type stubActivityChannel struct {
+	name   string
+	active bool
+	actor  string
+}
+
+func (c *stubActivityChannel) Name() string { return c.name }
+func (c *stubActivityChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{State: sdk.HealthHealthy}
+}
+func (c *stubActivityChannel) Send(_ context.Context, _, _ string, _ map[string]string) error {
+	return nil
+}
+func (c *stubActivityChannel) HasActorActivitySince(_ context.Context, _, _ string, _ time.Time, _ []string) (bool, string, error) {
+	return c.active, c.actor, nil
+}
+
+type stubSilentTracker struct {
+	syncs []map[string]any
+}
+
+func (t *stubSilentTracker) Name() string { return "multica" }
+func (t *stubSilentTracker) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{State: sdk.HealthHealthy}
+}
+func (t *stubSilentTracker) SyncTask(_ context.Context, _ string, _ string, fields map[string]any) error {
+	t.syncs = append(t.syncs, fields)
+	return nil
+}
+
+func TestRadarAutoResolveRespectsUnreadWatermarkAndSilentClosesTracker(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "RDR", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	task, err := st.CreateTask(ctx, "API 502", "triage", store.TaskStatusPending, "dingtalk", "ISS-99", "req-rdr-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := store.ApprovalPayload{
+		TaskID:          task.ID,
+		SourceChatID:    "cid_rdr_1",
+		SourceMessageID: "msg-1",
+		DraftReply:      "Draft reply",
+		Metadata: map[string]string{
+			"external_id": "ISS-99",
+		},
+	}
+	rawPayload, _ := json.Marshal(payload)
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindDraftReply,
+		TargetAgent: "triage",
+		Subject:     "API 502",
+		PayloadJSON: string(rawPayload),
+		Channel:     "dingtalk",
+		ThreadID:    "dm:owner-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Gate: config.GateConfig{OwnerIDs: []string{"owner-1"}},
+	}
+	ch := &stubActivityChannel{name: "dingtalk", active: true, actor: "owner-1"}
+	tr := &stubSilentTracker{}
+	wm := kernel.NewFollowupWatermarkTracker()
+	wm.RecordFollowup("cid_rdr_1", "msg-followup-2", time.Now().UTC().Add(time.Minute))
+
+	job := NewRadarAutoResolveJob(cfg, st, []sdk.Channel{ch})
+	job.SetTrackers([]sdk.Tracker{tr})
+	job.SetFollowupWatermarks(wm)
+
+	// 1. Blocked while unread followup watermark is active.
+	res1, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if res1.Changed != 0 || len(tr.syncs) != 0 {
+		t.Fatalf("expected unread followup watermark to block auto-resolve, got changed=%d syncs=%d", res1.Changed, len(tr.syncs))
+	}
+
+	// 2. Once followup is consumed, Track B auto-resolves AND silently closes external task (no_wake=true).
+	wm.ConsumeFollowup("cid_rdr_1", "msg-followup-2")
+	res2, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if res2.Changed != 1 {
+		t.Fatalf("expected 1 auto-resolved approval, got %+v", res2)
+	}
+	gotApr, err := st.GetApproval(ctx, apr.ID)
+	if err != nil || gotApr.Status != store.ApprovalResolvedByOwner {
+		t.Fatalf("expected approval resolved_by_owner, got %+v err=%v", gotApr, err)
+	}
+	gotTask, err := st.GetTask(ctx, task.ID)
+	if err != nil || gotTask.Status != store.TaskStatusClosed {
+		t.Fatalf("expected linked task closed, got %+v err=%v", gotTask, err)
+	}
+	if len(tr.syncs) != 1 || tr.syncs[0][sdk.TrackerSyncFieldNoWake] != true || tr.syncs[0]["external_id"] != "ISS-99" {
+		t.Fatalf("expected silent no_wake=true tracker sync for ISS-99, got %+v", tr.syncs)
 	}
 }
