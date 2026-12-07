@@ -1101,6 +1101,53 @@ func (e *Engine) lookupAsyncTask(ctx context.Context, taskID, externalID string)
 	return store.Task{}, false
 }
 
+const taskStatusDone = "done"
+
+func isTerminalTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case store.TaskStatusClosed, store.TaskStatusMerged, store.ScheduledActionStatusCancelled, "canceled", taskStatusDone, store.ScheduledActionStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// findActiveThreadExternalTask locates the newest non-terminal external task bound to (channel, threadID),
+// preferring same-agent tasks when agentName is specified so multi-agent groups do not cross-attach followups.
+func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, threadID, agentName string) (store.Task, asyncDispatchContext, bool) {
+	if e == nil || e.store == nil {
+		return store.Task{}, asyncDispatchContext{}, false
+	}
+	ch := strings.TrimSpace(channel)
+	tid := strings.TrimSpace(threadID)
+	if ch == "" || tid == "" {
+		return store.Task{}, asyncDispatchContext{}, false
+	}
+	tasks, err := e.store.ListTasks(ctx, 100)
+	if err != nil || len(tasks) == 0 {
+		return store.Task{}, asyncDispatchContext{}, false
+	}
+	wantAgent := strings.TrimSpace(agentName)
+	for _, t := range tasks {
+		if isTerminalTaskStatus(t.Status) || strings.TrimSpace(t.ExternalID) == "" {
+			continue
+		}
+		if wantAgent != "" && strings.TrimSpace(t.AgentName) != "" && !strings.EqualFold(strings.TrimSpace(t.AgentName), wantAgent) {
+			continue
+		}
+		ac, ok := e.loadAsyncDispatchContext(ctx, t.ID)
+		if !ok {
+			continue
+		}
+		taskCh := strings.TrimSpace(nonEmpty(ac.Channel, t.Channel))
+		taskThread := strings.TrimSpace(nonEmpty(ac.ThreadID, ac.SourceChatID))
+		if strings.EqualFold(taskCh, ch) && taskThread == tid {
+			return t, ac, true
+		}
+	}
+	return store.Task{}, asyncDispatchContext{}, false
+}
+
 // IngestTrackerRecord ingests a structured WatchableTracker completion record directly into
 // the kernel approval pipeline, emitting an owner DM draft_reply approval card.
 func (e *Engine) IngestTrackerRecord(ctx context.Context, trackerName string, rec sdk.TrackerRecord) (HandleResult, error) {

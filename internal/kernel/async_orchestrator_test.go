@@ -499,3 +499,88 @@ func TestAsyncOrchestratorDraftSendClosesWithNoWake(t *testing.T) {
 		t.Fatalf("expected Tracker.SyncTask called with no_wake=true, got %+v", backend.syncs)
 	}
 }
+
+func TestAutoAttachInboundThreadFollowupAndTrackASilentClose(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, backend, _ := newAsyncTestSetup(t)
+
+	// 1. Dispatch initial async external task in (dingtalk, cid_auto_flw).
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-auto-1",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_auto_flw",
+		Kind:     "message",
+		Text:     "/triage payment worker 502 error trace_id=abc123",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-auto-1",
+		},
+	})
+	if err != nil || dispRes.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("initial dispatch failed: %+v err=%v", dispRes, err)
+	}
+	taskID := dispRes.Dispatch.Metadata["task_id"]
+
+	// 2. Subsequent inbound message in the same thread WITHOUT explicit followup_task_id
+	// must automatically attach to the active external task and call AppendFollowup!
+	flwRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-auto-2",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_auto_flw",
+		Kind:     "message",
+		Text:     "/triage also seeing retry spike on trace_id=abc123",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-auto-2",
+		},
+	})
+	if err != nil || flwRes.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("auto-attached followup failed: %+v err=%v", flwRes, err)
+	}
+	if len(backend.followups) != 1 || backend.followups[0].ExternalID != "ISS-42" {
+		t.Fatalf("expected 1 auto-attached AppendFollowup to ISS-42, got %+v", backend.followups)
+	}
+
+	// 3. Ingest completion report -> pending draft approval in cid_auto_flw.
+	ingRes, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-auto-1",
+		TaskID:     taskID,
+		ExternalID: "ISS-42",
+		Title:      "Payment worker 502",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Pool exhausted.",
+			AgentName:  "triage",
+		},
+		Hash: "h-auto-1",
+	})
+	if err != nil || ingRes.Approval == nil {
+		t.Fatalf("IngestTrackerRecord failed: %+v err=%v", ingRes, err)
+	}
+
+	// 4. Owner replies directly in group (Track A) -> resolves approval AND silently closes external task (no_wake=true).
+	resolved, err := eng.ObserveOwnerGroupActivity(ctx, sdk.Event{
+		ID:        "evt-owner-reply-1",
+		Channel:   "dingtalk",
+		ActorID:   "owner-1",
+		ThreadID:  "cid_auto_flw",
+		Kind:      "message",
+		Text:      "Handled directly, restarting pool now.",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+		},
+	})
+	if err != nil || resolved != 1 {
+		t.Fatalf("expected Track A to resolve 1 approval, got resolved=%d err=%v", resolved, err)
+	}
+	task, err := st.GetTask(ctx, taskID)
+	if err != nil || task.Status != store.TaskStatusClosed {
+		t.Fatalf("expected task closed after Track A owner reply, got %+v err=%v", task, err)
+	}
+	if len(backend.syncs) != 1 || backend.syncs[0].fields[sdk.TrackerSyncFieldNoWake] != true {
+		t.Fatalf("expected silent no_wake=true tracker sync on Track A resolve, got %+v", backend.syncs)
+	}
+}

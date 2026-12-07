@@ -504,6 +504,17 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 		)
 		ch := e.resolveChannelWithContext(ctx, nonEmpty(updated.Channel, ev.Channel))
 		NotifyAutoResolvedCard(ctx, ch, updated, ev.ActorID)
+		taskID := strings.TrimSpace(nonEmpty(cand.payload.TaskID, cand.payload.Metadata["task_id"]))
+		extID := strings.TrimSpace(cand.payload.Metadata["external_id"])
+		if taskID == "" && extID == "" {
+			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, nonEmpty(updated.Channel, ev.Channel), targetThread, updated.TargetAgent); found {
+				taskID = activeTask.ID
+				extID = activeTask.ExternalID
+			}
+		}
+		if taskID != "" || extID != "" {
+			e.closeAndSyncExternalTask(ctx, taskID, extID, store.ApprovalResolvedByOwner, ev.ActorID)
+		}
 	}
 	if resolved > 0 {
 		e.InvalidateMenuCache()

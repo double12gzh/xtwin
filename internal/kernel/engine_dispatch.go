@@ -343,6 +343,16 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
 
+	if strings.TrimSpace(meta["followup_task_id"]) == "" && strings.TrimSpace(meta["followup_external_id"]) == "" &&
+		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), metaFlagTrue) {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
+			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, ev.Channel, ev.ThreadID, route.AgentName); found {
+				meta["followup_task_id"] = activeTask.ID
+				meta["followup_external_id"] = activeTask.ExternalID
+			}
+		}
+	}
+
 	if followupTaskID, followupExtID := strings.TrimSpace(meta["followup_task_id"]), strings.TrimSpace(meta["followup_external_id"]); followupTaskID != "" || followupExtID != "" {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
 			splitHandled, exit := e.evaluateFollowupGateStage(ctx, p, followupTaskID, followupExtID)
@@ -463,6 +473,18 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 		return sdk.DispatchResult{}, &stageExit{err: wtErr}
 	}
 	defer releaseWT()
+
+	if !agentCfg.IsolateWorktree && e.store != nil && strings.TrimSpace(meta["task_id"]) == "" {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && !strings.EqualFold(strings.TrimSpace(execImpl.Name()), "echo") {
+			if _, bindErr := EnsureDispatchTask(ctx, e.store, route.AgentName, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta); bindErr != nil {
+				logger.Warn(ctx, "failed ensuring dispatch task binding for solo executor",
+					zap.String("agent", route.AgentName),
+					zap.String("executor", execImpl.Name()),
+					zap.String("error", logger.RedactSecrets(bindErr.Error())),
+				)
+			}
+		}
+	}
 
 	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
 	req := sdk.DispatchRequest{
