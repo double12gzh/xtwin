@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -478,7 +479,44 @@ func TestMenuSnapshotCacheMonotonicRevisionAndImmediateInvalidation(t *testing.T
 	}
 }
 
-func TestMenuChannelHealthWarningAndDangerBannerWithTimeout(t *testing.T) {
+type stubStreamStatusChannel struct {
+	stubMenuHealthChannel
+	connected atomic.Bool
+}
+
+func (c *stubStreamStatusChannel) IsStreamConnected() bool {
+	return c.connected.Load()
+}
+
+type fakeMenuDraftChannel struct {
+	mu           sync.Mutex
+	sentThreads  []string
+	sentTexts    []string
+	updatedCards []sdk.ActionOutcome
+}
+
+func (f *fakeMenuDraftChannel) Name() string { return "dingtalk" }
+func (f *fakeMenuDraftChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sentThreads = append(f.sentThreads, threadID)
+	f.sentTexts = append(f.sentTexts, text)
+	return nil
+}
+func (f *fakeMenuDraftChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "dingtalk", Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+func (f *fakeMenuDraftChannel) SendApprovalCard(_ context.Context, _ string, _ sdk.ApprovalCard) (string, error) {
+	return "biz_menu_draft_1", nil
+}
+func (f *fakeMenuDraftChannel) UpdateCallbackCard(_ context.Context, _ string, outcome sdk.ActionOutcome, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updatedCards = append(f.updatedCards, outcome)
+	return nil
+}
+
+func TestMenuSWRHealthSnapshotStreamDisconnectedAndZeroSubprocessBlocking(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
 	cfg := &config.Config{
@@ -497,42 +535,7 @@ func TestMenuChannelHealthWarningAndDangerBannerWithTimeout(t *testing.T) {
 
 	eng := NewEngine(cfg, st, nil)
 
-	// 1. Healthy channel -> no warning banner.
-	healthyCh := &stubMenuHealthChannel{name: "dingtalk", state: sdk.HealthHealthy, detail: "dws ready"}
-	resOK, err := eng.HandleEvent(WithSourceChannel(ctx, healthyCh), sdk.Event{
-		ID:      "ev-hlth-ok",
-		Channel: "dingtalk",
-		ActorID: "u_owner",
-		Text:    "/menu",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(resOK.MenuCard.Markdown, "Channel Notice") {
-		t.Fatalf("unexpected Channel Notice on healthy channel: %s", resOK.MenuCard.Markdown)
-	}
-
-	// 2. Warning channel (e.g. foreign_consumer_on_bus) -> prepends `> ⚠️ **Channel Notice**: <detail>` at top!
-	warnCh := &stubMenuHealthChannel{
-		name:   "dingtalk",
-		state:  sdk.HealthWarning,
-		detail: "foreign_consumer_on_bus (pid=9876, event=user_im_message_receive_at)",
-	}
-	resWarn, err := eng.HandleEvent(WithSourceChannel(ctx, warnCh), sdk.Event{
-		ID:      "ev-hlth-warn",
-		Channel: "dingtalk",
-		ActorID: "u_owner",
-		Text:    "/menu",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantWarnPrefix := "> ⚠️ **Channel Notice**: foreign_consumer_on_bus (pid=9876, event=user_im_message_receive_at)"
-	if !strings.HasPrefix(resWarn.MenuCard.Markdown, wantWarnPrefix) {
-		t.Fatalf("expected MenuCard.Markdown to start with %q, got:\n%s", wantWarnPrefix, resWarn.MenuCard.Markdown)
-	}
-
-	// 3. Danger channel -> prepends `> ⚠️ **Channel Notice**: <detail>`, and enforces <=1.5s timeout on slow Health(ctx)!
+	// 1. Slow channel (5s Health delay) MUST NOT block `/menu` rendering (zero synchronous subprocess blocking).
 	slowCh := &stubMenuHealthChannel{
 		name:   "feishu",
 		state:  sdk.HealthDanger,
@@ -541,7 +544,7 @@ func TestMenuChannelHealthWarningAndDangerBannerWithTimeout(t *testing.T) {
 	}
 	start := time.Now()
 	resSlow, err := eng.HandleEvent(WithSourceChannel(ctx, slowCh), sdk.Event{
-		ID:      "ev-hlth-slow",
+		ID:      "ev-hlth-slow-swr",
 		Channel: "feishu",
 		ActorID: "u_owner",
 		Text:    "/menu",
@@ -550,10 +553,529 @@ func TestMenuChannelHealthWarningAndDangerBannerWithTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed > 2500*time.Millisecond {
-		t.Fatalf("expected channel Health(ctx) bounded by 1.5s timeout, took %v", elapsed)
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("expected zero subprocess blocking on /menu, took %v", elapsed)
 	}
-	if !strings.HasPrefix(resSlow.MenuCard.Markdown, "> ⚠️ **Channel Notice**:") {
-		t.Fatalf("expected timeout fallback Channel Notice at top of Markdown, got:\n%s", resSlow.MenuCard.Markdown)
+	if resSlow.MenuCard == nil {
+		t.Fatal("expected non-nil MenuCard")
+	}
+
+	// 2. Background SWR refresh populates warning snapshot (with secret redaction); `/menu` renders top `⚠️` banner.
+	warnCh := &stubMenuHealthChannel{
+		name:   "dingtalk",
+		state:  sdk.HealthWarning,
+		detail: "foreign_consumer_on_bus (pid=9876, token=sk-secret-token-123456)",
+	}
+	eng.RefreshMenuHealth(ctx, warnCh)
+	resWarn, err := eng.HandleEvent(WithSourceChannel(ctx, warnCh), sdk.Event{
+		ID:      "ev-hlth-warn-swr",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(resWarn.MenuCard.Markdown, "> ⚠️ **Channel Notice**: foreign_consumer_on_bus (pid=9876") {
+		t.Fatalf("expected SWR warning Channel Notice at top of Markdown, got:\n%s", resWarn.MenuCard.Markdown)
+	}
+	if strings.Contains(resWarn.MenuCard.Markdown, "sk-secret-token-123456") {
+		t.Fatalf("expected secret redacted from Channel Notice, got:\n%s", resWarn.MenuCard.Markdown)
+	}
+
+	// 3. StreamStatusChannel disconnected -> renders top `⚠️` degraded banner even when SWR health snapshot is healthy!
+	streamCh := &stubStreamStatusChannel{
+		stubMenuHealthChannel: stubMenuHealthChannel{name: "dingtalk", state: sdk.HealthHealthy, detail: "dws ready"},
+	}
+	streamCh.connected.Store(false)
+	eng.RefreshMenuHealth(ctx, streamCh)
+	resDisc, err := eng.HandleEvent(WithSourceChannel(ctx, streamCh), sdk.Event{
+		ID:      "ev-hlth-stream-disc",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(resDisc.MenuCard.Markdown, "> ⚠️ **Channel Notice**: stream disconnected") {
+		t.Fatalf("expected stream disconnected warning banner at top, got:\n%s", resDisc.MenuCard.Markdown)
+	}
+
+	// 4. StreamStatusChannel connected + healthy SWR snapshot -> no Channel Notice banner.
+	streamCh.connected.Store(true)
+	resOK, err := eng.HandleEvent(WithSourceChannel(ctx, streamCh), sdk.Event{
+		ID:      "ev-hlth-stream-ok",
+		Channel: "dingtalk",
+		ActorID: "u_owner",
+		Text:    "/menu",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resOK.MenuCard.Markdown, "Channel Notice") {
+		t.Fatalf("unexpected Channel Notice when stream connected & SWR healthy: %s", resOK.MenuCard.Markdown)
+	}
+}
+
+func TestMenuExpiredAndPostRestartRecoveryAndRedactedCallbackError(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng := NewEngine(cfg, st, nil)
+
+	// 1. Expired/post-restart mnu_* token produces recovery MenuCard with `🔄 刷新菜单` button!
+	resExpired, expErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-menu-expired-1",
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm:u_owner",
+		Kind:     "card",
+		Metadata: map[string]string{
+			"menu_intent_id": "mnu_deadbeef1234",
+		},
+	})
+	if !errors.Is(expErr, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for expired mnu_* token, got %v", expErr)
+	}
+	if resExpired.MenuCard == nil || len(resExpired.MenuCard.Buttons) != 1 || resExpired.MenuCard.Buttons[0].Label != "🔄 刷新菜单" {
+		t.Fatalf("expected in-place recovery MenuCard with 🔄 刷新菜单 button, got %+v", resExpired.MenuCard)
+	}
+	if !strings.Contains(resExpired.MenuCard.Markdown, "菜单已过期") {
+		t.Fatalf("expected expired menu prompt in Markdown, got %s", resExpired.MenuCard.Markdown)
+	}
+
+	// Clicking the recovery button reloads the live `/menu` page cleanly.
+	refreshTok := resExpired.MenuCard.Buttons[0].IntentID
+	resReloaded, reloadErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-menu-reload-1",
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm:u_owner",
+		Kind:     "card",
+		Metadata: map[string]string{
+			"menu_intent_id": refreshTok,
+		},
+	})
+	if reloadErr != nil || resReloaded.MenuCard == nil || !strings.Contains(resReloaded.MenuCard.Title, "Control Menu") {
+		t.Fatalf("expected recovery refresh button to restore live /menu, got res=%+v err=%v", resReloaded, reloadErr)
+	}
+
+	// 2. Callback execution error surfaces redacted reason onto the returned MenuCard status area.
+	badTok := eng.ensureMenuRegistry().Register(MenuIntent{
+		Kind:  MenuIntentApprove,
+		Page:  1,
+		Value: "T-APR-MISSING-sk-secret-999999",
+	})
+	resFail, failErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-menu-fail-1",
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm:u_owner",
+		Kind:     "card",
+		Metadata: map[string]string{
+			"menu_intent_id": badTok,
+		},
+	})
+	if failErr == nil || resFail.MenuCard == nil {
+		t.Fatalf("expected error + status MenuCard on failed callback, got res=%+v err=%v", resFail, failErr)
+	}
+	if !strings.Contains(resFail.MenuCard.Markdown, "⚠️ **Action Failed**:") {
+		t.Fatalf("expected Action Failed banner on MenuCard, got:\n%s", resFail.MenuCard.Markdown)
+	}
+	if strings.Contains(resFail.MenuCard.Markdown, "sk-secret-999999") {
+		t.Fatalf("expected secret token redacted on MenuCard failure banner, got:\n%s", resFail.MenuCard.Markdown)
+	}
+}
+
+func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask", AdmissionMode: config.AdmissionModeAuto},
+		},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	draftCh := &fakeMenuDraftChannel{}
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterChannel(draftCh)
+	for _, ex := range builtin.DefaultExecutors(cfg) {
+		_ = reg.RegisterExecutor(ex)
+	}
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(cfg, st, host)
+
+	// Seed draft_reply approval and pending scheduled action.
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Check latency spike", ApprovalPayload{
+		SourceKind:   sdk.SourceKindIMGroup,
+		SourceChatID: "cid_src_1",
+		DraftReply:   "initial proposed draft",
+	}, "dingtalk", "dm:u_owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched, err := st.CreateScheduledAction(ctx, store.ScheduledAction{
+		TargetAgent: "assistant",
+		Channel:     "dingtalk",
+		ThreadID:    "cid_src_1",
+		Prompt:      "follow up on deployment",
+		RunAt:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		CreatedBy:   "u_owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Root menu -> open Preview #1 -> InputField prefilled & Confirm Send passes edited_draft_reply!
+	rootRes, err := eng.HandleEvent(ctx, sdk.Event{ID: "ev-exp-root", Channel: "dingtalk", ActorID: "u_owner", Text: "/menu"})
+	if err != nil || rootRes.MenuCard == nil {
+		t.Fatalf("/menu failed: %v", err)
+	}
+	var previewAprTok, controlsTok, schedulesTok string
+	for _, b := range rootRes.MenuCard.Buttons {
+		switch b.Label {
+		case "Preview #1":
+			previewAprTok = b.IntentID
+		case "Controls & Agents":
+			controlsTok = b.IntentID
+		case "Schedules":
+			schedulesTok = b.IntentID
+		}
+	}
+	if previewAprTok == "" || controlsTok == "" || schedulesTok == "" {
+		t.Fatalf("missing expanded menu buttons: %+v", rootRes.MenuCard.Buttons)
+	}
+
+	prevRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-prev-apr", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": previewAprTok},
+	})
+	if err != nil || prevRes.MenuCard == nil || prevRes.MenuCard.InputField == nil || prevRes.MenuCard.InputField.DefaultValue != "initial proposed draft" {
+		t.Fatalf("expected approval preview with prefilled InputField, got %+v err=%v", prevRes.MenuCard, err)
+	}
+	var confirmSendTok string
+	for _, b := range prevRes.MenuCard.Buttons {
+		if b.Label == "Confirm Send" && b.CollectInput {
+			confirmSendTok = b.IntentID
+		}
+	}
+	if confirmSendTok == "" {
+		t.Fatalf("expected Confirm Send button with CollectInput=true, got %+v", prevRes.MenuCard.Buttons)
+	}
+
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-confirm-apr", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{
+			"menu_intent_id":     confirmSendTok,
+			"edited_draft_reply": "edited inline reply via A2UI TextField",
+		},
+	}); err != nil {
+		t.Fatalf("confirm send failed: %v", err)
+	}
+	draftCh.mu.Lock()
+	gotTexts := append([]string(nil), draftCh.sentTexts...)
+	draftCh.mu.Unlock()
+	if len(gotTexts) != 1 || !strings.Contains(gotTexts[0], "edited inline reply via A2UI TextField") {
+		t.Fatalf("expected edited inline draft delivered, got %+v", gotTexts)
+	}
+
+	// 2. Schedules subpage -> Preview -> Confirm Cancel!
+	schedRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-sched-list", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": schedulesTok},
+	})
+	if err != nil || schedRes.MenuCard == nil || !strings.Contains(schedRes.MenuCard.Markdown, sched.ID) {
+		t.Fatalf("expected schedule %s listed on Schedules subpage, got %+v err=%v", sched.ID, schedRes.MenuCard, err)
+	}
+	var cancelPrevTok string
+	for _, b := range schedRes.MenuCard.Buttons {
+		if b.Label == "Cancel "+sched.ID {
+			cancelPrevTok = b.IntentID
+		}
+	}
+	if cancelPrevTok == "" {
+		t.Fatalf("expected Cancel %s button, got %+v", sched.ID, schedRes.MenuCard.Buttons)
+	}
+	schedPrevRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-sched-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": cancelPrevTok},
+	})
+	if err != nil || schedPrevRes.MenuCard == nil {
+		t.Fatalf("schedule cancel preview failed: %v", err)
+	}
+	var cancelConfirmTok string
+	for _, b := range schedPrevRes.MenuCard.Buttons {
+		if b.Label == "Confirm Cancel "+sched.ID {
+			cancelConfirmTok = b.IntentID
+		}
+	}
+	if cancelConfirmTok == "" {
+		t.Fatalf("expected Confirm Cancel %s button, got %+v", sched.ID, schedPrevRes.MenuCard.Buttons)
+	}
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-sched-confirm", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": cancelConfirmTok},
+	}); err != nil {
+		t.Fatalf("schedule cancel confirm failed: %v", err)
+	}
+	updatedSched, _ := st.GetScheduledAction(ctx, sched.ID)
+	if updatedSched.Status != store.ScheduledActionStatusCancelled {
+		t.Fatalf("expected scheduled action cancelled, got %s", updatedSched.Status)
+	}
+
+	// 3. Controls & Agents subpage -> 3-state Gate (AUTO_LOW_RISK) & per-agent observe/active toggle!
+	ctrlRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-ctrl", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": controlsTok},
+	})
+	if err != nil || ctrlRes.MenuCard == nil {
+		t.Fatalf("controls subpage failed: %v", err)
+	}
+	var gateLowTok, agentObsTok string
+	for _, b := range ctrlRes.MenuCard.Buttons {
+		if b.Label == "Set Gate: AUTO_LOW_RISK" {
+			gateLowTok = b.IntentID
+		}
+		if b.Label == "assistant -> observe" {
+			agentObsTok = b.IntentID
+		}
+	}
+	if gateLowTok == "" || agentObsTok == "" {
+		t.Fatalf("missing 3-state gate or agent toggle buttons: %+v", ctrlRes.MenuCard.Buttons)
+	}
+	// Step 1 -> Step 2 for Gate AUTO_LOW_RISK
+	gPrev, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-g-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": gateLowTok},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-g-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": gPrev.MenuCard.Buttons[0].IntentID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gs, _ := st.GetGateState(ctx)
+	if gs.Mode != config.GateAutoLowRisk {
+		t.Fatalf("expected GateMode=AUTO_LOW_RISK, got %s", gs.Mode)
+	}
+
+	// Step 1 -> Step 2 for assistant -> observe
+	aPrev, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-a-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": agentObsTok},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aConfRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-a-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": aPrev.MenuCard.Buttons[0].IntentID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsEvRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-obs-run", Channel: "dingtalk", ActorID: "u_owner", Text: "/ask ping",
+	})
+	if err != nil || obsEvRes.Status != "observe_shadow" {
+		t.Fatalf("expected assistant in observe_shadow after toggle, got status=%s err=%v", obsEvRes.Status, err)
+	}
+
+	// Toggle back assistant -> active (persisted across NewEngine restart too!)
+	engRestarted := NewEngine(cfg, st, host)
+	if mode := engRestarted.resolveAgentAdmissionMode("assistant"); mode != config.AdmissionModeObserve {
+		t.Fatalf("expected persisted observe mode after restart, got %s", mode)
+	}
+	var agentActTok string
+	for _, b := range aConfRes.MenuCard.Buttons {
+		if b.Label == "assistant -> active" {
+			agentActTok = b.IntentID
+		}
+	}
+	if agentActTok == "" {
+		t.Fatalf("expected assistant -> active button after switching to observe, got %+v", aConfRes.MenuCard.Buttons)
+	}
+	aPrev2, _ := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-a2-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": agentActTok},
+	})
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-a2-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{"menu_intent_id": aPrev2.MenuCard.Buttons[0].IntentID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	actEvRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-exp-act-run", Channel: "dingtalk", ActorID: "u_owner", Text: "/ask ping again",
+	})
+	if err != nil || actEvRes.Status != "ok" {
+		t.Fatalf("expected assistant active after toggle back, got status=%s err=%v", actEvRes.Status, err)
+	}
+	_ = apr
+}
+
+func TestIMControlCommandsApproveRejectReplyAndDMQuoteQuickApproval(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"u_owner"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	draftCh := &fakeMenuDraftChannel{}
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterChannel(draftCh)
+	for _, ex := range builtin.DefaultExecutors(cfg) {
+		_ = reg.RegisterExecutor(ex)
+	}
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(cfg, st, host)
+
+	aprTask, _ := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Deploy patch", ApprovalPayload{Prompt: "deploy patch"}, "dingtalk", "dm:u_owner")
+	aprReject, _ := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Drop table", ApprovalPayload{Prompt: "drop"}, "dingtalk", "dm:u_owner")
+	aprReply, _ := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Answer group", ApprovalPayload{
+		SourceKind:   sdk.SourceKindIMGroup,
+		SourceChatID: "cid_grp_1",
+		DraftReply:   "original draft",
+	}, "dingtalk", "dm:u_owner")
+	aprQuoteApprove, _ := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Quote approve", ApprovalPayload{
+		SourceKind:   sdk.SourceKindIMGroup,
+		SourceChatID: "cid_grp_2",
+		DraftReply:   "quote-approved reply",
+	}, "dingtalk", "dm:u_owner")
+	aprQuoteReject, _ := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "assistant", "Quote reject", ApprovalPayload{Prompt: "noop"}, "dingtalk", "dm:u_owner")
+
+	// 1. Non-owner /approve must be rejected with ErrUnauthorized.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-im-unauth", Channel: "dingtalk", ActorID: "u_intruder", Text: "/approve " + aprTask.ID,
+	}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner /approve, got %v", err)
+	}
+
+	// 2. Owner /approve <APR-ID> approves & dispatches task_dispatch approval.
+	resApr, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-im-apr", Channel: "dingtalk", ActorID: "u_owner", Text: "/approve " + aprTask.ID,
+	})
+	if err != nil || !strings.Contains(resApr.Reply, "approved") {
+		t.Fatalf("expected /approve success, got res=%+v err=%v", resApr, err)
+	}
+	gotApr, _ := st.GetApproval(ctx, aprTask.ID)
+	if gotApr.Status != store.ApprovalApproved {
+		t.Fatalf("expected %s approved, got %s", aprTask.ID, gotApr.Status)
+	}
+
+	// 3. Owner /reject <APR-ID> rejects approval.
+	resRej, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-im-rej", Channel: "dingtalk", ActorID: "u_owner", Text: "/reject " + aprReject.ID + " risky",
+	})
+	if err != nil || !strings.Contains(resRej.Reply, "rejected") {
+		t.Fatalf("expected /reject success, got res=%+v err=%v", resRej, err)
+	}
+	gotRej, _ := st.GetApproval(ctx, aprReject.ID)
+	if gotRej.Status != store.ApprovalRejected {
+		t.Fatalf("expected %s rejected, got %s", aprReject.ID, gotRej.Status)
+	}
+
+	// 4. Owner /reply <APR-ID> <text> sends edited draft reply to source thread.
+	resRep, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-im-reply", Channel: "dingtalk", ActorID: "u_owner", Text: "/reply " + aprReply.ID + " Fixed in v2.1",
+	})
+	if err != nil || !strings.Contains(resRep.Reply, "sent") {
+		t.Fatalf("expected /reply success, got res=%+v err=%v", resRep, err)
+	}
+
+	// 5. DM quote quick-approval ("通过") & quick-rejection ("拒绝").
+	resQApr, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-dm-q-apr",
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm:u_owner",
+		Text:     "通过",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeDirect,
+			sdk.MetaKeyQuotedText: "Draft Reply Confirmation | " + aprQuoteApprove.ID,
+		},
+	})
+	if err != nil || !strings.Contains(resQApr.Reply, "sent") {
+		t.Fatalf("expected DM quote quick-approval success, got res=%+v err=%v", resQApr, err)
+	}
+	gotQApr, _ := st.GetApproval(ctx, aprQuoteApprove.ID)
+	if gotQApr.Status != store.ApprovalApproved {
+		t.Fatalf("expected %s approved via DM quote, got %s", aprQuoteApprove.ID, gotQApr.Status)
+	}
+
+	resQRej, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-dm-q-rej",
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm:u_owner",
+		Text:     "拒绝",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeDirect,
+			sdk.MetaKeyQuotedText: "Approval Required | " + aprQuoteReject.ID,
+		},
+	})
+	if err != nil || !strings.Contains(resQRej.Reply, "rejected") {
+		t.Fatalf("expected DM quote quick-rejection success, got res=%+v err=%v", resQRej, err)
+	}
+	gotQRej, _ := st.GetApproval(ctx, aprQuoteReject.ID)
+	if gotQRej.Status != store.ApprovalRejected {
+		t.Fatalf("expected %s rejected via DM quote, got %s", aprQuoteReject.ID, gotQRej.Status)
+	}
+
+	// 6. Normal DM quote without approval ID is NOT treated as an approval command.
+	if route := eng.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ActorID:  "u_owner",
+		ThreadID: "dm:u_owner",
+		Text:     "好的",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeDirect,
+			sdk.MetaKeyQuotedText: "Normal assistant answer without approval reference",
+		},
+	}); route.Mode == RouteModeControl {
+		t.Fatalf("expected non-approval DM quote NOT routed as control, got %+v", route)
 	}
 }

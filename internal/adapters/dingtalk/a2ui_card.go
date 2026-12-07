@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ const (
 	a2uiProtocolVersion   = "v1.0"
 	a2uiPublicCatalogURL  = "https://dingtalk.com/card/a2ui/catalogs/public/catalog.json"
 	flowStatusProcessing  = "PROCESSING"
+	flowStatusInputting   = "INPUTTING"
 	flowStatusFinish      = "FINISH"
 	flowStatusError       = "ERROR"
 	maxActiveCards        = 20
@@ -47,10 +49,17 @@ const (
 
 // CardButtonSpec describes one interactive button rendered inside an A2UI v1.0 card.
 type CardButtonSpec struct {
-	Label   string         `json:"label"`
-	Action  string         `json:"action"`
-	Primary bool           `json:"primary,omitempty"`
-	Context map[string]any `json:"context,omitempty"`
+	Label        string         `json:"label"`
+	Action       string         `json:"action"`
+	Primary      bool           `json:"primary,omitempty"`
+	CollectInput bool           `json:"collect_input,omitempty"`
+	Context      map[string]any `json:"context,omitempty"`
+}
+
+type a2uiFieldSpec struct {
+	Label        string
+	InitialValue string
+	LongText     bool
 }
 
 type activeCardState struct {
@@ -470,8 +479,15 @@ func LayoutActionButtons(idPrefix string, specs []CardButtonSpec) (components []
 		evObj := map[string]any{
 			"name": actName,
 		}
-		if len(spec.Context) > 0 {
-			evObj["context"] = spec.Context
+		if len(spec.Context) > 0 || spec.CollectInput {
+			ctxCopy := make(map[string]any, len(spec.Context)+1)
+			for k, v := range spec.Context {
+				ctxCopy[k] = v
+			}
+			if spec.CollectInput {
+				ctxCopy["value"] = map[string]any{"path": "/value"}
+			}
+			evObj["context"] = ctxCopy
 		}
 		btnVariant := buttonVariantDefault
 		if spec.Primary {
@@ -535,8 +551,8 @@ func EncodeA2UIMessages(msgs []map[string]any) (string, error) {
 	return string(outer), nil
 }
 
-func buildA2UICardComponents(title, markdownBody string, buttons []CardButtonSpec) []map[string]any {
-	children := make([]string, 0, 2+numActionSlots)
+func buildA2UICardComponentsWithField(title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec) []map[string]any {
+	children := make([]string, 0, 3+numActionSlots)
 	children = append(children, "title", "body")
 
 	comps := []map[string]any{
@@ -550,6 +566,21 @@ func buildA2UICardComponents(title, markdownBody string, buttons []CardButtonSpe
 			"component": "Markdown",
 			"content":   nonEmpty(markdownBody, "-"),
 		},
+	}
+
+	if field != nil {
+		variant := "shortText"
+		if field.LongText {
+			variant = "longText"
+		}
+		children = append(children, "input")
+		comps = append(comps, map[string]any{
+			"id":        "input",
+			"component": "TextField",
+			"label":     nonEmpty(field.Label, "Edit Reply"),
+			"value":     map[string]any{"path": "/value"},
+			"variant":   variant,
+		})
 	}
 
 	var btnChildren []string
@@ -591,8 +622,16 @@ func buildA2UICardComponents(title, markdownBody string, buttons []CardButtonSpe
 
 // BuildNewA2UICardMessages constructs a complete 3-message A2UI v1.0 card initialization array.
 func BuildNewA2UICardMessages(surfaceID, title, markdownBody string, buttons []CardButtonSpec) []map[string]any {
+	return buildNewA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, nil)
+}
+
+func buildNewA2UICardMessagesWithField(surfaceID, title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec) []map[string]any {
 	sid := sanitizeSurfaceID(nonEmpty(surfaceID, "xtwin-card"))
-	allComps := buildA2UICardComponents(title, markdownBody, buttons)
+	allComps := buildA2UICardComponentsWithField(title, markdownBody, buttons, field)
+	model := map[string]any{}
+	if field != nil {
+		model["value"] = field.InitialValue
+	}
 
 	return []map[string]any{
 		{
@@ -607,7 +646,7 @@ func BuildNewA2UICardMessages(surfaceID, title, markdownBody string, buttons []C
 			"updateDataModel": map[string]any{
 				"surfaceId": sid,
 				"path":      "/",
-				"value":     map[string]any{},
+				"value":     model,
 			},
 		},
 		{
@@ -622,18 +661,31 @@ func BuildNewA2UICardMessages(surfaceID, title, markdownBody string, buttons []C
 
 // BuildDeltaA2UICardMessages constructs an in-place A2UI v1.0 delta update (`updateComponents` only, no `createSurface`).
 func BuildDeltaA2UICardMessages(surfaceID, title, markdownBody string, buttons []CardButtonSpec) []map[string]any {
-	sid := sanitizeSurfaceID(nonEmpty(surfaceID, "xtwin-card"))
-	allComps := buildA2UICardComponents(title, markdownBody, buttons)
+	return buildDeltaA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, nil)
+}
 
-	return []map[string]any{
-		{
+func buildDeltaA2UICardMessagesWithField(surfaceID, title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec) []map[string]any {
+	sid := sanitizeSurfaceID(nonEmpty(surfaceID, "xtwin-card"))
+	allComps := buildA2UICardComponentsWithField(title, markdownBody, buttons, field)
+	msgs := make([]map[string]any, 0, 2)
+	if field != nil {
+		msgs = append(msgs, map[string]any{
 			"version": a2uiProtocolVersion,
-			"updateComponents": map[string]any{
-				"surfaceId":  sid,
-				"components": allComps,
+			"updateDataModel": map[string]any{
+				"surfaceId": sid,
+				"path":      "/",
+				"value":     map[string]any{"value": field.InitialValue},
 			},
-		},
+		})
 	}
+	msgs = append(msgs, map[string]any{
+		"version": a2uiProtocolVersion,
+		"updateComponents": map[string]any{
+			"surfaceId":  sid,
+			"components": allComps,
+		},
+	})
+	return msgs
 }
 
 // BuildSendA2UICardArgs builds `dws chat message send-a2ui-card` arguments for either a group conversation or direct openDingTalkId.
@@ -699,14 +751,38 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	title := nonEmpty(card.Title, fmt.Sprintf("Approval Required | %s", card.ApprovalID))
 	buttons := buildApprovalButtons(card)
 	if strings.EqualFold(card.Kind, "menu") {
-		existingBiz := ""
+		var (
+			existingBiz string
+			rev         uint64
+			field       *a2uiFieldSpec
+		)
 		if card.Metadata != nil {
 			existingBiz = nonEmpty(card.Metadata["existing_biz_id"], card.Metadata["existing_message_id"])
+			if rawRev := strings.TrimSpace(card.Metadata["menu_revision"]); rawRev != "" {
+				if parsed, pErr := strconv.ParseUint(rawRev, 10, 64); pErr == nil {
+					rev = parsed
+				}
+			}
+			if lbl := strings.TrimSpace(card.Metadata["menu_input_label"]); lbl != "" {
+				field = &a2uiFieldSpec{
+					Label:        lbl,
+					InitialValue: card.Metadata["menu_input_value"],
+					LongText:     strings.EqualFold(strings.TrimSpace(card.Metadata["menu_input_long"]), strTrue),
+				}
+			}
 		}
-		return c.SendMenuCard(ctx, target, existingBiz, title, strings.TrimSpace(card.Summary), buttons)
+		return c.sendMenuCardWithOptions(ctx, target, existingBiz, title, strings.TrimSpace(card.Summary), buttons, rev, field)
+	}
+	var field *a2uiFieldSpec
+	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) && strings.TrimSpace(card.Summary) != "" {
+		field = &a2uiFieldSpec{
+			Label:        "Edit Draft Reply",
+			InitialValue: strings.TrimSpace(card.Summary),
+			LongText:     true,
+		}
 	}
 	md := buildApprovalMarkdown(card)
-	return c.sendAndTrackA2UICard(ctx, target, surfaceID, card.ApprovalID, title, md, buttons)
+	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, card.ApprovalID, title, md, buttons, field)
 }
 
 // UpdateCallbackCard implements sdk.InteractiveChannel via `dws chat message update-a2ui-card`.
@@ -792,19 +868,79 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 
 // SendMenuCard delivers or updates an in-chat `/menu` A2UI card with opaque server-side intent buttons.
 func (c *Channel) SendMenuCard(ctx context.Context, threadID, existingBizID, title, markdownBody string, buttons []CardButtonSpec) (string, error) {
+	return c.sendMenuCardWithOptions(ctx, threadID, existingBizID, title, markdownBody, buttons, 0, nil)
+}
+
+func (c *Channel) lockMenuBiz(key string) func() {
+	if c == nil {
+		return func() {}
+	}
+	k := strings.TrimSpace(key)
+	if k == "" {
+		k = "_default"
+	}
+	c.menuLockMu.Lock()
+	if c.menuBizLocks == nil {
+		c.menuBizLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.menuBizLocks[k]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.menuBizLocks[k] = mu
+	}
+	c.menuLockMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (c *Channel) shouldSkipMenuRevision(bizID string, revision uint64) bool {
+	if c == nil || revision == 0 || strings.TrimSpace(bizID) == "" {
+		return false
+	}
+	c.menuRevMu.Lock()
+	defer c.menuRevMu.Unlock()
+	if c.menuLastRev == nil {
+		return false
+	}
+	prev, ok := c.menuLastRev[bizID]
+	return ok && revision < prev
+}
+
+func (c *Channel) recordMenuRevision(bizID string, revision uint64) {
+	if c == nil || revision == 0 || strings.TrimSpace(bizID) == "" {
+		return
+	}
+	c.menuRevMu.Lock()
+	defer c.menuRevMu.Unlock()
+	if c.menuLastRev == nil {
+		c.menuLastRev = make(map[string]uint64)
+	}
+	if prev, ok := c.menuLastRev[bizID]; !ok || revision > prev {
+		c.menuLastRev[bizID] = revision
+	}
+}
+
+func (c *Channel) sendMenuCardWithOptions(ctx context.Context, threadID, existingBizID, title, markdownBody string, buttons []CardButtonSpec, revision uint64, field *a2uiFieldSpec) (string, error) {
 	if biz := strings.TrimSpace(existingBizID); biz != "" {
+		unlock := c.lockMenuBiz(biz)
+		defer unlock()
+
+		if c.shouldSkipMenuRevision(biz, revision) {
+			return biz, nil
+		}
 		surfaceID := c.ensureCardPool().lookupSurfaceID(biz, menuSurfaceID)
-		contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(surfaceID, title, markdownBody, buttons))
+		contentJSON, err := EncodeA2UIMessages(buildDeltaA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, field))
 		if err != nil {
 			return "", err
 		}
-		args, err := BuildUpdateA2UICardArgs(c.cfg, biz, contentJSON, flowStatusProcessing)
+		args, err := BuildUpdateA2UICardArgs(c.cfg, biz, contentJSON, flowStatusInputting)
 		if err != nil {
 			return "", err
 		}
 		if _, err := c.runJSON(ctx, args); err != nil {
 			return "", err
 		}
+		c.recordMenuRevision(biz, revision)
 		c.trackNewProcessingCard(ctx, activeCardState{
 			BizID:     biz,
 			SurfaceID: surfaceID,
@@ -813,11 +949,21 @@ func (c *Channel) SendMenuCard(ctx context.Context, threadID, existingBizID, tit
 		})
 		return biz, nil
 	}
-	return c.sendAndTrackA2UICard(ctx, threadID, menuSurfaceID, "", title, markdownBody, buttons)
+	unlock := c.lockMenuBiz("new:" + strings.TrimSpace(threadID))
+	defer unlock()
+	bizID, err := c.sendAndTrackA2UICardWithField(ctx, threadID, menuSurfaceID, "", title, markdownBody, buttons, field)
+	if err == nil && bizID != "" {
+		c.recordMenuRevision(bizID, revision)
+	}
+	return bizID, err
 }
 
 func (c *Channel) sendAndTrackA2UICard(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec) (string, error) {
-	contentJSON, err := EncodeA2UIMessages(BuildNewA2UICardMessages(surfaceID, title, markdownBody, buttons))
+	return c.sendAndTrackA2UICardWithField(ctx, threadID, surfaceID, approvalID, title, markdownBody, buttons, nil)
+}
+
+func (c *Channel) sendAndTrackA2UICardWithField(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec) (string, error) {
+	contentJSON, err := EncodeA2UIMessages(buildNewA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, field))
 	if err != nil {
 		return "", err
 	}
@@ -996,10 +1142,11 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 			ctx[k] = v
 		}
 		out = append(out, CardButtonSpec{
-			Label:   act.Label,
-			Action:  act.ID,
-			Primary: act.Style == sdk.ApprovalCardStylePrimary,
-			Context: ctx,
+			Label:        act.Label,
+			Action:       act.ID,
+			Primary:      act.Style == sdk.ApprovalCardStylePrimary,
+			CollectInput: act.ID == sdk.ApprovalActionSendDraftReply && strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) && strings.TrimSpace(card.Summary) != "",
+			Context:      ctx,
 		})
 	}
 	return out

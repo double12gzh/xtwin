@@ -54,6 +54,22 @@ func (e *Engine) resolveKnownAgent(name string) (string, string, bool) {
 }
 
 func (e *Engine) resolveAgentAdmissionMode(agentName string) string {
+	if e != nil {
+		canonical, _, ok := e.resolveKnownAgent(agentName)
+		if !ok {
+			canonical = strings.TrimSpace(agentName)
+		}
+		if reg := e.menuRegistryIfInitialized(); reg != nil {
+			if override := reg.AgentAdmissionMode(canonical); override != "" {
+				return override
+			}
+			if trimmed := strings.TrimSpace(agentName); trimmed != "" && trimmed != canonical {
+				if override := reg.AgentAdmissionMode(trimmed); override != "" {
+					return override
+				}
+			}
+		}
+	}
 	var dp DeclarativeProvider
 	if d, ok := e.plugins.(DeclarativeProvider); ok {
 		dp = d

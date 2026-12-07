@@ -111,6 +111,11 @@ type Channel struct {
 	aliasMu             sync.RWMutex
 	aliasGroups         map[string][]string
 	lastMenuActiveNano  atomic.Int64
+	streamConnected     atomic.Bool
+	menuLockMu          sync.Mutex
+	menuBizLocks        map[string]*sync.Mutex
+	menuRevMu           sync.Mutex
+	menuLastRev         map[string]uint64
 	droppedCache        *droppedMessageCache
 	localLocation       *time.Location
 	limiterMu           sync.RWMutex
@@ -140,6 +145,12 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 
 // Name returns "dingtalk".
 func (c *Channel) Name() string { return channelName }
+
+// IsStreamConnected reports whether the DingTalk `dws event` stream consumer has signaled readiness
+// and is currently connected, reading purely from in-memory atomic state with zero subprocess calls.
+func (c *Channel) IsStreamConnected() bool {
+	return c != nil && c.streamConnected.Load()
+}
 
 // Binary returns the resolved `dws` executable path.
 func (c *Channel) Binary() string { return c.bin }
@@ -540,6 +551,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 }
 
 func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent func(context.Context, sdk.Event)) (ready, rotated bool) {
+	defer c.streamConnected.Store(false)
 	cmd := exec.Command(c.bin, args...) // #nosec G204 -- configured dws binary
 	cmd.Env = dwsEnv()
 	cmd.Stdin = nil
@@ -594,6 +606,7 @@ func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent
 				continue
 			}
 			if strings.Contains(line, "[event] ready ") {
+				c.streamConnected.Store(true)
 				lastActivityNano.Store(time.Now().UTC().UnixNano())
 				readyMu.Lock()
 				sawReady = true
@@ -976,12 +989,20 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	selectedOpt := firstMapString(ctxSources, "selected_option", "selectedOption")
 	selectedOptIdx := firstMapString(ctxSources, "selected_option_index", "selectedOptionIndex")
 	menuIntentID := firstMapString(ctxSources, "menu_intent_id", "intent_id")
+	editedDraftValue := firstMapString(ctxSources, "value", "edited_draft_reply", "editedDraftReply")
+	if editedDraftValue == "" {
+		editedDraftValue = firstNonEmptyString(a2uiEvent["value"], body["value"])
+	}
 
 	meta := map[string]string{
 		metaKeyConversationID: cid,
 		metaKeyBizID:          bizID,
 		metaKeyEventType:      eventTypeCardAction,
 		metaKeySubscribeID:    subID,
+	}
+	if editedDraftValue != "" {
+		meta["edited_draft_reply"] = editedDraftValue
+		meta["context_value"] = editedDraftValue
 	}
 	if bizID != "" {
 		meta[metaKeyCallbackToken] = bizID

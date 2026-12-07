@@ -86,7 +86,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /menu, /digest, /edit <APR-ID> <reply>, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
+		reply = fmt.Sprintf("%s commands: /status, /help, /menu, /digest, /approve <APR-ID>, /reject <APR-ID>, /reply <APR-ID> <text>, /edit <APR-ID> <reply>, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
 			e.cfg.Identity.ReplyPrefix, routes)
 	case ActionMenu:
 		return e.handleMenu(ctx, ev, route, start)
@@ -200,10 +200,6 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if !strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply) {
 			return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("approval %s has kind %q; /edit only supports %s", apr.ID, apr.Kind, store.ApprovalKindDraftReply))
 		}
-		var actMeta map[string]string
-		if IsTrustedControlPlane(ctx) && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI) {
-			actMeta = map[string]string{MetaTrustedControlPlane: metaFlagTrue}
-		}
 		outcome, actErr := e.HandleAction(ctx, sdk.ActionEvent{
 			ApprovalID:       apr.ID,
 			Action:           actionSendDraftReply,
@@ -211,7 +207,94 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			Channel:          ev.Channel,
 			ThreadID:         ev.ThreadID,
 			EditedDraftReply: revisedText,
-			Metadata:         actMeta,
+			Metadata:         trustedControlMeta(ctx, ev),
+		})
+		if actErr != nil {
+			return HandleResult{}, actErr
+		}
+		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
+		gate, _ = e.store.GetGateState(ctx)
+		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+	case ActionApprove:
+		if e.store == nil {
+			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /approve")
+		}
+		aprID := e.resolveControlApprovalID(ctx, ev, route.Arg)
+		if aprID == "" {
+			return HandleResult{}, errcode.ErrParamInvalid.WithMsg("usage: /approve <APR-ID> [optional edited reply]")
+		}
+		apr, getErr := e.store.GetApproval(ctx, aprID)
+		if getErr != nil {
+			return HandleResult{}, getErr
+		}
+		actName, err := resolveMenuApproveActionVerb(apr, strings.TrimSpace(route.Body))
+		if err != nil {
+			return HandleResult{}, err
+		}
+		outcome, actErr := e.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID:       apr.ID,
+			Action:           actName,
+			ActorID:          ev.ActorID,
+			Channel:          ev.Channel,
+			ThreadID:         ev.ThreadID,
+			EditedDraftReply: strings.TrimSpace(route.Body),
+			Metadata:         trustedControlMeta(ctx, ev),
+		})
+		if actErr != nil {
+			return HandleResult{}, actErr
+		}
+		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
+		gate, _ = e.store.GetGateState(ctx)
+		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+	case ActionReject:
+		if e.store == nil {
+			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /reject")
+		}
+		aprID := e.resolveControlApprovalID(ctx, ev, route.Arg)
+		if aprID == "" {
+			return HandleResult{}, errcode.ErrParamInvalid.WithMsg("usage: /reject <APR-ID> [reason]")
+		}
+		apr, getErr := e.store.GetApproval(ctx, aprID)
+		if getErr != nil {
+			return HandleResult{}, getErr
+		}
+		outcome, actErr := e.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID: apr.ID,
+			Action:     sdk.ApprovalActionReject,
+			ActorID:    ev.ActorID,
+			Channel:    ev.Channel,
+			ThreadID:   ev.ThreadID,
+			Metadata:   trustedControlMeta(ctx, ev),
+		})
+		if actErr != nil {
+			return HandleResult{}, actErr
+		}
+		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
+		gate, _ = e.store.GetGateState(ctx)
+		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+	case ActionReply:
+		if e.store == nil {
+			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /reply")
+		}
+		aprID, replyText := e.resolveReplyControlTarget(ctx, ev, route)
+		if aprID == "" {
+			return HandleResult{}, errcode.ErrParamInvalid.WithMsg("usage: /reply <APR-ID> <reply text>")
+		}
+		apr, getErr := e.store.GetApproval(ctx, aprID)
+		if getErr != nil {
+			return HandleResult{}, getErr
+		}
+		if !strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply) {
+			return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("approval %s has kind %q; /reply only supports %s", apr.ID, apr.Kind, store.ApprovalKindDraftReply))
+		}
+		outcome, actErr := e.HandleAction(ctx, sdk.ActionEvent{
+			ApprovalID:       apr.ID,
+			Action:           actionSendDraftReply,
+			ActorID:          ev.ActorID,
+			Channel:          ev.Channel,
+			ThreadID:         ev.ThreadID,
+			EditedDraftReply: replyText,
+			Metadata:         trustedControlMeta(ctx, ev),
 		})
 		if actErr != nil {
 			return HandleResult{}, actErr
@@ -231,4 +314,60 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		GateState:  &gate,
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func trustedControlMeta(ctx context.Context, ev sdk.Event) map[string]string {
+	if IsTrustedControlPlane(ctx) && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI) {
+		return map[string]string{MetaTrustedControlPlane: metaFlagTrue}
+	}
+	return nil
+}
+
+func (e *Engine) resolveControlApprovalID(ctx context.Context, ev sdk.Event, explicitArg string) string {
+	if trimmed := strings.TrimSpace(explicitArg); trimmed != "" {
+		return trimmed
+	}
+	if ev.Metadata != nil {
+		if mID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyApprovalID]); mID != "" {
+			return mID
+		}
+	}
+	_, quoted := SplitQuotedUtterance(ev)
+	if strings.TrimSpace(quoted) != "" {
+		if m := reApprovalID.FindStringSubmatch(quoted); len(m) > 1 {
+			return strings.TrimSpace(m[1])
+		}
+	}
+	if ev.Metadata != nil && e.store != nil {
+		if replyTo := strings.TrimSpace(ev.Metadata[sdk.MetaKeyReplyTo]); replyTo != "" {
+			if pending, err := e.store.ListApprovals(ctx, store.ApprovalPending, 50); err == nil {
+				for _, apr := range pending {
+					if strings.TrimSpace(apr.ExternalRef) == replyTo {
+						return apr.ID
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (e *Engine) resolveReplyControlTarget(ctx context.Context, ev sdk.Event, route RouteResult) (aprID, replyText string) {
+	if explicitID := strings.TrimSpace(route.Arg); explicitID != "" {
+		return explicitID, strings.TrimSpace(route.Body)
+	}
+	rawBody := strings.TrimSpace(route.Body)
+	if rawBody == "" {
+		return "", ""
+	}
+	fields := strings.Fields(rawBody)
+	if len(fields) > 0 && reApprovalID.MatchString(fields[0]) {
+		aprID = strings.TrimSpace(fields[0])
+		rest := strings.TrimSpace(strings.TrimPrefix(rawBody, fields[0]))
+		return aprID, rest
+	}
+	if quotedID := e.resolveControlApprovalID(ctx, ev, ""); quotedID != "" {
+		return quotedID, rawBody
+	}
+	return "", ""
 }

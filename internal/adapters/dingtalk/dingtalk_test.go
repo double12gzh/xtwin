@@ -2259,3 +2259,230 @@ func TestDingTalkPersonalTwinDefaultAITagFalse(t *testing.T) {
 		})
 	}
 }
+
+func TestDingTalkStreamConnectedAtomicState(t *testing.T) {
+	dir := t.TempDir()
+	fakeDWS := filepath.Join(dir, "dws-stream")
+	script := `#!/bin/sh
+echo '[event] ready sub_atomic_1' >&2
+echo '{"type":"user_im_message_receive_at_me","event_id":"evt_sc_1","message_id":"msg_sc_1","conversation_id":"cid_1","sender":"Alice","sender_open_dingtalk_id":"odt_1","content":"ping"}'
+sleep 0.2
+`
+	if err := os.WriteFile(fakeDWS, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, CLIBin: fakeDWS})
+	if ch.IsStreamConnected() {
+		t.Fatal("expected IsStreamConnected=false before consumer starts")
+	}
+
+	args, err := BuildListenArgs(ch.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var connectedDuringEvent atomic.Bool
+	sawReady := ch.runConsumerOnce(ctx, args, func(_ context.Context, _ sdk.Event) {
+		connectedDuringEvent.Store(ch.IsStreamConnected())
+	})
+	if !sawReady {
+		t.Fatal("expected sawReady=true")
+	}
+	if !connectedDuringEvent.Load() {
+		t.Fatal("expected IsStreamConnected=true once [event] ready emitted")
+	}
+	if ch.IsStreamConnected() {
+		t.Fatal("expected IsStreamConnected=false after stream consumer exits")
+	}
+}
+
+func TestDingTalkSendMenuCardKeyedMutexRevisionFenceAndInputting(t *testing.T) {
+	ctx := context.Background()
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_menu_fence"})
+
+	var (
+		mu             sync.Mutex
+		inFlight       int
+		maxConcurrent  int
+		updateCalls    int
+		lastFlowStatus string
+	)
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "update-a2ui-card") {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxConcurrent {
+				maxConcurrent = inFlight
+			}
+			updateCalls++
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--flow-status" {
+					lastFlowStatus = args[i+1]
+				}
+			}
+			mu.Unlock()
+			time.Sleep(15 * time.Millisecond)
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}
+		return `{"success":true,"bizId":"biz_fence_1"}`, "", nil
+	}
+
+	// Revision 5 update succeeds with --flow-status INPUTTING.
+	if _, err := ch.SendApprovalCard(ctx, "cid_menu_fence", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "Menu rev 5",
+		Summary:    "rev 5",
+		Metadata:   map[string]string{"existing_biz_id": "biz_fence_1", "menu_revision": "5"},
+	}); err != nil {
+		t.Fatalf("rev 5 SendApprovalCard failed: %v", err)
+	}
+	if lastFlowStatus != flowStatusInputting {
+		t.Fatalf("expected --flow-status INPUTTING on menu card update, got %q", lastFlowStatus)
+	}
+
+	// Stale revision 3 < 5 must be dropped by monotonic revision fence.
+	if _, err := ch.SendApprovalCard(ctx, "cid_menu_fence", sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      "Menu rev 3 (stale)",
+		Summary:    "rev 3",
+		Metadata:   map[string]string{"existing_biz_id": "biz_fence_1", "menu_revision": "3"},
+	}); err != nil {
+		t.Fatalf("stale rev 3 SendApprovalCard failed: %v", err)
+	}
+	mu.Lock()
+	afterStaleCalls := updateCalls
+	mu.Unlock()
+	if afterStaleCalls != 1 {
+		t.Fatalf("expected stale revision 3 skipped by monotonic fence (calls=%d)", afterStaleCalls)
+	}
+
+	// Concurrent updates for same biz_fence_1 must serialize via keyed mutex (maxConcurrent == 1).
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(rev int) {
+			defer wg.Done()
+			_, _ = ch.SendApprovalCard(ctx, "cid_menu_fence", sdk.ApprovalCard{
+				ApprovalID: "MENU",
+				Kind:       "menu",
+				Title:      fmt.Sprintf("Menu rev %d", rev),
+				Summary:    "concurrent",
+				Metadata:   map[string]string{"existing_biz_id": "biz_fence_1", "menu_revision": fmt.Sprintf("%d", rev)},
+			})
+		}(6 + i)
+	}
+	wg.Wait()
+	mu.Lock()
+	gotMaxConc := maxConcurrent
+	mu.Unlock()
+	if gotMaxConc != 1 {
+		t.Fatalf("expected per-bizId mutex to serialize concurrent SendMenuCard calls, maxConcurrent=%d", gotMaxConc)
+	}
+}
+
+func TestDingTalkA2UITextFieldAndContextValuePropagation(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	// 1. DraftReply SendApprovalCard renders TextField + updateDataModel value + {"path":"/value"} button context.
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_grp_tf"})
+	var capturedArgs []string
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		capturedArgs = append([]string(nil), args...)
+		return `{"success":true,"bizId":"biz_tf_1"}`, "", nil
+	}
+	if _, err := ch.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
+		ApprovalID: "T-APR-TF-1",
+		Kind:       sdk.ApprovalKindDraftReply,
+		Subject:    "Draft Reply",
+		AgentName:  "assistant",
+		Summary:    "Initial draft text",
+	}); err != nil {
+		t.Fatalf("SendApprovalCard(draft_reply) failed: %v", err)
+	}
+	joined := strings.Join(capturedArgs, " ")
+	if !strings.Contains(joined, `\"component\":\"TextField\"`) || !strings.Contains(joined, `\"Initial draft text\"`) || !strings.Contains(joined, `\"path\":\"/value\"`) {
+		t.Fatalf("expected TextField and /value binding in draft_reply card payload, got: %s", joined)
+	}
+
+	// 2. Callback parsing extracts context.value into edited_draft_reply / context_value and ignores unresolved path maps.
+	cbLine := `{"type":"user_card_action_triggered","event_id":"ev_tf_cb_1","timestamp":"2026-12-07T10:00:00Z","payload":{"body":{"a2uiEvent":{"action":{"name":"send_draft_reply","context":{"approval_id":"T-APR-TF-1","action":"send_draft_reply","value":"Edited inline from DingTalk A2UI"}}},"bizInfoDTO":{"bizId":"biz_tf_1"},"conversationContextDTO":{"cid":"dm:DdOwner01"},"operatorDTO":{"openDingTalkId":"DdOwner01"}}}}`
+	ev, ok := ParseInboundEvent(cbLine)
+	if !ok {
+		t.Fatal("expected A2UI TextField callback to parse")
+	}
+	if ev.Metadata["edited_draft_reply"] != "Edited inline from DingTalk A2UI" || ev.Metadata["context_value"] != "Edited inline from DingTalk A2UI" {
+		t.Fatalf("expected context.value extracted into metadata, got %#v", ev.Metadata)
+	}
+
+	unresolvedMapLine := `{"type":"user_card_action_triggered","event_id":"ev_tf_cb_2","payload":{"body":{"a2uiEvent":{"action":{"context":{"approval_id":"T-APR-TF-1","action":"send_draft_reply","value":{"path":"/value"}}}},"bizInfoDTO":{"bizId":"biz_tf_1"},"conversationContextDTO":{"cid":"dm:DdOwner01"},"operatorDTO":{"openDingTalkId":"DdOwner01"}}}}`
+	evUnres, ok := ParseInboundEvent(unresolvedMapLine)
+	if !ok {
+		t.Fatal("expected unresolved map callback to parse")
+	}
+	if evUnres.Metadata["edited_draft_reply"] != "" {
+		t.Fatalf("expected unresolved /value map NOT treated as literal text, got %q", evUnres.Metadata["edited_draft_reply"])
+	}
+
+	// 3. Propagate extracted context.value cleanly into kernel HandleAction EditedDraftReply!
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: filepath.Join(ws, "data"), TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"DdOwner01"}},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor:  config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAllManual, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var sentToGroup string
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		sentToGroup = strings.Join(args, " ")
+		return `{"success":true,"messageId":"msg_edited_1"}`, "", nil
+	}
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterChannel(ch)
+	for _, ex := range builtin.DefaultExecutors(cfg) {
+		_ = reg.RegisterExecutor(ex)
+	}
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "assistant", "Inline edit test", kernel.ApprovalPayload{
+		SourceKind:   sdk.SourceKindIMGroup,
+		SourceChatID: "cid_src_edit",
+		DraftReply:   "Initial draft text",
+	}, "dingtalk", "dm:DdOwner01")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outcome, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:       apr.ID,
+		Action:           ev.Metadata["action"],
+		ActorID:          ev.ActorID,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		EditedDraftReply: ev.Metadata["edited_draft_reply"],
+		Metadata:         ev.Metadata,
+	})
+	if err != nil || outcome.Status != "sent" {
+		t.Fatalf("HandleAction with EditedDraftReply failed: outcome=%+v err=%v", outcome, err)
+	}
+	if !strings.Contains(sentToGroup, "Edited inline from DingTalk A2UI") {
+		t.Fatalf("expected edited draft delivered via dingtalk Send, got args: %s", sentToGroup)
+	}
+}

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -115,6 +116,14 @@ func (a *app) newServeCmd() *cobra.Command {
 					defer wg.Done()
 					logger.Info(ctx, "starting 0-token background scheduler", zap.Int("jobs", len(runner.List())))
 					runner.Start(ctx)
+				}()
+			}
+
+			if channels := deps.host.Channels(); len(channels) > 0 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					eng.StartMenuHealthRefresher(ctx, channels, kernel.DefaultMenuHealthRefreshInterval)
 				}()
 			}
 
@@ -252,6 +261,11 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			zap.String("channel", chName),
 			zap.Error(handleErr),
 		)
+		if res.MenuCard != nil && !res.SuppressSourceReply {
+			if deliverServeMenuCard(hCtx, channel, ev, res.MenuCard) {
+				return
+			}
+		}
 		if channel != nil && !res.SuppressSourceReply && res.Reply != "" {
 			_ = eng.SendChannelReply(hCtx, channel, ev, res.Reply, replyMeta(ev))
 		}
@@ -261,36 +275,8 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		return
 	}
 	if res.MenuCard != nil {
-		if ic, ok := channel.(sdk.InteractiveChannel); ok {
-			menuMeta := make(map[string]string, 6)
-			if buttonsJSON := res.MenuCard.ButtonsPayloadJSON(); buttonsJSON != "" {
-				menuMeta["menu_buttons_json"] = buttonsJSON
-			}
-			if ev.Metadata != nil {
-				if explicit := strings.TrimSpace(ev.Metadata["existing_message_id"]); explicit != "" {
-					menuMeta["existing_message_id"] = explicit
-				}
-				if v := strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]); v != "" {
-					menuMeta[sdk.MetaKeyChatType] = v
-				}
-			}
-			if ctxCh, ok := channel.(sdk.MenuCardContextChannel); ok {
-				for k, v := range ctxCh.MenuCardContext(ev) {
-					if strings.TrimSpace(v) != "" {
-						menuMeta[k] = v
-					}
-				}
-			}
-			if _, menuErr := ic.SendApprovalCard(hCtx, ev.ThreadID, sdk.ApprovalCard{
-				ApprovalID: "MENU",
-				Kind:       "menu",
-				Title:      res.MenuCard.Title,
-				Subject:    "Control Menu",
-				Summary:    res.MenuCard.Markdown,
-				Metadata:   menuMeta,
-			}); menuErr == nil {
-				return
-			}
+		if deliverServeMenuCard(hCtx, channel, ev, res.MenuCard) {
+			return
 		}
 	}
 	if res.Reply != "" {
@@ -323,17 +309,73 @@ func sanitizeInboundActionMetadata(raw map[string]string) map[string]string {
 	return kernel.SanitizeInboundMetadata(raw)
 }
 
+func deliverServeMenuCard(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, view *kernel.MenuCardView) bool {
+	if channel == nil || view == nil {
+		return false
+	}
+	ic, ok := channel.(sdk.InteractiveChannel)
+	if !ok {
+		return false
+	}
+	menuMeta := make(map[string]string, 10)
+	if view.Revision > 0 {
+		menuMeta["menu_revision"] = strconv.FormatUint(view.Revision, 10)
+	}
+	if buttonsJSON := view.ButtonsPayloadJSON(); buttonsJSON != "" {
+		menuMeta["menu_buttons_json"] = buttonsJSON
+	}
+	if view.InputField != nil && strings.TrimSpace(view.InputField.Label) != "" {
+		menuMeta["menu_input_label"] = strings.TrimSpace(view.InputField.Label)
+		menuMeta["menu_input_value"] = view.InputField.DefaultValue
+		if view.InputField.LongText {
+			menuMeta["menu_input_long"] = "true"
+		}
+	}
+	if ev.Metadata != nil {
+		if explicit := strings.TrimSpace(ev.Metadata["existing_message_id"]); explicit != "" {
+			menuMeta["existing_message_id"] = explicit
+		}
+		if v := strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]); v != "" {
+			menuMeta[sdk.MetaKeyChatType] = v
+		}
+	}
+	if ctxCh, ok := channel.(sdk.MenuCardContextChannel); ok {
+		for k, v := range ctxCh.MenuCardContext(ev) {
+			if strings.TrimSpace(v) != "" {
+				menuMeta[k] = v
+			}
+		}
+	}
+	_, menuErr := ic.SendApprovalCard(ctx, ev.ThreadID, sdk.ApprovalCard{
+		ApprovalID: "MENU",
+		Kind:       "menu",
+		Title:      view.Title,
+		Subject:    "Control Menu",
+		Summary:    view.Markdown,
+		Metadata:   menuMeta,
+	})
+	return menuErr == nil
+}
+
 func handleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.ServeableChannel, ev sdk.Event) {
 	meta := sanitizeInboundActionMetadata(ev.Metadata)
+	editedReply := ""
+	if ev.Metadata != nil {
+		editedReply = strings.TrimSpace(ev.Metadata["edited_draft_reply"])
+		if editedReply == "" {
+			editedReply = strings.TrimSpace(ev.Metadata["context_value"])
+		}
+	}
 	act := sdk.ActionEvent{
-		ApprovalID:     ev.Metadata[sdk.MetaKeyApprovalID],
-		Action:         ev.Metadata["action"],
-		ActorID:        ev.ActorID,
-		CallbackToken:  ev.Metadata[sdk.MetaKeyCallbackToken],
-		Channel:        ch.Name(),
-		ThreadID:       ev.ThreadID,
-		SelectedOption: ev.Metadata[sdk.MetaKeySelectedOption],
-		Metadata:       meta,
+		ApprovalID:       ev.Metadata[sdk.MetaKeyApprovalID],
+		Action:           ev.Metadata["action"],
+		ActorID:          ev.ActorID,
+		CallbackToken:    ev.Metadata[sdk.MetaKeyCallbackToken],
+		Channel:          ch.Name(),
+		ThreadID:         ev.ThreadID,
+		EditedDraftReply: editedReply,
+		SelectedOption:   ev.Metadata[sdk.MetaKeySelectedOption],
+		Metadata:         meta,
 	}
 	outcome, err := eng.HandleAction(ctx, act)
 	if err != nil {

@@ -42,6 +42,9 @@ const (
 	ActionReset        = "reset"
 	ActionRemember     = "remember"
 	ActionEditDraft    = "edit_draft"
+	ActionApprove      = "approve_cmd"
+	ActionReject       = "reject_cmd"
+	ActionReply        = "reply_cmd"
 	ActionInvalid      = "invalid"
 	ActionNoRouteMatch = "no_route_match"
 )
@@ -105,19 +108,24 @@ type Router struct {
 }
 
 var (
-	reStatus    = regexp.MustCompile(`(?i)^/status$`)
-	reHelp      = regexp.MustCompile(`(?i)^/help$`)
-	reDigest    = regexp.MustCompile(`(?i)^/digest$`)
-	reMenu      = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
-	reGate      = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine    = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
-	reRadar     = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	rePause     = regexp.MustCompile(`(?i)^/pause$`)
-	reResume    = regexp.MustCompile(`(?i)^/resume$`)
-	reReset     = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	reRemember  = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
-	reEditDraft = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	rePrefix    = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
+	reStatus       = regexp.MustCompile(`(?i)^/status$`)
+	reHelp         = regexp.MustCompile(`(?i)^/help$`)
+	reDigest       = regexp.MustCompile(`(?i)^/digest$`)
+	reMenu         = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
+	reGate         = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine       = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
+	reRadar        = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	rePause        = regexp.MustCompile(`(?i)^/pause$`)
+	reResume       = regexp.MustCompile(`(?i)^/resume$`)
+	reReset        = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember     = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	reEditDraft    = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reApprove      = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReject       = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReply        = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
+	reDMQuoteReply = regexp.MustCompile(`(?is)^(?:回复|reply)\s*[:：]\s*(.+)$`)
+	rePrefix       = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
 
 	gateAliases = map[string]string{
 		"auto":          config.GateAuto,
@@ -596,7 +604,7 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		return RouteResult{Mode: RouteModeIgnore, Action: "empty_message"}
 	}
 
-	utteranceRaw, _ := SplitQuotedUtterance(ev)
+	utteranceRaw, quotedRaw := SplitQuotedUtterance(ev)
 	utterance := strings.TrimSpace(utteranceRaw)
 	if utterance == "" {
 		utterance = cleaned
@@ -609,6 +617,13 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		ctrl.Cleaned = cleaned
 		ctrl.MatchedLayer = RouteModeControl
 		return ctrl
+	}
+
+	// Layer 1b: DM quote quick-approval / quick-rejection / quick-reply against an approval notice.
+	if quickCtrl, ok := parseDMQuoteQuickApproval(ev, utterance, quotedRaw); ok {
+		quickCtrl.Cleaned = cleaned
+		quickCtrl.MatchedLayer = RouteModeControl
+		return quickCtrl
 	}
 
 	// Layer 2: Explicit /prefix route command (plus coordinator /pm <control> aliases).
@@ -810,6 +825,32 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 			Cleaned: cleaned,
 		}, true
 	}
+	if m := reApprove.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionApprove,
+			Arg:     strings.TrimSpace(m[1]),
+			Body:    strings.TrimSpace(m[2]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reReject.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionReject,
+			Arg:     strings.TrimSpace(m[1]),
+			Body:    strings.TrimSpace(m[2]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reReply.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionReply,
+			Body:    strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
 	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))
 		if isStatusSubcommand(sub) {
@@ -842,6 +883,73 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 
 func isStatusSubcommand(sub string) bool {
 	return sub == "" || sub == ActionStatus || sub == "get"
+}
+
+func isDirectMessageEvent(ev sdk.Event) bool {
+	if strings.HasPrefix(strings.TrimSpace(ev.ThreadID), "dm:") {
+		return true
+	}
+	if ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+		return true
+	}
+	return false
+}
+
+func parseDMQuoteQuickApproval(ev sdk.Event, utterance, quoted string) (RouteResult, bool) {
+	if !isDirectMessageEvent(ev) {
+		return RouteResult{}, false
+	}
+	aprID := ""
+	if ev.Metadata != nil {
+		aprID = strings.TrimSpace(ev.Metadata[sdk.MetaKeyApprovalID])
+	}
+	if aprID == "" && strings.TrimSpace(quoted) != "" {
+		if m := reApprovalID.FindStringSubmatch(quoted); len(m) > 1 {
+			aprID = strings.TrimSpace(m[1])
+		}
+	}
+	if aprID == "" {
+		return RouteResult{}, false
+	}
+
+	if m := reDMQuoteReply.FindStringSubmatch(strings.TrimSpace(utterance)); len(m) > 1 {
+		body := strings.TrimSpace(m[1])
+		if body != "" {
+			return RouteResult{
+				Mode:   RouteModeControl,
+				Action: ActionReply,
+				Arg:    aprID,
+				Body:   body,
+			}, true
+		}
+	}
+
+	norm := normalizeAckText(strings.TrimSpace(utterance))
+	if norm == "ye"+"s" {
+		return RouteResult{
+			Mode:   RouteModeControl,
+			Action: ActionApprove,
+			Arg:    aprID,
+		}, true
+	}
+	switch norm {
+	case "approve", "approved", "ok", "okay", "yep", "lgtm", "send",
+		"通过", "同意", "确认", "批准", "放行", "发送", "发", "好", "好的", "可以", "✅", "👍":
+		return RouteResult{
+			Mode:   RouteModeControl,
+			Action: ActionApprove,
+			Arg:    aprID,
+		}, true
+	case sdk.ApprovalActionReject, "rejected", "no", "deny", "ignore", "cancel",
+		"拒绝", "驳回", "忽略", "取消", "不发", "❌", "👎":
+		return RouteResult{
+			Mode:   RouteModeControl,
+			Action: ActionReject,
+			Arg:    aprID,
+		}, true
+	default:
+		return RouteResult{}, false
+	}
 }
 
 // IdempotencyCache is a concurrency-safe bounded FIFO deduplication cache.
