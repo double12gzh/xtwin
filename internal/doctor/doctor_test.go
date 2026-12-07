@@ -575,3 +575,212 @@ func TestDoctorKBIndexFreshnessSkipsCatalogIndexOnlyVault(t *testing.T) {
 		t.Fatalf("expected 0 file(s) and 0 indexed note(s) in detail, got %q", rep.Detail)
 	}
 }
+
+func isolateRuntimeModelEnv(t *testing.T, dir string) (piModels, ompConfig, ompModels, telemetry string) {
+	t.Helper()
+	piModels = filepath.Join(dir, "pi", "models.json")
+	ompConfig = filepath.Join(dir, "omp", "config.yml")
+	ompModels = filepath.Join(dir, "omp", "models.yml")
+	telemetry = filepath.Join(dir, "telemetry.jsonl")
+	t.Setenv(envPiModelsPath, piModels)
+	t.Setenv(envOMPConfigPath, ompConfig)
+	t.Setenv(envOMPModelsPath, ompModels)
+	t.Setenv(envModelTelemetryPath, telemetry)
+	return piModels, ompConfig, ompModels, telemetry
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newMinimalSoloConfig(ws string) *config.Config {
+	return &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: ws,
+		ConfigPath:    filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "solo-runtime-check",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Description: "demo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+}
+
+func TestDoctorModelRuntimeMissingFilesSkippedCleanlyForSolo(t *testing.T) {
+	ws := t.TempDir()
+	isolateRuntimeModelEnv(t, ws)
+	cfg := newMinimalSoloConfig(ws)
+
+	rep := checkModelRuntimeHealth(cfg)
+	if rep.State != sdk.HealthHealthy {
+		t.Fatalf("expected healthy skipped state when neither runtime config exists, got %#v", rep)
+	}
+	if !strings.Contains(rep.Detail, "skipped") {
+		t.Fatalf("expected skipped detail when runtime configs absent, got %q", rep.Detail)
+	}
+}
+
+func TestDoctorModelRuntimeBrokenAndValidFallbackChains(t *testing.T) {
+	ws := t.TempDir()
+	piModels, ompConfig, _, _ := isolateRuntimeModelEnv(t, ws)
+
+	writeTestFile(t, piModels, `{
+  "providers": {
+    "acme": {
+      "models": [
+        {"id": "fast-chat"},
+        {"id": "deep-reasoner"}
+      ]
+    }
+  }
+}`)
+	writeTestFile(t, ompConfig, `modelRoles:
+  plan: acme/deep-reasoner:high
+  slow: acme/fast-chat:medium
+retry:
+  fallbackChains:
+    plan:
+      - acme/deep-reasoner:medium
+      - acme/fast-chat:high
+    slow:
+      - acme/deep-reasoner:high
+`)
+	cfg := newMinimalSoloConfig(ws)
+
+	repHealthy := checkModelRuntimeHealth(cfg)
+	if repHealthy.State != sdk.HealthHealthy {
+		t.Fatalf("expected healthy runtime fallback check for valid effort-degradation and cross-role targets, got %#v", repHealthy)
+	}
+
+	// Broken target reference in fallbackChains -> HealthWarning.
+	writeTestFile(t, ompConfig, `modelRoles:
+  default: acme/fast-chat
+retry:
+  fallbackChains:
+    default:
+      - acme/fast-chat:low
+      - acme/missing-ghost-model:medium
+`)
+	repBroken := checkModelRuntimeHealth(cfg)
+	if repBroken.State != sdk.HealthWarning {
+		t.Fatalf("expected HealthWarning for broken fallbackChains target, got %#v", repBroken)
+	}
+	if !strings.Contains(repBroken.Detail, "broken fallbackChains[default]") || !strings.Contains(repBroken.Detail, "acme/missing-ghost-model:medium") {
+		t.Fatalf("unexpected broken fallback detail: %#v", repBroken)
+	}
+}
+
+func TestDoctorModelRuntimeCyclicFallbackChains(t *testing.T) {
+	ws := t.TempDir()
+	piModels, ompConfig, _, _ := isolateRuntimeModelEnv(t, ws)
+
+	writeTestFile(t, piModels, `{
+  "providers": {
+    "acme": {
+      "models": [
+        {"id": "model-a"},
+        {"id": "model-b"},
+        {"id": "model-c"}
+      ]
+    }
+  }
+}`)
+
+	// 1. Multi-hop cycle across fallbackChains keys: model-a -> model-b -> model-c -> model-a
+	writeTestFile(t, ompConfig, `retry:
+  fallbackChains:
+    acme/model-a:
+      - acme/model-b
+    acme/model-b:
+      - acme/model-c
+    acme/model-c:
+      - acme/model-a
+`)
+	cfg := newMinimalSoloConfig(ws)
+	repMulti := checkModelRuntimeHealth(cfg)
+	if repMulti.State != sdk.HealthWarning || !strings.Contains(repMulti.Detail, "cyclic fallbackChains") {
+		t.Fatalf("expected cyclic fallbackChains warning for 3-node cycle, got %#v", repMulti)
+	}
+
+	// 2. Direct self-loop: model-a -> model-a
+	writeTestFile(t, ompConfig, `retry:
+  fallbackChains:
+    acme/model-a:
+      - acme/model-a
+`)
+	repSelf := checkModelRuntimeHealth(cfg)
+	if repSelf.State != sdk.HealthWarning || !strings.Contains(repSelf.Detail, "cyclic fallbackChains self-reference") {
+		t.Fatalf("expected self-reference cycle warning, got %#v", repSelf)
+	}
+
+	// 3. Role falling back to its exact own primary model+effort.
+	writeTestFile(t, ompConfig, `modelRoles:
+  default: acme/model-a:medium
+retry:
+  fallbackChains:
+    default:
+      - acme/model-a:medium
+`)
+	repRoleSelf := checkModelRuntimeHealth(cfg)
+	if repRoleSelf.State != sdk.HealthWarning || !strings.Contains(repRoleSelf.Detail, "cyclic fallbackChains self-reference via role default") {
+		t.Fatalf("expected role self-reference cycle warning, got %#v", repRoleSelf)
+	}
+}
+
+func TestDoctorModelRuntimeAbnormalTelemetryAndConfigOverride(t *testing.T) {
+	ws := t.TempDir()
+	// Verify override via config.Executor.Env works even without process env vars.
+	piModels := filepath.Join(ws, "custom-pi.json")
+	ompConfig := filepath.Join(ws, "custom-omp.yml")
+	telemetry := filepath.Join(ws, "custom-telemetry.jsonl")
+
+	writeTestFile(t, piModels, `{"providers":{"acme":{"models":[{"id":"m1"}]}}}`)
+	writeTestFile(t, ompConfig, "modelRoles:\n  default: acme/m1\n")
+
+	// 12 calls with 3 HTTP 500 errors -> 25.0% >= 15.0% -> abnormal error rate warning.
+	var lines []string
+	for i := 0; i < 9; i++ {
+		lines = append(lines, `{"model":"acme/m1","status":200}`)
+	}
+	for i := 0; i < 3; i++ {
+		lines = append(lines, `{"model":"acme/m1","status":500,"err":"upstream timeout"}`)
+	}
+	// Low sample count (2/2) for another model should not trigger threshold (<10 calls).
+	lines = append(lines, `{"model":"acme/low-vol","status":502}`, `{"model":"acme/low-vol","status":502}`)
+	writeTestFile(t, telemetry, strings.Join(lines, "\n")+"\n")
+
+	// Clear env vars so config.Executor.Env overrides are exercised directly.
+	t.Setenv(envPiModelsPath, "")
+	t.Setenv(envOMPConfigPath, "")
+	t.Setenv(envOMPModelsPath, "")
+	t.Setenv(envModelTelemetryPath, "")
+
+	cfg := newMinimalSoloConfig(ws)
+	cfg.Executor.Env = map[string]string{
+		envPiModelsPath:       piModels,
+		envOMPConfigPath:      ompConfig,
+		envModelTelemetryPath: telemetry,
+	}
+
+	rep := checkModelRuntimeHealth(cfg)
+	if rep.State != sdk.HealthWarning {
+		t.Fatalf("expected HealthWarning for abnormal error-rate telemetry, got %#v", rep)
+	}
+	if !strings.Contains(rep.Detail, `abnormal error rate for "acme/m1": 3/12 (25.0%`) {
+		t.Fatalf("expected acme/m1 25.0%% error rate in detail, got %#v", rep)
+	}
+	if strings.Contains(rep.Detail, "acme/low-vol") {
+		t.Fatalf("did not expect low-volume model (<10 calls) to trigger error rate alert: %#v", rep)
+	}
+}
