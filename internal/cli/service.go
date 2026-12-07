@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -27,13 +28,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 		Short: "Generate (and optionally load) a launchd plist or systemd user unit for this workspace",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			deps, err := a.loadRuntime(ctx)
-			if err != nil {
-				return err
-			}
-			defer deps.close()
-
-			spec, err := a.buildServiceSpec(deps, targetOS)
+			spec, err := a.buildServiceSpec(targetOS)
 			if err != nil {
 				return err
 			}
@@ -53,13 +48,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 		Short: "Clear maintenance sentinel and start the installed OS daemon",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			deps, err := a.loadRuntime(ctx)
-			if err != nil {
-				return err
-			}
-			defer deps.close()
-
-			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
+			spec, err := a.buildServiceSpec(runtime.GOOS)
 			if err != nil {
 				return err
 			}
@@ -76,13 +65,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 		Short: "Stop the OS daemon without uninstalling it and create a .manually-stopped maintenance sentinel",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			deps, err := a.loadRuntime(ctx)
-			if err != nil {
-				return err
-			}
-			defer deps.close()
-
-			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
+			spec, err := a.buildServiceSpec(runtime.GOOS)
 			if err != nil {
 				return err
 			}
@@ -99,13 +82,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 		Short: "Check whether this workspace's OS daemon is installed and running",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			deps, err := a.loadRuntime(ctx)
-			if err != nil {
-				return err
-			}
-			defer deps.close()
-
-			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
+			spec, err := a.buildServiceSpec(runtime.GOOS)
 			if err != nil {
 				return err
 			}
@@ -118,13 +95,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 		Short: "Unload and delete this workspace's OS daemon service file",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			deps, err := a.loadRuntime(ctx)
-			if err != nil {
-				return err
-			}
-			defer deps.close()
-
-			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
+			spec, err := a.buildServiceSpec(runtime.GOOS)
 			if err != nil {
 				return err
 			}
@@ -140,10 +111,14 @@ func (a *app) newServiceCmd() *cobra.Command {
 	return serviceCmd
 }
 
-func (a *app) buildServiceSpec(deps *runtimeDeps, targetOS string) (service.Spec, error) {
+func (a *app) buildServiceSpec(targetOS string) (service.Spec, error) {
+	cfg, err := config.Load(a.workspaceDir, a.configPath)
+	if err != nil {
+		return service.Spec{}, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return service.Spec{}, errcode.ErrInternal.Wrap(err)
 	}
-	return service.BuildSpec(targetOS, deps.cfg.Workspace.ServiceLabel, exe, deps.cfg.WorkspaceRoot, deps.cfg.Workspace.LogDir)
+	return service.BuildSpec(targetOS, cfg.Workspace.ServiceLabel, exe, cfg.WorkspaceRoot, cfg.Workspace.LogDir)
 }
