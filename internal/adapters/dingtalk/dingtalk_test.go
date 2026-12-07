@@ -2550,3 +2550,36 @@ func TestDingTalkResultBizIDInputtingAndOwnerDMPollDedup(t *testing.T) {
 		t.Fatalf("expected PollOwnerDMOnce to skip message already handled by stream, got polledCount=%d res=%+v", polledCount, pollRes)
 	}
 }
+
+func TestDingTalkDropsRobotSendTypeAndExternalO2ODirectMessages(t *testing.T) {
+	ctx := context.Background()
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:               true,
+		OwnerDMConversationID: "cidOwnerSelfDM",
+	})
+	ch.SetOwnerIDs([]string{"DdOwner01"})
+
+	// 1. Robot sendType="robot" payload (e.g. dev-ops O2O bot) must ALWAYS be dropped.
+	robotLine := `{"event_id":"ev_robot_1","type":"user_im_message_receive_o2o_all","messageId":"msg_robot_1","openConversationId":"cidRobotDM","sendType":"robot","sender":"ops-bot","senderOpenDingTalkId":"DIEBot99","content":"对不起，我目前只看得懂文字喔~"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, robotLine); ok {
+		t.Fatalf("expected sendType=robot message dropped, got ev=%+v", ev)
+	}
+
+	// 2. Non-owner O2O direct message (even without sendType=robot) must be dropped when owners are configured.
+	colleagueLine := `{"event_id":"ev_colleague_1","type":"user_im_message_receive_o2o_all","messageId":"msg_col_1","openConversationId":"cidColleagueDM","sender":"Alice","senderOpenDingTalkId":"DdAlice02","content":"明天开会吗？"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, colleagueLine); ok {
+		t.Fatalf("expected non-owner O2O DM dropped, got ev=%+v", ev)
+	}
+
+	// 3. Owner message sent inside a 1:1 DM with someone else (conversation_id != OwnerDMConversationID) must be dropped.
+	ownerToColleague := `{"event_id":"ev_owner_other_dm","type":"user_im_message_receive_o2o_all","messageId":"msg_o2c_1","openConversationId":"cidColleagueDM","sender":"Owner","senderOpenDingTalkId":"DdOwner01","content":"好的"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, ownerToColleague); ok {
+		t.Fatalf("expected owner message in third-party 1:1 DM dropped, got ev=%+v", ev)
+	}
+
+	// 4. Owner message in OwnerDMConversationID is still accepted normally.
+	ownerSelf := `{"event_id":"ev_owner_self_dm","type":"user_im_message_receive_o2o_all","messageId":"msg_self_1","openConversationId":"cidOwnerSelfDM","sender":"Owner","senderOpenDingTalkId":"DdOwner01","content":"/status"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, ownerSelf); !ok || ev.ActorID != "DdOwner01" {
+		t.Fatalf("expected owner self-DM accepted, got ok=%v ev=%+v", ok, ev)
+	}
+}

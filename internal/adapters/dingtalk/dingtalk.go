@@ -673,9 +673,27 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 		return sdk.Event{}, false
 	}
 	if c.isSelfEcho(raw, ev) {
+		if ev.Metadata != nil {
+			if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+				c.recordStreamSeenMessageID(msgID)
+			}
+		}
 		logger.Debug(ctx, "ignoring dingtalk self-echo event",
 			zap.String("event_id", ev.ID),
 			zap.String(metaKeyMessageID, ev.Metadata[metaKeyMessageID]),
+		)
+		return sdk.Event{}, false
+	}
+	if c.shouldDropExternalDirectMessage(raw, ev) {
+		if ev.Metadata != nil {
+			if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+				c.recordStreamSeenMessageID(msgID)
+			}
+		}
+		logger.Debug(ctx, "ignoring non-owner or third-party dingtalk direct message",
+			zap.String("event_id", ev.ID),
+			zap.String("thread_id", ev.ThreadID),
+			zap.String("actor_id", ev.ActorID),
 		)
 		return sdk.Event{}, false
 	}
@@ -1539,6 +1557,15 @@ var commandReceiptEchoPrefixes = []string{
 	`Failed \|`,
 }
 
+func isBotSenderTypeValue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case sendAsBot, "robot", "chatbot", "app", "system":
+		return true
+	default:
+		return false
+	}
+}
+
 func isBotPayload(raw map[string]any) bool {
 	if len(raw) == 0 {
 		return false
@@ -1549,18 +1576,17 @@ func isBotPayload(raw map[string]any) bool {
 	}
 	if senderObj := asJSONMap(raw["sender"]); len(senderObj) > 0 {
 		containers = append(containers, senderObj)
-		if st := strings.ToLower(strings.TrimSpace(anyToString(senderObj["type"]))); st == sendAsBot || st == "app" {
+		if isBotSenderTypeValue(anyToString(senderObj["type"])) {
 			return true
 		}
 	}
 	for _, m := range containers {
-		for _, key := range []string{"sender_type", "senderType"} {
-			st := strings.ToLower(strings.TrimSpace(anyToString(m[key])))
-			if st == sendAsBot || st == "app" {
+		for _, key := range []string{"sender_type", "senderType", "send_type", "sendType"} {
+			if isBotSenderTypeValue(anyToString(m[key])) {
 				return true
 			}
 		}
-		for _, key := range []string{"is_bot", "isBot", "sender_is_bot", "senderIsBot"} {
+		for _, key := range []string{"is_bot", "isBot", "sender_is_bot", "senderIsBot", "is_robot", "isRobot", "sender_is_robot", "senderIsRobot"} {
 			if isTruthyBool(m[key]) {
 				return true
 			}
@@ -1707,6 +1733,37 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 	}
 	if isSelfPayload(raw) && c.hasConfiguredOwners() && !c.isConfiguredOwnerEvent(raw, ev) {
 		return true
+	}
+	return false
+}
+
+// shouldDropExternalDirectMessage enforces fail-closed O2O isolation when owners are configured:
+// `user_im_message_receive_o2o_all` delivers EVERY 1:1 DM (colleagues, executives, bots).
+// When acting as the owner's personal account, non-owner O2O DMs and 1:1 DMs outside the
+// configured owner self-DM conversation must never trigger automated replies or dispatches.
+func (c *Channel) shouldDropExternalDirectMessage(raw map[string]any, ev sdk.Event) bool {
+	if c == nil || !c.hasConfiguredOwners() {
+		return false
+	}
+	if ev.Kind == eventKindAction || ev.Kind == eventKindCard || ev.Kind == eventKindReaction {
+		return false
+	}
+	isDirect := ev.Metadata != nil && (strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) ||
+		isDirectEventType(strings.TrimSpace(ev.Metadata[metaKeyEventType])))
+	if !isDirect {
+		return false
+	}
+	if !c.isConfiguredOwnerEvent(raw, ev) {
+		return true
+	}
+	if ownerDMCID := strings.TrimSpace(c.cfg.OwnerDMConversationID); ownerDMCID != "" {
+		convID := strings.TrimSpace(ev.ThreadID)
+		if convID == "" && ev.Metadata != nil {
+			convID = strings.TrimSpace(ev.Metadata[metaKeyConversationID])
+		}
+		if convID != "" && convID != ownerDMCID {
+			return true
+		}
 	}
 	return false
 }

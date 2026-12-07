@@ -836,3 +836,62 @@ func TestOwnerReactionEventAutoResolvesDraftAndContextWindowStaysInsideUntrusted
 		t.Fatalf("expected embedded close marker inside context_window sanitized, got:\n%s", afterOpen)
 	}
 }
+
+func TestAllManualApprovalRoutesCardStrictlyToOwnerDMAndSuppressesSourceReply(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{
+			Name:         "all-manual-owner-dm-ws",
+			TaskIDPrefix: "AM",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate: config.GateConfig{
+			Mode:            config.GateAllManual,
+			OwnerIDs:        []string{"DdOwner01"},
+			OwnerDMThreadID: "dm:DdOwner01",
+		},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	icCh := &mockRadarInteractiveChannel{name: "dingtalk"}
+	eng := NewEngine(cfg, st, &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{icCh}})
+
+	res, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_ext_bot_1",
+		Channel:  "dingtalk",
+		ActorID:  "DIEExternalBot",
+		ThreadID: "cid_ext_bot_dm",
+		Kind:     "message",
+		Text:     "alert from external thread",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:       sdk.ChatTypeDirect,
+			"event_type":              "user_im_message_receive_o2o_all",
+			"sender_open_dingtalk_id": "DIEExternalBot",
+		},
+	})
+	if !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked in ALL_MANUAL, got err=%v", err)
+	}
+	if !res.SuppressSourceReply {
+		t.Fatalf("expected SuppressSourceReply=true for non-owner ALL_MANUAL gate block, got %+v", res)
+	}
+	if len(icCh.sentCards) != 1 {
+		t.Fatalf("expected 1 approval card delivered, got %d", len(icCh.sentCards))
+	}
+	if icCh.sentCards[0].ThreadID != "dm:DdOwner01" {
+		t.Fatalf("SECURITY VIOLATION: expected approval card delivered strictly to Owner DM (dm:DdOwner01), got %q", icCh.sentCards[0].ThreadID)
+	}
+	if got := icCh.sentCards[0].Card.Metadata["sender_open_dingtalk_id"]; got != "" {
+		t.Fatalf("SECURITY VIOLATION: third-party sender_open_dingtalk_id leaked into Owner DM card metadata: %q", got)
+	}
+}

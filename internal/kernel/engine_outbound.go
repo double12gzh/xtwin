@@ -94,7 +94,15 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 		}
 	}
 	if targetCh != nil {
-		if targetCh.Name() != ev.Channel || targetThread == "" {
+		// Operator approval cards (which carry Approve/Reject controls and signed confirm URLs)
+		// must ALWAYS be delivered to the configured Owner DM when available — never leaked
+		// back to a third-party DM, bot chat, or external group thread.
+		if ownerThread := e.resolveOwnerDMThread(ctx, targetCh.Name()); ownerThread != "" {
+			targetThread = ownerThread
+			delete(cardMeta, "sender_open_dingtalk_id")
+			delete(cardMeta, sdk.MetaKeyChatType)
+			delete(cardMeta, "event_type")
+		} else if targetCh.Name() != ev.Channel || targetThread == "" {
 			targetThread = ""
 			if len(e.cfg.Gate.OwnerIDs) > 0 {
 				targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])

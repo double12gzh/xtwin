@@ -1766,12 +1766,13 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
 		return &stageExit{
 			result: HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     metricStatusGateBlocked,
-				Route:      route,
-				Reply:      fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
-				GateState:  &gate,
-				DurationMS: time.Since(start).Milliseconds(),
+				RequestID:           ev.RequestID,
+				Status:              metricStatusGateBlocked,
+				Route:               route,
+				Reply:               fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				SuppressSourceReply: true,
+				GateState:           &gate,
+				DurationMS:          time.Since(start).Milliseconds(),
 			},
 			err: errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate"),
 		}
@@ -1780,13 +1781,14 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 	e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
 	return &stageExit{
 		result: HandleResult{
-			RequestID:  ev.RequestID,
-			Status:     metricStatusPendingApproval,
-			Route:      route,
-			Reply:      fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
-			GateState:  &gate,
-			Approval:   &apr,
-			DurationMS: time.Since(start).Milliseconds(),
+			RequestID:           ev.RequestID,
+			Status:              metricStatusPendingApproval,
+			Route:               route,
+			Reply:               fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
+			SuppressSourceReply: true,
+			GateState:           &gate,
+			Approval:            &apr,
+			DurationMS:          time.Since(start).Milliseconds(),
 		},
 		err: errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID)),
 	}
