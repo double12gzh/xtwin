@@ -2,14 +2,19 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/adapters/dingtalk"
+	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -572,5 +577,259 @@ func TestTrackerWatcherJobHandlesAsyncReportsAndFailureAlerts(t *testing.T) {
 		if !strings.HasPrefix(c.Key, "tracker_row:") {
 			t.Fatalf("expected tracker_row:* cursor key prefix, got %q", c.Key)
 		}
+	}
+}
+
+type stubIssueForgeTracker struct {
+	mu      sync.Mutex
+	synced  map[string]string
+	fields  map[string]map[string]any
+	syncErr error
+}
+
+func (s *stubIssueForgeTracker) Name() string { return "stub_orch" }
+func (s *stubIssueForgeTracker) SyncTask(_ context.Context, taskID, status string, fields map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.synced == nil {
+		s.synced = make(map[string]string)
+		s.fields = make(map[string]map[string]any)
+	}
+	s.synced[taskID] = status
+	cp := make(map[string]any, len(fields))
+	for k, v := range fields {
+		cp[k] = v
+	}
+	s.fields[taskID] = cp
+	return s.syncErr
+}
+func (s *stubIssueForgeTracker) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: s.Name(), Kind: "tracker", State: sdk.HealthHealthy}
+}
+
+func TestForgePRReconcilerDualConditionIssueAutoCloseAndNoWakeSync(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "FP", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var (
+		mu           sync.Mutex
+		closedIssues = make(map[int]bool)
+		issueNotes   = make(map[int][]string)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		// MR #201: squash-merged in GitLab (state=closed + squash_commit_sha).
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/merge_requests/201":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":               201,
+				"title":             "Fix login Refs org/tracker#77",
+				"state":             "closed",
+				"squash_commit_sha": "deadbeef1234",
+				"source_branch":     "agent/fix/FP-201",
+				"target_branch":     "main",
+				"web_url":           "https://gitlab.example.com/org/app/-/merge_requests/201",
+			})
+		// MR #202: closed WITHOUT merge.
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/merge_requests/202":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":           202,
+				"title":         "Abandoned PR Refs org/tracker#78",
+				"state":         "closed",
+				"source_branch": "agent/fix/FP-202",
+				"target_branch": "main",
+				"web_url":       "https://gitlab.example.com/org/app/-/merge_requests/202",
+			})
+		// MR #203: still opened (not merged).
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/merge_requests/203":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":           203,
+				"title":         "Open PR Refs org/tracker#79",
+				"state":         "opened",
+				"source_branch": "agent/fix/FP-203",
+				"target_branch": "main",
+			})
+		// MR #204: merged normally for pr_open task.
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/merge_requests/204":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":              204,
+				"title":            "Merged PR Refs org/tracker#80",
+				"state":            "merged",
+				"merge_commit_sha": "cafebabe5678",
+				"source_branch":    "agent/feat/FP-204",
+				"target_branch":    "main",
+				"web_url":          "https://gitlab.example.com/org/app/-/merge_requests/204",
+			})
+		// Issue lookups/notes/close for org/tracker#77..81.
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.EscapedPath(), "/api/v4/projects/org%2Ftracker/issues/"):
+			parts := strings.Split(r.URL.Path, "/")
+			numStr := parts[len(parts)-1]
+			var num int
+			for _, ch := range numStr {
+				num = num*10 + int(ch-'0')
+			}
+			mu.Lock()
+			isClosed := closedIssues[num]
+			mu.Unlock()
+			state := "opened"
+			if isClosed {
+				state = "closed"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"iid": num, "title": "Issue", "state": state})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.EscapedPath(), "/api/v4/projects/org%2Ftracker/issues/") && strings.HasSuffix(r.URL.EscapedPath(), "/notes"):
+			parts := strings.Split(r.URL.Path, "/")
+			numStr := parts[len(parts)-2]
+			var num int
+			for _, ch := range numStr {
+				num = num*10 + int(ch-'0')
+			}
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			issueNotes[num] = append(issueNotes[num], payload["body"].(string))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.EscapedPath(), "/api/v4/projects/org%2Ftracker/issues/"):
+			parts := strings.Split(r.URL.Path, "/")
+			numStr := parts[len(parts)-1]
+			var num int
+			for _, ch := range numStr {
+				num = num*10 + int(ch-'0')
+			}
+			mu.Lock()
+			closedIssues[num] = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"iid": num, "state": "closed"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("RECON_GL_TOKEN", "glpat-reconcile-test")
+	cfg := &config.Config{
+		WorkspaceRoot: t.TempDir(),
+		Repos: map[string]config.RepoConfig{
+			"app": {
+				Short:    "app",
+				Forge:    forge.KindGitLab,
+				APIBase:  srv.URL + "/api/v4",
+				Owner:    "org",
+				Repo:     "app",
+				TokenEnv: "RECON_GL_TOKEN",
+			},
+		},
+	}
+
+	// 1. Task done locally + MR #201 squash-merged => SHOULD auto-close #77 + sync no_wake:true.
+	tDoneSquash, err := st.CreateTask(ctx, "Done squash Refs org/tracker#77", "dev", "done", "cli", "EXT-77", "req-201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, tDoneSquash.ID, store.TaskPatch{Repo: "app", PRNumber: 201, SourceRef: "Refs org/tracker#77"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Task pr_open + MR #202 closed WITHOUT merge => MUST NOT auto-close #78.
+	tClosedNoMerge, err := st.CreateTask(ctx, "Closed without merge", "dev", store.TaskStatusPROpen, "cli", "EXT-78", "req-202")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, tClosedNoMerge.ID, store.TaskPatch{Repo: "app", PRNumber: 202, SourceRef: "Refs org/tracker#78"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Task done locally + MR #203 still open (not merged) => MUST NOT auto-close #79.
+	tDoneOpenMR, err := st.CreateTask(ctx, "Done but MR open", "dev", "done", "cli", "EXT-79", "req-203")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, tDoneOpenMR.ID, store.TaskPatch{Repo: "app", PRNumber: 203, SourceRef: "Refs org/tracker#79"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Task pr_open + MR #204 merged => transitions to merged + SHOULD auto-close #80 + sync no_wake:true.
+	tPROpenMerged, err := st.CreateTask(ctx, "PR open merged", "dev", store.TaskStatusPROpen, "cli", "EXT-80", "req-204")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, tPROpenMerged.ID, store.TaskPatch{Repo: "app", PRNumber: 204, SourceRef: "Refs org/tracker#80"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Task in_progress (NOT done!) + MR #201 merged => MUST NOT auto-close #81.
+	tInProgressMergedMR, err := st.CreateTask(ctx, "Still working", "dev", store.TaskStatusInProgress, "cli", "EXT-81", "req-205")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateTask(ctx, tInProgressMergedMR.ID, store.TaskPatch{Repo: "app", PRNumber: 201, SourceRef: "Refs org/tracker#81"}); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := &stubIssueForgeTracker{}
+	job := NewForgePRReconcilerJob(cfg, st, []sdk.Tracker{tr})
+
+	res, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("ForgePRReconcilerJob.Run failed: %v", err)
+	}
+	if res.Changed != 3 {
+		t.Fatalf("expected 3 changed tasks (done+squash, closed, pr_open+merged), got %+v", res)
+	}
+
+	mu.Lock()
+	c77 := closedIssues[77]
+	c78 := closedIssues[78]
+	c79 := closedIssues[79]
+	c80 := closedIssues[80]
+	c81 := closedIssues[81]
+	notes77 := append([]string(nil), issueNotes[77]...)
+	mu.Unlock()
+
+	if !c77 {
+		t.Fatal("expected squash-merged MR + done task to auto-close issue #77")
+	}
+	if c78 {
+		t.Fatal("expected closed-without-merge MR NOT to auto-close issue #78")
+	}
+	if c79 {
+		t.Fatal("expected unmerged open MR + done task NOT to auto-close issue #79")
+	}
+	if !c80 {
+		t.Fatal("expected merged MR + reconciled pr_open task to auto-close issue #80")
+	}
+	if c81 {
+		t.Fatal("expected in_progress task NOT to auto-close issue #81 even with merged MR")
+	}
+	if len(notes77) != 1 || !strings.Contains(notes77[0], "PR #201 merged") {
+		t.Fatalf("expected auto-close audit note on #77, got %#v", notes77)
+	}
+
+	// Verify Tracker.SyncTask was invoked with no_wake=true and external_id.
+	tr.mu.Lock()
+	f77 := tr.fields[tDoneSquash.ID]
+	f80 := tr.fields[tPROpenMerged.ID]
+	s77 := tr.synced[tDoneSquash.ID]
+	s80 := tr.synced[tPROpenMerged.ID]
+	tr.mu.Unlock()
+
+	if s77 != store.TaskStatusMerged || f77[sdk.TrackerSyncFieldNoWake] != true || f77["external_id"] != "EXT-77" {
+		t.Fatalf("expected silent no_wake=true tracker sync for %s, got status=%q fields=%#v", tDoneSquash.ID, s77, f77)
+	}
+	if s80 != store.TaskStatusMerged || f80[sdk.TrackerSyncFieldNoWake] != true || f80["external_id"] != "EXT-80" {
+		t.Fatalf("expected silent no_wake=true tracker sync for %s, got status=%q fields=%#v", tPROpenMerged.ID, s80, f80)
+	}
+
+	// Re-run must be idempotent: #77 and #80 already recorded as auto-closed.
+	res2, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("second ForgePRReconcilerJob.Run failed: %v", err)
+	}
+	if res2.Changed != 0 {
+		t.Fatalf("expected 0 changes on idempotent second run, got %+v", res2)
 	}
 }

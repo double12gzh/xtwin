@@ -1,11 +1,13 @@
-// Package forge implements pluggable sdk.Forge adapters for GitHub, GitCode, and GitLab
-// plus configurable branch/PR naming convention validators and quick-action sanitization.
+// Package forge implements pluggable sdk.Forge and sdk.IssueForge adapters for
+// GitHub, GitCode, and GitLab plus multi-base branch policy, same-origin credential
+// guards, commit/MR trailers, and quick-action sanitization.
 package forge
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,16 +43,35 @@ const (
 	defaultGitLabWebBase = "https://gitlab.com"
 	gitLabMRSegment      = "merge_requests"
 
-	stateOpen    = "open"
-	stateOpened  = "opened"
-	stateMerged  = "merged"
+	stateOpen   = "open"
+	stateOpened = "opened"
+	stateClosed = "closed"
+	stateMerged = "merged"
+
+	prStatusCreated            = "created"
+	prStatusReused             = "reused"
+	prStatusCredentialsMissing = "credentials_missing"
+
 	redactedMask = "***"
+)
+
+var (
+	_ sdk.Forge      = (*Client)(nil)
+	_ sdk.IssueForge = (*Client)(nil)
 )
 
 //nolint:gosec // G101: regex pattern for secret redaction, not a hardcoded credential
 var forgeSecretPattern = regexp.MustCompile(`(?:glpat-[A-Za-z0-9_-]+|gh[po]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)`)
 
-// Client is a pooled REST client implementing sdk.Forge for GitHub, GitCode, and GitLab.
+type forgeHTTPError struct {
+	statusCode int
+	err        error
+}
+
+func (e *forgeHTTPError) Error() string { return e.err.Error() }
+func (e *forgeHTTPError) Unwrap() error { return e.err }
+
+// Client is a pooled REST client implementing sdk.Forge and sdk.IssueForge for GitHub, GitCode, and GitLab.
 type Client struct {
 	kind              string
 	apiBase           string
@@ -58,6 +79,8 @@ type Client struct {
 	tokenEnv          string
 	token             string
 	blockQuickActions bool
+	coAuthor          string
+	coWorkTreeIn      string
 	httpClient        *http.Client
 }
 
@@ -127,6 +150,7 @@ func ForRepo(repo config.RepoConfig) (sdk.Forge, error) {
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported forge %q (expected github, gitcode, or gitlab)", kind))
 	}
 	client.SetBlockQuickActions(repo.ShouldBlockQuickActions())
+	client.SetTrailers(repo.CoAuthoredBy, repo.CoWorkTreeIn)
 	return client, nil
 }
 
@@ -149,16 +173,31 @@ func newClient(kind, apiBase, webBase, tokenEnv, token string) *Client {
 	}
 }
 
-// SetBlockQuickActions toggles pre-write slash quick-action sanitization on CreatePR.
+// SetBlockQuickActions toggles pre-write slash quick-action sanitization on CreatePR and issue notes.
 func (c *Client) SetBlockQuickActions(block bool) {
 	c.blockQuickActions = block
+}
+
+// SetTrailers configures default Co-Authored-By and Co-WorkTree-In trailers appended to created PR/MR descriptions.
+func (c *Client) SetTrailers(coAuthor, coWorkTreeIn string) {
+	c.coAuthor = NormalizeCoAuthorTrailer(coAuthor)
+	c.coWorkTreeIn = NormalizeCoWorkTreeInTrailer(coWorkTreeIn)
 }
 
 // Name returns the forge identifier ("github", "gitcode", or "gitlab").
 func (c *Client) Name() string { return c.kind }
 
+// PrefilledCreatePRURL returns a 1-click browser URL for creating a PR/MR when no token is configured.
+func (c *Client) PrefilledCreatePRURL(req sdk.CreatePRRequest) string {
+	return BuildPrefilledCreateMRURL(c.kind, c.webBase, req.Owner, req.Repo, req.Head, req.Base, req.Title, req.Draft)
+}
+
 // ListPRs lists pull/merge requests for owner/repo filtered by state ("open", "opened", "closed", "merged", "all").
 func (c *Client) ListPRs(ctx context.Context, owner, repo, state string, limit int) ([]sdk.PRSummary, error) {
+	return c.listPRsWithQuery(ctx, owner, repo, state, limit, nil)
+}
+
+func (c *Client) listPRsWithQuery(ctx context.Context, owner, repo, state string, limit int, extraQuery map[string]string) ([]sdk.PRSummary, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -186,6 +225,11 @@ func (c *Client) ListPRs(ctx context.Context, owner, repo, state string, limit i
 			"per_page": strconv.Itoa(limit),
 		}
 	}
+	for k, v := range extraQuery {
+		if v != "" {
+			query[k] = v
+		}
+	}
 	var rawList []map[string]any
 	err := c.doJSON(ctx, http.MethodGet, endpoint, query, nil, &rawList)
 	if err != nil {
@@ -211,17 +255,89 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, number int) (sdk
 	return c.normalizePR(raw, owner, repo), nil
 }
 
-// CreatePR opens a new pull/merge request, sanitizing dangerous slash quick actions when enabled.
+// GetPRByURL fetches an external PR/MR URL after enforcing strict same-origin validation
+// against this client's configured Forge origin before attaching credentials.
+func (c *Client) GetPRByURL(ctx context.Context, mrURL string) (sdk.PRSummary, error) {
+	if err := ValidateSameOrigin(mrURL, c.apiBase); err != nil {
+		return sdk.PRSummary{}, err
+	}
+	parsed, err := ParseForgeMRURL(mrURL)
+	if err != nil {
+		return sdk.PRSummary{}, err
+	}
+	return c.GetPR(ctx, parsed.Owner, parsed.Repo, parsed.Number)
+}
+
+// CreatePR opens a new pull/merge request, sanitizing dangerous slash quick actions,
+// appending configured trailers, and recovering idempotently if an open PR/MR for the
+// same (head, base) already exists on 409/422 conflict responses.
 func (c *Client) CreatePR(ctx context.Context, req sdk.CreatePRRequest) (sdk.PRSummary, error) {
-	body := req.Body
-	if c.blockQuickActions && body != "" {
-		sanitized, blocked := SanitizeForgeMarkdown(body)
-		if len(blocked) > 0 {
-			logger.Warn(ctx, "sanitized quick actions in forge pull request body", zap.Strings("commands", blocked))
+	pr, _, err := c.createPRInternal(ctx, req)
+	return pr, err
+}
+
+// CreateOrReusePR idempotently reuses an existing open or draft PR/MR for the same
+// (head, base) before creating a new one, and falls back to a 1-click prefilled URL
+// when no Forge auth token is configured.
+func (c *Client) CreateOrReusePR(ctx context.Context, req sdk.CreatePRRequest) (sdk.PRCreateResult, error) {
+	if c.token == "" {
+		prefilled := c.PrefilledCreatePRURL(req)
+		return sdk.PRCreateResult{
+			PR: sdk.PRSummary{
+				Forge:   c.kind,
+				Owner:   req.Owner,
+				Repo:    req.Repo,
+				Title:   req.Title,
+				Head:    req.Head,
+				Base:    req.Base,
+				HTMLURL: prefilled,
+			},
+			Status:             prStatusCredentialsMissing,
+			CredentialsMissing: true,
+			PrefilledURL:       prefilled,
+		}, nil
+	}
+	if strings.TrimSpace(req.Head) != "" && strings.TrimSpace(req.Base) != "" {
+		existing, found, err := c.findOpenPR(ctx, req.Owner, req.Repo, req.Head, req.Base)
+		if err != nil {
+			return sdk.PRCreateResult{}, err
 		}
-		body = sanitized
+		if found {
+			return sdk.PRCreateResult{
+				PR:     existing,
+				Status: prStatusReused,
+				Reused: true,
+			}, nil
+		}
+	}
+	pr, reused, err := c.createPRInternal(ctx, req)
+	if err != nil {
+		return sdk.PRCreateResult{}, err
+	}
+	status := prStatusCreated
+	if reused {
+		status = prStatusReused
+	}
+	return sdk.PRCreateResult{
+		PR:     pr,
+		Status: status,
+		Reused: reused,
+	}, nil
+}
+
+func (c *Client) createPRInternal(ctx context.Context, req sdk.CreatePRRequest) (sdk.PRSummary, bool, error) {
+	if c.token == "" {
+		prefilled := c.PrefilledCreatePRURL(req)
+		hint := fmt.Sprintf("set %s in your workspace .env file", c.tokenEnv)
+		if prefilled != "" {
+			hint += "; 1-click create URL: " + prefilled
+		}
+		return sdk.PRSummary{}, false, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("%s token missing (env %s)", c.kind, c.tokenEnv)).
+			WithHint(hint)
 	}
 
+	body := c.preparePRBody(ctx, req)
 	var (
 		endpoint string
 		payload  map[string]any
@@ -247,9 +363,61 @@ func (c *Client) CreatePR(ctx context.Context, req sdk.CreatePRRequest) (sdk.PRS
 	}
 	var raw map[string]any
 	if err := c.doJSON(ctx, http.MethodPost, endpoint, nil, payload, &raw); err != nil {
-		return sdk.PRSummary{}, err
+		var httpErr *forgeHTTPError
+		if errors.As(err, &httpErr) &&
+			(httpErr.statusCode == http.StatusConflict || httpErr.statusCode == http.StatusUnprocessableEntity) &&
+			strings.TrimSpace(req.Head) != "" && strings.TrimSpace(req.Base) != "" {
+			if existing, found, fErr := c.findOpenPR(ctx, req.Owner, req.Repo, req.Head, req.Base); fErr == nil && found {
+				return existing, true, nil
+			}
+		}
+		return sdk.PRSummary{}, false, err
 	}
-	return c.normalizePR(raw, req.Owner, req.Repo), nil
+	return c.normalizePR(raw, req.Owner, req.Repo), false, nil
+}
+
+func (c *Client) preparePRBody(ctx context.Context, req sdk.CreatePRRequest) string {
+	body := req.Body
+	if c.blockQuickActions && body != "" {
+		sanitized, blocked := SanitizeForgeMarkdown(body)
+		if len(blocked) > 0 {
+			logger.Warn(ctx, "sanitized quick actions in forge pull request body", zap.Strings("commands", blocked))
+		}
+		body = sanitized
+	}
+	coAuthor := firstNonEmpty(NormalizeCoAuthorTrailer(req.CoAuthoredBy), c.coAuthor)
+	coWorkTreeIn := firstNonEmpty(NormalizeCoWorkTreeInTrailer(req.CoWorkTreeIn), c.coWorkTreeIn)
+	if coAuthor != "" || coWorkTreeIn != "" {
+		body = appendMissingTrailers(body, coWorkTreeIn, coAuthor)
+	}
+	return body
+}
+
+func (c *Client) findOpenPR(ctx context.Context, owner, repo, head, base string) (sdk.PRSummary, bool, error) {
+	extra := map[string]string{}
+	if c.kind == KindGitLab {
+		extra["source_branch"] = head
+		extra["target_branch"] = base
+	} else {
+		extra["base"] = base
+	}
+	prs, err := c.listPRsWithQuery(ctx, owner, repo, stateOpen, 50, extra)
+	if err != nil {
+		return sdk.PRSummary{}, false, err
+	}
+	for _, pr := range prs {
+		if pr.Merged {
+			continue
+		}
+		if pr.State != "" && pr.State != stateOpen && pr.State != stateOpened {
+			continue
+		}
+		if strings.TrimSpace(pr.Head) == strings.TrimSpace(head) &&
+			strings.TrimSpace(pr.Base) == strings.TrimSpace(base) {
+			return pr, true, nil
+		}
+	}
+	return sdk.PRSummary{}, false, nil
 }
 
 // ListComments retrieves comments/notes on a pull/merge request.
@@ -283,6 +451,114 @@ func (c *Client) ListComments(ctx context.Context, owner, repo string, number in
 	return out, nil
 }
 
+// GetIssue fetches a single Forge issue by owner/repo and numeric ID/IID.
+func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (sdk.IssueSummary, error) {
+	if number <= 0 {
+		return sdk.IssueSummary{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid issue number %d", number))
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d", c.apiBase, owner, repo, number)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(owner, repo, fmt.Sprintf("issues/%d", number))
+	}
+	var raw map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil, &raw); err != nil {
+		return sdk.IssueSummary{}, err
+	}
+	return c.normalizeIssue(raw, owner, repo), nil
+}
+
+// LinkIssue posts a non-closing cross-repo `Refs <proj>#<iid>` reference note on a Forge issue.
+func (c *Client) LinkIssue(ctx context.Context, req sdk.LinkIssueRequest) error {
+	if req.Number <= 0 {
+		return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid issue number %d", req.Number))
+	}
+	var parts []string
+	if strings.TrimSpace(req.RefProject) != "" && req.RefNumber > 0 {
+		refLine, err := FormatCrossRepoRef(req.RefProject, req.RefNumber)
+		if err != nil {
+			return err
+		}
+		parts = append(parts, refLine)
+	}
+	if u := strings.TrimSpace(req.RefURL); u != "" {
+		parts = append(parts, u)
+	}
+	if note := strings.TrimSpace(req.Note); note != "" {
+		parts = append(parts, note)
+	}
+	body := strings.Join(parts, "\n\n")
+	if strings.TrimSpace(body) == "" {
+		return errcode.ErrParamMissing.WithMsg("link issue note or cross-repo reference is required")
+	}
+	return c.addIssueNote(ctx, req.Owner, req.Repo, req.Number, body)
+}
+
+// CloseIssue idempotently closes a Forge issue and optionally records an audit note and labels.
+func (c *Client) CloseIssue(ctx context.Context, req sdk.CloseIssueRequest) (sdk.IssueSummary, error) {
+	if req.Number <= 0 {
+		return sdk.IssueSummary{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid issue number %d", req.Number))
+	}
+	cur, err := c.GetIssue(ctx, req.Owner, req.Repo, req.Number)
+	if err != nil {
+		return sdk.IssueSummary{}, err
+	}
+	if strings.EqualFold(cur.State, stateClosed) {
+		return cur, nil
+	}
+	if note := strings.TrimSpace(req.Note); note != "" {
+		if err := c.addIssueNote(ctx, req.Owner, req.Repo, req.Number, note); err != nil {
+			return sdk.IssueSummary{}, err
+		}
+	}
+
+	var (
+		endpoint string
+		payload  map[string]any
+	)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(req.Owner, req.Repo, fmt.Sprintf("issues/%d", req.Number))
+		payload = map[string]any{"state_event": "close"}
+		if len(req.AddLabels) > 0 {
+			payload["add_labels"] = strings.Join(req.AddLabels, ",")
+		}
+	} else {
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues/%d", c.apiBase, req.Owner, req.Repo, req.Number)
+		payload = map[string]any{"state": stateClosed}
+		if len(req.AddLabels) > 0 {
+			payload["labels"] = req.AddLabels
+		}
+	}
+	var raw map[string]any
+	if err := c.doJSON(ctx, http.MethodPatch, endpoint, nil, payload, &raw); err != nil {
+		// GitLab uses PUT for issue updates on older versions; retry PUT when PATCH is unsupported.
+		var httpErr *forgeHTTPError
+		if c.kind == KindGitLab && errors.As(err, &httpErr) && httpErr.statusCode == http.StatusMethodNotAllowed {
+			if putErr := c.doJSON(ctx, http.MethodPut, endpoint, nil, payload, &raw); putErr != nil {
+				return sdk.IssueSummary{}, putErr
+			}
+			return c.normalizeIssue(raw, req.Owner, req.Repo), nil
+		}
+		return sdk.IssueSummary{}, err
+	}
+	return c.normalizeIssue(raw, req.Owner, req.Repo), nil
+}
+
+func (c *Client) addIssueNote(ctx context.Context, owner, repo string, number int, body string) error {
+	clean := body
+	if c.blockQuickActions && clean != "" {
+		sanitized, blocked := SanitizeForgeMarkdown(clean)
+		if len(blocked) > 0 {
+			logger.Warn(ctx, "sanitized quick actions in forge issue note", zap.Strings("commands", blocked))
+		}
+		clean = sanitized
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", c.apiBase, owner, repo, number)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(owner, repo, fmt.Sprintf("issues/%d/notes", number))
+	}
+	return c.doJSON(ctx, http.MethodPost, endpoint, nil, map[string]any{"body": clean}, nil)
+}
+
 // Health checks token configuration for the forge client without exposing secret values.
 func (c *Client) Health(_ context.Context) sdk.HealthReport {
 	if c.token == "" {
@@ -311,6 +587,9 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return errcode.ErrParamInvalid.Wrap(err)
+	}
+	if originErr := ValidateSameOrigin(u.String(), c.apiBase); originErr != nil {
+		return originErr
 	}
 	if len(query) > 0 {
 		q := u.Query()
@@ -366,9 +645,10 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, query map[st
 		if len(snippet) > 240 {
 			snippet = truncateUTF8Bytes(snippet, 240, "...")
 		}
-		return errcode.ErrExecutorFailed.
+		apiErr := errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("%s API HTTP %d (%s %s): %s", c.kind, resp.StatusCode, method, u.Path, snippet)).
 			WithHint(fmt.Sprintf("verify %s permissions and repository owner/name in config.yaml", c.tokenEnv))
+		return &forgeHTTPError{statusCode: resp.StatusCode, err: apiErr}
 	}
 	if out == nil || len(bytes.TrimSpace(rawBytes)) == 0 {
 		return nil
@@ -481,6 +761,48 @@ func (c *Client) normalizePR(raw map[string]any, owner, repo string) sdk.PRSumma
 		MergedAt:  mergedAt,
 		Head:      headRef,
 		Base:      baseRef,
+		HTMLURL:   htmlURL,
+		UpdatedAt: anyStr(raw["updated_at"]),
+	}
+}
+
+func (c *Client) normalizeIssue(raw map[string]any, owner, repo string) sdk.IssueSummary {
+	num := anyInt(raw["iid"])
+	if num == 0 {
+		num = anyInt(raw["number"])
+	}
+	state := strings.ToLower(anyStr(raw["state"]))
+	htmlURL := firstStr(anyStr(raw["html_url"]), anyStr(raw["web_url"]))
+	if htmlURL == "" && num > 0 {
+		if c.kind == KindGitLab {
+			htmlURL = fmt.Sprintf("%s/%s/-/issues/%d", c.webBase, projectPath(owner, repo), num)
+		} else {
+			htmlURL = fmt.Sprintf("%s/%s/%s/issues/%d", c.webBase, owner, repo, num)
+		}
+	}
+	var labels []string
+	if rawLabels, ok := raw["labels"].([]any); ok {
+		for _, item := range rawLabels {
+			switch l := item.(type) {
+			case string:
+				if s := strings.TrimSpace(l); s != "" {
+					labels = append(labels, s)
+				}
+			case map[string]any:
+				if s := strings.TrimSpace(anyStr(l["name"])); s != "" {
+					labels = append(labels, s)
+				}
+			}
+		}
+	}
+	return sdk.IssueSummary{
+		Forge:     c.kind,
+		Owner:     owner,
+		Repo:      repo,
+		Number:    num,
+		Title:     anyStr(raw["title"]),
+		State:     state,
+		Labels:    labels,
 		HTMLURL:   htmlURL,
 		UpdatedAt: anyStr(raw["updated_at"]),
 	}

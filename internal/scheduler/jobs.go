@@ -35,13 +35,17 @@ type ReconcilerStore interface {
 	store.AuditStore
 }
 
-// ForgePRReconcilerJob polls local `pr_open` tasks against GitHub/GitCode and archives merged/closed PRs.
+// ForgePRReconcilerJob polls local `pr_open` (and completed tasks with pending linked issues)
+// against GitHub/GitCode/GitLab, archives merged/closed PRs, auto-closes linked issues under
+// dual-condition (MR merged AND local task done), and syncs trackers silently (`no_wake: true`).
 type ForgePRReconcilerJob struct {
-	cfg      *config.Config
-	store    ReconcilerStore
-	trackers []sdk.Tracker
-	interval time.Duration
-	fetcher  PRFetcher
+	cfg          *config.Config
+	store        ReconcilerStore
+	trackers     []sdk.Tracker
+	interval     time.Duration
+	fetcher      PRFetcher
+	forgeFactory func(config.RepoConfig) (sdk.Forge, error)
+	issueForge   sdk.IssueForge
 }
 
 // NewForgePRReconcilerJob builds the 0-Token Forge PR reconciliation job.
@@ -63,14 +67,19 @@ func (j *ForgePRReconcilerJob) Name() string { return "forge_pr_reconciler" }
 // Interval returns the polling period.
 func (j *ForgePRReconcilerJob) Interval() time.Duration { return j.interval }
 
-// Run checks all `pr_open` tasks and reconciles merged/closed PRs across store, slots, and trackers.
+// Run checks all `pr_open` tasks and reconciles merged/closed PRs across store, slots,
+// linked Forge issues (dual-condition: MR merged AND local task completed), and trackers.
 func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
 	openTasks, err := j.store.ListTasksByStatus(ctx, store.TaskStatusPROpen, 50)
 	if err != nil {
 		return sdk.JobResult{}, err
 	}
 	res := sdk.JobResult{}
+	handledTaskIDs := make(map[string]struct{}, len(openTasks))
+	closedAuditKeys := j.loadAutoClosedIssueKeys(ctx)
+
 	for _, task := range openTasks {
+		handledTaskIDs[task.ID] = struct{}{}
 		if task.PRNumber <= 0 || strings.TrimSpace(task.Repo) == "" {
 			continue
 		}
@@ -125,6 +134,7 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 			})
 			continue
 		}
+		task.Status = newStatus
 		_ = j.store.ReleaseSlot(ctx, repoName, task.ID)
 		_ = j.store.RecordAudit(ctx, store.AuditEntry{
 			RequestID: logger.RequestIDFromContext(ctx),
@@ -134,35 +144,12 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 			Status:    newStatus,
 			Summary:   fmt.Sprintf("reconciled %s PR #%d -> %s (%s)", repoName, task.PRNumber, newStatus, prURL),
 		})
-		syncFields := map[string]any{
-			"repo":      repoName,
-			"pr_number": task.PRNumber,
-			"pr_url":    prURL,
-			"progress":  fmt.Sprintf("PR #%d %s (%s)", task.PRNumber, newStatus, prURL),
+		j.syncTaskTrackers(ctx, task, repoName, newStatus, prURL, pr.Head, &res)
+
+		if isMerged && isLocalTaskCompleted(task) {
+			j.autoCloseLinkedIssues(ctx, task, repoName, repoCfg, pr, prURL, closedAuditKeys, &res)
 		}
-		if strings.TrimSpace(pr.Head) != "" {
-			syncFields["head"] = strings.TrimSpace(pr.Head)
-		}
-		if strings.TrimSpace(task.SourceRef) != "" {
-			syncFields["record_id"] = strings.TrimSpace(task.SourceRef)
-			syncFields["source_ref"] = strings.TrimSpace(task.SourceRef)
-		}
-		for _, tr := range j.trackers {
-			if syncErr := tr.SyncTask(ctx, task.ID, newStatus, syncFields); syncErr != nil {
-				redacted := logger.RedactSecrets(syncErr.Error())
-				logger.Warn(ctx, "failed syncing reconciled task to tracker",
-					zap.String("task_id", task.ID),
-					zap.String("tracker", tr.Name()),
-					zap.String("error", redacted),
-				)
-				res.Alerts = append(res.Alerts, sdk.AlertNotice{
-					Key:      fmt.Sprintf("tracker_sync:%s:%s", tr.Name(), task.ID),
-					Severity: sdk.HealthWarning,
-					Title:    fmt.Sprintf("Tracker %s sync failed for %s", tr.Name(), task.ID),
-					Body:     redacted,
-				})
-			}
-		}
+
 		// Conservative opt-in worktree cleanup (strictly confined inside <workspace_root>/.worktrees).
 		if j.cfg.Scheduler.CleanupWorktree && task.Worktree != "" && repoCfg.Path != "" {
 			outcome := cleanConfinedWorktree(ctx, j.cfg.WorkspaceRoot, repoCfg.Path, task.Worktree)
@@ -190,19 +177,283 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 			}
 		}
 	}
+
+	// Second pass: reconcile already-completed local tasks (`merged` / `done` / `completed`)
+	// that carry explicit linked Forge issue refs not yet auto-closed.
+	for _, doneStatus := range []string{store.TaskStatusMerged, "done", "completed"} {
+		doneTasks, listErr := j.store.ListTasksByStatus(ctx, doneStatus, 50)
+		if listErr != nil {
+			continue
+		}
+		for _, task := range doneTasks {
+			if _, seen := handledTaskIDs[task.ID]; seen {
+				continue
+			}
+			handledTaskIDs[task.ID] = struct{}{}
+			if task.PRNumber <= 0 || strings.TrimSpace(task.Repo) == "" || !isLocalTaskCompleted(task) {
+				continue
+			}
+			repoName, repoCfg, ok := j.cfg.ResolveRepo(task.Repo)
+			if !ok {
+				continue
+			}
+			refs := collectLinkedIssueRefs(task, "", repoCfg)
+			if len(refs) == 0 || !hasUnclosedIssueRef(task.ID, refs, closedAuditKeys) {
+				continue
+			}
+			res.Checked++
+			pr, fetchErr := j.fetchPR(ctx, repoCfg, task.PRNumber)
+			if fetchErr != nil {
+				logger.Warn(ctx, "failed fetching remote PR state for completed task issue sync",
+					zap.String("task_id", task.ID),
+					zap.String("repo", repoName),
+					zap.Int("pr_number", task.PRNumber),
+					zap.String("error", logger.RedactSecrets(fetchErr.Error())),
+				)
+				continue
+			}
+			isMerged := pr.Merged || strings.EqualFold(pr.State, "merged")
+			if !isMerged {
+				continue
+			}
+			prURL := strings.TrimSpace(pr.HTMLURL)
+			if prURL == "" {
+				prURL = strings.TrimSpace(task.PRURL)
+			}
+			if dryRun {
+				res.Changed++
+				continue
+			}
+			closedCount := j.autoCloseLinkedIssues(ctx, task, repoName, repoCfg, pr, prURL, closedAuditKeys, &res)
+			if closedCount > 0 {
+				res.Changed++
+				j.syncTaskTrackers(ctx, task, repoName, store.TaskStatusMerged, prURL, pr.Head, &res)
+			}
+		}
+	}
+
 	res.Summary = fmt.Sprintf("checked %d open PR task(s), archived %d", res.Checked, res.Changed)
 	return res, nil
+}
+
+func (j *ForgePRReconcilerJob) syncTaskTrackers(ctx context.Context, task store.Task, repoName, status, prURL, prHead string, res *sdk.JobResult) {
+	syncFields := map[string]any{
+		sdk.TrackerSyncFieldNoWake: true,
+		"repo":                     repoName,
+		"pr_number":                task.PRNumber,
+		"pr_url":                   prURL,
+		"progress":                 fmt.Sprintf("PR #%d %s (%s)", task.PRNumber, status, prURL),
+	}
+	if strings.TrimSpace(prHead) != "" {
+		syncFields["head"] = strings.TrimSpace(prHead)
+	}
+	if strings.TrimSpace(task.SourceRef) != "" {
+		syncFields["record_id"] = strings.TrimSpace(task.SourceRef)
+		syncFields["source_ref"] = strings.TrimSpace(task.SourceRef)
+	}
+	if strings.TrimSpace(task.ExternalID) != "" {
+		syncFields["external_id"] = strings.TrimSpace(task.ExternalID)
+	}
+	for _, tr := range j.trackers {
+		if syncErr := tr.SyncTask(ctx, task.ID, status, syncFields); syncErr != nil {
+			redacted := logger.RedactSecrets(syncErr.Error())
+			logger.Warn(ctx, "failed syncing reconciled task to tracker",
+				zap.String("task_id", task.ID),
+				zap.String("tracker", tr.Name()),
+				zap.String("error", redacted),
+			)
+			res.Alerts = append(res.Alerts, sdk.AlertNotice{
+				Key:      fmt.Sprintf("tracker_sync:%s:%s", tr.Name(), task.ID),
+				Severity: sdk.HealthWarning,
+				Title:    fmt.Sprintf("Tracker %s sync failed for %s", tr.Name(), task.ID),
+				Body:     redacted,
+			})
+		}
+	}
+}
+
+func (j *ForgePRReconcilerJob) autoCloseLinkedIssues(
+	ctx context.Context,
+	task store.Task,
+	repoName string,
+	repoCfg config.RepoConfig,
+	pr sdk.PRSummary,
+	prURL string,
+	closedAuditKeys map[string]struct{},
+	res *sdk.JobResult,
+) int {
+	refs := collectLinkedIssueRefs(task, pr.Title, repoCfg)
+	if len(refs) == 0 {
+		return 0
+	}
+	closedCount := 0
+	for _, ref := range refs {
+		auditKey := issueCloseAuditKey(task.ID, ref)
+		if _, already := closedAuditKeys[auditKey]; already {
+			continue
+		}
+		targetCfg := j.resolveRepoConfigForIssue(ref, repoCfg)
+		if ref.HTMLURL != "" && strings.TrimSpace(targetCfg.APIBase) != "" {
+			if originErr := forge.ValidateSameOrigin(ref.HTMLURL, targetCfg.APIBase); originErr != nil {
+				redacted := logger.RedactSecrets(originErr.Error())
+				logger.Warn(ctx, "refused cross-origin linked issue auto-close",
+					zap.String("task_id", task.ID),
+					zap.String("issue", ref.ProjectPath()),
+					zap.Int("issue_number", ref.Number),
+					zap.String("error", redacted),
+				)
+				res.Alerts = append(res.Alerts, sdk.AlertNotice{
+					Key:      fmt.Sprintf("issue_auto_close_origin:%s:%s#%d", task.ID, ref.ProjectPath(), ref.Number),
+					Severity: sdk.HealthWarning,
+					Title:    fmt.Sprintf("Refused cross-origin issue close for %s", task.ID),
+					Body:     redacted,
+				})
+				continue
+			}
+		}
+		ifg, ok := j.resolveIssueForge(targetCfg)
+		if !ok {
+			continue
+		}
+		closeNote := fmt.Sprintf("Auto-closed: %s PR #%d merged (%s) and local task %s completed.", repoName, task.PRNumber, prURL, task.ID)
+		if _, closeErr := ifg.CloseIssue(ctx, sdk.CloseIssueRequest{
+			Owner:  ref.Owner,
+			Repo:   ref.Repo,
+			Number: ref.Number,
+			Note:   closeNote,
+		}); closeErr != nil {
+			redacted := logger.RedactSecrets(closeErr.Error())
+			logger.Warn(ctx, "failed auto-closing linked forge issue",
+				zap.String("task_id", task.ID),
+				zap.String("issue_project", ref.ProjectPath()),
+				zap.Int("issue_number", ref.Number),
+				zap.String("error", redacted),
+			)
+			res.Alerts = append(res.Alerts, sdk.AlertNotice{
+				Key:      fmt.Sprintf("issue_auto_close:%s:%s#%d", task.ID, ref.ProjectPath(), ref.Number),
+				Severity: sdk.HealthWarning,
+				Title:    fmt.Sprintf("Failed auto-closing %s#%d for %s", ref.ProjectPath(), ref.Number, task.ID),
+				Body:     redacted,
+			})
+			continue
+		}
+		closedAuditKeys[auditKey] = struct{}{}
+		closedCount++
+		_ = j.store.RecordAudit(ctx, store.AuditEntry{
+			RequestID: logger.RequestIDFromContext(ctx),
+			Actor:     "scheduler",
+			Action:    "forge.issue_auto_close",
+			Target:    task.ID,
+			Status:    "closed",
+			Summary:   fmt.Sprintf("%s#%d closed after %s PR #%d merged", ref.ProjectPath(), ref.Number, repoName, task.PRNumber),
+		})
+	}
+	return closedCount
+}
+
+func (j *ForgePRReconcilerJob) resolveRepoConfigForIssue(ref forge.IssueRef, fallback config.RepoConfig) config.RepoConfig {
+	if j.cfg != nil {
+		for _, rc := range j.cfg.Repos {
+			if strings.EqualFold(strings.Trim(rc.Owner, "/"), strings.Trim(ref.Owner, "/")) &&
+				strings.EqualFold(strings.Trim(rc.Repo, "/"), strings.Trim(ref.Repo, "/")) {
+				return rc
+			}
+		}
+	}
+	return fallback
+}
+
+func (j *ForgePRReconcilerJob) resolveIssueForge(repoCfg config.RepoConfig) (sdk.IssueForge, bool) {
+	if j.issueForge != nil {
+		return j.issueForge, true
+	}
+	fg, err := j.buildForge(repoCfg)
+	if err != nil {
+		return nil, false
+	}
+	ifg, ok := fg.(sdk.IssueForge)
+	return ifg, ok
+}
+
+func (j *ForgePRReconcilerJob) buildForge(repoCfg config.RepoConfig) (sdk.Forge, error) {
+	if j.forgeFactory != nil {
+		return j.forgeFactory(repoCfg)
+	}
+	return forge.ForRepo(repoCfg)
 }
 
 func (j *ForgePRReconcilerJob) fetchPR(ctx context.Context, repoCfg config.RepoConfig, prNum int) (sdk.PRSummary, error) {
 	if j.fetcher != nil {
 		return j.fetcher(ctx, repoCfg, prNum)
 	}
-	fg, err := forge.ForRepo(repoCfg)
+	fg, err := j.buildForge(repoCfg)
 	if err != nil {
 		return sdk.PRSummary{}, err
 	}
 	return fg.GetPR(ctx, repoCfg.Owner, repoCfg.Repo, prNum)
+}
+
+func (j *ForgePRReconcilerJob) loadAutoClosedIssueKeys(ctx context.Context) map[string]struct{} {
+	out := make(map[string]struct{})
+	audits, err := j.store.ListAudits(ctx, 200)
+	if err != nil {
+		return out
+	}
+	for _, a := range audits {
+		if a.Action != "forge.issue_auto_close" || a.Status != "closed" {
+			continue
+		}
+		if projNum, _, ok := strings.Cut(a.Summary, " "); ok {
+			out[a.Target+"|"+strings.ToLower(projNum)] = struct{}{}
+		}
+	}
+	return out
+}
+
+func isLocalTaskCompleted(task store.Task) bool {
+	verdict := strings.ToUpper(strings.TrimSpace(task.ReviewVerdict))
+	if verdict == store.ReviewVerdictRequestChanges || verdict == store.ReviewVerdictBlocked {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(task.Status)) {
+	case store.TaskStatusMerged, "done", "completed":
+		return true
+	default:
+		return false
+	}
+}
+
+func collectLinkedIssueRefs(task store.Task, prTitle string, repoCfg config.RepoConfig) []forge.IssueRef {
+	seen := make(map[string]struct{})
+	var refs []forge.IssueRef
+	appendRefs := func(items []forge.IssueRef) {
+		for _, item := range items {
+			key := strings.ToLower(item.ProjectPath()) + "#" + fmt.Sprintf("%d", item.Number)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			refs = append(refs, item)
+		}
+	}
+	appendRefs(forge.ParseLinkedIssueRefs(task.SourceRef, repoCfg.Owner, repoCfg.Repo))
+	appendRefs(forge.ParseLinkedIssueRefs(task.ExternalID, repoCfg.Owner, repoCfg.Repo))
+	appendRefs(forge.ParseLinkedIssueRefs(task.Title, "", ""))
+	appendRefs(forge.ParseLinkedIssueRefs(prTitle, "", ""))
+	return refs
+}
+
+func hasUnclosedIssueRef(taskID string, refs []forge.IssueRef, closedAuditKeys map[string]struct{}) bool {
+	for _, ref := range refs {
+		if _, ok := closedAuditKeys[issueCloseAuditKey(taskID, ref)]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func issueCloseAuditKey(taskID string, ref forge.IssueRef) string {
+	return taskID + "|" + strings.ToLower(ref.ProjectPath()) + "#" + fmt.Sprintf("%d", ref.Number)
 }
 
 type worktreeCleanupOutcome struct {

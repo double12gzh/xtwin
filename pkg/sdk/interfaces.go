@@ -157,6 +157,14 @@ type Forge interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// IssueForge is an optional Forge extension supporting issue lookup, cross-repo
+// `Refs <proj>#<iid>` linking, and idempotent issue closing.
+type IssueForge interface {
+	GetIssue(ctx context.Context, owner, repo string, number int) (IssueSummary, error)
+	LinkIssue(ctx context.Context, req LinkIssueRequest) error
+	CloseIssue(ctx context.Context, req CloseIssueRequest) (IssueSummary, error)
+}
+
 // ToolProvider exposes discoverable, callable external tools (such as MCP servers) to Executors.
 type ToolProvider interface {
 	ListTools(ctx context.Context) ([]ToolDefinition, error)

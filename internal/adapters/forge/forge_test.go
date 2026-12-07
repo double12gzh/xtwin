@@ -294,11 +294,15 @@ func TestForRepoGitLabAndQuickActionsConfig(t *testing.T) {
 
 	var gotDesc string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		var payload map[string]any
 		_ = json.Unmarshal(raw, &payload)
 		gotDesc, _ = payload["description"].(string)
-		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"iid": 1, "state": "opened"})
 	}))
 	defer srv.Close()
@@ -425,7 +429,7 @@ func TestSanitizeForgeMarkdown(t *testing.T) {
 		`\/merge`,
 		`  \/APPROVE`,
 		"\t" + `\/label ~bug ~p0`,
-		`\/assign @all` + "\r",
+		`\/assign @all`,
 		"/usr/local/bin",
 		`\/close`,
 		`\/merge`,
@@ -468,5 +472,434 @@ func TestForgeHTTPErrorSnippetUTF8SafeTruncation(t *testing.T) {
 	}
 	if !strings.HasSuffix(err.Error(), "...") {
 		t.Fatalf("expected truncated error snippet ending with ..., got %q", err.Error())
+	}
+}
+
+func TestSanitizeForgeMarkdownHardening(t *testing.T) {
+	cases := []struct {
+		name        string
+		input       string
+		wantOut     string
+		wantBlocked []string
+	}{
+		{
+			name:        "bare_cr_smuggling_ready",
+			input:       "safe\r/ready",
+			wantOut:     "safe\n" + `\/ready`,
+			wantBlocked: []string{"/ready"},
+		},
+		{
+			name:        "crlf_smuggling_approve",
+			input:       "safe\r\n/approve",
+			wantOut:     "safe\n" + `\/approve`,
+			wantBlocked: []string{"/approve"},
+		},
+		{
+			name:        "unicode_line_and_paragraph_separators",
+			input:       "safe\u2028/ready\u2029/close",
+			wantOut:     "safe\n" + `\/ready` + "\n" + `\/close`,
+			wantBlocked: []string{"/ready", "/close"},
+		},
+		{
+			name:        "blockquote_prefixed_quick_actions",
+			input:       "> /merge\n>> /approve\n>/ready\n  > > /lgtm\n> /usr/local/bin",
+			wantOut:     "> " + `\/merge` + "\n>> " + `\/approve` + "\n>" + `\/ready` + "\n  > > " + `\/lgtm` + "\n> /usr/local/bin",
+			wantBlocked: []string{"/merge", "/approve", "/ready", "/lgtm"},
+		},
+		{
+			name:        "clean_crlf_normalized",
+			input:       "line1\r\nline2\rline3",
+			wantOut:     "line1\nline2\nline3",
+			wantBlocked: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, blocked := SanitizeForgeMarkdown(tc.input)
+			if out != tc.wantOut {
+				t.Fatalf("sanitized mismatch:\ngot:  %q\nwant: %q", out, tc.wantOut)
+			}
+			if !reflect.DeepEqual(blocked, tc.wantBlocked) {
+				t.Fatalf("blocked mismatch: got %v, want %v", blocked, tc.wantBlocked)
+			}
+			if strings.ContainsRune(out, '\r') || strings.ContainsRune(out, '\u2028') || strings.ContainsRune(out, '\u2029') {
+				t.Fatalf("expected CR/U+2028/U+2029 neutralized, got %q", out)
+			}
+			second, secondBlocked := SanitizeForgeMarkdown(out)
+			if second != out || len(secondBlocked) != 0 {
+				t.Fatalf("expected idempotent second pass, got (%q, %v)", second, secondBlocked)
+			}
+		})
+	}
+}
+
+func TestResolveBaseBranchMultiBasePolicy(t *testing.T) {
+	repoCfg := config.RepoConfig{
+		DefaultBranch: "main",
+		AllowedBases:  []string{"main", "test", "uat"},
+		ContextRules: []config.RepoContextRule{
+			{Context: "staging", Base: "uat"},
+			{Context: "qa", Base: "test"},
+		},
+	}
+
+	// Explicit allowed base succeeds.
+	res, err := ResolveBaseBranch(repoCfg, "uat", "", nil)
+	if err != nil || res.Base != "uat" || res.Reason != branchReasonExplicit {
+		t.Fatalf("expected explicit uat resolution, got %+v err=%v", res, err)
+	}
+
+	// Explicit disallowed base fails.
+	if _, err := ResolveBaseBranch(repoCfg, "release/99", "", nil); err == nil {
+		t.Fatal("expected error for base branch outside allowed_bases")
+	}
+
+	// Thread context rule match resolves deterministically.
+	res, err = ResolveBaseBranch(repoCfg, "", "[staging] deploy fix", nil)
+	if err != nil || res.Base != "uat" || res.Reason != branchReasonContextRule {
+		t.Fatalf("expected context rule uat, got %+v err=%v", res, err)
+	}
+
+	// Env-derived target base resolves deterministically.
+	res, err = ResolveBaseBranch(repoCfg, "", "", map[string]string{"XTWIN_TARGET_BASE": "test"})
+	if err != nil || res.Base != "test" || res.Reason != branchReasonEnv {
+		t.Fatalf("expected env-derived test, got %+v err=%v", res, err)
+	}
+
+	// Thread-derived direct allowed_bases token match.
+	res, err = ResolveBaseBranch(repoCfg, "", "please target uat", nil)
+	if err != nil || res.Base != "uat" || res.Reason != branchReasonThread {
+		t.Fatalf("expected thread-derived uat, got %+v err=%v", res, err)
+	}
+
+	// Conflicting context rules reject ambiguity.
+	if _, err := ResolveBaseBranch(repoCfg, "", "staging qa", nil); err == nil {
+		t.Fatal("expected error on conflicting context rules")
+	}
+
+	// Fallback to default_branch.
+	res, err = ResolveBaseBranch(repoCfg, "", "ordinary bugfix", nil)
+	if err != nil || res.Base != "main" || res.Reason != branchReasonDefault {
+		t.Fatalf("expected default main, got %+v err=%v", res, err)
+	}
+
+	// Repo with allowed_bases and no default_branch requires explicit/context/env match.
+	strictCfg := config.RepoConfig{AllowedBases: []string{"test", "uat"}}
+	if _, err := ResolveBaseBranch(strictCfg, "", "", nil); err == nil {
+		t.Fatal("expected error when allowed_bases has no default_branch and no context")
+	}
+}
+
+func TestSameOriginTokenGuardAndPrefilledFallback(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if got := r.Header.Get("PRIVATE-TOKEN"); got != "glpat-secret-origin" {
+			t.Errorf("expected PRIVATE-TOKEN on same-origin request, got %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"iid":           77,
+			"title":         "Same origin MR",
+			"state":         "opened",
+			"source_branch": "agent/feat/XT-77-origin",
+			"target_branch": "main",
+		})
+	}))
+	defer srv.Close()
+
+	client := NewGitLab("glpat-secret-origin", "GITLAB_TOKEN", srv.URL+"/api/v4")
+
+	// Cross-origin URLs (different host, scheme, port, or embedded creds) MUST fail without hitting server.
+	crossOriginURLs := []string{
+		"https://evil.example.com/org/repo/-/merge_requests/77",
+		strings.Replace(srv.URL, "http://", "https://", 1) + "/org/repo/-/merge_requests/77",
+		"http://127.0.0.1:65432/org/repo/-/merge_requests/77",
+		"http://user:pass@127.0.0.1/org/repo/-/merge_requests/77",
+	}
+	for _, badURL := range crossOriginURLs {
+		if _, err := client.GetPRByURL(context.Background(), badURL); err == nil {
+			t.Fatalf("expected cross-origin guard to reject %q", badURL)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP requests for cross-origin URLs, got %d", hits)
+	}
+
+	// Same-origin URL succeeds and attaches token.
+	pr, err := client.GetPRByURL(context.Background(), srv.URL+"/org/sub/service/-/merge_requests/77")
+	if err != nil || pr.Number != 77 || hits != 1 {
+		t.Fatalf("expected same-origin GetPRByURL to succeed, got pr=%+v hits=%d err=%v", pr, hits, err)
+	}
+
+	// Default HTTPS :443 vs omitted port equivalence check.
+	if err := ValidateSameOrigin("https://gitlab.example.com:443/a/b/-/merge_requests/1", "https://gitlab.example.com/api/v4"); err != nil {
+		t.Fatalf("expected implicit/explicit 443 same-origin to pass, got %v", err)
+	}
+	if err := ValidateSameOrigin("https://gitlab.example.com:8443/a/b/-/merge_requests/1", "https://gitlab.example.com/api/v4"); err == nil {
+		t.Fatal("expected different port 8443 vs 443 to be rejected")
+	}
+
+	// No-token 1-Click prefilled create-MR URL fallback.
+	noTok := NewGitLab("", "GITLAB_TOKEN", "https://gitlab.example.com/api/v4")
+	res, err := noTok.CreateOrReusePR(context.Background(), sdk.CreatePRRequest{
+		Owner: "org/sub",
+		Repo:  "service",
+		Head:  "agent/feat/XT-99-ui",
+		Base:  "uat",
+		Title: "Add fallback URL",
+		Draft: true,
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on no-token 1-click fallback, got %v", err)
+	}
+	if !res.CredentialsMissing || res.Status != prStatusCredentialsMissing {
+		t.Fatalf("expected credentials_missing status, got %+v", res)
+	}
+	if !strings.HasPrefix(res.PrefilledURL, "https://gitlab.example.com/org/sub/service/-/merge_requests/new?") ||
+		!strings.Contains(res.PrefilledURL, "merge_request%5Bsource_branch%5D=agent%2Ffeat%2FXT-99-ui") ||
+		!strings.Contains(res.PrefilledURL, "merge_request%5Btarget_branch%5D=uat") ||
+		!strings.Contains(res.PrefilledURL, "Draft%3A+Add+fallback+URL") {
+		t.Fatalf("unexpected 1-click prefilled GitLab MR URL: %q", res.PrefilledURL)
+	}
+}
+
+func TestCreateOrReusePROpenAndDraftReuse(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		postCalls int
+		getCalls  int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Fsvc/merge_requests":
+			mu.Lock()
+			getCalls++
+			mu.Unlock()
+			src := r.URL.Query().Get("source_branch")
+			dst := r.URL.Query().Get("target_branch")
+			if src == "agent/feat/XT-10-open" && dst == "uat" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"iid":           110,
+						"title":         "Draft: Existing MR",
+						"state":         "opened",
+						"draft":         true,
+						"source_branch": "agent/feat/XT-10-open",
+						"target_branch": "uat",
+						"web_url":       "https://gitlab.example.com/org/svc/-/merge_requests/110",
+					},
+				})
+				return
+			}
+			if src == "agent/feat/XT-11-race" && dst == "main" && postCalls > 0 {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"iid":           111,
+						"title":         "Raced MR",
+						"state":         "opened",
+						"source_branch": "agent/feat/XT-11-race",
+						"target_branch": "main",
+						"web_url":       "https://gitlab.example.com/org/svc/-/merge_requests/111",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/v4/projects/org%2Fsvc/merge_requests":
+			mu.Lock()
+			postCalls++
+			mu.Unlock()
+			var payload map[string]any
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &payload)
+			if payload["source_branch"] == "agent/feat/XT-11-race" {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"message":["Another open merge request already exists for this source branch"]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":           112,
+				"title":         payload["title"],
+				"state":         "opened",
+				"source_branch": payload["source_branch"],
+				"target_branch": payload["target_branch"],
+				"web_url":       "https://gitlab.example.com/org/svc/-/merge_requests/112",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewGitLab("glpat-reuse", "GITLAB_TOKEN", srv.URL+"/api/v4")
+
+	// 1. Existing open/draft MR for (head, base) is reused without POST.
+	reusedRes, err := client.CreateOrReusePR(context.Background(), sdk.CreatePRRequest{
+		Owner: "org", Repo: "svc", Head: "agent/feat/XT-10-open", Base: "uat", Title: "New title", Draft: true,
+	})
+	if err != nil || !reusedRes.Reused || reusedRes.Status != prStatusReused || reusedRes.PR.Number != 110 {
+		t.Fatalf("expected reuse of existing MR #110, got %+v err=%v", reusedRes, err)
+	}
+	if postCalls != 0 {
+		t.Fatalf("expected 0 POST calls when open/draft MR already exists, got %d", postCalls)
+	}
+
+	// 2. Different base ("main" instead of "uat") creates a new MR.
+	createdRes, err := client.CreateOrReusePR(context.Background(), sdk.CreatePRRequest{
+		Owner: "org", Repo: "svc", Head: "agent/feat/XT-10-open", Base: "main", Title: "Target main",
+	})
+	if err != nil || createdRes.Reused || createdRes.Status != prStatusCreated || createdRes.PR.Number != 112 {
+		t.Fatalf("expected new MR #112 for different base, got %+v err=%v", createdRes, err)
+	}
+	if postCalls != 1 {
+		t.Fatalf("expected 1 POST call for new (head, base), got %d", postCalls)
+	}
+
+	// 3. CreatePR recovers idempotently on 409 Conflict race.
+	racedPR, err := client.CreatePR(context.Background(), sdk.CreatePRRequest{
+		Owner: "org", Repo: "svc", Head: "agent/feat/XT-11-race", Base: "main", Title: "Raced MR",
+	})
+	if err != nil || racedPR.Number != 111 {
+		t.Fatalf("expected 409 conflict recovery to return MR #111, got %+v err=%v", racedPR, err)
+	}
+	if getCalls == 0 {
+		t.Fatal("expected GET lookup calls during reuse/recovery")
+	}
+}
+
+func TestTrailersAndIssueForgeCrossRepoLinkAndClose(t *testing.T) {
+	t.Setenv("TRAILER_GL_TOKEN", "glpat-trailer-test")
+
+	var (
+		mu          sync.Mutex
+		createdDesc string
+		issueClosed bool
+		issueNotes  []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/merge_requests":
+			raw, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(raw, &payload)
+			mu.Lock()
+			createdDesc, _ = payload["description"].(string)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"iid": 31, "state": "opened"})
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Ftracker/issues/55":
+			mu.Lock()
+			state := "opened"
+			if issueClosed {
+				state = "closed"
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":   55,
+				"title": "Cross-repo tracked issue",
+				"state": state,
+			})
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/v4/projects/org%2Ftracker/issues/55/notes":
+			raw, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(raw, &payload)
+			mu.Lock()
+			issueNotes = append(issueNotes, anyStr(payload["body"]))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": len(issueNotes)})
+		case r.Method == http.MethodPatch && r.URL.EscapedPath() == "/api/v4/projects/org%2Ftracker/issues/55":
+			mu.Lock()
+			issueClosed = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":   55,
+				"title": "Cross-repo tracked issue",
+				"state": "closed",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	repoCfg := config.RepoConfig{
+		Forge:        KindGitLab,
+		APIBase:      srv.URL + "/api/v4",
+		Owner:        "org",
+		Repo:         "app",
+		TokenEnv:     "TRAILER_GL_TOKEN",
+		CoAuthoredBy: "XTwin Agent <agent@example.com>",
+		CoWorkTreeIn: "/workspace/.worktrees/T-55",
+	}
+
+	fg, err := ForRepo(repoCfg)
+	if err != nil {
+		t.Fatalf("ForRepo failed: %v", err)
+	}
+	if _, err := fg.CreatePR(context.Background(), sdk.CreatePRRequest{
+		Owner: "org", Repo: "app", Head: "agent/feat/T-55", Base: "main", Title: "Fix #55", Body: "safe\r/ready",
+	}); err != nil {
+		t.Fatalf("CreatePR failed: %v", err)
+	}
+	mu.Lock()
+	gotDesc := createdDesc
+	mu.Unlock()
+	if !strings.Contains(gotDesc, `\/ready`) ||
+		!strings.Contains(gotDesc, "Co-WorkTree-In: /workspace/.worktrees/T-55") ||
+		!strings.Contains(gotDesc, "Co-Authored-By: XTwin Agent <agent@example.com>") {
+		t.Fatalf("expected sanitized body + trailers, got %q", gotDesc)
+	}
+
+	commitMsg := EnsureCommitTrailers("feat(forge): add policy", repoCfg, "", "", nil)
+	commitMsg2 := EnsureCommitTrailers(commitMsg, repoCfg, "", "", nil)
+	if commitMsg != commitMsg2 ||
+		!strings.Contains(commitMsg, "Co-WorkTree-In: /workspace/.worktrees/T-55") ||
+		!strings.Contains(commitMsg, "Co-Authored-By: XTwin Agent <agent@example.com>") {
+		t.Fatalf("unexpected commit trailer output: %q", commitMsg)
+	}
+
+	ref, err := FormatCrossRepoRef("org/tracker", 55)
+	if err != nil || ref != "Refs org/tracker#55" {
+		t.Fatalf("unexpected cross-repo ref: %q err=%v", ref, err)
+	}
+	if _, err := FormatCrossRepoRef("invalid", 55); err == nil {
+		t.Fatal("expected FormatCrossRepoRef to reject project without slash")
+	}
+
+	ifg, ok := fg.(sdk.IssueForge)
+	if !ok {
+		t.Fatal("expected forge.Client to implement optional sdk.IssueForge")
+	}
+	if err := ifg.LinkIssue(context.Background(), sdk.LinkIssueRequest{
+		Owner:      "org",
+		Repo:       "tracker",
+		Number:     55,
+		RefProject: "org/app",
+		RefNumber:  31,
+		Note:       "Linked MR\n/close",
+	}); err != nil {
+		t.Fatalf("LinkIssue failed: %v", err)
+	}
+	closedSummary, err := ifg.CloseIssue(context.Background(), sdk.CloseIssueRequest{
+		Owner: "org", Repo: "tracker", Number: 55, Note: "Merged and verified",
+	})
+	if err != nil || closedSummary.State != "closed" {
+		t.Fatalf("CloseIssue failed: %+v err=%v", closedSummary, err)
+	}
+	// Second CloseIssue call must be idempotent and not post duplicate note.
+	closedAgain, err := ifg.CloseIssue(context.Background(), sdk.CloseIssueRequest{
+		Owner: "org", Repo: "tracker", Number: 55, Note: "Duplicate note",
+	})
+	if err != nil || closedAgain.State != "closed" {
+		t.Fatalf("idempotent CloseIssue failed: %+v err=%v", closedAgain, err)
+	}
+	mu.Lock()
+	notesCopy := append([]string(nil), issueNotes...)
+	mu.Unlock()
+	if len(notesCopy) != 2 || !strings.Contains(notesCopy[0], "Refs org/app#31") || !strings.Contains(notesCopy[0], `\/close`) {
+		t.Fatalf("unexpected issue notes: %#v", notesCopy)
 	}
 }

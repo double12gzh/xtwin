@@ -359,13 +359,58 @@ type PRSummary struct {
 
 // CreatePRRequest specifies parameters for opening a Pull Request on a Forge.
 type CreatePRRequest struct {
-	Owner string `json:"owner"`
-	Repo  string `json:"repo"`
-	Head  string `json:"head"`
-	Base  string `json:"base"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
-	Draft bool   `json:"draft,omitempty"`
+	Owner        string `json:"owner"`
+	Repo         string `json:"repo"`
+	Head         string `json:"head"`
+	Base         string `json:"base"`
+	Title        string `json:"title"`
+	Body         string `json:"body"`
+	Draft        bool   `json:"draft,omitempty"`
+	CoAuthoredBy string `json:"co_authored_by,omitempty"`
+	CoWorkTreeIn string `json:"co_worktree_in,omitempty"`
+}
+
+// PRCreateResult captures the idempotent outcome of CreateOrReusePR, including
+// a prefilled 1-click web creation URL when credentials are missing.
+type PRCreateResult struct {
+	PR                 PRSummary `json:"pr"`
+	Status             string    `json:"status"` // created | reused | credentials_missing
+	Reused             bool      `json:"reused,omitempty"`
+	CredentialsMissing bool      `json:"credentials_missing,omitempty"`
+	PrefilledURL       string    `json:"prefilled_url,omitempty"`
+}
+
+// IssueSummary is the normalized issue view returned by an IssueForge adapter.
+type IssueSummary struct {
+	Forge     string   `json:"forge"`
+	Owner     string   `json:"owner"`
+	Repo      string   `json:"repo"`
+	Number    int      `json:"number"`
+	Title     string   `json:"title"`
+	State     string   `json:"state"`
+	Labels    []string `json:"labels,omitempty"`
+	HTMLURL   string   `json:"html_url,omitempty"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+}
+
+// LinkIssueRequest specifies parameters for posting a cross-repo `Refs <proj>#<iid>` link on a Forge issue.
+type LinkIssueRequest struct {
+	Owner      string `json:"owner"`
+	Repo       string `json:"repo"`
+	Number     int    `json:"number"`
+	RefProject string `json:"ref_project,omitempty"`
+	RefNumber  int    `json:"ref_number,omitempty"`
+	RefURL     string `json:"ref_url,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+
+// CloseIssueRequest specifies parameters for idempotently closing a Forge issue with an optional audit note.
+type CloseIssueRequest struct {
+	Owner     string   `json:"owner"`
+	Repo      string   `json:"repo"`
+	Number    int      `json:"number"`
+	Note      string   `json:"note,omitempty"`
+	AddLabels []string `json:"add_labels,omitempty"`
 }
 
 // PRComment represents a review or discussion comment on a Pull Request.

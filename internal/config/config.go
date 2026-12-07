@@ -879,6 +879,12 @@ type ExecutorsConfig struct {
 	Hybrid  *HybridExecutorConfig  `json:"hybrid,omitempty" yaml:"hybrid,omitempty"`
 }
 
+// RepoContextRule maps a thread/environment context token to a target base branch.
+type RepoContextRule struct {
+	Context string `json:"context" yaml:"context"`
+	Base    string `json:"base" yaml:"base"`
+}
+
 // RepoConfig describes one managed Git repository and its Forge/convention settings.
 type RepoConfig struct {
 	Short                   string            `json:"short,omitempty" yaml:"short,omitempty"`
@@ -889,6 +895,8 @@ type RepoConfig struct {
 	Repo                    string            `json:"repo,omitempty" yaml:"repo,omitempty"`
 	TokenEnv                string            `json:"token_env,omitempty" yaml:"token_env,omitempty"`
 	DefaultBranch           string            `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
+	AllowedBases            []string          `json:"allowed_bases,omitempty" yaml:"allowed_bases,omitempty"`
+	ContextRules            []RepoContextRule `json:"context_rules,omitempty" yaml:"context_rules,omitempty"`
 	DevAgent                string            `json:"dev_agent,omitempty" yaml:"dev_agent,omitempty"`
 	BranchPrefix            string            `json:"branch_prefix,omitempty" yaml:"branch_prefix,omitempty"`
 	IssuePrefix             string            `json:"issue_prefix,omitempty" yaml:"issue_prefix,omitempty"`
@@ -896,6 +904,8 @@ type RepoConfig struct {
 	VerifyCommands          []string          `json:"verify_commands,omitempty" yaml:"verify_commands,omitempty"`
 	BlockQuickActions       *bool             `json:"block_quick_actions,omitempty" yaml:"block_quick_actions,omitempty"`
 	RequireDistinctReviewer bool              `json:"require_distinct_reviewer,omitempty" yaml:"require_distinct_reviewer,omitempty"`
+	CoAuthoredBy            string            `json:"co_authored_by,omitempty" yaml:"co_authored_by,omitempty"`
+	CoWorkTreeIn            string            `json:"co_worktree_in,omitempty" yaml:"co_worktree_in,omitempty"`
 	Env                     map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
@@ -1616,7 +1626,7 @@ func applyEnvOverrides(cfg *Config) {
 		if repo.Repo == "" {
 			repo.Repo = name
 		}
-		if repo.DefaultBranch == "" {
+		if repo.DefaultBranch == "" && len(repo.AllowedBases) == 0 {
 			repo.DefaultBranch = defaultMainBranch
 		}
 		repo.Forge = strings.ToLower(strings.TrimSpace(repo.Forge))
@@ -1874,8 +1884,59 @@ func (c *Config) validateRepos() error {
 		default:
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.forge %q is unsupported (expected github, gitcode, or gitlab)", name, repo.Forge))
 		}
+		allowedSet := make(map[string]struct{}, len(repo.AllowedBases))
+		for _, rawBase := range repo.AllowedBases {
+			b := strings.TrimSpace(rawBase)
+			if !isValidRepoBranchName(b) {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.allowed_bases contains invalid branch name %q", name, rawBase))
+			}
+			allowedSet[b] = struct{}{}
+		}
+		if def := strings.TrimSpace(repo.DefaultBranch); def != "" && len(allowedSet) > 0 {
+			if _, ok := allowedSet[def]; !ok {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.default_branch %q must be included in allowed_bases", name, repo.DefaultBranch))
+			}
+		}
+		seenCtx := make(map[string]string, len(repo.ContextRules))
+		for _, rule := range repo.ContextRules {
+			ctxKey := strings.TrimSpace(rule.Context)
+			base := strings.TrimSpace(rule.Base)
+			if ctxKey == "" {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules contains empty context", name))
+			}
+			if !isValidRepoBranchName(base) {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules[%q] has invalid base branch %q", name, ctxKey, rule.Base))
+			}
+			if len(allowedSet) > 0 {
+				if _, ok := allowedSet[base]; !ok {
+					return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules[%q] base %q must be included in allowed_bases", name, ctxKey, base))
+				}
+			}
+			if prev, dup := seenCtx[ctxKey]; dup && prev != base {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules has conflicting bases for context %q", name, ctxKey))
+			}
+			seenCtx[ctxKey] = base
+		}
 	}
 	return nil
+}
+
+var repoBranchNamePattern = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,200}$`)
+
+func isValidRepoBranchName(name string) bool {
+	if name == "" ||
+		strings.Contains(name, "..") ||
+		strings.Contains(name, "//") ||
+		strings.Contains(name, "@{") ||
+		strings.HasPrefix(name, "/") ||
+		strings.HasPrefix(name, "-") ||
+		strings.HasPrefix(name, ".") ||
+		strings.HasSuffix(name, "/") ||
+		strings.HasSuffix(name, ".") ||
+		strings.HasSuffix(name, ".lock") {
+		return false
+	}
+	return repoBranchNamePattern.MatchString(name)
 }
 
 func (c *Config) validateKnowledge() error {
