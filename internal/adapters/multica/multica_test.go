@@ -50,13 +50,30 @@ func testAgentListJSON() string {
 	}`
 }
 
+const (
+	testProjAlphaUUID   = "aaaa1111-2222-3333-4444-555566667777"
+	testProjBetaUUID    = "bbbb1111-2222-3333-4444-555566667777"
+	testProjDefaultUUID = "cccc1111-2222-3333-4444-555566667777"
+)
+
+func testProjectListJSON() string {
+	return `{
+		"projects": [
+			{"id":"` + testProjAlphaUUID + `","name":"5. Alpha Project","slug":"proj-alpha"},
+			{"id":"` + testProjBetaUUID + `","name":"6. Beta Project","slug":"proj-beta"},
+			{"id":"` + testProjDefaultUUID + `","name":"Default Project","slug":"proj-default"}
+		]
+	}`
+}
+
 func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		calls          [][]string
-		agentListCalls int
-		descFilePath   string
-		descContent    string
+		mu               sync.Mutex
+		calls            [][]string
+		agentListCalls   int
+		projectListCalls int
+		descFilePath     string
+		descContent      string
 	)
 
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
@@ -69,6 +86,7 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	})
 	ex.SetDirectoryTTL(5 * time.Minute)
 	ex.ensureDirectory().nowFn = func() time.Time { return now }
+	ex.ensureProjectDirectory().nowFn = func() time.Time { return now }
 
 	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
 		mu.Lock()
@@ -79,6 +97,12 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 			agentListCalls++
 			mu.Unlock()
 			return testAgentListJSON(), "", nil
+		}
+		if len(args) >= 2 && args[0] == "project" && args[1] == "list" {
+			mu.Lock()
+			projectListCalls++
+			mu.Unlock()
+			return testProjectListJSON(), "", nil
 		}
 		if len(args) >= 2 && args[0] == "issue" && args[1] == "create" {
 			for i := 0; i < len(args)-1; i++ {
@@ -94,13 +118,13 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 		return `{}`, "", nil
 	}
 
-	// 1. Dispatch using previous_name ("worker") + orchestrator_target_project override.
+	// 1. Dispatch using previous_name ("worker") + display-name orchestrator_target_project ("5. Alpha Project").
 	res1, err := ex.Execute(context.Background(), sdk.DispatchRequest{
 		AgentName:        "worker",
 		UntrustedContent: "Investigate timeout in /api/feed when limit=-5",
 		RenderedPrompt:   "## Untrusted Input\nhello",
 		Metadata: map[string]string{
-			sdk.MetaKeyOrchestratorTargetPrefix + "project": "proj-alpha",
+			sdk.MetaKeyOrchestratorTargetPrefix + "project": "5. Alpha Project",
 		},
 	})
 	if err != nil {
@@ -109,8 +133,8 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	if !res1.AsyncPending || res1.ExternalID != "ACME-9" || res1.Metadata["issue_url"] != "https://multica.ai/acme/issues/uuid-1" {
 		t.Fatalf("unexpected multica result: %#v", res1)
 	}
-	if res1.Metadata["project_id"] != "proj-alpha" || res1.Metadata["assignee_id"] != testTriageUUID {
-		t.Fatalf("expected project_id=proj-alpha and assignee_id=%s, got %#v", testTriageUUID, res1.Metadata)
+	if res1.Metadata["project_id"] != testProjAlphaUUID || res1.Metadata["assignee_id"] != testTriageUUID {
+		t.Fatalf("expected project_id=%s and assignee_id=%s, got %#v", testProjAlphaUUID, testTriageUUID, res1.Metadata)
 	}
 	if descContent != "## Untrusted Input\nhello" {
 		t.Fatalf("expected temp description file to contain rendered prompt, got %q", descContent)
@@ -118,11 +142,11 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	if _, statErr := os.Stat(descFilePath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected temp description file %q to be cleaned up, statErr=%v", descFilePath, statErr)
 	}
-	createJoined := strings.Join(calls[1], " ")
+	createJoined := strings.Join(calls[2], " ")
 	for _, want := range []string{
 		"--workspace-id ws-123",
 		"--assignee-id " + testTriageUUID,
-		"--project proj-alpha",
+		"--project " + testProjAlphaUUID,
 		"--allow-external-file",
 	} {
 		if !strings.Contains(createJoined, want) {
@@ -130,7 +154,7 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 		}
 	}
 
-	// 2. Dispatch another agent by role_key ("coder-bot") within TTL -> must hit cache (still 1 agent list call)
+	// 2. Dispatch another agent by role_key ("coder-bot") within TTL -> must hit cache (still 1 agent list + 1 project list call)
 	// and route project_id from JSON orchestrator_target.
 	res2, err := ex.Execute(context.Background(), sdk.DispatchRequest{
 		AgentName:      "coder-bot",
@@ -142,10 +166,10 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute 2 failed: %v", err)
 	}
-	if agentListCalls != 1 {
-		t.Fatalf("expected TTL cache hit to avoid second agent list call, got %d", agentListCalls)
+	if agentListCalls != 1 || projectListCalls != 1 {
+		t.Fatalf("expected TTL cache hit to avoid second list calls, got agent=%d project=%d", agentListCalls, projectListCalls)
 	}
-	if res2.Metadata["project_id"] != "proj-beta" || res2.Metadata["assignee_id"] != testCoderUUID || res2.Metadata["handoff_target"] != "reviewer" {
+	if res2.Metadata["project_id"] != testProjBetaUUID || res2.Metadata["assignee_id"] != testCoderUUID || res2.Metadata["handoff_target"] != "reviewer" {
 		t.Fatalf("unexpected second dispatch metadata: %#v", res2.Metadata)
 	}
 
@@ -163,14 +187,14 @@ func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute 3 failed: %v", err)
 	}
-	if agentListCalls != 2 {
-		t.Fatalf("expected expired TTL to refresh agent list, got %d", agentListCalls)
+	if agentListCalls != 2 || projectListCalls != 2 {
+		t.Fatalf("expected expired TTL to refresh agent and project lists, got agent=%d project=%d", agentListCalls, projectListCalls)
 	}
-	if res3.Metadata["project_id"] != "proj-default" {
-		t.Fatalf("expected fallback project_id=proj-default, got %#v", res3.Metadata)
+	if res3.Metadata["project_id"] != testProjDefaultUUID {
+		t.Fatalf("expected fallback project_id=%s, got %#v", testProjDefaultUUID, res3.Metadata)
 	}
-	if acquires != 2 || releases != 2 {
-		t.Fatalf("expected 2 subprocess acquire/release (agent list + issue create), got acquires=%d releases=%d", acquires, releases)
+	if acquires != 3 || releases != 3 {
+		t.Fatalf("expected 3 subprocess acquire/release (agent list + project list + issue create), got acquires=%d releases=%d", acquires, releases)
 	}
 
 	// Verify word-aware truncation still works.
@@ -560,6 +584,9 @@ case "$1 $2" in
   "agent list")
     printf '{"agents":[{"id":"` + testTriageUUID + `","name":"triage","role_key":"triage"}]}'
     ;;
+  "project list")
+    printf '{"projects":[{"id":"` + testProjAlphaUUID + `","name":"proj-real","slug":"proj-real"}]}'
+    ;;
   "issue create")
     printf '{"id":"uuid-77","identifier":"ACME-77"}'
     ;;
@@ -654,5 +681,25 @@ esac
 	jobRes2, err := runner.RunOnce(ctx, watchJob.Name(), false)
 	if err != nil || jobRes2.Changed != 0 {
 		t.Fatalf("expected deduplicated second poll with 0 changes, got %+v err=%v", jobRes2, err)
+	}
+}
+
+func TestMulticaSyncTaskSkipsLocalForgePRReconciliationEvenWithNoWake(t *testing.T) {
+	called := 0
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica"})
+	ex.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		called++
+		return `{"ok":true}`, "", nil
+	}
+
+	// Local Forge PR reconciliation carries pr_number and no_wake=true, but no external_id/issue_id.
+	if err := ex.SyncTask(context.Background(), "XTW-001", "merged", map[string]any{
+		sdk.TrackerSyncFieldNoWake: true,
+		"pr_number":                42,
+	}); err != nil {
+		t.Fatalf("SyncTask failed: %v", err)
+	}
+	if called != 0 {
+		t.Fatalf("expected local Forge PR sync without external_id to skip multica CLI even with no_wake=true, got %d calls", called)
 	}
 }

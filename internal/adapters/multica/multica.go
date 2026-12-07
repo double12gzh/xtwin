@@ -28,6 +28,7 @@ const (
 	flagWorkspaceID       = "--workspace-id"
 	flagAllowExternalFile = "--allow-external-file"
 	cmdAgent              = "agent"
+	cmdProject            = "project"
 	cmdIssue              = "issue"
 	cmdComment            = "comment"
 	cmdStatus             = "status"
@@ -43,14 +44,16 @@ type ExecFunc func(ctx context.Context, bin string, args []string) (stdout, stde
 // Executor dispatches XTwin requests as structured Multica Issues and implements
 // sdk.Executor, sdk.SessionOrchestrator, and sdk.WatchableTracker.
 type Executor struct {
-	cfg       config.MulticaExecutorConfig
-	execFn    ExecFunc
-	dirOnce   sync.Once
-	dir       *agentDirectory
-	limiterMu sync.RWMutex
-	limiter   sdk.SubprocessAcquireFunc
-	closedMu  sync.RWMutex
-	closedIDs map[string]struct{}
+	cfg         config.MulticaExecutorConfig
+	execFn      ExecFunc
+	dirOnce     sync.Once
+	dir         *agentDirectory
+	projDirOnce sync.Once
+	projDir     *projectDirectory
+	limiterMu   sync.RWMutex
+	limiter     sdk.SubprocessAcquireFunc
+	closedMu    sync.RWMutex
+	closedIDs   map[string]struct{}
 }
 
 var (
@@ -70,6 +73,7 @@ func New(cfg config.MulticaExecutorConfig) *Executor {
 	return &Executor{
 		cfg:       cfg,
 		dir:       newAgentDirectory(defaultDirectoryTTL),
+		projDir:   newProjectDirectory(defaultDirectoryTTL),
 		closedIDs: make(map[string]struct{}),
 	}
 }
@@ -84,12 +88,13 @@ func (e *Executor) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
 	e.limiterMu.Unlock()
 }
 
-// SetDirectoryTTL configures the in-memory agent directory cache TTL.
+// SetDirectoryTTL configures the in-memory agent and project directory cache TTL.
 func (e *Executor) SetDirectoryTTL(ttl time.Duration) {
 	if e == nil {
 		return
 	}
 	e.ensureDirectory().setTTL(ttl)
+	e.ensureProjectDirectory().setTTL(ttl)
 }
 
 func (e *Executor) withFallbackLimiter(ctx context.Context) context.Context {
@@ -112,11 +117,19 @@ func (e *Executor) Name() string { return adapterName }
 // the fenced Markdown prompt, and returns an AsyncPending dispatch result with ExternalID.
 func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
 	start := time.Now()
-	projectID, targetAgentRef, handoffTarget := resolveOrchestratorTarget(req, e.cfg.ProjectID)
+	projectRef, targetAgentRef, handoffTarget := resolveOrchestratorTarget(req, e.cfg.ProjectID)
 
 	assigneeUUID, dirErr := e.ResolveAgentID(ctx, targetAgentRef)
 	if dirErr != nil {
 		return sdk.DispatchResult{}, dirErr
+	}
+	projectID := ""
+	if projectRef != "" {
+		resolvedProj, projErr := e.ResolveProjectID(ctx, projectRef)
+		if projErr != nil {
+			return sdk.DispatchResult{}, projErr
+		}
+		projectID = resolvedProj
 	}
 
 	title := strings.TrimSpace(req.Metadata["title"])

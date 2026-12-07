@@ -73,7 +73,7 @@ func (e *Executor) SyncTask(ctx context.Context, taskID, status string, fields m
 		return nil
 	}
 	// Skip non-Multica local Forge PR reconciliations that have no external Multica reference.
-	if !noWake && fieldString(fields, "external_id") == "" && fieldString(fields, "issue_id") == "" &&
+	if fieldString(fields, "external_id") == "" && fieldString(fields, "issue_id") == "" &&
 		fields != nil && fields["pr_number"] != nil {
 		return nil
 	}

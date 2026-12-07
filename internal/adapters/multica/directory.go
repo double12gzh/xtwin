@@ -412,3 +412,218 @@ func mapString(m map[string]any, keys ...string) string {
 	}
 	return ""
 }
+
+type projectSnapshot struct {
+	expiresAt  time.Time
+	byKey      map[string]string
+	byLowerKey map[string]string
+}
+
+type projectDirectory struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	nowFn func() time.Time
+	cache *projectSnapshot
+}
+
+func newProjectDirectory(ttl time.Duration) *projectDirectory {
+	if ttl <= 0 {
+		ttl = defaultDirectoryTTL
+	}
+	return &projectDirectory{
+		ttl:   ttl,
+		nowFn: time.Now,
+	}
+}
+
+func (d *projectDirectory) setTTL(ttl time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ttl <= 0 {
+		ttl = defaultDirectoryTTL
+	}
+	d.ttl = ttl
+	d.cache = nil
+}
+
+func (d *projectDirectory) now() time.Time {
+	d.mu.Lock()
+	fn := d.nowFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (d *projectDirectory) currentTTL() time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ttl <= 0 {
+		return defaultDirectoryTTL
+	}
+	return d.ttl
+}
+
+func (d *projectDirectory) lookupCached(ref string) (string, bool) {
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cache == nil || !now.Before(d.cache.expiresAt) {
+		return "", false
+	}
+	return d.cache.match(ref)
+}
+
+func (d *projectDirectory) storeSnapshot(snap *projectSnapshot) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cache = snap
+}
+
+func (s *projectSnapshot) match(ref string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	if id := s.byKey[ref]; id != "" {
+		return id, true
+	}
+	if id := s.byLowerKey[strings.ToLower(ref)]; id != "" {
+		return id, true
+	}
+	return "", false
+}
+
+func (e *Executor) ensureProjectDirectory() *projectDirectory {
+	e.projDirOnce.Do(func() {
+		if e.projDir == nil {
+			e.projDir = newProjectDirectory(defaultDirectoryTTL)
+		}
+	})
+	return e.projDir
+}
+
+// ResolveProjectID resolves a Multica project reference (UUID, display name, slug, or identifier)
+// to a canonical Project ID using a TTL-cached `multica project list --output json` snapshot.
+// Resolution failures return a deterministic pre-write rejection (errcode.ErrEffectRejected).
+func (e *Executor) ResolveProjectID(ctx context.Context, ref string) (string, error) {
+	clean := strings.TrimSpace(ref)
+	if clean == "" {
+		return "", nil
+	}
+	if uuidPattern.MatchString(clean) {
+		return strings.ToLower(clean), nil
+	}
+
+	pdir := e.ensureProjectDirectory()
+	if id, ok := pdir.lookupCached(clean); ok {
+		return id, nil
+	}
+
+	args := e.appendScopeFlags([]string{cmdProject, "list"})
+	args = append(args, flagOutput, outputJSON)
+	stdout, stderr, err := e.runCLI(ctx, args)
+	if err != nil {
+		detail := cliErrorDetail(stdout, stderr, err)
+		return "", preWriteRejectErr(
+			fmt.Sprintf("multica project directory lookup failed before write: %s", detail),
+			"verify multica CLI connectivity and workspace_id/profile before retrying",
+			err,
+		)
+	}
+
+	projects, parseErr := parseProjectListJSON(stdout)
+	if parseErr != nil {
+		return "", preWriteRejectErr(
+			fmt.Sprintf("failed parsing multica project directory JSON: %s", parseErr.Error()),
+			"verify multica project list --output json returns valid JSON",
+			parseErr,
+		)
+	}
+
+	snap := buildProjectSnapshot(projects, pdir.now().Add(pdir.currentTTL()))
+	pdir.storeSnapshot(snap)
+
+	if id, ok := snap.match(clean); ok {
+		return id, nil
+	}
+	return "", preWriteRejectErr(
+		fmt.Sprintf("multica project %q not found in workspace directory", clean),
+		"check project name, slug, or UUID via 'multica project list --output json'",
+		nil,
+	)
+}
+
+type directoryProject struct {
+	ID         string
+	Name       string
+	Slug       string
+	Identifier string
+	Archived   bool
+}
+
+func parseProjectListJSON(raw string) ([]directoryProject, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var items []map[string]any
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil, err
+		}
+	} else {
+		var envelope map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil {
+			return nil, err
+		}
+		items = extractObjectSlice(envelope, "projects", "items", "data")
+	}
+
+	out := make([]directoryProject, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		id := mapString(item, "id", "project_id")
+		if id == "" {
+			continue
+		}
+		out = append(out, directoryProject{
+			ID:         id,
+			Name:       mapString(item, "name", "title"),
+			Slug:       mapString(item, "slug", "key"),
+			Identifier: mapString(item, "identifier"),
+			Archived:   isArchivedEntry(item),
+		})
+	}
+	return out, nil
+}
+
+func buildProjectSnapshot(projects []directoryProject, expiresAt time.Time) *projectSnapshot {
+	snap := &projectSnapshot{
+		expiresAt:  expiresAt,
+		byKey:      make(map[string]string, len(projects)*4),
+		byLowerKey: make(map[string]string, len(projects)*4),
+	}
+	for _, p := range projects {
+		if p.Archived || strings.TrimSpace(p.ID) == "" {
+			continue
+		}
+		id := strings.TrimSpace(p.ID)
+		for _, alias := range []string{id, p.Name, p.Slug, p.Identifier} {
+			clean := strings.TrimSpace(alias)
+			if clean == "" {
+				continue
+			}
+			if _, exists := snap.byKey[clean]; !exists {
+				snap.byKey[clean] = id
+			}
+			low := strings.ToLower(clean)
+			if _, exists := snap.byLowerKey[low]; !exists {
+				snap.byLowerKey[low] = id
+			}
+		}
+	}
+	return snap
+}
