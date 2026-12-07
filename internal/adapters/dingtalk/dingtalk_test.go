@@ -1592,10 +1592,15 @@ esac
 func TestDingTalkMultiOptionCardConfirmLinkAndSelectedOptionCallback(t *testing.T) {
 	ctx := context.Background()
 	var sentArgs []string
+	var ackArgs []string
 	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_opt_1"})
 	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
-		sentArgs = append([]string(nil), args...)
-		return `{"success":true,"bizId":"biz_opt_1"}`, "", nil
+		if len(args) >= 3 && args[2] == "send-a2ui-card" {
+			sentArgs = append([]string(nil), args...)
+			return `{"success":true,"result":{"bizId":"biz_opt_1"}}`, "", nil
+		}
+		ackArgs = append([]string(nil), args...)
+		return `{"success":true}`, "", nil
 	}
 
 	_, err := ch.SendApprovalCard(ctx, "dm:DdOwner1", sdk.ApprovalCard{
@@ -1619,6 +1624,10 @@ func TestDingTalkMultiOptionCardConfirmLinkAndSelectedOptionCallback(t *testing.
 		!strings.Contains(joined, "Blue-Green") ||
 		!strings.Contains(joined, "Reject") {
 		t.Fatalf("expected confirm_url link, question, option buttons, and Reject in DingTalk A2UI card, got: %s", joined)
+	}
+	if !strings.Contains(strings.Join(ackArgs, " "), "update-a2ui-card --biz-id biz_opt_1") ||
+		!strings.Contains(strings.Join(ackArgs, " "), "--flow-status INPUTTING") {
+		t.Fatalf("expected immediate INPUTTING transition after send-a2ui-card, got: %v", ackArgs)
 	}
 
 	cbLine := `{
@@ -2395,8 +2404,11 @@ func TestDingTalkA2UITextFieldAndContextValuePropagation(t *testing.T) {
 	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, DefaultChatID: "cid_grp_tf"})
 	var capturedArgs []string
 	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
-		capturedArgs = append([]string(nil), args...)
-		return `{"success":true,"bizId":"biz_tf_1"}`, "", nil
+		if len(args) >= 3 && args[2] == "send-a2ui-card" {
+			capturedArgs = append([]string(nil), args...)
+			return `{"success":true,"result":{"bizId":"biz_tf_1"}}`, "", nil
+		}
+		return `{"success":true}`, "", nil
 	}
 	if _, err := ch.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
 		ApprovalID: "T-APR-TF-1",
@@ -2484,5 +2496,57 @@ func TestDingTalkA2UITextFieldAndContextValuePropagation(t *testing.T) {
 	}
 	if !strings.Contains(sentToGroup, "Edited inline from DingTalk A2UI") {
 		t.Fatalf("expected edited draft delivered via dingtalk Send, got args: %s", sentToGroup)
+	}
+}
+
+func TestDingTalkResultBizIDInputtingAndOwnerDMPollDedup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 0, 30, 0, 0, time.UTC)
+
+	// 1. ParseInboundEvent must extract camelCase senderOpenDingTalkId (capital T) as returned by `dws chat message list`.
+	ev, ok := ParseInboundEvent(`{"type":"user_im_message_receive_o2o_all","messageId":"msg_cap_1","openConversationId":"cidOwnerDM","senderOpenDingTalkId":"DdOwnerCap1","sender":"Owner","content":"/menu"}`)
+	if !ok {
+		t.Fatal("expected camelCase senderOpenDingTalkId message to parse")
+	}
+	if ev.ActorID != "DdOwnerCap1" || ev.Metadata[metaKeySenderOpenID] != "DdOwnerCap1" {
+		t.Fatalf("expected ActorID and sender_open_dingtalk_id = DdOwnerCap1, got actor=%q meta=%#v", ev.ActorID, ev.Metadata)
+	}
+
+	// 2. BuildSendArgs must NEVER pass a cid* conversation ID to --open-dingtalk-id on quote-reply.
+	args, err := BuildSendArgs(config.DingTalkChannelConfig{Enabled: true, SendAs: "user", ReplyMode: "quote"}, "cidOwnerDM", "hello", map[string]string{
+		sdk.MetaKeyReplyTo: "msg_cap_1",
+		metaKeyEventType:   "user_im_message_receive_o2o_all",
+	})
+	if err != nil {
+		t.Fatalf("BuildSendArgs failed: %v", err)
+	}
+	joinedArgs := strings.Join(args, " ")
+	if strings.Contains(joinedArgs, "--open-dingtalk-id cid") {
+		t.Fatalf("BuildSendArgs must not pass cid* to --open-dingtalk-id: %s", joinedArgs)
+	}
+
+	// 3. Stream AcceptInboundEvent records message_id so PollOwnerDMOnce does not double-process the same message.
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:               true,
+		OwnerDMConversationID: "cidOwnerDM",
+	})
+	ch.nowFn = func() time.Time { return now }
+	ch.SetOwnerIDs([]string{"DdOwnerCap1"})
+	ch.SetPollStatePath(filepath.Join(t.TempDir(), "poll_state.json"))
+
+	streamEv, streamOK := ch.AcceptInboundEvent(ctx, `{"event_id":"uuid-stream-1","type":"user_im_message_receive_o2o_all","message_id":"msg_dup_1","conversation_id":"cidOwnerDM","sender_open_dingtalk_id":"DdOwnerCap1","content":"/menu"}`)
+	if !streamOK || streamEv.Metadata[metaKeyMessageID] != "msg_dup_1" {
+		t.Fatalf("expected stream event accepted, got ok=%v ev=%+v", streamOK, streamEv)
+	}
+
+	ch.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{"complete":true,"messages":[{"messageId":"msg_dup_1","openConversationId":"cidOwnerDM","senderOpenDingTalkId":"DdOwnerCap1","content":"/menu","createTime":"2026-12-08 00:30:00"}]}`, "", nil
+	}
+	polledCount := 0
+	pollRes := ch.PollOwnerDMOnce(ctx, func(_ context.Context, _ sdk.Event) {
+		polledCount++
+	})
+	if polledCount != 0 || pollRes.Summary.Routed != 0 {
+		t.Fatalf("expected PollOwnerDMOnce to skip message already handled by stream, got polledCount=%d res=%+v", polledCount, pollRes)
 	}
 }

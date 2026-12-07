@@ -782,7 +782,7 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 		}
 	}
 	md := buildApprovalMarkdown(card)
-	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, card.ApprovalID, title, md, buttons, field)
+	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, card.ApprovalID, title, md, buttons, field, true)
 }
 
 // UpdateCallbackCard implements sdk.InteractiveChannel via `dws chat message update-a2ui-card`.
@@ -951,7 +951,7 @@ func (c *Channel) sendMenuCardWithOptions(ctx context.Context, threadID, existin
 	}
 	unlock := c.lockMenuBiz("new:" + strings.TrimSpace(threadID))
 	defer unlock()
-	bizID, err := c.sendAndTrackA2UICardWithField(ctx, threadID, menuSurfaceID, "", title, markdownBody, buttons, field)
+	bizID, err := c.sendAndTrackA2UICardWithField(ctx, threadID, menuSurfaceID, "", title, markdownBody, buttons, field, true)
 	if err == nil && bizID != "" {
 		c.recordMenuRevision(bizID, revision)
 	}
@@ -959,10 +959,29 @@ func (c *Channel) sendMenuCardWithOptions(ctx context.Context, threadID, existin
 }
 
 func (c *Channel) sendAndTrackA2UICard(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec) (string, error) {
-	return c.sendAndTrackA2UICardWithField(ctx, threadID, surfaceID, approvalID, title, markdownBody, buttons, nil)
+	return c.sendAndTrackA2UICardWithField(ctx, threadID, surfaceID, approvalID, title, markdownBody, buttons, nil, false)
 }
 
-func (c *Channel) sendAndTrackA2UICardWithField(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec) (string, error) {
+func buildInitialAckDeltaMessages(surfaceID, title string) []map[string]any {
+	sid := sanitizeSurfaceID(nonEmpty(surfaceID, "xtwin-card"))
+	return []map[string]any{
+		{
+			"version": a2uiProtocolVersion,
+			"updateComponents": map[string]any{
+				"surfaceId": sid,
+				"components": []map[string]any{
+					{
+						"id":        "title",
+						"component": "Text",
+						"text":      nonEmpty(title, "XTwin"),
+					},
+				},
+			},
+		},
+	}
+}
+
+func (c *Channel) sendAndTrackA2UICardWithField(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec, activateInputting bool) (string, error) {
 	contentJSON, err := EncodeA2UIMessages(buildNewA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, field))
 	if err != nil {
 		return "", err
@@ -980,13 +999,26 @@ func (c *Channel) sendAndTrackA2UICardWithField(ctx context.Context, threadID, s
 	}
 	bizID := extractA2UIBizID(res)
 	if bizID != "" {
+		cleanSurface := sanitizeSurfaceID(surfaceID)
 		c.trackNewProcessingCard(ctx, activeCardState{
 			BizID:      bizID,
-			SurfaceID:  sanitizeSurfaceID(surfaceID),
+			SurfaceID:  cleanSurface,
 			ApprovalID: strings.TrimSpace(approvalID),
 			Title:      title,
 			UpdatedAt:  c.now(),
 		})
+		if activateInputting {
+			if ackJSON, ackErr := EncodeA2UIMessages(buildInitialAckDeltaMessages(cleanSurface, title)); ackErr == nil {
+				if updArgs, argErr := BuildUpdateA2UICardArgs(c.cfg, bizID, ackJSON, flowStatusInputting); argErr == nil {
+					if _, updErr := c.runJSON(ctx, updArgs); updErr != nil {
+						logger.Warn(ctx, "failed transitioning dingtalk A2UI card to INPUTTING",
+							zap.String("biz_id", bizID),
+							zap.String("error", logger.RedactSecrets(updErr.Error())),
+						)
+					}
+				}
+			}
+		}
 	}
 	return bizID, nil
 }
@@ -1073,19 +1105,18 @@ func extractA2UIBizID(res map[string]any) string {
 	if len(res) == 0 {
 		return ""
 	}
-	for _, key := range []string{"bizId", metaKeyBizID, "cardBizId", "outTrackId"} {
-		if id := anyToString(res[key]); id != "" {
-			return id
-		}
-	}
-	if data := asJSONMap(res["data"]); len(data) > 0 {
-		for _, key := range []string{"bizId", metaKeyBizID, "cardBizId", "outTrackId"} {
-			if id := anyToString(data[key]); id != "" {
-				return id
+	containers := []map[string]any{res}
+	for _, key := range []string{"result", "data"} {
+		if sub := asJSONMap(res[key]); len(sub) > 0 {
+			containers = append(containers, sub)
+			for _, nestedKey := range []string{"result", "data"} {
+				if nested := asJSONMap(sub[nestedKey]); len(nested) > 0 {
+					containers = append(containers, nested)
+				}
 			}
 		}
 	}
-	return ""
+	return firstMapString(containers, "bizId", metaKeyBizID, "cardBizId", "outTrackId")
 }
 
 func buildApprovalMarkdown(card sdk.ApprovalCard) string {

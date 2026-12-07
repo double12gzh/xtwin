@@ -815,7 +815,7 @@ func (c *Channel) PollAliasGroupsOnce(ctx context.Context, onEvent func(context.
 				res.SkippedDedup++
 				continue
 			}
-			if _, seen := seenAliasSet[mid]; seen {
+			if _, seen := seenAliasSet[mid]; seen || c.hasStreamSeenMessageID(mid) {
 				res.SkippedDedup++
 				continue
 			}
@@ -1058,7 +1058,7 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 		if mid == "" {
 			continue
 		}
-		if _, seen := seenSet[mid]; seen {
+		if _, seen := seenSet[mid]; seen || c.hasStreamSeenMessageID(mid) {
 			continue
 		}
 		if isBotPayload(item) || c.hasSentMessageID(mid) {

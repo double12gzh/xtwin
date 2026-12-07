@@ -104,6 +104,8 @@ type Channel struct {
 	sentMu              sync.Mutex
 	sentMsgOrder        []string
 	sentMsgIDs          map[string]struct{}
+	streamSeenOrder     []string
+	streamSeenIDs       map[string]struct{}
 	ownerMu             sync.RWMutex
 	ownerSet            map[string]struct{}
 	ownerUserID         string
@@ -374,12 +376,17 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 			return args, nil
 		}
 		if isDM {
-			dmID := strings.TrimPrefix(target, "dm:")
-			if senderOpenID != "" {
-				dmID = senderOpenID
+			dmID := strings.TrimSpace(senderOpenID)
+			if dmID == "" {
+				candidate := strings.TrimSpace(strings.TrimPrefix(target, "dm:"))
+				if candidate != "" && !strings.HasPrefix(candidate, "cid") {
+					dmID = candidate
+				}
 			}
 			if dmID != "" {
 				args = append(args, "--open-dingtalk-id", dmID)
+			} else if target != "" {
+				args = append(args, "--group", target)
 			}
 		} else if target != "" {
 			args = append(args, "--group", target)
@@ -687,7 +694,45 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	if reqID := logger.RequestIDFromContext(ctx); reqID != "" && ev.RequestID == "" {
 		ev.RequestID = reqID
 	}
+	if ev.Metadata != nil {
+		if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+			c.recordStreamSeenMessageID(msgID)
+		}
+	}
 	return ev, true
+}
+
+func (c *Channel) recordStreamSeenMessageID(msgID string) {
+	id := strings.TrimSpace(msgID)
+	if c == nil || id == "" {
+		return
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	if c.streamSeenIDs == nil {
+		c.streamSeenIDs = make(map[string]struct{}, 64)
+	}
+	if _, exists := c.streamSeenIDs[id]; exists {
+		return
+	}
+	c.streamSeenIDs[id] = struct{}{}
+	c.streamSeenOrder = append(c.streamSeenOrder, id)
+	if len(c.streamSeenOrder) > maxTrackedSentMessages {
+		drop := c.streamSeenOrder[0]
+		c.streamSeenOrder = c.streamSeenOrder[1:]
+		delete(c.streamSeenIDs, drop)
+	}
+}
+
+func (c *Channel) hasStreamSeenMessageID(msgID string) bool {
+	id := strings.TrimSpace(msgID)
+	if c == nil || id == "" {
+		return false
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	_, ok := c.streamSeenIDs[id]
+	return ok
 }
 
 // ParseInboundEvent converts one flattened `dws event` NDJSON line into a canonical sdk.Event.
@@ -823,7 +868,17 @@ func parseInboundEventMapInLocation(raw map[string]any, now time.Time, loc *time
 	msgID := firstNonEmptyString(raw[metaKeyMessageID], raw["messageId"])
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
 	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
-	senderOpenID := firstNonEmptyString(raw[metaKeySenderOpenID], raw["senderOpenDingtalkId"], raw["openDingTalkId"])
+	senderOpenID := firstNonEmptyString(
+		raw[metaKeySenderOpenID],
+		raw["senderOpenDingTalkId"],
+		raw["senderOpenDingtalkId"],
+		raw["openDingTalkId"],
+	)
+	if senderOpenID == "" {
+		if cand := anyToString(raw["senderId"]); looksLikeOpenDingTalkID(cand) {
+			senderOpenID = cand
+		}
+	}
 	senderUserID := firstNonEmptyString(raw[metaKeySenderUserID], raw["senderUserId"], raw["senderStaffId"], raw["staffId"], raw["userId"])
 	rawText, attachments, richAt, richMentions := extractDingTalkMessageAndAttachments(raw)
 	text := cleanMentionText(rawText)
@@ -946,7 +1001,13 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	}
 
 	operatorDTO := asJSONMap(body["operatorDTO"])
-	openID := firstNonEmptyString(operatorDTO["openDingTalkId"], operatorDTO["open_dingtalk_id"], raw[metaKeySenderOpenID])
+	openID := firstNonEmptyString(
+		operatorDTO["openDingTalkId"],
+		operatorDTO["open_dingtalk_id"],
+		raw[metaKeySenderOpenID],
+		raw["senderOpenDingTalkId"],
+		raw["senderOpenDingtalkId"],
+	)
 	userID := firstNonEmptyString(operatorDTO["userId"], operatorDTO["staffId"], operatorDTO["uid"])
 	actorName := firstNonEmptyString(operatorDTO["nick"], operatorDTO["name"])
 	actorID := nonEmpty(openID, userID)
