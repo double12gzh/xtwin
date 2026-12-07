@@ -423,3 +423,134 @@ func TestServeDoesNotLeakDraftReplyIntoPublicGroupProgressCard(t *testing.T) {
 		t.Fatalf("leaked private DM draft reply onto public group progress card: %q", pc.lastFinishRes.Output)
 	}
 }
+
+type staticVerdictClassifier struct {
+	verdict kernel.IntentClassification
+}
+
+func (c staticVerdictClassifier) Enabled() bool      { return true }
+func (c staticVerdictClassifier) Threshold() float64 { return 0.75 }
+func (c staticVerdictClassifier) Classify(_ context.Context, _ string, _ bool) kernel.IntentClassification {
+	return c.verdict
+}
+
+func TestServeDefersProgressCardPastStage2IgnoreAndMissingClue(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-serve-stage2-progress",
+			TaskIDPrefix: "P",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"ou_owner"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// AUTO_LOW_RISK enables group progress cards for normal dispatches, so Stage-2 ignore/missing_clue
+	// must defer StartProgress until after Stage-2 admits execution.
+	if _, err := st.SetRadarMode(ctx, store.RadarModeAutoLowRisk, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	pc := &mockServeProgressChannel{name: "feishu"}
+
+	// 1. Stage-2 IntentIgnore must leave zero progress cards and zero group replies.
+	eng.SetIntentClassifier(staticVerdictClassifier{
+		verdict: kernel.IntentClassification{
+			Intent:         kernel.IntentIgnore,
+			Confidence:     0.95,
+			EvidenceStatus: kernel.EvidenceSufficient,
+		},
+	})
+	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
+		ID:       "srv-s2-ignore",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague",
+		ThreadID: "oc_grp_s2",
+		Kind:     "message",
+		Text:     "lunch is ready in the kitchen",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+		},
+	})
+	if pc.startCalls != 0 || pc.finishCalls != 0 || len(pc.sentTexts) != 0 {
+		t.Fatalf("expected 0 progress/reply calls for Stage-2 IntentIgnore, got start=%d finish=%d sent=%v", pc.startCalls, pc.finishCalls, pc.sentTexts)
+	}
+
+	// 2. Stage-2 missing_key_clue under ALL_MANUAL must leave zero progress cards and zero group replies.
+	if _, err := st.SetGateMode(ctx, config.GateAllManual, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+	eng.SetIntentClassifier(staticVerdictClassifier{
+		verdict: kernel.IntentClassification{
+			Intent:         kernel.IntentTriage,
+			Confidence:     0.92,
+			EvidenceStatus: kernel.EvidenceMissingKeyClue,
+			MissingClues:   []string{"stacktrace"},
+		},
+	})
+	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
+		ID:       "srv-s2-missing-clue",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague",
+		ThreadID: "oc_grp_s2",
+		Kind:     "message",
+		Text:     "order-api is broken",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+		},
+	})
+	if pc.startCalls != 0 || pc.finishCalls != 0 {
+		t.Fatalf("expected 0 progress calls for Stage-2 missing_key_clue under ALL_MANUAL, got start=%d finish=%d", pc.startCalls, pc.finishCalls)
+	}
+	if len(pc.sentThreads) != 1 || pc.sentThreads[0] != "ou_owner" {
+		t.Fatalf("expected missing_key_clue under ALL_MANUAL to send only owner DM draft (not group), got threads=%v texts=%v", pc.sentThreads, pc.sentTexts)
+	}
+
+	// 3. Sufficient Stage-2 triage under AUTO triggers StartProgress and FinishProgress once.
+	if _, err := st.SetGateMode(ctx, config.GateAuto, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+	eng.SetIntentClassifier(staticVerdictClassifier{
+		verdict: kernel.IntentClassification{
+			Intent:         kernel.IntentTriage,
+			Confidence:     0.96,
+			EvidenceStatus: kernel.EvidenceSufficient,
+		},
+	})
+	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
+		ID:       "srv-s2-triage-ok",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague",
+		ThreadID: "oc_grp_s2",
+		Kind:     "message",
+		Text:     "order-api returned HTTP 502 on trace_id=tr_12345",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+		},
+	})
+	if pc.startCalls != 1 || pc.finishCalls != 1 {
+		t.Fatalf("expected 1 progress lifecycle for admitted Stage-2 triage, got start=%d finish=%d", pc.startCalls, pc.finishCalls)
+	}
+}

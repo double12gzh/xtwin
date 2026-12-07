@@ -15,12 +15,13 @@ import (
 var embeddedMigrationsFS embed.FS
 
 const (
-	migrationCore        = "001_core.sql"
-	migrationControlLoop = "002_control_loop.sql"
-	migrationUsage       = "003_usage.sql"
-	migrationSessions    = "004_sessions.sql"
-	migrationReliability = "005_reliability.sql"
-	migrationKnowledge   = "006_knowledge.sql"
+	migrationCore          = "001_core.sql"
+	migrationControlLoop   = "002_control_loop.sql"
+	migrationUsage         = "003_usage.sql"
+	migrationSessions      = "004_sessions.sql"
+	migrationReliability   = "005_reliability.sql"
+	migrationKnowledge     = "006_knowledge.sql"
+	migrationAwaitingClues = "007_awaiting_clues.sql"
 )
 
 const schemaMigrationsDDL = `

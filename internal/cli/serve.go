@@ -213,26 +213,36 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 
 	route := eng.RouteEvent(ev)
 	var (
+		progressMu sync.Mutex
 		progressCh sdk.ProgressChannel
 		cardRef    string
 	)
-	if channel != nil && !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) && (route.Mode == kernel.RouteModeDirect || route.Mode == kernel.RouteModeDefault) {
+	if channel != nil && !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) {
 		if pc, ok := channel.(sdk.ProgressChannel); ok {
 			progressCh = pc
-			if ref, startErr := pc.StartProgress(hCtx, ev, route.AgentName, route.Body); startErr == nil && ref != "" {
-				cardRef = ref
-				if ev.Metadata == nil {
-					ev.Metadata = make(map[string]string, 2)
+			hCtx = kernel.WithProgressStarter(hCtx, func(startCtx context.Context, startEv sdk.Event, startRoute kernel.RouteResult) string {
+				if startRoute.Mode != kernel.RouteModeDirect && startRoute.Mode != kernel.RouteModeDefault {
+					return ""
 				}
-				ev.Metadata["progress_card_message_id"] = cardRef
-			}
+				ref, startErr := pc.StartProgress(startCtx, startEv, startRoute.AgentName, startRoute.Body)
+				if startErr != nil || ref == "" {
+					return ""
+				}
+				progressMu.Lock()
+				cardRef = ref
+				progressMu.Unlock()
+				return ref
+			})
 		}
 	}
 	res, handleErr := eng.HandleEvent(hCtx, ev)
 	if ev.RequestID == "" && res.RequestID != "" {
 		ev.RequestID = res.RequestID
 	}
-	if cardRef != "" && progressCh != nil {
+	progressMu.Lock()
+	startedCardRef := cardRef
+	progressMu.Unlock()
+	if startedCardRef != "" && progressCh != nil {
 		var disp sdk.DispatchResult
 		switch {
 		case res.Status == "coalesced":
@@ -252,7 +262,11 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		default:
 			disp.Output = res.Reply
 		}
-		if finishErr := progressCh.FinishProgress(hCtx, ev, cardRef, route.AgentName, disp, handleErr); finishErr == nil {
+		agentName := route.AgentName
+		if res.Route.AgentName != "" {
+			agentName = res.Route.AgentName
+		}
+		if finishErr := progressCh.FinishProgress(hCtx, ev, startedCardRef, agentName, disp, handleErr); finishErr == nil {
 			return
 		}
 	}

@@ -129,12 +129,14 @@ type mockServeProgressChannel struct {
 	startCalls    int
 	finishCalls   int
 	sentTexts     []string
+	sentThreads   []string
 	lastStartChan string
 	lastFinishRes sdk.DispatchResult
 }
 
 func (m *mockServeProgressChannel) Name() string { return m.name }
-func (m *mockServeProgressChannel) Send(_ context.Context, _ string, text string, _ map[string]string) error {
+func (m *mockServeProgressChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
+	m.sentThreads = append(m.sentThreads, threadID)
 	m.sentTexts = append(m.sentTexts, text)
 	return nil
 }

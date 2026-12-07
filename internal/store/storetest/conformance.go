@@ -59,6 +59,9 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	t.Run("query_audits_and_why_causal_trace", func(t *testing.T) {
 		testQueryAuditsAndWhyTrace(ctx, t, repo)
 	})
+	t.Run("awaiting_clues_short_window_and_atomic_claim", func(t *testing.T) {
+		testAwaitingCluesConformance(ctx, t, repo)
+	})
 	if notifier, ok := repo.(store.ChangeNotifier); ok {
 		t.Run("realtime_listen_notify", func(t *testing.T) {
 			testRealtimeListenNotify(ctx, t, repo, notifier)
@@ -1219,5 +1222,91 @@ func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testin
 		prof.TotalCacheCreationTokens != 1500 ||
 		prof.ActualCostUSD != 0.136 {
 		t.Fatalf("unexpected AgentUsageProfile: %+v", prof)
+	}
+}
+
+func testAwaitingCluesConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	now := time.Now().UTC()
+	first, err := repo.UpsertAwaitingClue(ctx, store.AwaitingClue{
+		Channel:         "feishu",
+		ThreadID:        "oc_clue_conf",
+		ActorID:         "u_clue_1",
+		AgentName:       "sre",
+		OriginalIntent:  "triage",
+		OriginalText:    "service seems broken",
+		QuestionSummary: "service seems broken",
+	})
+	if err != nil || first.ID == "" || first.Status != store.AwaitingClueStatusPending {
+		t.Fatalf("UpsertAwaitingClue 1 failed: %+v err=%v", first, err)
+	}
+
+	// Upsert again for same (channel, thread, actor) supersedes the older record.
+	second, err := repo.UpsertAwaitingClue(ctx, store.AwaitingClue{
+		Channel:          "feishu",
+		ThreadID:         "oc_clue_conf",
+		ActorID:          "u_clue_1",
+		AgentName:        "sre",
+		OriginalIntent:   "triage",
+		OriginalText:     "order-api is returning errors",
+		QuestionSummary:  "order-api is returning errors",
+		MissingCluesJSON: `["stacktrace","request_id"]`,
+	})
+	if err != nil || second.ID == "" || second.ID == first.ID {
+		t.Fatalf("UpsertAwaitingClue 2 failed: second=%+v first=%+v err=%v", second, first, err)
+	}
+
+	if _, claimedOld, err := repo.ClaimAwaitingClue(ctx, first.ID, now); err != nil || claimedOld {
+		t.Fatalf("expected superseded first clue not claimable, got claimed=%v err=%v", claimedOld, err)
+	}
+	if _, foundOtherActor, err := repo.GetPendingAwaitingClue(ctx, "feishu", "oc_clue_conf", "u_other", now); err != nil || foundOtherActor {
+		t.Fatalf("expected different actor not to match pending clue, got found=%v err=%v", foundOtherActor, err)
+	}
+	got, found, err := repo.GetPendingAwaitingClue(ctx, "feishu", "oc_clue_conf", "u_clue_1", now)
+	if err != nil || !found || got.ID != second.ID {
+		t.Fatalf("GetPendingAwaitingClue failed: got=%+v found=%v err=%v", got, found, err)
+	}
+
+	// Expired lookup after 10m window must return found=false.
+	if _, foundExpired, err := repo.GetPendingAwaitingClue(ctx, "feishu", "oc_clue_conf", "u_clue_1", now.Add(store.DefaultAwaitingClueTTL+time.Second)); err != nil || foundExpired {
+		t.Fatalf("expected expired clue not returned after 10m window, got found=%v err=%v", foundExpired, err)
+	}
+
+	// Concurrent atomic claim: only 1 caller wins.
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, ok, cErr := repo.ClaimAwaitingClue(ctx, second.ID, now); cErr == nil && ok {
+				winners.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if winners.Load() != 1 {
+		t.Fatalf("expected exactly 1 ClaimAwaitingClue winner, got %d", winners.Load())
+	}
+
+	// PruneExpiredAwaitingClues marks old pending clues as expired.
+	third, err := repo.UpsertAwaitingClue(ctx, store.AwaitingClue{
+		Channel:         "dingtalk",
+		ThreadID:        "cid_clue_prune",
+		ActorID:         "u_prune",
+		AgentName:       "assistant",
+		OriginalIntent:  "triage",
+		OriginalText:    "stuck",
+		QuestionSummary: "stuck",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAwaitingClue 3 failed: %v", err)
+	}
+	pruned, err := repo.PruneExpiredAwaitingClues(ctx, now.Add(store.DefaultAwaitingClueTTL+2*time.Minute))
+	if err != nil || pruned < 1 {
+		t.Fatalf("expected >=1 pruned awaiting_clue, got pruned=%d err=%v", pruned, err)
+	}
+	if _, claimedPruned, err := repo.ClaimAwaitingClue(ctx, third.ID, now); err != nil || claimedPruned {
+		t.Fatalf("expected pruned clue not claimable, got claimed=%v err=%v", claimedPruned, err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 
@@ -227,6 +228,12 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
 	route := e.router.RouteEvent(evForRoute)
+	if route.Mode != RouteModeControl && !route.BlockedExclusive {
+		if resumedRoute, resumed := e.tryResumeAwaitingClue(ctx, p, route); resumed {
+			route = resumedRoute
+			ev, meta = p.ev, p.meta
+		}
+	}
 	if route.Mode == RouteModeIgnore {
 		return HandleResult{
 			RequestID:  ev.RequestID,
@@ -242,7 +249,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
-	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) && !e.isBotAddressedInGroup(ev, route) {
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) && !e.isBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != metaFlagTrue {
 		return HandleResult{
 			RequestID:           ev.RequestID,
 			Status:              "ignored",
@@ -321,6 +328,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 
 	if followupTaskID, followupExtID := strings.TrimSpace(meta["followup_task_id"]), strings.TrimSpace(meta["followup_external_id"]); followupTaskID != "" || followupExtID != "" {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
+			e.startDeferredProgress(ctx, p)
 			wake := !strings.EqualFold(strings.TrimSpace(meta["wake"]), "false")
 			fRes, fErr := e.AppendTaskFollowup(ctx, FollowupTaskInput{
 				TaskID:     followupTaskID,
@@ -374,6 +382,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}()
 	}
 
+	e.startDeferredProgress(ctx, p)
 	dispRes, exit := e.runExecutor(ctx, p, execImpl, agentCfg, rendered, instruction, systemPrompt)
 	if exit != nil {
 		return exit.result, exit.err
@@ -557,15 +566,62 @@ func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 
 // dispatchPipeline carries the mutable state threaded through the dispatch stages.
 type dispatchPipeline struct {
-	executed      bool
-	ev            sdk.Event
-	text          string
-	meta          map[string]string
-	route         RouteResult
-	gate          store.GateState
-	untrusted     string
-	overrideAgent string
-	start         time.Time
+	executed        bool
+	progressStarted bool
+	ev              sdk.Event
+	text            string
+	meta            map[string]string
+	route           RouteResult
+	gate            store.GateState
+	untrusted       string
+	overrideAgent   string
+	start           time.Time
+}
+
+// ProgressStarter starts an optional channel progress card only after Stage-1 and Stage-2
+// admission/intent gates allow execution.
+type ProgressStarter func(ctx context.Context, ev sdk.Event, route RouteResult) string
+
+type progressStarterContextKey struct{}
+
+// WithProgressStarter attaches a deferred progress-card starter callback to ctx.
+func WithProgressStarter(ctx context.Context, fn ProgressStarter) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, progressStarterContextKey{}, fn)
+}
+
+func progressStarterFromContext(ctx context.Context) ProgressStarter {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(progressStarterContextKey{}).(ProgressStarter)
+	return fn
+}
+
+func (e *Engine) startDeferredProgress(ctx context.Context, p *dispatchPipeline) {
+	if p == nil || p.progressStarted {
+		return
+	}
+	p.progressStarted = true
+	fn := progressStarterFromContext(ctx)
+	if fn == nil {
+		return
+	}
+	if cardRef := strings.TrimSpace(fn(ctx, p.ev, p.route)); cardRef != "" {
+		if p.meta == nil {
+			p.meta = make(map[string]string, 2)
+		}
+		p.meta["progress_card_message_id"] = cardRef
+		if p.ev.Metadata == nil {
+			p.ev.Metadata = make(map[string]string, 2)
+		}
+		p.ev.Metadata["progress_card_message_id"] = cardRef
+	}
 }
 
 // stageExit carries a terminal pipeline outcome that short-circuits HandleEvent.
@@ -721,6 +777,10 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
 
+	if meta["awaiting_clue_resumed"] == metaFlagTrue {
+		return nil
+	}
+
 	cls := e.intentClassifier()
 	if cls == nil || !cls.Enabled() ||
 		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
@@ -779,8 +839,7 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 	if verdict.FellOpen {
 		return nil
 	}
-	switch verdict.Intent {
-	case IntentIgnore:
+	if verdict.Intent == IntentIgnore {
 		durationMS := time.Since(start).Milliseconds()
 		e.recordAdmissionDropMetric("stage2_ignore")
 		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
@@ -797,35 +856,288 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 				DurationMS:          durationMS,
 			},
 		}
-	case IntentMissingClue:
-		durationMS := time.Since(start).Milliseconds()
-		fastPrompt := fmt.Sprintf("%s Could you share the concrete error log, screenshot, or request ID so I can investigate?", e.cfg.Identity.ReplyPrefix)
-		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
-			fmt.Sprintf("intent=missing_clue confidence=%.2f", verdict.Confidence), durationMS)
-		return &stageExit{
-			result: HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     defaultShortCircuitStatus,
-				Route:      route,
-				Reply:      fastPrompt,
-				GateState:  &p.gate,
-				DurationMS: durationMS,
-			},
-		}
-	default:
-		meta["intent"] = verdict.Intent
-		if verdict.EvidenceStatus != "" {
-			meta["evidence_status"] = verdict.EvidenceStatus
-		}
-		if verdict.TargetRepoHint != "" {
-			meta["target_repo_hint"] = verdict.TargetRepoHint
-		}
-		if len(verdict.MissingClues) > 0 {
-			meta["missing_clues"] = strings.Join(verdict.MissingClues, ", ")
-		}
+	}
+
+	isMissingClue := verdict.Intent == IntentMissingClue ||
+		(verdict.EvidenceStatus == EvidenceMissingKeyClue &&
+			verdict.Intent != IntentHelpOrStatus &&
+			verdict.Intent != IntentDecision)
+	if isMissingClue {
+		return e.handleMissingClueGate(ctx, p, verdict, utteranceOnly, quoted)
+	}
+
+	meta["intent"] = verdict.Intent
+	if verdict.EvidenceStatus != "" {
+		meta["evidence_status"] = verdict.EvidenceStatus
+	}
+	if verdict.TargetRepoHint != "" {
+		meta["target_repo_hint"] = verdict.TargetRepoHint
+	}
+	if len(verdict.MissingClues) > 0 {
+		meta["missing_clues"] = strings.Join(verdict.MissingClues, ", ")
 	}
 	p.meta = meta
 	return nil
+}
+
+func (e *Engine) handleMissingClueGate(
+	ctx context.Context,
+	p *dispatchPipeline,
+	verdict IntentClassification,
+	utteranceOnly, quoted string,
+) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	origIntent := strings.TrimSpace(verdict.Intent)
+	if origIntent == "" || origIntent == IntentMissingClue {
+		origIntent = IntentTriage
+	}
+	if clueStore, ok := e.store.(store.AwaitingClueStore); ok && clueStore != nil &&
+		strings.TrimSpace(ev.ThreadID) != "" && strings.TrimSpace(ev.ActorID) != "" {
+		cluesJSON := "[]"
+		if len(verdict.MissingClues) > 0 {
+			if raw, mErr := json.Marshal(verdict.MissingClues); mErr == nil {
+				cluesJSON = string(raw)
+			}
+		}
+		qSummary := truncateRunes(nonEmpty(utteranceOnly, nonEmpty(route.Body, ev.Text)), 300)
+		if qSummary == "" && quoted != "" {
+			qSummary = truncateRunes(quoted, 300)
+		}
+		if _, acErr := clueStore.UpsertAwaitingClue(ctx, store.AwaitingClue{
+			Channel:          nonEmpty(ev.Channel, "cli"),
+			ThreadID:         ev.ThreadID,
+			ActorID:          ev.ActorID,
+			AgentName:        route.AgentName,
+			OriginalIntent:   origIntent,
+			OriginalText:     nonEmpty(route.Body, ev.Text),
+			QuestionSummary:  qSummary,
+			MissingCluesJSON: cluesJSON,
+		}); acErr != nil {
+			logger.Warn(ctx, "failed persisting awaiting_clue record",
+				zap.String("error", logger.RedactSecrets(acErr.Error())),
+			)
+		}
+	}
+
+	meta["intent"] = origIntent
+	meta["evidence_status"] = EvidenceMissingKeyClue
+	meta["awaiting_clue"] = metaFlagTrue
+	if len(verdict.MissingClues) > 0 {
+		meta["missing_clues"] = strings.Join(verdict.MissingClues, ", ")
+	}
+	if verdict.TargetRepoHint != "" {
+		meta["target_repo_hint"] = verdict.TargetRepoHint
+	}
+
+	promptText := buildMissingCluePrompt(e.cfg.Identity.ReplyPrefix, verdict.MissingClues)
+	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
+		return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, promptText, meta, "missing_clue_dm_draft", start)
+	}
+
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
+		fmt.Sprintf("intent=%s evidence_status=missing_key_clue confidence=%.2f", origIntent, verdict.Confidence), durationMS)
+	return &stageExit{
+		result: HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     defaultShortCircuitStatus,
+			Route:      route,
+			Reply:      promptText,
+			GateState:  &p.gate,
+			DurationMS: durationMS,
+		},
+	}
+}
+
+func buildMissingCluePrompt(replyPrefix string, missingClues []string) string {
+	pfx := strings.TrimSpace(replyPrefix)
+	clean := make([]string, 0, 3)
+	for _, c := range missingClues {
+		if t := strings.TrimSpace(c); t != "" {
+			clean = append(clean, t)
+			if len(clean) >= 3 {
+				break
+			}
+		}
+	}
+	var msg string
+	if len(clean) > 0 {
+		msg = fmt.Sprintf("收到，为了准确定位问题，请补充以下关键线索：%s（10分钟内在本群补发报错日志、截图或请求ID将自动续接排查）。", strings.Join(clean, "、"))
+	} else {
+		msg = "收到，为了准确定位问题，请补充具体报错日志、截图或请求/任务ID（10分钟内在本群补发将自动续接排查）。"
+	}
+	if pfx == "" {
+		return msg
+	}
+	return pfx + " " + msg
+}
+
+func (e *Engine) shouldGateShortCircuitReply(ev sdk.Event, route RouteResult, gate store.GateState, meta map[string]string) bool {
+	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["auto_reply"]), "false") {
+		return true
+	}
+	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		return true
+	}
+	if gate.Mode == config.GateAllManual && !e.isConfiguredOwner(ev.ActorID) {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) deliverShortCircuitDMDraft(
+	ctx context.Context,
+	ev sdk.Event,
+	route RouteResult,
+	gate store.GateState,
+	draftReply string,
+	meta map[string]string,
+	auditReason string,
+	start time.Time,
+) *stageExit {
+	if e.store == nil {
+		durationMS := time.Since(start).Milliseconds()
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              metricStatusGateBlocked,
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &gate,
+				DurationMS:          durationMS,
+			},
+		}
+	}
+	res, err := e.interceptRadarDMDraft(ctx, ev, route, gate, sdk.DispatchResult{
+		Executor:  "kernel_gate",
+		AgentName: route.AgentName,
+		Output:    draftReply,
+		Metadata:  meta,
+	}, draftReply, meta, start)
+	if err != nil {
+		return &stageExit{err: err}
+	}
+	e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, metricStatusPendingApproval, auditReason, time.Since(start).Milliseconds())
+	return &stageExit{result: res}
+}
+
+func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline, route RouteResult) (RouteResult, bool) {
+	if e == nil || p == nil || e.store == nil {
+		return route, false
+	}
+	clueStore, ok := e.store.(store.AwaitingClueStore)
+	if !ok || clueStore == nil {
+		return route, false
+	}
+	ev := p.ev
+	if strings.TrimSpace(ev.ThreadID) == "" || strings.TrimSpace(ev.ActorID) == "" {
+		return route, false
+	}
+	if !e.isClueFollowupCandidate(ev, p.text, p.meta) {
+		return route, false
+	}
+	now := time.Now().UTC()
+	channel := nonEmpty(ev.Channel, "cli")
+	pending, found, err := clueStore.GetPendingAwaitingClue(ctx, channel, ev.ThreadID, ev.ActorID, now)
+	if err != nil || !found {
+		return route, false
+	}
+	claimed, ok, claimErr := clueStore.ClaimAwaitingClue(ctx, pending.ID, now)
+	if claimErr != nil || !ok {
+		return route, false
+	}
+
+	mergedText := mergeAwaitingClueText(claimed, p.text, p.meta)
+	p.text = mergedText
+	p.ev.Text = mergedText
+	if strings.TrimSpace(p.ev.UntrustedPayload) != "" {
+		orig := strings.TrimSpace(nonEmpty(claimed.QuestionSummary, claimed.OriginalText))
+		if orig != "" && !strings.Contains(p.ev.UntrustedPayload, orig) {
+			p.ev.UntrustedPayload = "[Pending Question]\n" + orig + "\n\n[Follow-up Clue]\n" + strings.TrimSpace(p.ev.UntrustedPayload)
+		}
+	}
+	if p.meta == nil {
+		p.meta = make(map[string]string, 6)
+	}
+	p.meta["awaiting_clue_resumed"] = metaFlagTrue
+	p.meta["awaiting_clue_id"] = claimed.ID
+	p.meta["evidence_status"] = EvidenceSufficient
+	p.meta["intent"] = IntentTriage
+
+	if route.Mode == RouteModeIgnore || route.Mode == RouteModeDefault || strings.TrimSpace(route.AgentName) == "" {
+		targetAgent := strings.TrimSpace(claimed.AgentName)
+		label := targetAgent
+		if targetAgent != "" {
+			if resolvedName, resolvedLabel, resolvedOK := e.resolveKnownAgent(targetAgent); resolvedOK {
+				targetAgent = resolvedName
+				label = resolvedLabel
+			}
+		} else if e.cfg != nil {
+			targetAgent = e.cfg.Roles.Default
+			label = targetAgent
+		}
+		route.Mode = RouteModeDirect
+		route.Action = ""
+		route.AgentName = targetAgent
+		route.Label = label
+		route.MatchedLayer = "awaiting_clue_followup"
+	}
+	route.Body = mergedText
+
+	e.recordAudit(ctx, ev.ActorID, "event.awaiting_clue_resumed", route.AgentName, "resumed",
+		fmt.Sprintf("clue_id=%s orig_intent=%s", claimed.ID, nonEmpty(claimed.OriginalIntent, IntentTriage)), 0)
+	return route, true
+}
+
+func (e *Engine) isClueFollowupCandidate(ev sdk.Event, text string, meta map[string]string) bool {
+	if len(ev.Attachments) > 0 || strings.TrimSpace(ev.UntrustedPayload) != "" {
+		return true
+	}
+	if meta != nil && strings.TrimSpace(meta[metaVisionOCRText]) != "" {
+		return true
+	}
+	utterance, _ := SplitQuotedUtterance(sdk.Event{Text: text, Metadata: meta})
+	trimmed := strings.TrimSpace(utterance)
+	if trimmed == "" || trimmed == sdk.PlaceholderImageAttachment {
+		return false
+	}
+	if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {
+		return false
+	}
+	if isDeferredProvideAck(trimmed) {
+		return false
+	}
+	if len(extractClassifierFaultSignals(trimmed, meta, true)) > 0 {
+		return true
+	}
+	if strings.Contains(trimmed, "```") {
+		return true
+	}
+	if strings.Contains(trimmed, "\n") && utf8.RuneCountInString(trimmed) >= 16 {
+		return true
+	}
+	return utf8.RuneCountInString(trimmed) >= 40
+}
+
+func mergeAwaitingClueText(clue store.AwaitingClue, followText string, meta map[string]string) string {
+	orig := strings.TrimSpace(nonEmpty(clue.QuestionSummary, clue.OriginalText))
+	follow := strings.TrimSpace(followText)
+	var parts []string
+	if orig != "" {
+		parts = append(parts, "[Pending Question]\n"+orig)
+	}
+	if follow != "" && follow != orig {
+		parts = append(parts, "[Follow-up Clue]\n"+follow)
+	}
+	if meta != nil {
+		if ocr := strings.TrimSpace(meta[metaVisionOCRText]); ocr != "" && !strings.Contains(follow, ocr) {
+			parts = append(parts, "[Screenshot OCR]\n"+ocr)
+		}
+	}
+	if len(parts) == 0 {
+		return follow
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, route RouteResult) []string {

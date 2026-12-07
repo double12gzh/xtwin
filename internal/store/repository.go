@@ -267,6 +267,14 @@ type ScheduledActionStore interface {
 	CompleteScheduledActionPostCheck(ctx context.Context, id, postCheckStatus string) (ScheduledAction, error)
 }
 
+// AwaitingClueStore manages short-window pending requests waiting for follow-up troubleshooting clues.
+type AwaitingClueStore interface {
+	UpsertAwaitingClue(ctx context.Context, clue AwaitingClue) (AwaitingClue, error)
+	GetPendingAwaitingClue(ctx context.Context, channel, threadID, actorID string, now time.Time) (AwaitingClue, bool, error)
+	ClaimAwaitingClue(ctx context.Context, id string, now time.Time) (AwaitingClue, bool, error)
+	PruneExpiredAwaitingClues(ctx context.Context, now time.Time) (int64, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {
@@ -288,6 +296,7 @@ type Repository interface {
 	KnowledgeStore
 	CausalTraceStore
 	ScheduledActionStore
+	AwaitingClueStore
 }
 
 // IsNil reports whether a store interface value is nil or holds a typed nil pointer.
