@@ -2,12 +2,17 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,6 +70,7 @@ type app struct {
 	configPath   string
 	requestID    string
 	logLevel     string
+	serverURL    string
 }
 
 type runtimeDeps struct {
@@ -174,6 +180,7 @@ func NewRootCmd() *cobra.Command {
 	root.PersistentFlags().StringVarP(&a.configPath, "config", "c", "", "Explicit path to config.yaml")
 	root.PersistentFlags().StringVar(&a.requestID, "request-id", "", "Trace X-Request-Id propagated across logs, hooks, and audit entries")
 	root.PersistentFlags().StringVar(&a.logLevel, "log-level", "info", "Structured log level: debug|info|warn|error")
+	root.PersistentFlags().StringVar(&a.serverURL, "server-url", "", "Forward supported control queries/actions to a remote XTwin Web API (http(s)://host:port)")
 
 	root.AddCommand(
 		a.newVersionCmd(),
@@ -191,6 +198,7 @@ func NewRootCmd() *cobra.Command {
 		a.newDeferredCmd(),
 		a.newJobCmd(),
 		a.newServiceCmd(),
+		a.newWorkspaceCmd(),
 		a.newWebCmd(),
 		a.newAuditCmd(),
 		a.newUsageCmd(),
@@ -203,6 +211,7 @@ func NewRootCmd() *cobra.Command {
 		a.newRouteCmd(),
 		a.newStoreCmd(),
 	)
+	a.installServerURLForwarder(root)
 	return root
 }
 
@@ -649,4 +658,336 @@ func parseGitRemoteOwnerRepo(rawURL string) (owner, repo string) {
 		return "", ""
 	}
 	return cleanPath[:slashIdx], cleanPath[slashIdx+1:]
+}
+
+func (a *app) installServerURLForwarder(cmd *cobra.Command) {
+	if cmd == nil {
+		return
+	}
+	if cmd.RunE != nil {
+		origRunE := cmd.RunE
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			if strings.TrimSpace(a.serverURL) != "" {
+				return a.forwardCommandToServer(c, args)
+			}
+			return origRunE(c, args)
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		a.installServerURLForwarder(sub)
+	}
+}
+
+func (a *app) forwardCommandToServer(cmd *cobra.Command, args []string) error {
+	ctx := cmd.Context()
+	path := cmd.CommandPath()
+	switch path {
+	case "xtwin doctor":
+		payload, err := a.forwardWebAPI(ctx, http.MethodGet, "/api/doctor", nil, nil)
+		if err != nil {
+			return err
+		}
+		if writeErr := response.JSON(ctx, payload); writeErr != nil {
+			return writeErr
+		}
+		if codeNum, ok := jsonNumberInt(payload["exit_code"]); ok && codeNum != 0 {
+			return &ExitError{Code: codeNum, Printed: true, Err: errcode.ErrDoctorFailed}
+		}
+		return nil
+
+	case "xtwin gate status":
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/gate", nil, nil)
+
+	case "xtwin gate set":
+		mode := strings.ToUpper(strings.TrimSpace(args[0]))
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/gate", nil, map[string]any{"mode": mode})
+
+	case "xtwin gate pause":
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/gate", nil, map[string]any{"paused": true})
+
+	case "xtwin gate resume":
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/gate", nil, map[string]any{"paused": false})
+
+	case "xtwin approval list":
+		q := url.Values{}
+		if v, _ := cmd.Flags().GetString("status"); strings.TrimSpace(v) != "" {
+			q.Set("status", strings.TrimSpace(v))
+		}
+		if v, err := cmd.Flags().GetInt("limit"); err == nil && v > 0 {
+			q.Set("limit", strconv.Itoa(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/approvals", q, nil)
+
+	case "xtwin approval approve", "xtwin approval defer", "xtwin approval reject":
+		verb := strings.TrimPrefix(path, "xtwin approval ")
+		fp, _ := cmd.Flags().GetString(expectedFingerprintFlag)
+		body := map[string]any{"action": verb}
+		if strings.TrimSpace(fp) != "" {
+			body[expectedFingerprintMeta] = strings.TrimSpace(fp)
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/approvals/"+url.PathEscape(args[0])+"/decide", nil, body)
+
+	case "xtwin approval decide":
+		action, _ := cmd.Flags().GetString("action")
+		fp, _ := cmd.Flags().GetString(expectedFingerprintFlag)
+		editReply, _ := cmd.Flags().GetString("edit-reply")
+		selectedOpt, _ := cmd.Flags().GetString("selected-option")
+		body := map[string]any{
+			"action":                strings.TrimSpace(action),
+			expectedFingerprintMeta: strings.TrimSpace(fp),
+			"edited_draft_reply":    editReply,
+			"selected_option":       strings.TrimSpace(selectedOpt),
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/approvals/"+url.PathEscape(args[0])+"/decide", nil, body)
+
+	case "xtwin audit list":
+		q := url.Values{}
+		if v, err := cmd.Flags().GetInt("limit"); err == nil && v > 0 {
+			q.Set("limit", strconv.Itoa(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/audit", q, nil)
+
+	case "xtwin job list":
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/jobs", nil, nil)
+
+	case "xtwin job run":
+		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/jobs/"+url.PathEscape(args[0])+"/run", nil, map[string]any{"dry_run": dryRun})
+
+	case "xtwin effect list":
+		q := url.Values{}
+		if v, _ := cmd.Flags().GetString("status"); strings.TrimSpace(v) != "" {
+			q.Set("status", strings.TrimSpace(v))
+		}
+		if v, err := cmd.Flags().GetInt("limit"); err == nil && v > 0 {
+			q.Set("limit", strconv.Itoa(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/v1/effects", q, nil)
+
+	case "xtwin effect reconcile":
+		toVal, _ := cmd.Flags().GetString("to")
+		evidence, _ := cmd.Flags().GetString("evidence")
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/v1/effects/"+url.PathEscape(args[0])+"/reconcile", nil, map[string]any{
+			"to":       strings.TrimSpace(toVal),
+			"evidence": strings.TrimSpace(evidence),
+		})
+
+	case "xtwin deferred list":
+		q := url.Values{}
+		if v, _ := cmd.Flags().GetString("status"); strings.TrimSpace(v) != "" {
+			q.Set("status", strings.TrimSpace(v))
+		}
+		if v, err := cmd.Flags().GetInt("limit"); err == nil && v > 0 {
+			q.Set("limit", strconv.Itoa(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/v1/deferred", q, nil)
+
+	case "xtwin deferred replay":
+		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/v1/deferred/replay", nil, map[string]any{"dry_run": dryRun})
+
+	case "xtwin why":
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/v1/why/"+url.PathEscape(strings.TrimSpace(args[0])), nil, nil)
+
+	case "xtwin usage summary":
+		q := url.Values{}
+		if v, _ := cmd.Flags().GetString("month"); strings.TrimSpace(v) != "" {
+			q.Set("month", strings.TrimSpace(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/usage", q, nil)
+
+	case "xtwin chat":
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/chat", nil, map[string]any{"text": args[0]})
+
+	case "xtwin kb sync":
+		vaultID, _ := cmd.Flags().GetString("vault")
+		rebuild, _ := cmd.Flags().GetBool("rebuild")
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/v1/kb/sync", nil, map[string]any{
+			"vault_id": strings.TrimSpace(vaultID),
+			"rebuild":  rebuild,
+		})
+
+	case "xtwin kb search":
+		vaultID, _ := cmd.Flags().GetString("vault")
+		topK, _ := cmd.Flags().GetInt("top-k")
+		includeDrafts, _ := cmd.Flags().GetBool("include-drafts")
+		tags, _ := cmd.Flags().GetStringSlice("tags")
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/v1/kb/search", nil, map[string]any{
+			"query":          strings.Join(args, " "),
+			"vault_id":       strings.TrimSpace(vaultID),
+			"top_k":          topK,
+			"tags":           tags,
+			"include_drafts": includeDrafts,
+		})
+
+	case "xtwin kb lint":
+		q := url.Values{}
+		if v, _ := cmd.Flags().GetString("vault"); strings.TrimSpace(v) != "" {
+			q.Set("vault_id", strings.TrimSpace(v))
+		}
+		if v, err := cmd.Flags().GetInt("stale-days"); err == nil && v > 0 {
+			q.Set("stale_days", strconv.Itoa(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/v1/kb/lint", q, nil)
+
+	case "xtwin kb drafts":
+		q := url.Values{}
+		if v, _ := cmd.Flags().GetString("vault"); strings.TrimSpace(v) != "" {
+			q.Set("vault_id", strings.TrimSpace(v))
+		}
+		if v, _ := cmd.Flags().GetString("status"); strings.TrimSpace(v) != "" {
+			q.Set("status", strings.TrimSpace(v))
+		}
+		if v, err := cmd.Flags().GetInt("limit"); err == nil && v > 0 {
+			q.Set("limit", strconv.Itoa(v))
+		}
+		return a.forwardAndEmitJSON(ctx, http.MethodGet, "/api/v1/kb/drafts", q, nil)
+
+	case "xtwin admission test":
+		ch, _ := cmd.Flags().GetString("channel")
+		actor, _ := cmd.Flags().GetString("actor")
+		return a.forwardAndEmitJSON(ctx, http.MethodPost, "/api/v1/route/dry-run", nil, map[string]any{
+			"channel":  strings.TrimSpace(ch),
+			"actor_id": strings.TrimSpace(actor),
+			"text":     args[0],
+		})
+
+	default:
+		return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("command %q does not support --server-url remote forwarding", path))
+	}
+}
+
+func (a *app) forwardAndEmitJSON(ctx context.Context, method, apiPath string, query url.Values, body any) error {
+	payload, err := a.forwardWebAPI(ctx, method, apiPath, query, body)
+	if err != nil {
+		return err
+	}
+	return response.JSON(ctx, payload)
+}
+
+func (a *app) forwardWebAPI(ctx context.Context, method, apiPath string, query url.Values, body any) (map[string]any, error) {
+	base, err := parseServerBaseURL(a.serverURL)
+	if err != nil {
+		return nil, err
+	}
+	target := *base
+	target.Path = strings.TrimRight(base.Path, "/") + apiPath
+	if len(query) > 0 {
+		target.RawQuery = query.Encode()
+	}
+
+	var reqReader io.Reader
+	if body != nil {
+		rawBody, marshalErr := json.Marshal(body)
+		if marshalErr != nil {
+			return nil, errcode.ErrInternal.Wrap(marshalErr)
+		}
+		reqReader = bytes.NewReader(rawBody)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), reqReader)
+	if err != nil {
+		return nil, errcode.ErrParamInvalid.Wrap(err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
+		req.Header.Set(logger.RequestIDHeader, reqID)
+	}
+	if tok := a.resolveServerAuthToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("remote server request failed: %s", logger.RedactSecrets(err.Error()))).Wrap(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, errcode.ErrExecutorFailed.Wrap(err)
+	}
+	var payload map[string]any
+	dec := json.NewDecoder(bytes.NewReader(rawResp))
+	dec.UseNumber()
+	if decErr := dec.Decode(&payload); decErr != nil || payload == nil {
+		if resp.StatusCode >= http.StatusBadRequest {
+			return nil, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("remote server returned HTTP %d", resp.StatusCode))
+		}
+		return nil, errcode.ErrInternal.WithMsg("invalid JSON response from remote server")
+	}
+
+	okVal, hasOK := payload["ok"].(bool)
+	if resp.StatusCode >= http.StatusBadRequest || (hasOK && !okVal && apiPath != "/api/doctor") {
+		return nil, parseRemoteWebError(resp.StatusCode, payload)
+	}
+	return payload, nil
+}
+
+func (a *app) resolveServerAuthToken() string {
+	if tok := strings.TrimSpace(os.Getenv(config.DefaultWebAuthTokenEnv)); tok != "" {
+		return tok
+	}
+	if cfg, err := config.Load(a.workspaceDir, a.configPath); err == nil && cfg != nil {
+		return strings.TrimSpace(web.ReadWorkspaceAuthToken(cfg))
+	}
+	return ""
+}
+
+func parseServerBaseURL(raw string) (*url.URL, error) {
+	const (
+		schemeHTTP  = "http"
+		schemeHTTPS = "https"
+	)
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || strings.TrimSpace(u.Host) == "" {
+		return nil, errcode.ErrParamInvalid.WithMsg("invalid --server-url (expected http(s)://host[:port])")
+	}
+	return u, nil
+}
+
+func parseRemoteWebError(status int, payload map[string]any) error {
+	code := errcode.ErrExecutorFailed.Code
+	if c, ok := jsonNumberInt(payload["code"]); ok && c > 0 {
+		code = c
+	} else if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		code = errcode.ErrUnauthorized.Code
+	} else if status == http.StatusBadRequest {
+		code = errcode.ErrParamInvalid.Code
+	}
+	cat, _ := payload["category"].(string)
+	msg, _ := payload["error"].(string)
+	if msg == "" {
+		msg, _ = payload["msg"].(string)
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("remote server error (HTTP %d)", status)
+	}
+	hint, _ := payload["action_hint"].(string)
+	return &errcode.ErrCode{
+		Code:       code,
+		Category:   cat,
+		Msg:        logger.RedactSecrets(msg),
+		ActionHint: logger.RedactSecrets(hint),
+		ExitCode:   1,
+	}
+}
+
+func jsonNumberInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := strconv.Atoi(n.String())
+		return i, err == nil
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	default:
+		return 0, false
+	}
 }

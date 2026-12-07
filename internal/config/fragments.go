@@ -12,7 +12,11 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
-const maxPromptFragmentBytes = 64 * 1024
+const (
+	maxPromptFragmentBytes = 64 * 1024
+	maxPromptFragmentDepth = 3
+	maxExpandedPromptBytes = 512 * 1024
+)
 
 var (
 	reFragmentDirective = regexp.MustCompile(`\{\{fragment:([^}]*)\}\}`)
@@ -20,9 +24,13 @@ var (
 )
 
 // ExpandPromptFragments expands `{{fragment:<name>}}` directives from the ordered fragmentDirs (`<dir>/<name>.md`).
-// It validates `<name>` against `^[a-zA-Z0-9_-]{1,64}$`, rejects symlinks via os.Lstat, and disallows nested
-// `{{fragment:...}}` recursion inside loaded fragments to prevent billion-laughs amplification.
+// It validates `<name>` against `^[a-zA-Z0-9_-]{1,64}$`, rejects symlinks via os.Lstat, detects cyclic references,
+// and bounds nested `{{fragment:...}}` expansion to depth <= 3 and total output size <= 512 KiB.
 func ExpandPromptFragments(raw string, fragmentDirs ...string) (string, error) {
+	return expandPromptFragments(raw, fragmentDirs, 0, nil)
+}
+
+func expandPromptFragments(raw string, fragmentDirs []string, depth int, activeStack []string) (string, error) {
 	if !strings.Contains(raw, "{{fragment:") {
 		return raw, nil
 	}
@@ -34,24 +42,57 @@ func ExpandPromptFragments(raw string, fragmentDirs ...string) (string, error) {
 	var b strings.Builder
 	last := 0
 	for _, m := range matches {
-		b.WriteString(raw[last:m[0]])
+		lit := raw[last:m[0]]
+		if strings.Contains(lit, "{{fragment:") {
+			return "", errcode.ErrPluginInvalid.WithMsg("unterminated or malformed {{fragment:...}} directive in prompt file")
+		}
+		b.WriteString(lit)
+
 		name := raw[m[2]:m[3]]
 		if !reValidFragmentName.MatchString(name) {
 			return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("invalid prompt fragment name %q (must match ^[a-zA-Z0-9_-]{1,64}$)", name))
 		}
+		for _, active := range activeStack {
+			if active == name {
+				chain := make([]string, len(activeStack)+1)
+				copy(chain, activeStack)
+				chain[len(activeStack)] = name
+				return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("cyclic {{fragment:...}} reference detected: %s", strings.Join(chain, " -> ")))
+			}
+		}
+		nextDepth := depth + 1
+		if nextDepth > maxPromptFragmentDepth {
+			return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("nested {{fragment:...}} depth exceeds maximum (%d) at fragment %q", maxPromptFragmentDepth, name))
+		}
+
 		fragText, err := loadSinglePromptFragment(name, fragmentDirs)
 		if err != nil {
 			return "", err
 		}
-		b.WriteString(fragText)
+		nextStack := make([]string, len(activeStack)+1)
+		copy(nextStack, activeStack)
+		nextStack[len(activeStack)] = name
+
+		expandedFrag, err := expandPromptFragments(fragText, fragmentDirs, nextDepth, nextStack)
+		if err != nil {
+			return "", err
+		}
+		if b.Len()+len(expandedFrag) > maxExpandedPromptBytes {
+			return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("expanded prompt fragments exceed %d byte limit", maxExpandedPromptBytes))
+		}
+		b.WriteString(expandedFrag)
 		last = m[1]
 	}
-	b.WriteString(raw[last:])
-	out := b.String()
-	if strings.Contains(out, "{{fragment:") {
+
+	tail := raw[last:]
+	if strings.Contains(tail, "{{fragment:") {
 		return "", errcode.ErrPluginInvalid.WithMsg("unterminated or malformed {{fragment:...}} directive in prompt file")
 	}
-	return out, nil
+	if b.Len()+len(tail) > maxExpandedPromptBytes {
+		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("expanded prompt fragments exceed %d byte limit", maxExpandedPromptBytes))
+	}
+	b.WriteString(tail)
+	return b.String(), nil
 }
 
 func loadSinglePromptFragment(name string, fragmentDirs []string) (string, error) {
@@ -108,9 +149,6 @@ func loadSinglePromptFragment(name string, fragmentDirs []string) (string, error
 			return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("fragment %q exceeds 64 KiB limit", name))
 		}
 		content := strings.TrimSpace(string(data))
-		if strings.Contains(content, "{{fragment:") {
-			return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("nested {{fragment:...}} recursion is disallowed in fragment %q", name))
-		}
 		return content, nil
 	}
 	return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("prompt fragment %q not found in configured fragments directories", name))

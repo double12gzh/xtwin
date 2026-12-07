@@ -33,11 +33,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			exe, err := os.Executable()
-			if err != nil {
-				return errcode.ErrInternal.Wrap(err)
-			}
-			spec, err := service.BuildSpec(targetOS, deps.cfg.Workspace.ServiceLabel, exe, deps.cfg.WorkspaceRoot, deps.cfg.Workspace.LogDir)
+			spec, err := a.buildServiceSpec(deps, targetOS)
 			if err != nil {
 				return err
 			}
@@ -52,6 +48,52 @@ func (a *app) newServiceCmd() *cobra.Command {
 	installCmd.Flags().BoolVar(&loadNow, "load", false, "Register and start the daemon immediately via launchctl/systemctl")
 	installCmd.Flags().StringVar(&targetOS, "os", runtime.GOOS, "Target OS format: darwin | linux")
 
+	startCmd := &cobra.Command{
+		Use:   "start",
+		Short: "Clear maintenance sentinel and start the installed OS daemon",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
+			if err != nil {
+				return err
+			}
+			res, err := service.Start(ctx, spec)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, res)
+		},
+	}
+
+	stopCmd := &cobra.Command{
+		Use:   "stop",
+		Short: "Stop the OS daemon without uninstalling it and create a .manually-stopped maintenance sentinel",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
+			if err != nil {
+				return err
+			}
+			res, err := service.Stop(ctx, spec)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, res)
+		},
+	}
+
 	statusCmd := &cobra.Command{
 		Use:   "status",
 		Short: "Check whether this workspace's OS daemon is installed and running",
@@ -63,8 +105,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			exe, _ := os.Executable()
-			spec, err := service.BuildSpec(runtime.GOOS, deps.cfg.Workspace.ServiceLabel, exe, deps.cfg.WorkspaceRoot, deps.cfg.Workspace.LogDir)
+			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
 			if err != nil {
 				return err
 			}
@@ -83,8 +124,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 			}
 			defer deps.close()
 
-			exe, _ := os.Executable()
-			spec, err := service.BuildSpec(runtime.GOOS, deps.cfg.Workspace.ServiceLabel, exe, deps.cfg.WorkspaceRoot, deps.cfg.Workspace.LogDir)
+			spec, err := a.buildServiceSpec(deps, runtime.GOOS)
 			if err != nil {
 				return err
 			}
@@ -96,6 +136,14 @@ func (a *app) newServiceCmd() *cobra.Command {
 		},
 	}
 
-	serviceCmd.AddCommand(installCmd, statusCmd, uninstallCmd)
+	serviceCmd.AddCommand(installCmd, startCmd, stopCmd, statusCmd, uninstallCmd)
 	return serviceCmd
+}
+
+func (a *app) buildServiceSpec(deps *runtimeDeps, targetOS string) (service.Spec, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return service.Spec{}, errcode.ErrInternal.Wrap(err)
+	}
+	return service.BuildSpec(targetOS, deps.cfg.Workspace.ServiceLabel, exe, deps.cfg.WorkspaceRoot, deps.cfg.Workspace.LogDir)
 }

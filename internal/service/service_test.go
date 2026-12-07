@@ -19,6 +19,7 @@ func TestRenderDarwinAndLinuxServices(t *testing.T) {
 		!strings.Contains(macSpec.Content, "<string>serve</string>") ||
 		!strings.Contains(macSpec.Content, "<key>EnvironmentVariables</key>") ||
 		!strings.Contains(macSpec.Content, "<key>PATH</key>") ||
+		!strings.Contains(macSpec.Content, "<key>DWS_DISABLE_KEYCHAIN</key>") ||
 		!strings.Contains(macSpec.Content, "<key>Umask</key>") ||
 		!strings.Contains(macSpec.Content, "<key>XTWIN_LOG_CONSOLE</key>") {
 		t.Fatalf("unexpected darwin spec: %#v", macSpec)
@@ -31,7 +32,9 @@ func TestRenderDarwinAndLinuxServices(t *testing.T) {
 	if !strings.HasSuffix(linSpec.ServiceFile, "io.xtwin.team.service") ||
 		!strings.Contains(linSpec.Content, "ExecStart=/usr/local/bin/xtwin serve") ||
 		!strings.Contains(linSpec.Content, "UMask=0077") ||
-		!strings.Contains(linSpec.Content, "Environment=XTWIN_LOG_CONSOLE=false") {
+		!strings.Contains(linSpec.Content, "Environment=XTWIN_LOG_CONSOLE=false") ||
+		!strings.Contains(linSpec.Content, "Environment=DWS_DISABLE_KEYCHAIN=1") ||
+		!strings.Contains(linSpec.Content, "Environment=\"PATH=") {
 		t.Fatalf("unexpected linux spec: %#v", linSpec)
 	}
 
@@ -136,5 +139,167 @@ func TestCheckMacOSTCCPathsAndServiceInstallMetadata(t *testing.T) {
 	warnStr, _ := res["tcc_warning"].(string)
 	if !strings.Contains(warnStr, "EX_NOPERM") {
 		t.Fatalf("expected EX_NOPERM TCC warning metadata in service install result, got %#v", res)
+	}
+}
+
+func TestServiceEnvProbesLocalBinNVMAndKeychainDisable(t *testing.T) {
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	nvmV20 := filepath.Join(fakeHome, ".nvm", "versions", "node", "v20.11.0", "bin")
+	nvmV22 := filepath.Join(fakeHome, ".nvm", "versions", "node", "v22.1.0", "bin")
+	for _, dir := range []string{localBin, nvmV20, nvmV22} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ws := filepath.Join(fakeHome, ".xtwin", "demo")
+	macSpec, err := BuildSpecWithHome(osDarwin, "io.xtwin.demo", "/usr/local/bin/xtwin", ws, filepath.Join(ws, "logs"), fakeHome)
+	if err != nil {
+		t.Fatalf("BuildSpecWithHome darwin failed: %v", err)
+	}
+	for _, needle := range []string{
+		"<key>DWS_DISABLE_KEYCHAIN</key>",
+		localBin,
+		nvmV22,
+		nvmV20,
+	} {
+		if !strings.Contains(macSpec.Content, needle) {
+			t.Fatalf("expected darwin plist to contain %q, got:\n%s", needle, macSpec.Content)
+		}
+	}
+	if strings.Index(macSpec.Content, nvmV22) > strings.Index(macSpec.Content, nvmV20) {
+		t.Fatalf("expected newer nvm node v22 before v20 in PATH")
+	}
+
+	linSpec, err := BuildSpecWithHome(osLinux, "io.xtwin.demo", "/usr/local/bin/xtwin", ws, filepath.Join(ws, "logs"), fakeHome)
+	if err != nil {
+		t.Fatalf("BuildSpecWithHome linux failed: %v", err)
+	}
+	for _, needle := range []string{
+		"Environment=DWS_DISABLE_KEYCHAIN=1",
+		localBin,
+		nvmV22,
+	} {
+		if !strings.Contains(linSpec.Content, needle) {
+			t.Fatalf("expected linux systemd unit to contain %q, got:\n%s", needle, linSpec.Content)
+		}
+	}
+}
+
+func TestServiceStopAndStartManuallyStoppedSentinel(t *testing.T) {
+	origExec := execCombinedOutput
+	origTimeout := darwinBootoutTimeout
+	origPoll := darwinBootoutPoll
+	origBackoff := darwinBootstrapBackoff
+	t.Cleanup(func() {
+		execCombinedOutput = origExec
+		darwinBootoutTimeout = origTimeout
+		darwinBootoutPoll = origPoll
+		darwinBootstrapBackoff = origBackoff
+	})
+	darwinBootoutTimeout = 200 * time.Millisecond
+	darwinBootoutPoll = 5 * time.Millisecond
+	darwinBootstrapBackoff = 5 * time.Millisecond
+
+	for _, tc := range []struct {
+		goos string
+	}{
+		{goos: osDarwin},
+		{goos: osLinux},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			fakeHome := t.TempDir()
+			ws := filepath.Join(fakeHome, ".xtwin", "srv")
+			logDir := filepath.Join(ws, "logs")
+			spec, err := BuildSpecWithHome(tc.goos, "io.xtwin.sentinel", "/usr/local/bin/xtwin", ws, logDir, fakeHome)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Start before install must fail with ErrConfigNotFound.
+			if _, err := Start(context.Background(), spec); !errors.Is(err, os.ErrNotExist) && (err == nil || !strings.Contains(err.Error(), "service file not found")) {
+				t.Fatalf("expected missing service file error on Start, got %v", err)
+			}
+
+			if _, err := InstallWithHome(context.Background(), spec, false, false, fakeHome); err != nil {
+				t.Fatalf("InstallWithHome failed: %v", err)
+			}
+
+			running := true
+			var calls []string
+			execCombinedOutput = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				cmdStr := name + " " + strings.Join(args, " ")
+				calls = append(calls, cmdStr)
+				switch name {
+				case "launchctl":
+					switch args[0] {
+					case "bootout":
+						running = false
+						return nil, nil
+					case "print":
+						if running {
+							return []byte("state = running"), nil
+						}
+						return []byte("not loaded"), errors.New("exit 113")
+					case "bootstrap":
+						running = true
+						return nil, nil
+					}
+				case "systemctl":
+					if len(args) >= 2 && args[1] == "stop" {
+						running = false
+						return nil, nil
+					}
+					if len(args) >= 2 && args[1] == "start" {
+						running = true
+						return nil, nil
+					}
+					if len(args) >= 2 && args[1] == "is-active" {
+						if running {
+							return []byte("active\n"), nil
+						}
+						return []byte("inactive\n"), errors.New("exit 3")
+					}
+				}
+				return nil, nil
+			}
+
+			stopRes, err := Stop(context.Background(), spec)
+			if err != nil {
+				t.Fatalf("Stop failed: %v", err)
+			}
+			if stopRes["stopped"] != true || stopRes["manually_stopped"] != true {
+				t.Fatalf("unexpected Stop result: %#v", stopRes)
+			}
+			if _, err := os.Stat(spec.ServiceFile); err != nil {
+				t.Fatalf("expected non-uninstalling Stop to preserve service file %s: %v", spec.ServiceFile, err)
+			}
+			sentinelPath := SentinelPath(spec)
+			if _, err := os.Stat(sentinelPath); err != nil {
+				t.Fatalf("expected .manually-stopped sentinel at %s: %v", sentinelPath, err)
+			}
+
+			stStopped := Status(context.Background(), spec)
+			if stStopped["installed"] != true || stStopped["running"] != false || stStopped["manually_stopped"] != true {
+				t.Fatalf("expected Status to report installed & manually_stopped=true, got %#v", stStopped)
+			}
+
+			startRes, err := Start(context.Background(), spec)
+			if err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			if startRes["started"] != true || startRes["manually_stopped"] != false || startRes["was_manually_stopped"] != true {
+				t.Fatalf("unexpected Start result: %#v", startRes)
+			}
+			if _, err := os.Stat(sentinelPath); !os.IsNotExist(err) {
+				t.Fatalf("expected Start to clear .manually-stopped sentinel, stat err=%v", err)
+			}
+
+			stRunning := Status(context.Background(), spec)
+			if stRunning["installed"] != true || stRunning["running"] != true || stRunning["manually_stopped"] != false {
+				t.Fatalf("expected Status to report running=true & manually_stopped=false after Start, got %#v (calls=%v)", stRunning, calls)
+			}
+		})
 	}
 }

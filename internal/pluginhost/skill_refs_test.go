@@ -68,15 +68,45 @@ func TestPromptFragmentsExpansionAndSecurityConfinement(t *testing.T) {
 		t.Fatalf("expected L1 SKILL.md to expand both pack and workspace fragments, got %q", addendum)
 	}
 
-	// Security 1: Disallow nested {{fragment:...}} recursion (anti-billion-laughs).
-	if err := os.WriteFile(filepath.Join(packFrags, "nested-bomb.md"), []byte("bomb: {{fragment:safety-core}}"), 0o600); err != nil {
+	// Security 1: Bounded cycle-safe nested {{fragment:...}} expansion (depth <= 3 allowed; cycle and depth > 3 rejected).
+	if err := os.WriteFile(filepath.Join(packFrags, "nested-ok.md"), []byte("level1: {{fragment:safety-core}}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(packDir, "SKILL.md"), []byte("{{fragment:nested-bomb}}"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(packDir, "SKILL.md"), []byte("{{fragment:nested-ok}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfg, sdk.NewRegistry()); err != nil {
+		t.Fatalf("expected bounded depth-2 nested fragment to succeed, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(packFrags, "cycle-a.md"), []byte("A -> {{fragment:cycle-b}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packFrags, "cycle-b.md"), []byte("B -> {{fragment:cycle-a}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "SKILL.md"), []byte("{{fragment:cycle-a}}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(cfg, sdk.NewRegistry()); err == nil {
-		t.Fatal("expected nested {{fragment:...}} recursion to be rejected")
+		t.Fatal("expected cyclic {{fragment:...}} recursion to be rejected")
+	}
+	if err := os.WriteFile(filepath.Join(packFrags, "d4.md"), []byte("leaf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packFrags, "d3.md"), []byte("3:{{fragment:d4}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packFrags, "d2.md"), []byte("2:{{fragment:d3}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packFrags, "d1.md"), []byte("1:{{fragment:d2}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "SKILL.md"), []byte("{{fragment:d1}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfg, sdk.NewRegistry()); err == nil {
+		t.Fatal("expected nested {{fragment:...}} depth > 3 to be rejected")
 	}
 
 	// Security 2: Disallow path traversal in fragment name.

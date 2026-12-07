@@ -5,12 +5,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,9 @@ import (
 const (
 	osDarwin = "darwin"
 	osLinux  = "linux"
+
+	// SentinelFilename marks a workspace daemon as intentionally stopped for maintenance.
+	SentinelFilename = ".manually-stopped"
 )
 
 var (
@@ -47,6 +52,12 @@ type Spec struct {
 
 // BuildSpec constructs a cross-platform Spec for the given OS (defaults to runtime.GOOS).
 func BuildSpec(goos, label, binPath, workspaceDir, logDir string) (Spec, error) {
+	home, _ := os.UserHomeDir()
+	return BuildSpecWithHome(goos, label, binPath, workspaceDir, logDir, home)
+}
+
+// BuildSpecWithHome constructs a cross-platform Spec using an explicit home directory for paths and tool probing.
+func BuildSpecWithHome(goos, label, binPath, workspaceDir, logDir, homeDir string) (Spec, error) {
 	if strings.TrimSpace(goos) == "" {
 		goos = runtime.GOOS
 	}
@@ -66,7 +77,7 @@ func BuildSpec(goos, label, binPath, workspaceDir, logDir string) (Spec, error) 
 	if err != nil {
 		return Spec{}, errcode.ErrParamInvalid.Wrap(err)
 	}
-	home, _ := os.UserHomeDir()
+	home := strings.TrimSpace(homeDir)
 
 	switch goos {
 	case osDarwin:
@@ -78,7 +89,7 @@ func BuildSpec(goos, label, binPath, workspaceDir, logDir string) (Spec, error) 
 			WorkspaceDir: absWS,
 			LogDir:       absLog,
 			ServiceFile:  plistPath,
-			Content:      renderLaunchdPlist(label, absBin, absWS, absLog),
+			Content:      renderLaunchdPlistWithHome(label, absBin, absWS, absLog, home),
 		}, nil
 	case osLinux:
 		unitPath := filepath.Join(home, ".config", "systemd", "user", label+".service")
@@ -89,11 +100,20 @@ func BuildSpec(goos, label, binPath, workspaceDir, logDir string) (Spec, error) 
 			WorkspaceDir: absWS,
 			LogDir:       absLog,
 			ServiceFile:  unitPath,
-			Content:      renderSystemdUnit(label, absBin, absWS, absLog),
+			Content:      renderSystemdUnitWithHome(label, absBin, absWS, absLog, home),
 		}, nil
 	default:
 		return Spec{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported OS %q for service installer (supported: darwin, linux)", goos))
 	}
+}
+
+// SentinelPath returns the maintenance sentinel lock path inside spec.WorkspaceDir.
+func SentinelPath(spec Spec) string {
+	ws := strings.TrimSpace(spec.WorkspaceDir)
+	if ws == "" {
+		return ""
+	}
+	return filepath.Join(ws, SentinelFilename)
 }
 
 // Install writes the OS service file (unless dryRun) and optionally loads/starts it.
@@ -133,6 +153,9 @@ func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir 
 
 	loaded := false
 	if load {
+		if sp := SentinelPath(spec); sp != "" {
+			_ = os.Remove(sp)
+		}
 		if err := loadService(ctx, spec); err != nil {
 			return nil, err
 		}
@@ -216,20 +239,160 @@ func evalSymlinksWithFallback(rawPath string) string {
 	}
 }
 
+// Stop stops the workspace daemon without uninstalling its service file and creates a `.manually-stopped` sentinel lock.
+func Stop(ctx context.Context, spec Spec) (map[string]any, error) {
+	sentinelPath := SentinelPath(spec)
+	if sentinelPath == "" {
+		return nil, errcode.ErrParamMissing.WithMsg("workspace_dir is required to manage maintenance sentinel")
+	}
+
+	_, statErr := os.Stat(spec.ServiceFile)
+	installed := statErr == nil
+	if installed {
+		switch spec.GOOS {
+		case osDarwin:
+			uid := strconv.Itoa(os.Getuid())
+			target := "gui/" + uid + "/" + spec.Label
+			_, _ = execCombinedOutput(ctx, "launchctl", "bootout", target)
+			if err := waitDarwinServiceUnloaded(ctx, target); err != nil {
+				return nil, err
+			}
+		case osLinux:
+			if out, err := execCombinedOutput(ctx, "systemctl", "--user", "stop", spec.Label+".service"); err != nil {
+				// Confirm whether the service is actually still active before failing.
+				if activeOut, activeErr := execCombinedOutput(ctx, "systemctl", "--user", "is-active", spec.Label+".service"); activeErr == nil && strings.TrimSpace(string(activeOut)) == "active" {
+					return nil, errcode.ErrInternal.WithMsg(fmt.Sprintf("systemctl stop failed: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).Wrap(err)
+				}
+			}
+		default:
+			return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported OS %q for service stop", spec.GOOS))
+		}
+	}
+
+	if err := writeSentinelFile(sentinelPath, spec.Label); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"goos":             spec.GOOS,
+		"label":            spec.Label,
+		"service_file":     spec.ServiceFile,
+		"installed":        installed,
+		"stopped":          true,
+		"manually_stopped": true,
+		"sentinel_file":    sentinelPath,
+	}, nil
+}
+
+// Start clears the `.manually-stopped` maintenance sentinel and starts the installed workspace daemon.
+func Start(ctx context.Context, spec Spec) (map[string]any, error) {
+	if _, err := os.Stat(spec.ServiceFile); err != nil {
+		if os.IsNotExist(err) {
+			return nil, errcode.ErrConfigNotFound.
+				WithMsg(fmt.Sprintf("service file not found: %s", spec.ServiceFile)).
+				WithHint("run 'xtwin service install' before starting the daemon")
+		}
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+
+	sentinelPath := SentinelPath(spec)
+	wasManuallyStopped := false
+	if sentinelPath != "" {
+		if _, err := os.Stat(sentinelPath); err == nil {
+			wasManuallyStopped = true
+		}
+		if err := os.Remove(sentinelPath); err != nil && !os.IsNotExist(err) {
+			return nil, errcode.ErrInternal.WithMsg("failed removing .manually-stopped sentinel").Wrap(err)
+		}
+	}
+
+	switch spec.GOOS {
+	case osDarwin:
+		uid := strconv.Itoa(os.Getuid())
+		if err := loadDarwinService(ctx, "gui/"+uid, spec); err != nil {
+			return nil, err
+		}
+	case osLinux:
+		_, _ = execCombinedOutput(ctx, "systemctl", "--user", "daemon-reload")
+		if out, err := execCombinedOutput(ctx, "systemctl", "--user", "start", spec.Label+".service"); err != nil {
+			return nil, errcode.ErrInternal.WithMsg(fmt.Sprintf("systemctl start failed: %s", logger.RedactSecrets(strings.TrimSpace(string(out))))).Wrap(err)
+		}
+	default:
+		return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported OS %q for service start", spec.GOOS))
+	}
+
+	return map[string]any{
+		"goos":                 spec.GOOS,
+		"label":                spec.Label,
+		"service_file":         spec.ServiceFile,
+		"started":              true,
+		"manually_stopped":     false,
+		"was_manually_stopped": wasManuallyStopped,
+		"sentinel_file":        sentinelPath,
+	}, nil
+}
+
+func writeSentinelFile(sentinelPath, label string) error {
+	dir := filepath.Dir(sentinelPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	payload, _ := json.MarshalIndent(map[string]any{
+		"label":      label,
+		"stopped_at": time.Now().UTC().Format(time.RFC3339),
+		"reason":     "manual_stop",
+	}, "", "  ")
+	payload = append(payload, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".manually-stopped-*")
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if err := os.Rename(tmpName, sentinelPath); err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	cleanup = false
+	return nil
+}
+
 // Uninstall unloads (best-effort) and deletes this workspace's OS service file.
 func Uninstall(ctx context.Context, spec Spec) (map[string]any, error) {
 	switch spec.GOOS {
 	case osDarwin:
 		uid := strconv.Itoa(os.Getuid())
-		_ = exec.CommandContext(ctx, "launchctl", "bootout", "gui/"+uid+"/"+spec.Label).Run() // #nosec G204
+		_, _ = execCombinedOutput(ctx, "launchctl", "bootout", "gui/"+uid+"/"+spec.Label)
 	case osLinux:
-		_ = exec.CommandContext(ctx, "systemctl", "--user", "disable", "--now", spec.Label+".service").Run() // #nosec G204
+		_, _ = execCombinedOutput(ctx, "systemctl", "--user", "disable", "--now", spec.Label+".service")
 	}
 	removed := false
 	if err := os.Remove(spec.ServiceFile); err == nil {
 		removed = true
 	} else if !os.IsNotExist(err) {
 		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	if sp := SentinelPath(spec); sp != "" {
+		_ = os.Remove(sp)
 	}
 	return map[string]any{
 		"label":        spec.Label,
@@ -238,10 +401,17 @@ func Uninstall(ctx context.Context, spec Spec) (map[string]any, error) {
 	}, nil
 }
 
-// Status checks whether this workspace's OS service file exists and whether the supervisor reports it loaded.
+// Status checks whether this workspace's OS service file exists, whether `.manually-stopped` is present,
+// and whether the supervisor reports the daemon as loaded/running.
 func Status(ctx context.Context, spec Spec) map[string]any {
 	_, statErr := os.Stat(spec.ServiceFile)
 	installed := statErr == nil
+	sentinelPath := SentinelPath(spec)
+	manuallyStopped := false
+	if sentinelPath != "" {
+		_, sErr := os.Stat(sentinelPath)
+		manuallyStopped = sErr == nil
+	}
 	running := false
 	detail := "not installed"
 
@@ -249,33 +419,39 @@ func Status(ctx context.Context, spec Spec) map[string]any {
 		switch spec.GOOS {
 		case osDarwin:
 			uid := strconv.Itoa(os.Getuid())
-			cmd := exec.CommandContext(ctx, "launchctl", "print", "gui/"+uid+"/"+spec.Label) // #nosec G204
-			var out bytes.Buffer
-			cmd.Stdout = &out
-			cmd.Stderr = &out
-			if err := cmd.Run(); err == nil {
-				running = strings.Contains(out.String(), "state = running")
+			out, err := execCombinedOutput(ctx, "launchctl", "print", "gui/"+uid+"/"+spec.Label)
+			switch {
+			case err == nil:
+				running = strings.Contains(string(out), "state = running")
 				detail = "launchd agent loaded"
 				if running {
 					detail = "launchd agent running"
 				}
-			} else {
+			case manuallyStopped:
+				detail = "manually stopped (maintenance sentinel present)"
+			default:
 				detail = "plist installed but not loaded"
 			}
 		case osLinux:
-			cmd := exec.CommandContext(ctx, "systemctl", "--user", "is-active", spec.Label+".service") // #nosec G204
-			out, err := cmd.CombinedOutput()
+			out, err := execCombinedOutput(ctx, "systemctl", "--user", "is-active", spec.Label+".service")
 			detail = strings.TrimSpace(string(out))
 			running = err == nil && detail == "active"
+			if !running && manuallyStopped {
+				detail = "manually stopped (maintenance sentinel present)"
+			}
 		}
+	} else if manuallyStopped {
+		detail = "not installed (maintenance sentinel present)"
 	}
 	return map[string]any{
-		"goos":         spec.GOOS,
-		"label":        spec.Label,
-		"service_file": spec.ServiceFile,
-		"installed":    installed,
-		"running":      running,
-		"detail":       detail,
+		"goos":             spec.GOOS,
+		"label":            spec.Label,
+		"service_file":     spec.ServiceFile,
+		"installed":        installed,
+		"running":          running,
+		"manually_stopped": manuallyStopped,
+		"sentinel_file":    sentinelPath,
+		"detail":           detail,
 	}
 }
 
@@ -368,10 +544,9 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
+func renderLaunchdPlistWithHome(label, binPath, wsDir, logDir, home string) string {
 	logPath := filepath.Join(logDir, "daemon.log")
-	home, _ := os.UserHomeDir()
-	pathEnv := buildServicePath()
+	pathEnv := buildServicePathForHome(home, os.Getenv("PATH"), os.Getenv("NVM_DIR"), os.Getenv("NVM_BIN"))
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -393,6 +568,8 @@ func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
     <string>%s</string>
     <key>PATH</key>
     <string>%s</string>
+    <key>DWS_DISABLE_KEYCHAIN</key>
+    <string>1</string>
     <key>LARKSUITE_CLI_NO_UPDATE_NOTIFIER</key>
     <string>1</string>
     <key>LARKSUITE_CLI_NO_SKILLS_NOTIFIER</key>
@@ -415,22 +592,34 @@ func renderLaunchdPlist(label, binPath, wsDir, logDir string) string {
 `, xmlEscape(label), xmlEscape(binPath), xmlEscape(wsDir), xmlEscape(wsDir), xmlEscape(home), xmlEscape(pathEnv), xmlEscape(logPath), xmlEscape(logPath))
 }
 
-func buildServicePath() string {
+func buildServicePathForHome(homeDir, pathEnv, nvmDirEnv, nvmBinEnv string) string {
 	seen := make(map[string]struct{})
-	parts := make([]string, 0, 12)
+	parts := make([]string, 0, 16)
 	add := func(dir string) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			return
 		}
-		if _, ok := seen[dir]; ok {
+		clean := filepath.Clean(dir)
+		if _, ok := seen[clean]; ok {
 			return
 		}
-		seen[dir] = struct{}{}
-		parts = append(parts, dir)
+		seen[clean] = struct{}{}
+		parts = append(parts, clean)
 	}
-	for _, seg := range strings.Split(os.Getenv("PATH"), string(os.PathListSeparator)) {
+	for _, seg := range strings.Split(pathEnv, string(os.PathListSeparator)) {
 		add(seg)
+	}
+	if home := strings.TrimSpace(homeDir); home != "" {
+		add(filepath.Join(home, ".local", "bin"))
+	}
+	if nb := strings.TrimSpace(nvmBinEnv); nb != "" {
+		add(nb)
+	}
+	for _, nvmDir := range candidateNVMDirs(homeDir, nvmDirEnv) {
+		for _, binDir := range probeNVMNodeBins(nvmDir) {
+			add(binDir)
+		}
 	}
 	for _, fallback := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
 		add(fallback)
@@ -438,8 +627,50 @@ func buildServicePath() string {
 	return strings.Join(parts, string(os.PathListSeparator))
 }
 
-func renderSystemdUnit(label, binPath, wsDir, logDir string) string {
+func candidateNVMDirs(homeDir, nvmDirEnv string) []string {
+	var dirs []string
+	if d := strings.TrimSpace(nvmDirEnv); d != "" {
+		dirs = append(dirs, d)
+	}
+	if home := strings.TrimSpace(homeDir); home != "" {
+		defaultNVM := filepath.Join(home, ".nvm")
+		if len(dirs) == 0 || filepath.Clean(dirs[0]) != filepath.Clean(defaultNVM) {
+			dirs = append(dirs, defaultNVM)
+		}
+	}
+	return dirs
+}
+
+func probeNVMNodeBins(nvmDir string) []string {
+	var bins []string
+	currentBin := filepath.Join(nvmDir, "current", "bin")
+	if info, err := os.Stat(currentBin); err == nil && info.IsDir() {
+		bins = append(bins, currentBin)
+	}
+	versionsDir := filepath.Join(nvmDir, "versions", "node")
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil {
+		return bins
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	for _, ver := range names {
+		binDir := filepath.Join(versionsDir, ver, "bin")
+		if info, statErr := os.Stat(binDir); statErr == nil && info.IsDir() {
+			bins = append(bins, binDir)
+		}
+	}
+	return bins
+}
+
+func renderSystemdUnitWithHome(label, binPath, wsDir, logDir, home string) string {
 	logPath := filepath.Join(logDir, "daemon.log")
+	pathEnv := buildServicePathForHome(home, os.Getenv("PATH"), os.Getenv("NVM_DIR"), os.Getenv("NVM_BIN"))
 	return fmt.Sprintf(`[Unit]
 Description=XTwin Digital Twin Daemon (%s)
 After=network-online.target
@@ -448,6 +679,10 @@ After=network-online.target
 Type=simple
 UMask=0077
 Environment=XTWIN_LOG_CONSOLE=false
+Environment=DWS_DISABLE_KEYCHAIN=1
+Environment=LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
+Environment=LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+Environment="PATH=%s"
 WorkingDirectory=%s
 ExecStart=%s serve --workspace %s
 Restart=on-failure
@@ -457,7 +692,7 @@ StandardError=append:%s
 
 [Install]
 WantedBy=default.target
-`, label, wsDir, binPath, wsDir, logPath, logPath)
+`, label, pathEnv, wsDir, binPath, wsDir, logPath, logPath)
 }
 
 func xmlEscape(s string) string {
