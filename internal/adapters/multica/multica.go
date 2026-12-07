@@ -310,7 +310,7 @@ func (e *Executor) HandoffTask(ctx context.Context, req sdk.HandoffRequest) (sdk
 		return sdk.HandoffResult{}, dirErr
 	}
 
-	assignArgs := []string{cmdIssue, "assign", extID, "--assignee-id", targetUUID}
+	assignArgs := []string{cmdIssue, "assign", extID, "--to-id", targetUUID}
 	assignArgs = e.appendScopeFlags(assignArgs)
 	assignArgs = append(assignArgs, flagOutput, outputJSON)
 	if stdout, stderr, err := e.runCLI(ctx, assignArgs); err != nil {

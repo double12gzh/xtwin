@@ -374,7 +374,7 @@ func TestMulticaAppendFollowupAndHandoffTask(t *testing.T) {
 	if len(recordedArgs) != 4 {
 		t.Fatalf("expected 4 remote write CLI calls (assign, metadata set, comment add, status todo), got %d: %v", len(recordedArgs), recordedArgs)
 	}
-	if !strings.Contains(strings.Join(recordedArgs[0], " "), "issue assign ACME-42 --assignee-id "+testCoderUUID) {
+	if !strings.Contains(strings.Join(recordedArgs[0], " "), "issue assign ACME-42 --to-id "+testCoderUUID) {
 		t.Fatalf("expected issue assign call first, got %v", recordedArgs[0])
 	}
 	metaJoined := strings.Join(recordedArgs[1], " ")
