@@ -32,18 +32,18 @@ INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
 FROM tasks
 WHERE id = ?;
 
 -- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
 -- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
 FROM tasks
 WHERE status = ?
 ORDER BY updated_at ASC
@@ -76,6 +76,7 @@ SET agent_name = CASE WHEN CAST(sqlc.arg(agent_name) AS TEXT) != '' THEN CAST(sq
     coder_agent = CASE WHEN CAST(sqlc.arg(coder_agent) AS TEXT) != '' THEN CAST(sqlc.arg(coder_agent) AS TEXT) ELSE coder_agent END,
     reviewed_by = CASE WHEN CAST(sqlc.arg(reviewed_by) AS TEXT) != '' THEN CAST(sqlc.arg(reviewed_by) AS TEXT) ELSE reviewed_by END,
     review_sha = CASE WHEN CAST(sqlc.arg(review_sha) AS TEXT) != '' THEN CAST(sqlc.arg(review_sha) AS TEXT) ELSE review_sha END,
+    review_verdict = CASE WHEN CAST(sqlc.arg(review_verdict) AS TEXT) != '' THEN CAST(sqlc.arg(review_verdict) AS TEXT) ELSE review_verdict END,
     updated_at = CAST(sqlc.arg(updated_at) AS TEXT)
 WHERE id = CAST(sqlc.arg(id) AS TEXT);
 

@@ -27,9 +27,105 @@ const (
 	PostCheckStatusPassed  = "passed"
 	PostCheckStatusFailed  = "failed"
 
-	defaultScheduledActionKind = "agent_dispatch"
-	defaultMaxHandoffHops      = 8
+	// Canonical three-state review verdicts persisted on tasks and task_reviews.
+	ReviewVerdictApprove        = "APPROVE"
+	ReviewVerdictRequestChanges = "REQUEST_CHANGES"
+	ReviewVerdictBlocked        = "BLOCKED"
+
+	defaultScheduledActionKind   = "agent_dispatch"
+	defaultMaxHandoffHops        = 8
+	handoffRoleImplement         = "implement"
+	handoffRoleReview            = "review"
+	reviewVerdictMigrationErrMsg = "review_verdict migration failed"
+	taskReviewColumns            = `id, task_id, coder_agent, reviewed_by, review_sha, verdict, summary, created_at`
 )
+
+// TaskReview represents a persisted three-state code review verdict record for a task commit SHA.
+type TaskReview struct {
+	ID         string `json:"id"`
+	TaskID     string `json:"task_id"`
+	CoderAgent string `json:"coder_agent,omitempty"`
+	ReviewedBy string `json:"reviewed_by"`
+	ReviewSHA  string `json:"review_sha"`
+	Verdict    string `json:"verdict"`
+	Summary    string `json:"summary,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+func migrateReviewVerdictTx(ctx context.Context, tx *sql.Tx) error {
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationReviewVerdict, reviewVerdictMigrationErrMsg); err != nil {
+		return err
+	}
+	return ensureColumnTx(ctx, tx, "tasks", "review_verdict", "TEXT NOT NULL DEFAULT ''")
+}
+
+// NewTaskReviewID generates a unique `REV-<hex>` identifier.
+func NewTaskReviewID() string {
+	buf := make([]byte, 6)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("REV-%d", time.Now().UTC().UnixNano())
+	}
+	return "REV-" + hex.EncodeToString(buf)
+}
+
+// NormalizeReviewVerdict validates and canonicalizes a three-state review verdict
+// (`APPROVE` | `REQUEST_CHANGES` | `BLOCKED`).
+func NormalizeReviewVerdict(raw string) (string, error) {
+	norm := strings.ToUpper(strings.TrimSpace(raw))
+	switch norm {
+	case ReviewVerdictApprove, ReviewVerdictRequestChanges, ReviewVerdictBlocked:
+		return norm, nil
+	case "":
+		return "", errcode.ErrParamMissing.WithMsg("review verdict is required (APPROVE | REQUEST_CHANGES | BLOCKED)")
+	default:
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid review verdict %q (expected APPROVE, REQUEST_CHANGES, or BLOCKED)", raw))
+	}
+}
+
+// ScanTaskReview scans a single task_reviews row from a SQL row or rows iterator.
+func ScanTaskReview(scanner interface{ Scan(dest ...any) error }) (TaskReview, error) {
+	var r TaskReview
+	err := scanner.Scan(
+		&r.ID,
+		&r.TaskID,
+		&r.CoderAgent,
+		&r.ReviewedBy,
+		&r.ReviewSHA,
+		&r.Verdict,
+		&r.Summary,
+		&r.CreatedAt,
+	)
+	return r, err
+}
+
+// BuildTaskReviewFromHandoff constructs an immutable TaskReview record when a distinct reviewer
+// records a valid three-state verdict on a non-empty commit SHA.
+func BuildTaskReviewFromHandoff(before, next Task, req TaskHandoffRequest, now string) (TaskReview, bool) {
+	if strings.ToLower(strings.TrimSpace(req.Role)) != handoffRoleReview {
+		return TaskReview{}, false
+	}
+	actor := strings.TrimSpace(req.ActorAgent)
+	if actor == "" {
+		actor = strings.TrimSpace(before.AgentName)
+	}
+	if actor == "" || actor == next.CoderAgent || next.ReviewedBy != actor || next.ReviewSHA == "" || next.ReviewVerdict == "" {
+		return TaskReview{}, false
+	}
+	createdAt := strings.TrimSpace(now)
+	if createdAt == "" {
+		createdAt = time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
+	}
+	return TaskReview{
+		ID:         NewTaskReviewID(),
+		TaskID:     next.ID,
+		CoderAgent: next.CoderAgent,
+		ReviewedBy: next.ReviewedBy,
+		ReviewSHA:  next.ReviewSHA,
+		Verdict:    next.ReviewVerdict,
+		Summary:    strings.TrimSpace(req.Summary),
+		CreatedAt:  createdAt,
+	}, true
+}
 
 var reClockHHMM = regexp.MustCompile(`^([01]?\d|2[0-3]):([0-5]\d)$`)
 
@@ -452,7 +548,7 @@ func ApplyTaskHandoffRules(current Task, req TaskHandoffRequest) (Task, error) {
 		return Task{}, errcode.ErrParamMissing.WithMsg("to_agent is required")
 	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
-	if role != "implement" && role != "review" {
+	if role != handoffRoleImplement && role != handoffRoleReview {
 		return Task{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid handoff role %q (expected implement or review)", req.Role))
 	}
 	maxHops := req.MaxHops
@@ -476,18 +572,28 @@ func ApplyTaskHandoffRules(current Task, req TaskHandoffRequest) (Task, error) {
 	next.HopCount = current.HopCount + 1
 
 	switch role {
-	case "implement":
+	case handoffRoleImplement:
 		if actor != "" {
 			next.CoderAgent = actor
 		}
 		if sha == "" || sha != next.ReviewSHA {
 			next.ReviewedBy = ""
 			next.ReviewSHA = ""
+			next.ReviewVerdict = ""
 		}
-	case "review":
+	case handoffRoleReview:
+		verdict := ReviewVerdictApprove
+		if strings.TrimSpace(req.Verdict) != "" {
+			var vErr error
+			verdict, vErr = NormalizeReviewVerdict(req.Verdict)
+			if vErr != nil {
+				return Task{}, vErr
+			}
+		}
 		if actor != "" && actor != next.CoderAgent && sha != "" {
 			next.ReviewedBy = actor
 			next.ReviewSHA = sha
+			next.ReviewVerdict = verdict
 		}
 	}
 	return next, nil
@@ -513,17 +619,26 @@ func (s *Store) HandoffTask(ctx context.Context, req TaskHandoffRequest) (Task, 
 	if err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)
 	}
-	next, ruleErr := ApplyTaskHandoffRules(taskFromSQLC(row), req)
+	before := taskFromSQLC(row)
+	next, ruleErr := ApplyTaskHandoffRules(before, req)
 	if ruleErr != nil {
 		return Task{}, ruleErr
 	}
 	nowStr := nowRFC3339()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
-		SET agent_name = ?, hop_count = ?, coder_agent = ?, reviewed_by = ?, review_sha = ?, updated_at = ?
+		SET agent_name = ?, hop_count = ?, coder_agent = ?, reviewed_by = ?, review_sha = ?, review_verdict = ?, updated_at = ?
 		WHERE id = ?`,
-		next.AgentName, next.HopCount, next.CoderAgent, next.ReviewedBy, next.ReviewSHA, nowStr, taskID); err != nil {
+		next.AgentName, next.HopCount, next.CoderAgent, next.ReviewedBy, next.ReviewSHA, next.ReviewVerdict, nowStr, taskID); err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	if rev, ok := BuildTaskReviewFromHandoff(before, next, req, time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")); ok {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO task_reviews (`+taskReviewColumns+`)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			rev.ID, rev.TaskID, rev.CoderAgent, rev.ReviewedBy, rev.ReviewSHA, rev.Verdict, rev.Summary, rev.CreatedAt); err != nil {
+			return Task{}, errcode.ErrInternal.Wrap(err)
+		}
 	}
 	updatedRow, err := qtx.GetTask(ctx, taskID)
 	if err != nil {
@@ -533,4 +648,36 @@ func (s *Store) HandoffTask(ctx context.Context, req TaskHandoffRequest) (Task, 
 		return Task{}, errcode.ErrInternal.Wrap(err)
 	}
 	return taskFromSQLC(updatedRow), nil
+}
+
+// ListTaskReviews returns immutable three-state review verdict records for taskID, newest first.
+func (s *Store) ListTaskReviews(ctx context.Context, taskID string, limit int) ([]TaskReview, error) {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" {
+		return nil, errcode.ErrParamMissing.WithMsg("task_id is required")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	db, err := s.openDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT `+taskReviewColumns+` FROM task_reviews WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
+		cleanID, limit)
+	if err != nil {
+		return nil, s.wrapSQLiteErr(err)
+	}
+	defer rows.Close()
+
+	out := make([]TaskReview, 0, 4)
+	for rows.Next() {
+		r, scanErr := ScanTaskReview(rows)
+		if scanErr != nil {
+			return nil, s.wrapSQLiteErr(scanErr)
+		}
+		out = append(out, r)
+	}
+	return out, s.wrapSQLiteErr(rows.Err())
 }

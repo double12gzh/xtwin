@@ -374,7 +374,7 @@ func queryTraceTasks(ctx context.Context, db *sql.DB, isPG bool, taskIDs, reqIDs
 		return []Task{}, nil
 	}
 	// #nosec G202 -- static columns and parameterized IN clauses.
-	q := `SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+	q := `SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, review_verdict, created_at, updated_at
 		FROM tasks WHERE ` + strings.Join(ors, " OR ") + ` ORDER BY created_at ASC, id ASC LIMIT 200`
 	rows, err := db.QueryContext(ctx, q, b.args...)
 	if err != nil {
@@ -388,7 +388,7 @@ func queryTraceTasks(ctx context.Context, db *sql.DB, isPG bool, taskIDs, reqIDs
 		if scanErr := rows.Scan(
 			&t.ID, &t.Title, &t.AgentName, &t.Status, &t.Channel, &t.ExternalID, &t.RequestID,
 			&t.Repo, &t.PRNumber, &t.PRURL, &t.Worktree, &t.SourceRef,
-			&t.HopCount, &t.CoderAgent, &t.ReviewedBy, &t.ReviewSHA,
+			&t.HopCount, &t.CoderAgent, &t.ReviewedBy, &t.ReviewSHA, &t.ReviewVerdict,
 			&t.CreatedAt, &t.UpdatedAt,
 		); scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)

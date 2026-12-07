@@ -110,7 +110,7 @@ func (q *Queries) GetSyncCursorForUpdate(ctx context.Context, key string) (GetSy
 }
 
 const getTask = `-- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
 FROM tasks
 WHERE id = $1
 `
@@ -137,6 +137,7 @@ func (q *Queries) GetTask(ctx context.Context, id string) (Task, error) {
 		&i.CoderAgent,
 		&i.ReviewedBy,
 		&i.ReviewSha,
+		&i.ReviewVerdict,
 	)
 	return i, err
 }
@@ -297,7 +298,7 @@ func (q *Queries) ListTaskIDs(ctx context.Context) ([]string, error) {
 }
 
 const listTasks = `-- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT $1
@@ -331,6 +332,7 @@ func (q *Queries) ListTasks(ctx context.Context, limit int32) ([]Task, error) {
 			&i.CoderAgent,
 			&i.ReviewedBy,
 			&i.ReviewSha,
+			&i.ReviewVerdict,
 		); err != nil {
 			return nil, err
 		}
@@ -346,7 +348,7 @@ func (q *Queries) ListTasks(ctx context.Context, limit int32) ([]Task, error) {
 }
 
 const listTasksByStatus = `-- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
 FROM tasks
 WHERE status = $1
 ORDER BY updated_at ASC
@@ -386,6 +388,7 @@ func (q *Queries) ListTasksByStatus(ctx context.Context, arg ListTasksByStatusPa
 			&i.CoderAgent,
 			&i.ReviewedBy,
 			&i.ReviewSha,
+			&i.ReviewVerdict,
 		); err != nil {
 			return nil, err
 		}
@@ -522,26 +525,28 @@ SET agent_name = CASE WHEN $1::text != '' THEN $1::text ELSE agent_name END,
     coder_agent = CASE WHEN $11::text != '' THEN $11::text ELSE coder_agent END,
     reviewed_by = CASE WHEN $12::text != '' THEN $12::text ELSE reviewed_by END,
     review_sha = CASE WHEN $13::text != '' THEN $13::text ELSE review_sha END,
-    updated_at = $14::text
-WHERE id = $15::text
+    review_verdict = CASE WHEN $14::text != '' THEN $14::text ELSE review_verdict END,
+    updated_at = $15::text
+WHERE id = $16::text
 `
 
 type UpdateTaskMetadataParams struct {
-	AgentName   string
-	Status      string
-	Repo        string
-	PrNumber    int32
-	PrUrl       string
-	Worktree    string
-	SourceRef   string
-	ExternalID  string
-	SetHopCount int32
-	HopCount    int32
-	CoderAgent  string
-	ReviewedBy  string
-	ReviewSha   string
-	UpdatedAt   string
-	ID          string
+	AgentName     string
+	Status        string
+	Repo          string
+	PrNumber      int32
+	PrUrl         string
+	Worktree      string
+	SourceRef     string
+	ExternalID    string
+	SetHopCount   int32
+	HopCount      int32
+	CoderAgent    string
+	ReviewedBy    string
+	ReviewSha     string
+	ReviewVerdict string
+	UpdatedAt     string
+	ID            string
 }
 
 func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadataParams) (int64, error) {
@@ -559,6 +564,7 @@ func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadata
 		arg.CoderAgent,
 		arg.ReviewedBy,
 		arg.ReviewSha,
+		arg.ReviewVerdict,
 		arg.UpdatedAt,
 		arg.ID,
 	)

@@ -109,7 +109,7 @@ func (q *Queries) GetSyncCursor(ctx context.Context, key string) (GetSyncCursorR
 }
 
 const getTask = `-- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
 FROM tasks
 WHERE id = ?
 `
@@ -136,6 +136,7 @@ func (q *Queries) GetTask(ctx context.Context, id string) (Task, error) {
 		&i.ReviewSha,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReviewVerdict,
 	)
 	return i, err
 }
@@ -296,7 +297,7 @@ func (q *Queries) ListTaskIDs(ctx context.Context) ([]string, error) {
 }
 
 const listTasks = `-- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT ?
@@ -330,6 +331,7 @@ func (q *Queries) ListTasks(ctx context.Context, limit int64) ([]Task, error) {
 			&i.ReviewSha,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReviewVerdict,
 		); err != nil {
 			return nil, err
 		}
@@ -345,7 +347,7 @@ func (q *Queries) ListTasks(ctx context.Context, limit int64) ([]Task, error) {
 }
 
 const listTasksByStatus = `-- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
 FROM tasks
 WHERE status = ?
 ORDER BY updated_at ASC
@@ -385,6 +387,7 @@ func (q *Queries) ListTasksByStatus(ctx context.Context, arg ListTasksByStatusPa
 			&i.ReviewSha,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReviewVerdict,
 		); err != nil {
 			return nil, err
 		}
@@ -520,26 +523,28 @@ SET agent_name = CASE WHEN CAST(?1 AS TEXT) != '' THEN CAST(?1 AS TEXT) ELSE age
     coder_agent = CASE WHEN CAST(?11 AS TEXT) != '' THEN CAST(?11 AS TEXT) ELSE coder_agent END,
     reviewed_by = CASE WHEN CAST(?12 AS TEXT) != '' THEN CAST(?12 AS TEXT) ELSE reviewed_by END,
     review_sha = CASE WHEN CAST(?13 AS TEXT) != '' THEN CAST(?13 AS TEXT) ELSE review_sha END,
-    updated_at = CAST(?14 AS TEXT)
-WHERE id = CAST(?15 AS TEXT)
+    review_verdict = CASE WHEN CAST(?14 AS TEXT) != '' THEN CAST(?14 AS TEXT) ELSE review_verdict END,
+    updated_at = CAST(?15 AS TEXT)
+WHERE id = CAST(?16 AS TEXT)
 `
 
 type UpdateTaskMetadataParams struct {
-	AgentName   string
-	Status      string
-	Repo        string
-	PrNumber    int64
-	PrUrl       string
-	Worktree    string
-	SourceRef   string
-	ExternalID  string
-	SetHopCount int64
-	HopCount    int64
-	CoderAgent  string
-	ReviewedBy  string
-	ReviewSha   string
-	UpdatedAt   string
-	ID          string
+	AgentName     string
+	Status        string
+	Repo          string
+	PrNumber      int64
+	PrUrl         string
+	Worktree      string
+	SourceRef     string
+	ExternalID    string
+	SetHopCount   int64
+	HopCount      int64
+	CoderAgent    string
+	ReviewedBy    string
+	ReviewSha     string
+	ReviewVerdict string
+	UpdatedAt     string
+	ID            string
 }
 
 func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadataParams) (int64, error) {
@@ -557,6 +562,7 @@ func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadata
 		arg.CoderAgent,
 		arg.ReviewedBy,
 		arg.ReviewSha,
+		arg.ReviewVerdict,
 		arg.UpdatedAt,
 		arg.ID,
 	)

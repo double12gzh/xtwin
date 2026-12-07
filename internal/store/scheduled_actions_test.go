@@ -167,16 +167,18 @@ func TestScheduledActionsAtomicClaimCancelAndTaskHandoff(t *testing.T) {
 		t.Fatalf("expected self-review NOT to populate reviewed_by/review_sha, got %+v err=%v", t2, err)
 	}
 
-	// Distinct reviewer-bot records reviewed_by + review_sha!
+	// Distinct reviewer-bot records reviewed_by + review_sha + review_verdict!
 	t3, err := st.HandoffTask(ctx, TaskHandoffRequest{
 		TaskID:     task.ID,
 		ActorAgent: "reviewer-bot",
 		ToAgent:    "release-bot",
 		Role:       "review",
 		CommitSHA:  "abc1111",
+		Verdict:    ReviewVerdictApprove,
+		Summary:    "all checks passed",
 		MaxHops:    3,
 	})
-	if err != nil || t3.HopCount != 3 || t3.ReviewedBy != "reviewer-bot" || t3.ReviewSHA != "abc1111" {
+	if err != nil || t3.HopCount != 3 || t3.ReviewedBy != "reviewer-bot" || t3.ReviewSHA != "abc1111" || t3.ReviewVerdict != ReviewVerdictApprove {
 		t.Fatalf("expected distinct reviewer recorded, got %+v err=%v", t3, err)
 	}
 
@@ -190,5 +192,73 @@ func TestScheduledActionsAtomicClaimCancelAndTaskHandoff(t *testing.T) {
 		MaxHops:    3,
 	}); !errors.Is(err, errcode.ErrGateBlocked) {
 		t.Fatalf("expected ErrGateBlocked when hop_count >= maxHops, got %v", err)
+	}
+
+	// Three-state verdicts (REQUEST_CHANGES / BLOCKED) persist to tasks + task_reviews and reset on new commit.
+	taskV, err := st.CreateTask(ctx, "Three-state verdict task", "coder-bot", TaskStatusOpen, "cli", "", "req-ho-verdict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     taskV.ID,
+		ActorAgent: "coder-bot",
+		ToAgent:    "reviewer-bot",
+		Role:       "implement",
+		CommitSHA:  "sha-100",
+		MaxHops:    8,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     taskV.ID,
+		ActorAgent: "reviewer-bot",
+		ToAgent:    "coder-bot",
+		Role:       "review",
+		CommitSHA:  "sha-100",
+		Verdict:    "LGTM",
+		MaxHops:    8,
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid on invalid review verdict, got %v", err)
+	}
+	tReqChg, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     taskV.ID,
+		ActorAgent: "reviewer-bot",
+		ToAgent:    "coder-bot",
+		Role:       "review",
+		CommitSHA:  "sha-100",
+		Verdict:    ReviewVerdictRequestChanges,
+		Summary:    "missing unit test",
+		MaxHops:    8,
+	})
+	if err != nil || tReqChg.ReviewVerdict != ReviewVerdictRequestChanges {
+		t.Fatalf("expected REQUEST_CHANGES verdict persisted, got %+v err=%v", tReqChg, err)
+	}
+	tBlk, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     taskV.ID,
+		ActorAgent: "reviewer-bot",
+		ToAgent:    "coder-bot",
+		Role:       "review",
+		CommitSHA:  "sha-100",
+		Verdict:    ReviewVerdictBlocked,
+		Summary:    "security violation",
+		MaxHops:    8,
+	})
+	if err != nil || tBlk.ReviewVerdict != ReviewVerdictBlocked {
+		t.Fatalf("expected BLOCKED verdict persisted, got %+v err=%v", tBlk, err)
+	}
+	reviews, err := st.ListTaskReviews(ctx, taskV.ID, 10)
+	if err != nil || len(reviews) != 2 || reviews[0].Verdict != ReviewVerdictBlocked || reviews[1].Verdict != ReviewVerdictRequestChanges {
+		t.Fatalf("expected 2 persisted task_reviews records, got %+v err=%v", reviews, err)
+	}
+	tNewImpl, err := st.HandoffTask(ctx, TaskHandoffRequest{
+		TaskID:     taskV.ID,
+		ActorAgent: "coder-bot",
+		ToAgent:    "reviewer-bot",
+		Role:       "implement",
+		CommitSHA:  "sha-200",
+		MaxHops:    8,
+	})
+	if err != nil || tNewImpl.ReviewVerdict != "" || tNewImpl.ReviewedBy != "" || tNewImpl.ReviewSHA != "" {
+		t.Fatalf("expected new implement commit to clear prior review metadata/verdict, got %+v err=%v", tNewImpl, err)
 	}
 }

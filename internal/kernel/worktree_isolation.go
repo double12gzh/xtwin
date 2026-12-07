@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"go.uber.org/zap"
@@ -112,18 +114,23 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	statusOut, statusErr := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "status", "--porcelain")
 	if statusErr != nil {
 		releaseInitSlot()
-		logger.Warn(ctx, "skipping isolate_worktree; git status check failed",
+		logger.Warn(ctx, "aborting isolate_worktree; git status check failed",
 			zap.String("repo", absRepo),
 			zap.String("error", logger.RedactSecrets(statusErr.Error())),
 		)
-		return absRepo, noop, nil
+		return "", noop, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("isolated worktree aborted: git status check failed for %q: %s", absRepo, logger.RedactSecrets(statusErr.Error()))).
+			Wrap(statusErr)
 	}
 	if strings.TrimSpace(string(statusOut)) != "" {
 		releaseInitSlot()
-		logger.Warn(ctx, "skipping isolate_worktree; base repository has uncommitted changes",
+		logger.Warn(ctx, "aborting isolate_worktree; base repository has uncommitted changes",
 			zap.String("repo", absRepo),
 		)
-		return absRepo, noop, nil
+		return "", noop, errcode.ErrGateBlocked.
+			WithMsg(fmt.Sprintf("isolated worktree aborted: base repository %q has uncommitted changes", absRepo)).
+			WithHint("commit, stash, or clean uncommitted changes in the base repository before running isolated worktree tasks").
+			Wrap(errcode.ErrEffectRejected)
 	}
 
 	taskID := ""
@@ -146,6 +153,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	}
 
 	fi, existsErr := os.Lstat(wtPath)
+	var branchName string
 	switch {
 	case existsErr == nil:
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
@@ -158,14 +166,20 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 			return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree directory escaped .worktrees")
 		}
 	case os.IsNotExist(existsErr):
-		branchName := "xtwin/" + seg
+		repoCfg := resolveRepoConfigForWorktree(e.cfg, absRepo, meta)
+		baseRef, baseErr := resolveWorktreeBaseRef(ctx, cleanEnv, absRepo, repoCfg.DefaultBranch)
+		if baseErr != nil {
+			releaseInitSlot()
+			return "", noop, baseErr
+		}
+		branchName = BuildWorktreeBranchName(repoCfg, nonEmpty(taskID, holder), title)
 		_, _ = runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "worktree", "prune")
 
 		var addArgs []string
 		if _, refErr := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); refErr == nil {
 			addArgs = []string{"-C", absRepo, "worktree", "add", wtPath, branchName}
 		} else {
-			addArgs = []string{"-C", absRepo, "worktree", "add", "-b", branchName, wtPath, "HEAD"}
+			addArgs = []string{"-C", absRepo, "worktree", "add", "-b", branchName, wtPath, baseRef}
 		}
 		if out, addErr := runIsolatedWorktreeGit(ctx, cleanEnv, true, addArgs...); addErr != nil {
 			releaseInitSlot()
@@ -184,6 +198,9 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	}
 	if meta != nil {
 		meta["worktree"] = wtPath
+		if branchName != "" {
+			meta["worktree_branch"] = branchName
+		}
 		if taskID != "" && meta["task_id"] == "" {
 			meta["task_id"] = taskID
 		}
@@ -201,6 +218,167 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		}
 	}
 	return wtPath, cleanup, nil
+}
+
+const (
+	defaultWorktreeBranchPrefix = "agent"
+	defaultWorktreeBaseBranch   = "main"
+)
+
+var reDigits = regexp.MustCompile(`\d+`)
+
+// BuildWorktreeBranchName builds a compliant 3-segment `<prefix>/<type>/<slug>` branch name
+// matching forge branch naming conventions.
+func BuildWorktreeBranchName(repoCfg config.RepoConfig, taskRef, title string) string {
+	pfx := sanitizeBranchSlug(strings.Trim(strings.TrimSpace(repoCfg.BranchPrefix), "/"), 24)
+	if pfx == "" {
+		pfx = defaultWorktreeBranchPrefix
+	}
+	changeType := inferWorktreeBranchType(title)
+	titleSlug := sanitizeBranchSlug(title, 32)
+	refSlug := sanitizeBranchSlug(taskRef, 24)
+	if refSlug == "" {
+		refSlug = "work"
+	}
+
+	var leaf string
+	ipfx := strings.ToUpper(strings.TrimSpace(repoCfg.IssuePrefix))
+	if ipfx != "" {
+		num := extractIssueDigits(taskRef, ipfx)
+		tail := nonEmpty(titleSlug, refSlug)
+		if strings.EqualFold(tail, ipfx+"-"+num) || tail == "" {
+			tail = "work"
+		}
+		leaf = fmt.Sprintf("%s-%s-%s", ipfx, num, tail)
+	} else {
+		if titleSlug != "" && titleSlug != refSlug {
+			leaf = refSlug + "-" + titleSlug
+		} else {
+			leaf = refSlug + "-work"
+		}
+	}
+	if len(leaf) > 64 {
+		leaf = strings.TrimRight(leaf[:64], "-")
+	}
+	return pfx + "/" + changeType + "/" + leaf
+}
+
+func resolveRepoConfigForWorktree(cfg *config.Config, absRepo string, meta map[string]string) config.RepoConfig {
+	if cfg == nil {
+		return config.RepoConfig{DefaultBranch: defaultWorktreeBaseBranch, BranchPrefix: defaultWorktreeBranchPrefix}
+	}
+	if meta != nil {
+		for _, key := range []string{"repo", "target_repo", "target_repo_hint"} {
+			if needle := strings.TrimSpace(meta[key]); needle != "" {
+				if _, rc, ok := cfg.ResolveRepo(needle); ok {
+					return rc
+				}
+			}
+		}
+	}
+	evalAbs := absRepo
+	if resolved, err := filepath.EvalSymlinks(absRepo); err == nil {
+		evalAbs = filepath.Clean(resolved)
+	}
+	names := make([]string, 0, len(cfg.Repos))
+	for name := range cfg.Repos {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rc := cfg.Repos[name]
+		rawPath := strings.TrimSpace(rc.Path)
+		if rawPath == "" {
+			continue
+		}
+		candAbs, err := filepath.Abs(rawPath)
+		if err != nil {
+			continue
+		}
+		candAbs = filepath.Clean(candAbs)
+		if candAbs == absRepo || candAbs == evalAbs {
+			return rc
+		}
+		if candEval, evalErr := filepath.EvalSymlinks(candAbs); evalErr == nil && filepath.Clean(candEval) == evalAbs {
+			return rc
+		}
+	}
+	return config.RepoConfig{DefaultBranch: defaultWorktreeBaseBranch, BranchPrefix: defaultWorktreeBranchPrefix}
+}
+
+func resolveWorktreeBaseRef(ctx context.Context, cleanEnv []string, absRepo, configuredBranch string) (string, error) {
+	baseBranch := strings.TrimSpace(configuredBranch)
+	if baseBranch == "" {
+		baseBranch = defaultWorktreeBaseBranch
+	}
+	if strings.HasPrefix(baseBranch, "-") || strings.Contains(baseBranch, "..") || strings.ContainsAny(baseBranch, " \t\r\n\x00") {
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid configured default_branch %q", configuredBranch))
+	}
+	if _, err := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+baseBranch); err == nil {
+		return baseBranch, nil
+	}
+	remoteRef := "origin/" + baseBranch
+	if _, err := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/remotes/"+remoteRef); err == nil {
+		return remoteRef, nil
+	}
+	return "", errcode.ErrGateBlocked.
+		WithMsg(fmt.Sprintf("isolated worktree aborted: configured default_branch %q not found in %q", baseBranch, absRepo)).
+		WithHint("verify repos.<name>.default_branch in config.yaml and ensure the branch exists locally or on origin").
+		Wrap(errcode.ErrEffectRejected)
+}
+
+func inferWorktreeBranchType(title string) string {
+	lower := strings.ToLower(strings.TrimSpace(title))
+	switch {
+	case strings.Contains(lower, "hotfix"):
+		return "hotfix"
+	case strings.Contains(lower, "fix") || strings.Contains(lower, "bug"):
+		return "fix"
+	case strings.Contains(lower, "refactor"):
+		return "refactor"
+	case strings.Contains(lower, "docs") || strings.Contains(lower, "readme"):
+		return "docs"
+	case strings.Contains(lower, "test"):
+		return "test"
+	case strings.Contains(lower, "perf"):
+		return "perf"
+	case strings.Contains(lower, "chore"):
+		return "chore"
+	default:
+		return "feat"
+	}
+}
+
+func extractIssueDigits(taskRef, issuePrefix string) string {
+	upper := strings.ToUpper(strings.TrimSpace(taskRef))
+	if after, ok := strings.CutPrefix(upper, issuePrefix+"-"); ok {
+		if m := reDigits.FindString(after); m != "" {
+			return m
+		}
+	}
+	if m := reDigits.FindString(upper); m != "" {
+		return m
+	}
+	return "0"
+}
+
+func sanitizeBranchSlug(raw string, maxLen int) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if maxLen > 0 && len(out) > maxLen {
+		out = strings.TrimRight(out[:maxLen], "-")
+	}
+	return out
 }
 
 func sanitizeWorktreeSegment(raw string) string {

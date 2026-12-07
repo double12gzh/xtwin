@@ -273,11 +273,11 @@ func (s *Store) HandoffTask(ctx context.Context, req store.TaskHandoffRequest) (
 	var prNum, hopCnt int32
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref,
-		       hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at
+		       hop_count, coder_agent, reviewed_by, review_sha, review_verdict, created_at, updated_at
 		FROM tasks WHERE id = $1 FOR UPDATE`, taskID).Scan(
 		&cur.ID, &cur.Title, &cur.AgentName, &cur.Status, &cur.Channel, &cur.ExternalID, &cur.RequestID,
 		&cur.Repo, &prNum, &cur.PRURL, &cur.Worktree, &cur.SourceRef,
-		&hopCnt, &cur.CoderAgent, &cur.ReviewedBy, &cur.ReviewSHA, &cur.CreatedAt, &cur.UpdatedAt,
+		&hopCnt, &cur.CoderAgent, &cur.ReviewedBy, &cur.ReviewSHA, &cur.ReviewVerdict, &cur.CreatedAt, &cur.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
@@ -295,10 +295,18 @@ func (s *Store) HandoffTask(ctx context.Context, req store.TaskHandoffRequest) (
 	nowStr := nowRFC3339()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
-		SET agent_name = $1, hop_count = $2, coder_agent = $3, reviewed_by = $4, review_sha = $5, updated_at = $6
-		WHERE id = $7`,
-		next.AgentName, int32(next.HopCount), next.CoderAgent, next.ReviewedBy, next.ReviewSHA, nowStr, taskID); err != nil {
+		SET agent_name = $1, hop_count = $2, coder_agent = $3, reviewed_by = $4, review_sha = $5, review_verdict = $6, updated_at = $7
+		WHERE id = $8`,
+		next.AgentName, int32(next.HopCount), next.CoderAgent, next.ReviewedBy, next.ReviewSHA, next.ReviewVerdict, nowStr, taskID); err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	if rev, ok := store.BuildTaskReviewFromHandoff(cur, next, req, time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")); ok {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO task_reviews (id, task_id, coder_agent, reviewed_by, review_sha, verdict, summary, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			rev.ID, rev.TaskID, rev.CoderAgent, rev.ReviewedBy, rev.ReviewSHA, rev.Verdict, rev.Summary, rev.CreatedAt); err != nil {
+			return store.Task{}, errcode.ErrInternal.Wrap(err)
+		}
 	}
 	qtx := s.queries.WithTx(tx)
 	updatedRow, err := qtx.GetTask(ctx, taskID)
@@ -309,4 +317,33 @@ func (s *Store) HandoffTask(ctx context.Context, req store.TaskHandoffRequest) (
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
 	}
 	return taskFromSQLC(updatedRow), nil
+}
+
+// ListTaskReviews returns immutable three-state review verdict records for taskID in PostgreSQL, newest first.
+func (s *Store) ListTaskReviews(ctx context.Context, taskID string, limit int) ([]store.TaskReview, error) {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" {
+		return nil, errcode.ErrParamMissing.WithMsg("task_id is required")
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, task_id, coder_agent, reviewed_by, review_sha, verdict, summary, created_at
+		 FROM task_reviews WHERE task_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
+		cleanID, limit)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	out := make([]store.TaskReview, 0, 4)
+	for rows.Next() {
+		r, scanErr := store.ScanTaskReview(rows)
+		if scanErr != nil {
+			return nil, errcode.ErrInternal.Wrap(scanErr)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

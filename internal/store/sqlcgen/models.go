@@ -50,6 +50,23 @@ type AuditLog struct {
 	CreatedAt  string
 }
 
+type AwaitingClue struct {
+	ID               string
+	Channel          string
+	ThreadID         string
+	ActorID          string
+	AgentName        string
+	OriginalIntent   string
+	OriginalText     string
+	QuestionSummary  string
+	MissingCluesJson string
+	MetadataJson     string
+	Status           string
+	ExpiresAt        string
+	CreatedAt        string
+	UpdatedAt        string
+}
+
 type DeferredEvent struct {
 	ID              string
 	Source          string
@@ -195,24 +212,36 @@ type SyncCursor struct {
 }
 
 type Task struct {
+	ID            string
+	Title         string
+	AgentName     string
+	Status        string
+	Channel       string
+	ExternalID    string
+	RequestID     string
+	Repo          string
+	PrNumber      int64
+	PrUrl         string
+	Worktree      string
+	SourceRef     string
+	HopCount      int64
+	CoderAgent    string
+	ReviewedBy    string
+	ReviewSha     string
+	CreatedAt     string
+	UpdatedAt     string
+	ReviewVerdict string
+}
+
+type TaskReview struct {
 	ID         string
-	Title      string
-	AgentName  string
-	Status     string
-	Channel    string
-	ExternalID string
-	RequestID  string
-	Repo       string
-	PrNumber   int64
-	PrUrl      string
-	Worktree   string
-	SourceRef  string
-	HopCount   int64
+	TaskID     string
 	CoderAgent string
 	ReviewedBy string
 	ReviewSha  string
+	Verdict    string
+	Summary    string
 	CreatedAt  string
-	UpdatedAt  string
 }
 
 type UsageLog struct {

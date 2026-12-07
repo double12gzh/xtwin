@@ -24,6 +24,7 @@ func TestEmbeddedMigrationsTrackedAndIdempotent(t *testing.T) {
 		migrationReliability,
 		migrationKnowledge,
 		migrationAwaitingClues,
+		migrationReviewVerdict,
 	}
 	if !reflect.DeepEqual(embedded, wantFiles) {
 		t.Fatalf("embedded migration files mismatch: got %v, want %v", embedded, wantFiles)

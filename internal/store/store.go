@@ -156,24 +156,25 @@ type GateState struct {
 
 // Task represents a tracked work item in the local store.
 type Task struct {
-	ID         string `json:"id"`
-	Title      string `json:"title"`
-	AgentName  string `json:"agent_name"`
-	Status     string `json:"status"`
-	Channel    string `json:"channel,omitempty"`
-	ExternalID string `json:"external_id,omitempty"`
-	RequestID  string `json:"request_id,omitempty"`
-	Repo       string `json:"repo,omitempty"`
-	PRNumber   int    `json:"pr_number,omitempty"`
-	PRURL      string `json:"pr_url,omitempty"`
-	Worktree   string `json:"worktree,omitempty"`
-	SourceRef  string `json:"source_ref,omitempty"`
-	HopCount   int    `json:"hop_count"`
-	CoderAgent string `json:"coder_agent,omitempty"`
-	ReviewedBy string `json:"reviewed_by,omitempty"`
-	ReviewSHA  string `json:"review_sha,omitempty"`
-	CreatedAt  string `json:"created_at"`
-	UpdatedAt  string `json:"updated_at"`
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	AgentName     string `json:"agent_name"`
+	Status        string `json:"status"`
+	Channel       string `json:"channel,omitempty"`
+	ExternalID    string `json:"external_id,omitempty"`
+	RequestID     string `json:"request_id,omitempty"`
+	Repo          string `json:"repo,omitempty"`
+	PRNumber      int    `json:"pr_number,omitempty"`
+	PRURL         string `json:"pr_url,omitempty"`
+	Worktree      string `json:"worktree,omitempty"`
+	SourceRef     string `json:"source_ref,omitempty"`
+	HopCount      int    `json:"hop_count"`
+	CoderAgent    string `json:"coder_agent,omitempty"`
+	ReviewedBy    string `json:"reviewed_by,omitempty"`
+	ReviewSHA     string `json:"review_sha,omitempty"`
+	ReviewVerdict string `json:"review_verdict,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 // AuditEntry records a single write operation or execution event for enterprise traceability.
@@ -414,6 +415,9 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 	if err := migrateAwaitingCluesTx(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateReviewVerdictTx(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
@@ -422,24 +426,25 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 
 func taskFromSQLC(row sqlcgen.Task) Task {
 	return Task{
-		ID:         row.ID,
-		Title:      row.Title,
-		AgentName:  row.AgentName,
-		Status:     row.Status,
-		Channel:    row.Channel,
-		ExternalID: row.ExternalID,
-		RequestID:  row.RequestID,
-		Repo:       row.Repo,
-		PRNumber:   int(row.PrNumber),
-		PRURL:      row.PrUrl,
-		Worktree:   row.Worktree,
-		SourceRef:  row.SourceRef,
-		HopCount:   int(row.HopCount),
-		CoderAgent: row.CoderAgent,
-		ReviewedBy: row.ReviewedBy,
-		ReviewSHA:  row.ReviewSha,
-		CreatedAt:  row.CreatedAt,
-		UpdatedAt:  row.UpdatedAt,
+		ID:            row.ID,
+		Title:         row.Title,
+		AgentName:     row.AgentName,
+		Status:        row.Status,
+		Channel:       row.Channel,
+		ExternalID:    row.ExternalID,
+		RequestID:     row.RequestID,
+		Repo:          row.Repo,
+		PRNumber:      int(row.PrNumber),
+		PRURL:         row.PrUrl,
+		Worktree:      row.Worktree,
+		SourceRef:     row.SourceRef,
+		HopCount:      int(row.HopCount),
+		CoderAgent:    row.CoderAgent,
+		ReviewedBy:    row.ReviewedBy,
+		ReviewSHA:     row.ReviewSha,
+		ReviewVerdict: row.ReviewVerdict,
+		CreatedAt:     row.CreatedAt,
+		UpdatedAt:     row.UpdatedAt,
 	}
 }
 

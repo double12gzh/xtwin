@@ -74,6 +74,7 @@ var (
 	_ store.ChangeNotifier             = (*Store)(nil)
 	_ store.DistributedDeferredClaimer = (*Store)(nil)
 	_ store.DistributedJobLocker       = (*Store)(nil)
+	_ store.TaskReviewStore            = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL, configures the pool, applies embedded idempotent migrations,
@@ -274,24 +275,25 @@ func (s *Store) BackendInfo() string {
 
 func taskFromSQLC(row sqlcgen.Task) store.Task {
 	return store.Task{
-		ID:         row.ID,
-		Title:      row.Title,
-		AgentName:  row.AgentName,
-		Status:     row.Status,
-		Channel:    row.Channel,
-		ExternalID: row.ExternalID,
-		RequestID:  row.RequestID,
-		Repo:       row.Repo,
-		PRNumber:   int(row.PrNumber),
-		PRURL:      row.PrUrl,
-		Worktree:   row.Worktree,
-		SourceRef:  row.SourceRef,
-		HopCount:   int(row.HopCount),
-		CoderAgent: row.CoderAgent,
-		ReviewedBy: row.ReviewedBy,
-		ReviewSHA:  row.ReviewSha,
-		CreatedAt:  row.CreatedAt,
-		UpdatedAt:  row.UpdatedAt,
+		ID:            row.ID,
+		Title:         row.Title,
+		AgentName:     row.AgentName,
+		Status:        row.Status,
+		Channel:       row.Channel,
+		ExternalID:    row.ExternalID,
+		RequestID:     row.RequestID,
+		Repo:          row.Repo,
+		PRNumber:      int(row.PrNumber),
+		PRURL:         row.PrUrl,
+		Worktree:      row.Worktree,
+		SourceRef:     row.SourceRef,
+		HopCount:      int(row.HopCount),
+		CoderAgent:    row.CoderAgent,
+		ReviewedBy:    row.ReviewedBy,
+		ReviewSHA:     row.ReviewSha,
+		ReviewVerdict: row.ReviewVerdict,
+		CreatedAt:     row.CreatedAt,
+		UpdatedAt:     row.UpdatedAt,
 	}
 }
 

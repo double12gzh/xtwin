@@ -84,22 +84,31 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskP
 		setHop = 1
 		hopVal = int32(*patch.HopCount)
 	}
+	reviewVerdict := ""
+	if strings.TrimSpace(patch.ReviewVerdict) != "" {
+		var vErr error
+		reviewVerdict, vErr = store.NormalizeReviewVerdict(patch.ReviewVerdict)
+		if vErr != nil {
+			return store.Task{}, vErr
+		}
+	}
 	n, err := s.queries.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
-		AgentName:   strings.TrimSpace(patch.AgentName),
-		Status:      strings.TrimSpace(patch.Status),
-		Repo:        strings.TrimSpace(patch.Repo),
-		PrNumber:    int32(patch.PRNumber),
-		PrUrl:       strings.TrimSpace(patch.PRURL),
-		Worktree:    strings.TrimSpace(patch.Worktree),
-		SourceRef:   strings.TrimSpace(patch.SourceRef),
-		ExternalID:  strings.TrimSpace(patch.ExternalID),
-		SetHopCount: setHop,
-		HopCount:    hopVal,
-		CoderAgent:  strings.TrimSpace(patch.CoderAgent),
-		ReviewedBy:  strings.TrimSpace(patch.ReviewedBy),
-		ReviewSha:   strings.TrimSpace(patch.ReviewSHA),
-		UpdatedAt:   nowRFC3339(),
-		ID:          id,
+		AgentName:     strings.TrimSpace(patch.AgentName),
+		Status:        strings.TrimSpace(patch.Status),
+		Repo:          strings.TrimSpace(patch.Repo),
+		PrNumber:      int32(patch.PRNumber),
+		PrUrl:         strings.TrimSpace(patch.PRURL),
+		Worktree:      strings.TrimSpace(patch.Worktree),
+		SourceRef:     strings.TrimSpace(patch.SourceRef),
+		ExternalID:    strings.TrimSpace(patch.ExternalID),
+		SetHopCount:   setHop,
+		HopCount:      hopVal,
+		CoderAgent:    strings.TrimSpace(patch.CoderAgent),
+		ReviewedBy:    strings.TrimSpace(patch.ReviewedBy),
+		ReviewSha:     strings.TrimSpace(patch.ReviewSHA),
+		ReviewVerdict: reviewVerdict,
+		UpdatedAt:     nowRFC3339(),
+		ID:            id,
 	})
 	if err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)

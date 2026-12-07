@@ -112,6 +112,16 @@ func TestAgentIsolateWorktreeCreatesConfinedBranchRecordsTaskAndSanitizesGit(t *
 	if _, statErr := os.Stat(filepath.Join(wt1, "main.go")); statErr != nil {
 		t.Fatalf("expected isolated worktree to contain checked-out main.go: %v", statErr)
 	}
+	branchCmd := exec.Command("git", "-C", wt1, "rev-parse", "--abbrev-ref", "HEAD")
+	branchCmd.Env = gitutil.CleanGitEnv(os.Environ())
+	branchOut, branchErr := branchCmd.CombinedOutput()
+	if branchErr != nil {
+		t.Fatalf("git rev-parse branch failed: %v (%s)", branchErr, string(branchOut))
+	}
+	wtBranch := strings.TrimSpace(string(branchOut))
+	if strings.HasPrefix(wtBranch, "xtwin/") || len(strings.Split(wtBranch, "/")) != 3 {
+		t.Fatalf("expected compliant 3-segment branch name (never xtwin/<seg>), got %q", wtBranch)
+	}
 
 	// Verify store.Task recorded the isolated Worktree path AND SlotStore lock was released cleanly.
 	tasks, err := st.ListTasks(ctx, 10)
@@ -203,13 +213,14 @@ func TestAgentIsolateWorktreeRejectsSymlinkAndReusesPreExistingBranch(t *testing
 		t.Fatalf("expected ErrSecurityHighRisk on symlinked .worktrees/%s, got %v", taskSym.ID, symErr)
 	}
 
-	// 2. Pre-existing branch `xtwin/<task_id>` (e.g. from a crashed prior attempt whose directory was cleaned)
+	// 2. Pre-existing 3-segment branch (e.g. from a crashed prior attempt whose directory was cleaned)
 	// MUST recover cleanly instead of failing with `branch already exists`!
 	taskRecover, err := st.CreateTask(ctx, "Recover branch", "dev-bot", store.TaskStatusPending, "cli", "", "req-rec")
 	if err != nil {
 		t.Fatal(err)
 	}
-	branchCmd := exec.Command("git", "-C", repoDir, "branch", "xtwin/"+taskRecover.ID, "HEAD")
+	recoverBranch := BuildWorktreeBranchName(config.RepoConfig{DefaultBranch: "main", BranchPrefix: "agent"}, taskRecover.ID, "retry task after crash")
+	branchCmd := exec.Command("git", "-C", repoDir, "branch", recoverBranch, "HEAD")
 	branchCmd.Env = gitutil.CleanGitEnv(os.Environ())
 	if out, bErr := branchCmd.CombinedOutput(); bErr != nil {
 		t.Fatalf("git branch setup failed: %v (%s)", bErr, string(out))
@@ -221,6 +232,167 @@ func TestAgentIsolateWorktreeRejectsSymlinkAndReusesPreExistingBranch(t *testing
 		Text:     "/dev retry task after crash",
 		Metadata: map[string]string{"task_id": taskRecover.ID},
 	}); recErr != nil {
-		t.Fatalf("expected pre-existing branch xtwin/%s to recover cleanly, got %v", taskRecover.ID, recErr)
+		t.Fatalf("expected pre-existing branch %s to recover cleanly, got %v", recoverBranch, recErr)
+	}
+}
+
+func TestAgentIsolateWorktreeFailsClosedOnDirtyBaseRepo(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "repos", "dirty-service")
+	initCleanGitRepoForTest(t, repoDir)
+
+	// Make the base repository dirty with an uncommitted modification.
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n// dirty edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(wsRoot, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "wt-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wtExec := &wtCaptureExecutor{}
+	cfg := &config.Config{
+		WorkspaceRoot: wsRoot,
+		Workspace:     config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:      config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Roles:         config.RolesConfig{Default: "dev-bot"},
+		Agents: map[string]config.AgentConfig{
+			"dev-bot": {
+				RoutePrefix:     "/dev",
+				Executor:        "wt-exec",
+				CWD:             repoDir,
+				IsolateWorktree: true,
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "wt-exec", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: wtExec})
+
+	_, dirtyErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-wt-dirty",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/dev fix bug on dirty repo",
+	})
+	if !errors.Is(dirtyErr, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked fail-closed on dirty base repo, got %v", dirtyErr)
+	}
+	if len(wtExec.cwds) != 0 {
+		t.Fatalf("expected executor NOT to run or fall back to dirty main repo, got cwds=%v", wtExec.cwds)
+	}
+}
+
+func TestAgentIsolateWorktreeBranchesFromConfiguredDefaultBranchAnd3Segments(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, "repos", "billing-api")
+	initCleanGitRepoForTest(t, repoDir)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	// Create `develop` branch ahead of `main`, then keep base repo HEAD on `main`.
+	runGit("checkout", "-b", "develop")
+	if err := os.WriteFile(filepath.Join(repoDir, "develop_only.txt"), []byte("from develop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "develop_only.txt")
+	runGit("commit", "-m", "feat: develop base commit")
+	runGit("checkout", "main")
+
+	dataDir := filepath.Join(wsRoot, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "wt-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wtExec := &wtCaptureExecutor{}
+	cfg := &config.Config{
+		WorkspaceRoot: wsRoot,
+		Workspace:     config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:      config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Roles:         config.RolesConfig{Default: "dev-bot"},
+		Repos: map[string]config.RepoConfig{
+			"billing": {
+				Path:          repoDir,
+				DefaultBranch: "develop",
+				BranchPrefix:  "bot",
+				IssuePrefix:   "XT",
+			},
+		},
+		Agents: map[string]config.AgentConfig{
+			"dev-bot": {
+				RoutePrefix:     "/dev",
+				Executor:        "wt-exec",
+				CWD:             repoDir,
+				IsolateWorktree: true,
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "wt-exec", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: wtExec})
+
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-wt-devbranch",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/dev fix retry jitter",
+	}); err != nil {
+		t.Fatalf("HandleEvent with default_branch=develop failed: %v", err)
+	}
+	if len(wtExec.cwds) != 1 {
+		t.Fatalf("expected 1 isolated worktree execution, got %v", wtExec.cwds)
+	}
+	wtDir := wtExec.cwds[0]
+	if _, statErr := os.Stat(filepath.Join(wtDir, "develop_only.txt")); statErr != nil {
+		t.Fatalf("expected worktree to branch from configured default_branch 'develop', got statErr=%v", statErr)
+	}
+	bCmd := exec.Command("git", "-C", wtDir, "rev-parse", "--abbrev-ref", "HEAD")
+	bCmd.Env = gitutil.CleanGitEnv(os.Environ())
+	bOut, bErr := bCmd.CombinedOutput()
+	if bErr != nil {
+		t.Fatalf("git rev-parse failed: %v (%s)", bErr, string(bOut))
+	}
+	branchName := strings.TrimSpace(string(bOut))
+	parts := strings.Split(branchName, "/")
+	if len(parts) != 3 || parts[0] != "bot" || parts[1] != "fix" || !strings.HasPrefix(parts[2], "XT-") {
+		t.Fatalf("expected compliant 3-segment branch bot/fix/XT-..., got %q", branchName)
+	}
+
+	// Missing configured default_branch must fail closed rather than falling back to HEAD or dirty repo.
+	cfg.Repos["billing"] = config.RepoConfig{
+		Path:          repoDir,
+		DefaultBranch: "nonexistent-branch",
+		BranchPrefix:  "bot",
+	}
+	_, missingErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-wt-missing-default",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/dev test missing default branch",
+	})
+	if !errors.Is(missingErr, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when configured default_branch is missing, got %v", missingErr)
+	}
+	if len(wtExec.cwds) != 1 {
+		t.Fatalf("expected executor not to run when default_branch missing, got %v", wtExec.cwds)
 	}
 }

@@ -33,18 +33,18 @@ INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
 
 -- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
 FROM tasks
 WHERE id = $1;
 
 -- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT $1;
 
 -- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
 FROM tasks
 WHERE status = $1
 ORDER BY updated_at ASC
@@ -77,6 +77,7 @@ SET agent_name = CASE WHEN sqlc.arg(agent_name)::text != '' THEN sqlc.arg(agent_
     coder_agent = CASE WHEN sqlc.arg(coder_agent)::text != '' THEN sqlc.arg(coder_agent)::text ELSE coder_agent END,
     reviewed_by = CASE WHEN sqlc.arg(reviewed_by)::text != '' THEN sqlc.arg(reviewed_by)::text ELSE reviewed_by END,
     review_sha = CASE WHEN sqlc.arg(review_sha)::text != '' THEN sqlc.arg(review_sha)::text ELSE review_sha END,
+    review_verdict = CASE WHEN sqlc.arg(review_verdict)::text != '' THEN sqlc.arg(review_verdict)::text ELSE review_verdict END,
     updated_at = sqlc.arg(updated_at)::text
 WHERE id = sqlc.arg(id)::text;
 

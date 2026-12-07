@@ -25,18 +25,19 @@ type GateStore interface {
 
 // TaskPatch specifies optional non-empty metadata fields to update on an existing task.
 type TaskPatch struct {
-	AgentName  string
-	Status     string
-	Repo       string
-	PRNumber   int
-	PRURL      string
-	Worktree   string
-	SourceRef  string
-	ExternalID string
-	HopCount   *int
-	CoderAgent string
-	ReviewedBy string
-	ReviewSHA  string
+	AgentName     string
+	Status        string
+	Repo          string
+	PRNumber      int
+	PRURL         string
+	Worktree      string
+	SourceRef     string
+	ExternalID    string
+	HopCount      *int
+	CoderAgent    string
+	ReviewedBy    string
+	ReviewSHA     string
+	ReviewVerdict string
 }
 
 // TaskHandoffRequest specifies parameters for an atomic multi-agent task handoff.
@@ -46,6 +47,8 @@ type TaskHandoffRequest struct {
 	ToAgent    string
 	Role       string // "implement" | "review"
 	CommitSHA  string
+	Verdict    string // "APPROVE" | "REQUEST_CHANGES" | "BLOCKED"
+	Summary    string
 	MaxHops    int
 }
 
@@ -275,6 +278,11 @@ type AwaitingClueStore interface {
 	PruneExpiredAwaitingClues(ctx context.Context, now time.Time) (int64, error)
 }
 
+// TaskReviewStore manages persisted three-state task review verdict records.
+type TaskReviewStore interface {
+	ListTaskReviews(ctx context.Context, taskID string, limit int) ([]TaskReview, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {
@@ -316,4 +324,5 @@ func IsNil(v any) bool {
 var (
 	_ Repository      = (*Store)(nil)
 	_ LocalBackupable = (*Store)(nil)
+	_ TaskReviewStore = (*Store)(nil)
 )

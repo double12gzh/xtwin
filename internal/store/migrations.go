@@ -22,6 +22,7 @@ const (
 	migrationReliability   = "005_reliability.sql"
 	migrationKnowledge     = "006_knowledge.sql"
 	migrationAwaitingClues = "007_awaiting_clues.sql"
+	migrationReviewVerdict = "008_review_verdict.sql"
 )
 
 const schemaMigrationsDDL = `
