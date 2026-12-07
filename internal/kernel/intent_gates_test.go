@@ -224,3 +224,218 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 		t.Fatalf("expected merged pending question + log clue in UntrustedContent, got %q", capExec.lastReq.UntrustedContent)
 	}
 }
+
+func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "t23-zero-exec",
+			TaskIDPrefix: "Z",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"ou_owner"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask"},
+			"sre": {
+				RoutePrefix:      "/sre",
+				MentionAliases:   []string{"oncall"},
+				MatchThreads:     []string{"oc_ops_group"},
+				MatchThreadNames: []string{"Ops Incident Room"},
+			},
+		},
+		Repos: map[string]config.RepoConfig{
+			"order-api": {Repo: "example-org/order-api", DefaultBranch: "main"},
+		},
+		Admission: config.AdmissionConfig{Enabled: true},
+		Executor:  config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults:  []config.VaultConfig{{ID: "default", Mode: config.VaultModeLocal, RootPath: filepath.Join(ws, "vault")}},
+		},
+	}
+
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	capExec := &capturePromptExecutor{}
+	mockCh := &mockRadarInteractiveChannel{name: "feishu"}
+	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec, channels: []sdk.Channel{mockCh}})
+
+	cls := &captureStructuredClassifier{}
+	eng.SetIntentClassifier(cls)
+	kb := &staticKBRetriever{}
+	eng.SetKnowledgeRetriever(kb)
+
+	// 1. `help_or_status` under AUTO + AUTO_LOW_RISK: 0 executor calls, summarizes capabilities, thread bindings, and service status.
+	if _, err := st.SetRadarMode(ctx, store.RadarModeAutoLowRisk, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+	cls.verdict = IntentClassification{Intent: IntentHelpOrStatus, Confidence: 0.96, EvidenceStatus: EvidenceSufficient}
+	helpRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_t23_help",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_ops_group",
+		Kind:     "message",
+		Text:     "@oncall 你现在支持哪些能力和仓库？服务状态如何？",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+			sdk.MetaKeyThreadName:   "Ops Incident Room",
+		},
+	})
+	if err != nil || capExec.calls != 0 {
+		t.Fatalf("expected 0 executor calls for help_or_status, got calls=%d err=%v", capExec.calls, err)
+	}
+	for _, want := range []string{"sre", "oc_ops_group", "order-api@main", "Service Status: gate=AUTO"} {
+		if !strings.Contains(helpRes.Reply, want) {
+			t.Fatalf("expected help_or_status reply to contain %q, got:\n%s", want, helpRes.Reply)
+		}
+	}
+
+	// 2. `kb_qa` hit (published note without code_drift): 0 executor calls.
+	// (a) Direct reply under AUTO_LOW_RISK
+	kb.publishedHit = "[1] Order API 502 Runbook (path: runbooks/order-502.md, status: published)\nRestart upstream ingress proxy and verify health."
+	cls.verdict = IntentClassification{Intent: IntentKBQA, Confidence: 0.93, EvidenceStatus: EvidenceSufficient}
+	kbDirect, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_t23_kb_direct",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_ops_group",
+		Kind:     "message",
+		Text:     "@oncall order-api 502 怎么恢复？",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
+	})
+	if err != nil || kbDirect.Status != "ok" || capExec.calls != 0 || !strings.Contains(kbDirect.Reply, "Restart upstream ingress proxy") {
+		t.Fatalf("expected kb_qa direct hit with 0 executor calls, got res=%+v calls=%d err=%v", kbDirect, capExec.calls, err)
+	}
+
+	// (b) Mixed hits (one code_drift + one clean published) under DM_DRAFT: drops code_drift hit, pushes DM draft with 0 executor calls.
+	if _, err := st.SetRadarMode(ctx, store.RadarModeDMDraft, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+	kb.publishedHit = "[⚠️ Referenced code paths changed; verify current source]\n[1] Stale Runbook (path: old.md, status: published)\nOld instructions\n\n[2] Fresh Runbook (path: fresh.md, status: published)\nUse fresh reload command."
+	kbDraft, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_t23_kb_dm_draft",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_ops_group",
+		Kind:     "message",
+		Text:     "@oncall 如何刷新配置？",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
+	})
+	if err != nil || !kbDraft.SuppressSourceReply || kbDraft.Approval == nil || capExec.calls != 0 {
+		t.Fatalf("expected kb_qa under DM_DRAFT to push DM draft with 0 executor calls, got res=%+v calls=%d err=%v", kbDraft, capExec.calls, err)
+	}
+	if strings.Contains(kbDraft.Approval.PayloadJSON, "Old instructions") || !strings.Contains(kbDraft.Approval.PayloadJSON, "Use fresh reload command.") {
+		t.Fatalf("expected code_drift note excluded and clean note retained, got %s", kbDraft.Approval.PayloadJSON)
+	}
+
+	// (c) `kb_qa` miss (only code_drift note present) under AUTO_LOW_RISK: automatically escalates to triage dispatch!
+	if _, err := st.SetRadarMode(ctx, store.RadarModeAutoLowRisk, "ou_owner"); err != nil {
+		t.Fatal(err)
+	}
+	kb.publishedHit = "[⚠️ Referenced code paths changed; verify current source]\n[1] Drifted Note (path: drifted.md, status: published)\nOutdated steps"
+	kbMiss, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_t23_kb_miss_drift",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_ops_group",
+		Kind:     "message",
+		Text:     "@oncall why did payment worker fail?",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
+	})
+	if err != nil || kbMiss.Status != "ok" || capExec.calls != 1 {
+		t.Fatalf("expected kb_qa code_drift-only miss to escalate to triage executor once, got res=%+v calls=%d err=%v", kbMiss, capExec.calls, err)
+	}
+	if capExec.lastReq.Metadata["intent"] != IntentTriage || capExec.lastReq.Metadata["kb_qa_escalated"] != "true" {
+		t.Fatalf("expected escalated triage metadata, got %#v", capExec.lastReq.Metadata)
+	}
+
+	// 3. `decision`: 0 executor calls, pushes owner DM A2UI decision card with [放行建单排障] / [忽略] actions.
+	mockCh.mu.Lock()
+	cardsBefore := len(mockCh.sentCards)
+	mockCh.mu.Unlock()
+	cls.verdict = IntentClassification{
+		Intent:         IntentDecision,
+		Confidence:     0.94,
+		Reason:         "canary percentage bump requires owner approval",
+		EvidenceStatus: EvidenceSufficient,
+	}
+	decRes1, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_t23_decision_1",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_ops_group",
+		Kind:     "message",
+		Text:     "@oncall can we bump canary traffic to 50%?",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true", sdk.MetaKeyMessageID: "om_dec_1"},
+	})
+	if err != nil || !decRes1.SuppressSourceReply || decRes1.Reply != "" || decRes1.Approval == nil || capExec.calls != 1 {
+		t.Fatalf("expected decision to push DM card with 0 new executor calls, got res=%+v calls=%d err=%v", decRes1, capExec.calls, err)
+	}
+	mockCh.mu.Lock()
+	if len(mockCh.sentCards) != cardsBefore+1 {
+		mockCh.mu.Unlock()
+		t.Fatalf("expected 1 new DM decision card sent, got %d", len(mockCh.sentCards)-cardsBefore)
+	}
+	decCard := mockCh.sentCards[len(mockCh.sentCards)-1]
+	mockCh.mu.Unlock()
+	if decCard.ThreadID != "ou_owner" || len(decCard.Card.Options) != 2 ||
+		decCard.Card.Options[0] != "[放行建单排障]" || decCard.Card.Options[1] != "[忽略]" {
+		t.Fatalf("unexpected owner DM decision card: %+v", decCard)
+	}
+
+	// (a) Clicking `[忽略]` rejects with 0 executor calls.
+	ignoreOutcome, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     decRes1.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "ou_owner",
+		Channel:        "feishu",
+		SelectedOption: "[忽略]",
+	})
+	if err != nil || ignoreOutcome.Status != store.ApprovalRejected || capExec.calls != 1 {
+		t.Fatalf("expected [忽略] to reject with 0 new executor calls, got outcome=%+v calls=%d err=%v", ignoreOutcome, capExec.calls, err)
+	}
+
+	// (b) Second decision approved via `[放行建单排障]` with `owner_decision_note` injects note into downstream dispatch!
+	decRes2, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev_t23_decision_2",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_ops_group",
+		Kind:     "message",
+		Text:     "@oncall approve emergency rate-limit raise?",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
+	})
+	if err != nil || decRes2.Approval == nil || capExec.calls != 1 {
+		t.Fatalf("expected second decision queued with 0 new executor calls, got res=%+v calls=%d err=%v", decRes2, capExec.calls, err)
+	}
+
+	approveOutcome, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     decRes2.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "ou_owner",
+		Channel:        "feishu",
+		SelectedOption: "[放行建单排障]",
+		Metadata:       map[string]string{"owner_decision_note": "同意，仅限灰度集群放开到 500 QPS"},
+	})
+	if err != nil || approveOutcome.Status != store.ApprovalApproved || capExec.calls != 2 {
+		t.Fatalf("expected [放行建单排障] approval to dispatch downstream once, got outcome=%+v calls=%d err=%v", approveOutcome, capExec.calls, err)
+	}
+	if capExec.lastReq.Metadata["owner_decision_note"] != "同意，仅限灰度集群放开到 500 QPS" {
+		t.Fatalf("expected owner_decision_note in downstream Metadata, got %#v", capExec.lastReq.Metadata)
+	}
+	if !strings.Contains(capExec.lastReq.UntrustedContent, "同意，仅限灰度集群放开到 500 QPS") {
+		t.Fatalf("expected owner_decision_note in downstream UntrustedContent, got %q", capExec.lastReq.UntrustedContent)
+	}
+}

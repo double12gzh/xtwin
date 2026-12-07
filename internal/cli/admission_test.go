@@ -527,7 +527,31 @@ func TestServeDefersProgressCardPastStage2IgnoreAndMissingClue(t *testing.T) {
 		t.Fatalf("expected missing_key_clue under ALL_MANUAL to send only owner DM draft (not group), got threads=%v texts=%v", pc.sentThreads, pc.sentTexts)
 	}
 
-	// 3. Sufficient Stage-2 triage under AUTO triggers StartProgress and FinishProgress once.
+	// 3. Stage-2 help_or_status & decision short-circuits must also leave zero orphan progress cards.
+	eng.SetIntentClassifier(staticVerdictClassifier{
+		verdict: kernel.IntentClassification{
+			Intent:         kernel.IntentHelpOrStatus,
+			Confidence:     0.96,
+			EvidenceStatus: kernel.EvidenceSufficient,
+		},
+	})
+	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
+		ID:       "srv-s2-help",
+		Channel:  "feishu",
+		ActorID:  "ou_colleague",
+		ThreadID: "oc_grp_s2",
+		Kind:     "message",
+		Text:     "what can you do?",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+		},
+	})
+	if pc.startCalls != 0 || pc.finishCalls != 0 {
+		t.Fatalf("expected 0 progress calls for Stage-2 help_or_status, got start=%d finish=%d", pc.startCalls, pc.finishCalls)
+	}
+
+	// 4. Sufficient Stage-2 triage under AUTO triggers StartProgress and FinishProgress once.
 	if _, err := st.SetGateMode(ctx, config.GateAuto, "ou_owner"); err != nil {
 		t.Fatal(err)
 	}

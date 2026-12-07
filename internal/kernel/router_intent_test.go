@@ -591,11 +591,12 @@ func TestStage1GroupNoiseIsolationAndStage2IntentClassifier(t *testing.T) {
 		t.Fatalf("expected quoted_text included in UntrustedContent, got %q", capExec.lastReq.UntrustedContent)
 	}
 
-	// 6. Stage-2 `kb_qa` (>= 0.75) tags meta["intent"]="kb_qa" and grounds with published KB hit.
+	// 6. Stage-2 `kb_qa` (>= 0.75) short-circuits with 0 executor calls when published KB hits.
 	clsMu.Lock()
 	clsStatus = http.StatusOK
 	clsResponse = `{"intent":"kb_qa","confidence":0.89,"reason":"runbook question"}`
 	clsMu.Unlock()
+	execCallsBeforeKB := capExec.calls
 	s2KB, err := eng.HandleEvent(ctx, sdk.Event{
 		ID:       "ev_s2_kb",
 		Channel:  "feishu",
@@ -604,8 +605,8 @@ func TestStage1GroupNoiseIsolationAndStage2IntentClassifier(t *testing.T) {
 		Text:     "how do we recover order-api 502?",
 		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyBotAddressed: "true"},
 	})
-	if err != nil || s2KB.Status != "ok" || capExec.lastReq.Metadata["intent"] != IntentKBQA || capExec.lastReq.Metadata["kb_published_hit"] != "true" {
-		t.Fatalf("expected kb_qa intent with published KB hit metadata, got res=%+v meta=%#v err=%v", s2KB, capExec.lastReq.Metadata, err)
+	if err != nil || s2KB.Status != "ok" || capExec.calls != execCallsBeforeKB || !strings.Contains(s2KB.Reply, "Restart ingress proxy.") {
+		t.Fatalf("expected kb_qa intent to short-circuit with published KB hit and 0 executor calls, got res=%+v calls_before=%d calls_after=%d err=%v", s2KB, execCallsBeforeKB, capExec.calls, err)
 	}
 
 	// 7. Stage-2 `decision` (>= 0.75) routes to private owner draft_reply card even under RadarMode=AUTO_LOW_RISK!

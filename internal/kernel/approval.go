@@ -33,23 +33,28 @@ const (
 	// and is awaiting completion report callback/polling.
 	TaskStatusDispatched = "dispatched"
 
-	defaultApprovalKind      = store.ApprovalKindTaskDispatch
-	approvalKeyPrefix        = "approval:"
-	metaExpectedFingerprint  = "expected_fingerprint"
-	metaAllowOverwrite       = "allow_overwrite"
-	approvalAuditDenied      = "denied"
-	approvalAuditError       = "error"
-	controlChannelWeb        = "web"
-	controlChannelCLI        = "cli"
-	actionSendDraftReply     = "send_draft_reply"
-	actionConvertDraftToTask = "convert_draft_to_task"
-	actionHandoffTask        = "handoff_task"
-	actionHandoffFix         = "handoff_fix"
-	actionHandoff            = "handoff"
-	actionAppendFollowup     = "append_followup"
-	actionFollowup           = "followup"
-	actionResolveByOwner     = "resolve_by_owner"
-	asyncTaskSessionPrefix   = "async_task:"
+	defaultApprovalKind            = store.ApprovalKindTaskDispatch
+	approvalKeyPrefix              = "approval:"
+	metaExpectedFingerprint        = "expected_fingerprint"
+	metaAllowOverwrite             = "allow_overwrite"
+	approvalAuditDenied            = "denied"
+	approvalAuditError             = "error"
+	controlChannelWeb              = "web"
+	controlChannelCLI              = "cli"
+	actionSendDraftReply           = "send_draft_reply"
+	actionConvertDraftToTask       = "convert_draft_to_task"
+	actionHandoffTask              = "handoff_task"
+	actionHandoffFix               = "handoff_fix"
+	actionHandoff                  = "handoff"
+	actionAppendFollowup           = "append_followup"
+	actionFollowup                 = "followup"
+	actionResolveByOwner           = "resolve_by_owner"
+	asyncTaskSessionPrefix         = "async_task:"
+	metaKeyOwnerDecisionNote       = "owner_decision_note"
+	metaKeyDecisionGate            = "decision_gate"
+	metaKeyDecisionDownstream      = "decision_downstream_intent"
+	approvalOptionDecisionDispatch = "[放行建单排障]"
+	approvalOptionDecisionIgnore   = "[忽略]"
 
 	// DefaultActionConfirmTTL is the default 24-hour expiration window for signed `/act/{token}` links.
 	DefaultActionConfirmTTL = 24 * time.Hour
@@ -145,6 +150,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	current, getErr := e.store.GetApproval(ctx, act.ApprovalID)
 	if getErr != nil {
 		return sdk.ActionOutcome{}, getErr
+	}
+	if targetStatus == store.ApprovalApproved && isDecisionIgnoreOption(act.SelectedOption) {
+		targetStatus = store.ApprovalRejected
 	}
 	if current.Status == store.ApprovalUncertain {
 		return sdk.ActionOutcome{}, errcode.ErrEffectUncertain.WithMsg(
@@ -623,6 +631,22 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 
 	untrusted := nonEmpty(payload.Prompt, apr.Subject)
+	ownerNote := strings.TrimSpace(nonEmpty(act.Metadata[metaKeyOwnerDecisionNote], nonEmpty(act.EditedDraftReply, act.Metadata["context_value"])))
+	if payload.Metadata[metaKeyDecisionGate] == metaFlagTrue {
+		meta["approved_by_owner"] = metaFlagTrue
+		meta["decision_approved"] = metaFlagTrue
+		if meta["intent"] == "" || meta["intent"] == IntentDecision {
+			meta["intent"] = nonEmpty(payload.Metadata[metaKeyDecisionDownstream], IntentTriage)
+		}
+	}
+	if ownerNote != "" {
+		meta[metaKeyOwnerDecisionNote] = ownerNote
+		if untrusted != "" {
+			untrusted = untrusted + "\n\n[Owner Decision Note]\n" + ownerNote
+		} else {
+			untrusted = ownerNote
+		}
+	}
 	if e.plugins != nil {
 		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
 			Stage:     sdk.HookStageBeforeDispatch,
@@ -1549,6 +1573,15 @@ func isHandoffOptionSelected(act sdk.ActionEvent, _ ApprovalPayload) bool {
 	return strings.Contains(norm, "转交修复") ||
 		strings.Contains(norm, "handoff") ||
 		strings.Contains(norm, "fix")
+}
+
+func isDecisionIgnoreOption(selected string) bool {
+	sel := strings.ToLower(strings.TrimSpace(selected))
+	if sel == "" {
+		return false
+	}
+	norm := strings.Trim(sel, "[] ")
+	return norm == "忽略" || norm == "ignore" || norm == "dismiss"
 }
 
 func (e *Engine) executeDraftHandoff(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
