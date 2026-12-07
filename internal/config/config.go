@@ -739,9 +739,19 @@ const (
 	defaultClassifierTimeout             = 5 * time.Second
 	maxClassifierTimeout                 = 10 * time.Second
 	defaultClassifierConfidenceThreshold = 0.75
+	defaultClassifierCacheTTL            = 120 * time.Second
+	defaultClassifierCacheSize           = 256
 	defaultVisionMaxImages               = 3
 	defaultVisionMaxImageBytes           = int64(6 * 1024 * 1024)
 	defaultVisionTimeout                 = 15 * time.Second
+)
+
+// Stage-2 IntentClassifier HTTP protocol constants.
+const (
+	ClassifierProtocolAuto              = "auto"
+	ClassifierProtocolOpenAICompletions = "openai-completions"
+	ClassifierProtocolOpenAIResponses   = "openai-responses"
+	ClassifierProtocolAnthropicMessages = "anthropic-messages"
 )
 
 // VisionConfig configures the optional pre-write cached Vision OCR enricher.
@@ -779,11 +789,91 @@ func (v VisionConfig) TimeoutDuration() time.Duration {
 // IntentClassifierConfig configures the optional Stage-2 lightweight intent gate.
 type IntentClassifierConfig struct {
 	Enabled             bool    `json:"enabled" yaml:"enabled"`
+	Protocol            string  `json:"protocol,omitempty" yaml:"protocol,omitempty"` // auto | openai-completions | openai-responses | anthropic-messages
 	BaseURL             string  `json:"base_url,omitempty" yaml:"base_url,omitempty"`
 	APIKeyEnv           string  `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
 	Model               string  `json:"model,omitempty" yaml:"model,omitempty"`
 	Timeout             string  `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	ConfidenceThreshold float64 `json:"confidence_threshold,omitempty" yaml:"confidence_threshold,omitempty"`
+	CacheTTL            string  `json:"cache_ttl,omitempty" yaml:"cache_ttl,omitempty"`
+	CacheSize           int     `json:"cache_size,omitempty" yaml:"cache_size,omitempty"`
+}
+
+// NormalizeClassifierProtocol canonicalizes a configured classifier protocol string.
+func NormalizeClassifierProtocol(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", ClassifierProtocolAuto:
+		return ClassifierProtocolAuto, true
+	case ClassifierProtocolOpenAICompletions, "openai_completions", "openai", "completions", "chat-completions", "chat_completions":
+		return ClassifierProtocolOpenAICompletions, true
+	case ClassifierProtocolOpenAIResponses, "openai_responses", "responses":
+		return ClassifierProtocolOpenAIResponses, true
+	case ClassifierProtocolAnthropicMessages, "anthropic_messages", "anthropic", "messages":
+		return ClassifierProtocolAnthropicMessages, true
+	default:
+		return "", false
+	}
+}
+
+// EffectiveProtocol resolves the active LLM HTTP protocol using explicit config or BaseURL/Model auto-detection.
+func (c IntentClassifierConfig) EffectiveProtocol() string {
+	if norm, ok := NormalizeClassifierProtocol(c.Protocol); ok && norm != "" && norm != ClassifierProtocolAuto {
+		return norm
+	}
+	lowURL := strings.ToLower(strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"))
+	switch {
+	case strings.HasSuffix(lowURL, "/responses") || strings.Contains(lowURL, "/responses"):
+		return ClassifierProtocolOpenAIResponses
+	case strings.HasSuffix(lowURL, "/messages") || strings.Contains(lowURL, "anthropic"):
+		return ClassifierProtocolAnthropicMessages
+	case strings.HasSuffix(lowURL, "/chat/completions"):
+		return ClassifierProtocolOpenAICompletions
+	}
+	lowModel := strings.ToLower(strings.TrimSpace(c.Model))
+	if strings.HasPrefix(lowModel, "claude") || strings.Contains(lowModel, "anthropic") {
+		return ClassifierProtocolAnthropicMessages
+	}
+	if strings.Contains(strings.ToUpper(strings.TrimSpace(c.APIKeyEnv)), "ANTHROPIC") {
+		return ClassifierProtocolAnthropicMessages
+	}
+	return ClassifierProtocolOpenAICompletions
+}
+
+// EffectiveAPIKeyEnv returns APIKeyEnv with a protocol-aware default (ANTHROPIC_API_KEY or OPENAI_API_KEY).
+func (c IntentClassifierConfig) EffectiveAPIKeyEnv() string {
+	if env := strings.TrimSpace(c.APIKeyEnv); env != "" {
+		return env
+	}
+	if c.EffectiveProtocol() == ClassifierProtocolAnthropicMessages {
+		return "ANTHROPIC_API_KEY"
+	}
+	return "OPENAI_API_KEY"
+}
+
+// CacheTTLDuration parses IntentClassifierConfig.CacheTTL (default 120s; 0 disables caching when explicitly disabled).
+func (c IntentClassifierConfig) CacheTTLDuration() time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(c.CacheTTL))
+	if raw == "" {
+		return defaultClassifierCacheTTL
+	}
+	if isDisabledDurationToken(raw) {
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	return defaultClassifierCacheTTL
+}
+
+// EffectiveCacheSize returns CacheSize with a 256-entry default.
+func (c IntentClassifierConfig) EffectiveCacheSize() int {
+	if c.CacheSize <= 0 {
+		return defaultClassifierCacheSize
+	}
+	return c.CacheSize
 }
 
 // TimeoutDuration parses IntentClassifierConfig.Timeout (default 5s, strictly clamped <= 10s).
@@ -1548,8 +1638,17 @@ func (c *Config) validateAdmission() error {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)
 		}
 	}
+	if _, ok := NormalizeClassifierProtocol(c.Admission.Classifier.Protocol); !ok {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.classifier.protocol %q is unsupported (use auto, openai-completions, openai-responses, or anthropic-messages)", c.Admission.Classifier.Protocol))
+	}
 	if err := validatePositiveDuration("admission.classifier.timeout", c.Admission.Classifier.Timeout); err != nil {
 		return err
+	}
+	if err := validateOptionalStreamDuration("admission.classifier.cache_ttl", c.Admission.Classifier.CacheTTL); err != nil {
+		return err
+	}
+	if c.Admission.Classifier.CacheSize < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.classifier.cache_size must be >= 0")
 	}
 	if c.Admission.Classifier.ConfidenceThreshold < 0 || c.Admission.Classifier.ConfidenceThreshold > 1 {
 		return errcode.ErrConfigInvalid.WithMsg("admission.classifier.confidence_threshold must be between 0 and 1")

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -729,13 +730,52 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 	evForRoute := ev
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
-	utteranceOnly, _ := SplitQuotedUtterance(evForRoute)
-	hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
-	clsInput := utteranceOnly
-	if ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText]); ocrSnippet != "" && !strings.Contains(clsInput, ocrSnippet) {
-		clsInput = strings.TrimSpace(clsInput) + "\n[Image OCR]\n" + truncateRunes(ocrSnippet, 1000)
+	utteranceOnly, quoted := SplitQuotedUtterance(evForRoute)
+	if quoted == "" {
+		quoted = strings.TrimSpace(meta[sdk.MetaKeyQuotedText])
 	}
-	verdict := cls.Classify(ctx, clsInput, hasClue)
+	contextWindow := strings.TrimSpace(meta[sdk.MetaKeyContextWindow])
+	ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText])
+
+	bodySignals := extractClassifierFaultSignals(utteranceOnly, meta, false)
+	if payload := strings.TrimSpace(ev.UntrustedPayload); payload != "" {
+		bodySignals = appendUniqueStrings(bodySignals, extractClassifierFaultSignals(payload, nil, false)...)
+	}
+	quotedSignals := extractClassifierFaultSignals(quoted, nil, true)
+	ocrSignals := extractClassifierFaultSignals(ocrSnippet, nil, true)
+	allSignals := appendUniqueStrings(appendUniqueStrings(bodySignals, quotedSignals...), ocrSignals...)
+
+	hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" ||
+		len(ev.Attachments) > 0 ||
+		ocrSnippet != "" ||
+		len(bodySignals) > 0 ||
+		len(quotedSignals) > 0
+
+	targetRepoHint, configuredRepos := e.boundTargetRepoHints(route, meta)
+	activeTasks := e.activeOpenTaskSummaries(ctx, ev, route)
+
+	clsInput := IntentClassifyInput{
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		AgentName:        route.AgentName,
+		Utterance:        utteranceOnly,
+		QuotedText:       quoted,
+		ContextWindow:    contextWindow,
+		VisionOCRText:    ocrSnippet,
+		UntrustedPayload: ev.UntrustedPayload,
+		FaultSignals:     allSignals,
+		ActiveTasks:      activeTasks,
+		TargetRepoHint:   targetRepoHint,
+		ConfiguredRepos:  configuredRepos,
+		HasClue:          hasClue,
+	}
+
+	var verdict IntentClassification
+	if sc, ok := cls.(StructuredIntentClassifier); ok {
+		verdict = sc.ClassifyWithInput(ctx, clsInput)
+	} else {
+		verdict = cls.Classify(ctx, formatClassifierPromptPayload(clsInput), hasClue)
+	}
 	if verdict.FellOpen {
 		return nil
 	}
@@ -774,9 +814,132 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 		}
 	default:
 		meta["intent"] = verdict.Intent
+		if verdict.EvidenceStatus != "" {
+			meta["evidence_status"] = verdict.EvidenceStatus
+		}
+		if verdict.TargetRepoHint != "" {
+			meta["target_repo_hint"] = verdict.TargetRepoHint
+		}
+		if len(verdict.MissingClues) > 0 {
+			meta["missing_clues"] = strings.Join(verdict.MissingClues, ", ")
+		}
 	}
 	p.meta = meta
 	return nil
+}
+
+func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, route RouteResult) []string {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+
+	tasks, err := e.store.ListTasks(qCtx, 50)
+	if err != nil || len(tasks) == 0 {
+		return nil
+	}
+	threadID := strings.TrimSpace(ev.ThreadID)
+	agentName := strings.TrimSpace(route.AgentName)
+
+	var threadMatches, routeMatches []string
+	for _, t := range tasks {
+		if isTerminalStage2TaskStatus(t.Status) {
+			continue
+		}
+		summary := fmt.Sprintf("%s [%s] (%s): %s", t.ID, t.Status, nonEmpty(t.Repo, t.AgentName), truncateRunes(t.Title, 80))
+		if threadID != "" && (strings.Contains(t.SourceRef, threadID) || strings.EqualFold(strings.TrimSpace(t.ExternalID), threadID)) {
+			threadMatches = append(threadMatches, summary)
+			continue
+		}
+		if agentName != "" && strings.EqualFold(strings.TrimSpace(t.AgentName), agentName) {
+			routeMatches = append(routeMatches, summary)
+		}
+	}
+	combined := appendUniqueStrings(threadMatches, routeMatches...)
+	if len(combined) > 5 {
+		combined = combined[:5]
+	}
+	return combined
+}
+
+func isTerminalStage2TaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case store.TaskStatusClosed, store.TaskStatusMerged, "done", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) boundTargetRepoHints(route RouteResult, meta map[string]string) (string, []string) {
+	var bound string
+	if meta != nil {
+		bound = strings.TrimSpace(nonEmpty(meta["target_repo"], meta[sdk.MetaKeyOrchestratorTargetPrefix+"repo"]))
+	}
+	if e == nil || e.cfg == nil {
+		return bound, nil
+	}
+	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
+	if bound == "" && len(agentCfg.OrchestratorTarget) > 0 {
+		bound = strings.TrimSpace(nonEmpty(agentCfg.OrchestratorTarget["repo"], agentCfg.OrchestratorTarget["project"]))
+	}
+	if len(e.cfg.Repos) == 0 {
+		return bound, nil
+	}
+
+	keys := make([]string, 0, len(e.cfg.Repos))
+	for k := range e.cfg.Repos {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	configured := make([]string, 0, len(keys))
+	cleanAgentCWD := ""
+	if strings.TrimSpace(agentCfg.CWD) != "" {
+		cleanAgentCWD = filepath.Clean(agentCfg.CWD)
+	}
+	for _, repoID := range keys {
+		rc := e.cfg.Repos[repoID]
+		label := repoID
+		if strings.TrimSpace(rc.Repo) != "" {
+			label = fmt.Sprintf("%s (%s)", repoID, strings.TrimSpace(rc.Repo))
+		}
+		if len(configured) < 10 {
+			configured = append(configured, label)
+		}
+		if bound == "" {
+			devMatch := strings.EqualFold(strings.TrimSpace(rc.DevAgent), canonicalAgent) ||
+				strings.EqualFold(strings.TrimSpace(rc.DevAgent), strings.TrimSpace(route.AgentName))
+			cwdMatch := cleanAgentCWD != "" && strings.TrimSpace(rc.Path) != "" && cleanAgentCWD == filepath.Clean(rc.Path)
+			if devMatch || cwdMatch {
+				bound = label
+			}
+		}
+	}
+	return bound, configured
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	if len(items) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(items))
+	for _, existing := range dst {
+		seen[existing] = struct{}{}
+	}
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		dst = append(dst, trimmed)
+	}
+	return dst
 }
 
 // queueAllManualApproval implements the ALL_MANUAL gate: non-owner channel actors get their
