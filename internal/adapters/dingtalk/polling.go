@@ -341,7 +341,7 @@ func (c *Channel) SetAliasGroups(groups map[string][]string) {
 	cloned := make(map[string][]string, len(groups))
 	for rawCID, aliases := range groups {
 		cid := strings.TrimSpace(rawCID)
-		if cid == "" || strings.HasPrefix(cid, "dm:") {
+		if cid == "" || strings.HasPrefix(cid, "dm:") || (strings.HasPrefix(cid, "${") && strings.HasSuffix(cid, "}")) {
 			continue
 		}
 		norm := normalizeAliasList(aliases)
