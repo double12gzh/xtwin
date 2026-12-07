@@ -599,6 +599,68 @@ type menuListItem struct {
 	line       string
 }
 
+func (e *Engine) handleHelpCard(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
+	reg := e.ensureMenuRegistry()
+	var agentPrefixes []string
+	for _, agent := range e.cfg.Agents {
+		if p := strings.TrimSpace(agent.RoutePrefix); p != "" {
+			agentPrefixes = append(agentPrefixes, p)
+		}
+	}
+	sort.Strings(agentPrefixes)
+
+	mdLines := []string{
+		"**控制命令**",
+		"- /menu — 打开控制面板（审批队列、门禁/雷达切换）",
+		"- /status — 查看当前 Gate、Radar、Executor 状态",
+		"- /digest — 查看待审批汇总",
+		"- /gate AUTO | AUTO_LOW_RISK | ALL_MANUAL — 切换审批门禁",
+		"- /radar DM_DRAFT | AUTO_LOW_RISK | OFF — 切换群雷达模式",
+		"- /engine 名称 — 切换默认执行器",
+		"- /pause · /resume · /approve 编号 · /reject 编号",
+	}
+	if len(agentPrefixes) > 0 {
+		mdLines = append(mdLines,
+			"",
+			"**可用智能体**（私聊直接发 `/前缀 任务内容`）",
+			strings.Join(agentPrefixes, " · "),
+		)
+	}
+	md := strings.Join(mdLines, "\n")
+	title := fmt.Sprintf("%s Help & Commands", nonEmpty(e.cfg.Identity.DisplayName, "XTwin"))
+	buttons := []MenuButton{
+		{
+			Label:    "Open Control Menu",
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: 1}),
+			Primary:  true,
+		},
+		{
+			Label:    "Controls & Agents",
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentControls, Page: 1}),
+		},
+		{
+			Label:    "Schedules",
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentSchedules, Page: 1}),
+		},
+	}
+	view := &MenuCardView{
+		Revision:   e.MenuRevision(),
+		Page:       1,
+		TotalPages: 1,
+		Title:      title,
+		Markdown:   md,
+		Buttons:    buttons,
+	}
+	return HandleResult{
+		RequestID:  ev.RequestID,
+		Status:     RouteModeControl,
+		Route:      route,
+		Reply:      fmt.Sprintf("%s Help\n%s", e.cfg.Identity.ReplyPrefix, md),
+		MenuCard:   view,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
 func (e *Engine) handleMenu(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
 	if e.store == nil {
 		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /menu")

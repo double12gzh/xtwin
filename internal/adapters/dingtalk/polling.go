@@ -859,6 +859,10 @@ func (c *Channel) PollAliasGroupsOnce(ctx context.Context, onEvent func(context.
 				continue
 			}
 
+			if !c.claimPolledMessageID(mid) {
+				res.SkippedDedup++
+				continue
+			}
 			seenAliasSet[mid] = struct{}{}
 			seenAliasOrder = appendBoundedUnique(seenAliasOrder, mid, maxSeenPollMessageIDs)
 			stateModified = true
@@ -1061,7 +1065,7 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 		if _, seen := seenSet[mid]; seen || c.hasStreamSeenMessageID(mid) {
 			continue
 		}
-		if isBotPayload(item) || c.hasSentMessageID(mid) {
+		if isBotPayload(item) || isA2UICardEchoPayload(item) || c.hasSentMessageID(mid) {
 			summary.BlockedByEcho++
 			continue
 		}
@@ -1115,6 +1119,9 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 		ev.Metadata[sdk.MetaKeyChatType] = sdk.ChatTypeDirect
 		ev.Metadata["ingress_source"] = "poll_owner_dm"
 
+		if !c.claimPolledMessageID(mid) {
+			continue
+		}
 		seenSet[mid] = struct{}{}
 		seenList = appendBoundedUnique(seenList, mid, maxSeenPollMessageIDs)
 		active = true

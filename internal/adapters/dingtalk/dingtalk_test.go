@@ -2585,4 +2585,31 @@ func TestDingTalkDropsRobotSendTypeAndExternalO2ODirectMessages(t *testing.T) {
 	if ev, ok := ch.AcceptInboundEvent(ctx, ownerSelf); !ok || ev.ActorID != "DdOwner01" {
 		t.Fatalf("expected owner self-DM accepted, got ok=%v ev=%+v", ok, ev)
 	}
+
+	// 5. Bidirectional Poll -> Stream dedup: when PollOwnerDMOnce handles a message first, Stream must drop the same message_id.
+	ch.SetPollStatePath(filepath.Join(t.TempDir(), "poll_race.json"))
+	ch.localLocation = time.UTC
+	ch.nowFn = func() time.Time { return time.Date(2026, 12, 8, 1, 10, 0, 0, time.UTC) }
+	ch.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{"complete":true,"messages":[{"messageId":"msg_race_1","openConversationId":"cidOwnerSelfDM","senderOpenDingTalkId":"DdOwner01","content":"/menu","createTime":"2026-12-08 01:10:00"}]}`, "", nil
+	}
+	polled := 0
+	ch.PollOwnerDMOnce(ctx, func(_ context.Context, _ sdk.Event) { polled++ })
+	if polled != 1 {
+		t.Fatalf("expected PollOwnerDMOnce to emit msg_race_1 once, got %d", polled)
+	}
+	streamDup := `{"event_id":"uuid-stream-late-1","type":"user_im_message_receive_o2o_all","message_id":"msg_race_1","conversation_id":"cidOwnerSelfDM","sender_open_dingtalk_id":"DdOwner01","content":"/menu"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, streamDup); ok {
+		t.Fatalf("expected late stream event for msg_race_1 dropped after poller claimed it, got ev=%+v", ev)
+	}
+
+	// 6. Bold-prefixed A2UI card fallback and flowStatus payloads must be dropped as self-echo.
+	boldCardEcho := `{"event_id":"uuid-card-echo-1","type":"user_im_message_receive_o2o_all","message_id":"msg_card_echo_1","conversation_id":"cidOwnerSelfDM","sender_open_dingtalk_id":"DdOwner01","content":"**XTwin Control Menu (1/1)** **Gate**: ALL_MANUAL"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, boldCardEcho); ok {
+		t.Fatalf("expected bold-prefixed A2UI card fallback dropped as self-echo, got ev=%+v", ev)
+	}
+	flowCardEcho := `{"event_id":"uuid-card-echo-2","type":"user_im_message_receive_o2o_all","message_id":"msg_card_echo_2","conversation_id":"cidOwnerSelfDM","sender_open_dingtalk_id":"DdOwner01","flowStatus":"2","content":"Some custom card title"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, flowCardEcho); ok {
+		t.Fatalf("expected flowStatus A2UI card payload dropped as self-echo, got ev=%+v", ev)
+	}
 }

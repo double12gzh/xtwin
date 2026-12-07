@@ -106,6 +106,8 @@ type Channel struct {
 	sentMsgIDs          map[string]struct{}
 	streamSeenOrder     []string
 	streamSeenIDs       map[string]struct{}
+	pollClaimedOrder    []string
+	pollClaimedIDs      map[string]struct{}
 	ownerMu             sync.RWMutex
 	ownerSet            map[string]struct{}
 	ownerUserID         string
@@ -714,6 +716,13 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	}
 	if ev.Metadata != nil {
 		if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+			if c.hasPollClaimedMessageID(msgID) {
+				logger.Debug(ctx, "ignoring dingtalk stream event already handled by poller",
+					zap.String("event_id", ev.ID),
+					zap.String(metaKeyMessageID, msgID),
+				)
+				return sdk.Event{}, false
+			}
 			c.recordStreamSeenMessageID(msgID)
 		}
 	}
@@ -740,6 +749,43 @@ func (c *Channel) recordStreamSeenMessageID(msgID string) {
 		c.streamSeenOrder = c.streamSeenOrder[1:]
 		delete(c.streamSeenIDs, drop)
 	}
+}
+
+func (c *Channel) hasPollClaimedMessageID(msgID string) bool {
+	id := strings.TrimSpace(msgID)
+	if c == nil || id == "" {
+		return false
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	_, ok := c.pollClaimedIDs[id]
+	return ok
+}
+
+func (c *Channel) claimPolledMessageID(msgID string) bool {
+	id := strings.TrimSpace(msgID)
+	if c == nil || id == "" {
+		return true
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	if _, seenByStream := c.streamSeenIDs[id]; seenByStream {
+		return false
+	}
+	if _, seenByPoll := c.pollClaimedIDs[id]; seenByPoll {
+		return false
+	}
+	if c.pollClaimedIDs == nil {
+		c.pollClaimedIDs = make(map[string]struct{}, 64)
+	}
+	c.pollClaimedIDs[id] = struct{}{}
+	c.pollClaimedOrder = append(c.pollClaimedOrder, id)
+	if len(c.pollClaimedOrder) > maxTrackedSentMessages {
+		drop := c.pollClaimedOrder[0]
+		c.pollClaimedOrder = c.pollClaimedOrder[1:]
+		delete(c.pollClaimedIDs, drop)
+	}
+	return true
 }
 
 func (c *Channel) hasStreamSeenMessageID(msgID string) bool {
@@ -883,7 +929,7 @@ func parseInboundEventMapInLocation(raw map[string]any, now time.Time, loc *time
 		return ev, ok, hasTS
 	}
 
-	msgID := firstNonEmptyString(raw[metaKeyMessageID], raw["messageId"])
+	msgID := firstNonEmptyString(raw[metaKeyMessageID], raw["messageId"], raw["open_message_id"], raw["openMessageId"], raw["msgId"])
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
 	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
 	senderOpenID := firstNonEmptyString(
@@ -1547,6 +1593,9 @@ var commandReceiptEchoPrefixes = []string{
 	"Approval Required |",
 	`Approval Required \|`,
 	"XTwin Control Menu",
+	"XTwin Help",
+	"XTwin Controls",
+	"XTwin Scheduled",
 	"Resolved |",
 	`Resolved \|`,
 	"Working |",
@@ -1613,20 +1662,40 @@ func isSelfPayload(raw map[string]any) bool {
 	return false
 }
 
+func isA2UICardEchoPayload(raw map[string]any) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	containers := []map[string]any{raw}
+	if payload := asJSONMap(raw["payload"]); len(payload) > 0 {
+		containers = append(containers, payload)
+	}
+	for _, m := range containers {
+		if firstNonEmptyString(m["flowStatus"], m["flow_status"], m["cardBizId"], m["card_biz_id"]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func isCommandReceiptEcho(text string, isSelf bool) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return false
 	}
-	if reReceiptUnconfirmed.MatchString(trimmed) {
+	if strings.Contains(trimmed, "（按钮文案；不代表已提交或已执行）") {
+		return true
+	}
+	normalized := strings.TrimSpace(strings.TrimLeft(trimmed, "*_# >`"))
+	if reReceiptUnconfirmed.MatchString(trimmed) || reReceiptUnconfirmed.MatchString(normalized) {
 		return true
 	}
 	for _, prefix := range commandReceiptEchoPrefixes {
-		if strings.HasPrefix(trimmed, prefix) {
+		if strings.HasPrefix(trimmed, prefix) || strings.HasPrefix(normalized, prefix) {
 			return true
 		}
 	}
-	if isSelf && strings.HasPrefix(trimmed, "已收到 ") {
+	if isSelf && (strings.HasPrefix(trimmed, "已收到 ") || strings.HasPrefix(normalized, "已收到 ")) {
 		return true
 	}
 	return false
@@ -1723,7 +1792,10 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 	if c.matchesRobotCode(raw, ev.ActorID) {
 		return true
 	}
-	if ev.Kind != eventKindAction {
+	if ev.Kind != eventKindAction && ev.Kind != eventKindCard {
+		if isA2UICardEchoPayload(raw) {
+			return true
+		}
 		if c.replyPrefix != "" && strings.HasPrefix(strings.TrimSpace(ev.Text), c.replyPrefix) {
 			return true
 		}

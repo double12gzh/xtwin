@@ -87,7 +87,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 	case ActionHelp:
 		if authorized && ev.Channel != controlChannelCLI && ev.Channel != controlChannelWeb {
 			if _, isIC := e.resolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
-				return e.handleMenu(ctx, ev, route, start)
+				return e.handleHelpCard(ctx, ev, route, start)
 			}
 		}
 		routes := e.formattedAgentRoutes()
