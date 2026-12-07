@@ -673,14 +673,76 @@ type WebhookSourceConfig struct {
 
 // RemoteNodeConfig configures a controlled SSH or subprocess `xtwin node --stdio` remote node.
 type RemoteNodeConfig struct {
-	Host         string   `json:"host,omitempty" yaml:"host,omitempty"`
-	User         string   `json:"user,omitempty" yaml:"user,omitempty"`
-	Port         int      `json:"port,omitempty" yaml:"port,omitempty"`
-	IdentityFile string   `json:"identity_file,omitempty" yaml:"identity_file,omitempty"`
-	AllowedRoot  string   `json:"allowed_root" yaml:"allowed_root"`
-	Readonly     bool     `json:"readonly,omitempty" yaml:"readonly,omitempty"`
-	XTwinBin     string   `json:"xtwin_bin,omitempty" yaml:"xtwin_bin,omitempty"`
-	Command      []string `json:"command,omitempty" yaml:"command,omitempty"`
+	Host                 string   `json:"host,omitempty" yaml:"host,omitempty"`
+	User                 string   `json:"user,omitempty" yaml:"user,omitempty"`
+	Port                 int      `json:"port,omitempty" yaml:"port,omitempty"`
+	IdentityFile         string   `json:"identity_file,omitempty" yaml:"identity_file,omitempty"`
+	AllowedRoot          string   `json:"allowed_root,omitempty" yaml:"allowed_root,omitempty"`
+	AllowedRepoRoots     []string `json:"allowed_repo_roots,omitempty" yaml:"allowed_repo_roots,omitempty"`
+	AllowedWorktreeRoots []string `json:"allowed_worktree_roots,omitempty" yaml:"allowed_worktree_roots,omitempty"`
+	ControlPath          string   `json:"control_path,omitempty" yaml:"control_path,omitempty"`
+	Readonly             bool     `json:"readonly,omitempty" yaml:"readonly,omitempty"`
+	XTwinBin             string   `json:"xtwin_bin,omitempty" yaml:"xtwin_bin,omitempty"`
+	Command              []string `json:"command,omitempty" yaml:"command,omitempty"`
+}
+
+// HasDualRoots reports whether explicit dual-root fields (allowed_repo_roots or allowed_worktree_roots) are configured.
+func (r RemoteNodeConfig) HasDualRoots() bool {
+	for _, item := range r.AllowedRepoRoots {
+		if strings.TrimSpace(item) != "" {
+			return true
+		}
+	}
+	for _, item := range r.AllowedWorktreeRoots {
+		if strings.TrimSpace(item) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveRepoRoots returns the deduplicated read-only repository roots for this remote node.
+// When dual-root fields are absent, legacy AllowedRoot is returned.
+func (r RemoteNodeConfig) EffectiveRepoRoots() []string {
+	out := dedupTrimmedStrings(r.AllowedRepoRoots)
+	if len(out) == 0 {
+		if legacy := strings.TrimSpace(r.AllowedRoot); legacy != "" {
+			return []string{legacy}
+		}
+	}
+	return out
+}
+
+// EffectiveWorktreeRoots returns the deduplicated writable worktree roots for this remote node.
+// When dual-root fields are configured, it never falls back to AllowedRepoRoots or AllowedRoot.
+func (r RemoteNodeConfig) EffectiveWorktreeRoots() []string {
+	out := dedupTrimmedStrings(r.AllowedWorktreeRoots)
+	if len(out) == 0 && !r.HasDualRoots() {
+		if legacy := strings.TrimSpace(r.AllowedRoot); legacy != "" {
+			return []string{legacy}
+		}
+	}
+	return out
+}
+
+func dedupTrimmedStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		clean := strings.TrimSpace(item)
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 // WebConfig configures the optional embedded single-binary Web Console (`xtwin serve --web`).
@@ -1706,11 +1768,15 @@ func (c *Config) Validate() error {
 		}
 	}
 	for nodeName, rn := range c.RemoteNodes {
-		if strings.TrimSpace(rn.AllowedRoot) == "" && len(rn.Command) == 0 {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.allowed_root must not be empty", nodeName))
+		hasRoots := strings.TrimSpace(rn.AllowedRoot) != "" || rn.HasDualRoots()
+		if !hasRoots && len(rn.Command) == 0 {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root or allowed_repo_roots/allowed_worktree_roots", nodeName))
 		}
 		if strings.HasPrefix(strings.TrimSpace(rn.Host), "-") || strings.HasPrefix(strings.TrimSpace(rn.User), "-") {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not start with '-'", nodeName))
+		}
+		if strings.HasPrefix(strings.TrimSpace(rn.ControlPath), "-") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.control_path must not start with '-'", nodeName))
 		}
 	}
 	if err := c.validateStore(); err != nil {

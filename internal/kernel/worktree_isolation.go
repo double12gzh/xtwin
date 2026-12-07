@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -44,7 +46,13 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 ) (string, func(), error) {
 	noop := func() {}
 	baseCWD := strings.TrimSpace(agentCfg.CWD)
-	if !agentCfg.IsolateWorktree || baseCWD == "" {
+	if !agentCfg.IsolateWorktree {
+		return baseCWD, noop, nil
+	}
+	if remoteNodeName := resolveRemoteNodeTarget(agentCfg, meta); remoteNodeName != "" {
+		return e.prepareRemoteIsolatedWorktree(ctx, agentName, agentCfg, remoteNodeName, title, channel, reqID, meta)
+	}
+	if baseCWD == "" {
 		return baseCWD, noop, nil
 	}
 
@@ -413,4 +421,217 @@ func runIsolatedWorktreeGit(ctx context.Context, cleanEnv []string, combined boo
 		return cmd.CombinedOutput()
 	}
 	return cmd.Output()
+}
+
+func resolveRemoteNodeTarget(agentCfg config.AgentConfig, meta map[string]string) string {
+	if meta != nil {
+		for _, k := range []string{
+			"remote_node",
+			"node",
+			sdk.MetaKeyOrchestratorTargetPrefix + "remote_node",
+			sdk.MetaKeyOrchestratorTargetPrefix + "node",
+		} {
+			if v := strings.TrimSpace(meta[k]); v != "" {
+				return v
+			}
+		}
+	}
+	if agentCfg.OrchestratorTarget != nil {
+		for _, k := range []string{"remote_node", "node"} {
+			if v := strings.TrimSpace(agentCfg.OrchestratorTarget[k]); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func resolveRemoteRepoPath(agentCfg config.AgentConfig, meta map[string]string) string {
+	if meta != nil {
+		for _, k := range []string{
+			"remote_repo",
+			"repo_path",
+			sdk.MetaKeyOrchestratorTargetPrefix + "repo_path",
+		} {
+			if v := strings.TrimSpace(meta[k]); v != "" {
+				return v
+			}
+		}
+	}
+	if agentCfg.OrchestratorTarget != nil {
+		if v := strings.TrimSpace(agentCfg.OrchestratorTarget["repo_path"]); v != "" {
+			return v
+		}
+	}
+	return strings.TrimSpace(agentCfg.CWD)
+}
+
+func hasDirtyPorcelainStatus(statusOutput string) bool {
+	for _, rawLine := range strings.Split(statusOutput, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (e *Engine) prepareRemoteIsolatedWorktree(
+	ctx context.Context,
+	agentName string,
+	agentCfg config.AgentConfig,
+	remoteNodeName, title, channel, reqID string,
+	meta map[string]string,
+) (string, func(), error) {
+	noop := func() {}
+	if e.cfg == nil {
+		return "", noop, errcode.ErrConfigInvalid.WithMsg("remote node worktree isolation requires workspace config")
+	}
+	rnCfg, ok := e.cfg.RemoteNodes[remoteNodeName]
+	if !ok {
+		return "", noop, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unknown remote node %q for worktree isolation", remoteNodeName))
+	}
+	if rnCfg.Readonly {
+		return "", noop, errcode.ErrGateBlocked.
+			WithMsg(fmt.Sprintf("remote worktree isolation aborted: node %q is configured as readonly", remoteNodeName)).
+			Wrap(errcode.ErrEffectRejected)
+	}
+	wtRoots := rnCfg.EffectiveWorktreeRoots()
+	if len(wtRoots) == 0 {
+		return "", noop, errcode.ErrGateBlocked.
+			WithMsg(fmt.Sprintf("remote worktree isolation aborted: node %q has no writable allowed_worktree_roots", remoteNodeName)).
+			Wrap(errcode.ErrEffectRejected)
+	}
+
+	remoteRepo := resolveRemoteRepoPath(agentCfg, meta)
+	if remoteRepo == "" {
+		return "", noop, errcode.ErrParamMissing.WithMsg("remote worktree isolation requires agent cwd or remote_repo")
+	}
+
+	cli, err := node.NewClient(remoteNodeName, rnCfg)
+	if err != nil {
+		return "", noop, err
+	}
+	defer func() { _ = cli.Close() }()
+
+	holder := nonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("rwt"))
+	var slotter store.SlotStore
+	if e.store != nil {
+		if sl, slOK := e.store.(store.SlotStore); slOK && !store.IsNil(sl) {
+			slotter = sl
+		}
+	}
+
+	initSlotKey := "remote-repo-wt-init:" + remoteNodeName + ":" + remoteRepo
+	if slotter != nil {
+		if acqErr := slotter.AcquireSlot(ctx, initSlotKey, holder, agentName, "worktree_init"); acqErr != nil {
+			return "", noop, acqErr
+		}
+	}
+	releaseInitSlot := func() {
+		if slotter != nil {
+			_ = slotter.ReleaseSlot(context.WithoutCancel(ctx), initSlotKey, holder)
+		}
+	}
+
+	statusOut, statusErr := cli.GitStatus(ctx, remoteRepo)
+	if statusErr != nil {
+		releaseInitSlot()
+		logger.Warn(ctx, "aborting remote isolate_worktree; git status check failed",
+			zap.String("node", remoteNodeName),
+			zap.String("repo", remoteRepo),
+			zap.String("error", logger.RedactSecrets(statusErr.Error())),
+		)
+		return "", noop, statusErr
+	}
+	if hasDirtyPorcelainStatus(statusOut) {
+		releaseInitSlot()
+		logger.Warn(ctx, "aborting remote isolate_worktree; base repository has uncommitted changes",
+			zap.String("node", remoteNodeName),
+			zap.String("repo", remoteRepo),
+		)
+		return "", noop, errcode.ErrGateBlocked.
+			WithMsg(fmt.Sprintf("remote isolated worktree aborted: base repository %q on node %q has uncommitted changes", remoteRepo, remoteNodeName)).
+			WithHint("commit, stash, or clean uncommitted changes in the remote base repository before running isolated worktree tasks").
+			Wrap(errcode.ErrEffectRejected)
+	}
+
+	taskID := ""
+	if meta != nil {
+		taskID = strings.TrimSpace(meta["task_id"])
+	}
+	if taskID == "" && e.store != nil {
+		taskTitle := truncateRunes(nonEmpty(title, "Remote isolated worktree task"), 96)
+		created, cErr := e.store.CreateTask(ctx, taskTitle, agentName, store.TaskStatusInProgress, nonEmpty(channel, "cli"), "", holder)
+		if cErr == nil {
+			taskID = created.ID
+		}
+	}
+
+	repoCfg := resolveRepoConfigForWorktree(e.cfg, remoteRepo, meta)
+	branchName := BuildWorktreeBranchName(repoCfg, nonEmpty(taskID, holder), title)
+	baseRef := strings.TrimSpace(repoCfg.DefaultBranch)
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+	seg := sanitizeWorktreeSegment(nonEmpty(taskID, holder))
+	wtTarget := path.Join(wtRoots[0], seg)
+
+	wtRes, wtErr := cli.GitWorktreeAdd(ctx, node.WorktreeAddParams{
+		Repo:     remoteRepo,
+		Worktree: wtTarget,
+		Branch:   branchName,
+		BaseRef:  baseRef,
+		Reuse:    true,
+	})
+	releaseInitSlot()
+	if wtErr != nil {
+		return "", noop, wtErr
+	}
+
+	if taskID != "" && e.store != nil {
+		_, _ = e.store.UpdateTask(ctx, taskID, store.TaskPatch{Worktree: wtRes.WorktreePath})
+	}
+	if meta != nil {
+		meta["worktree"] = wtRes.WorktreePath
+		meta["worktree_branch"] = wtRes.Branch
+		meta["remote_node"] = remoteNodeName
+		if taskID != "" && meta["task_id"] == "" {
+			meta["task_id"] = taskID
+		}
+	}
+
+	wtSlotKey := "remote-worktree:" + remoteNodeName + ":" + wtRes.WorktreePath
+	if slotter != nil {
+		if acqErr := slotter.AcquireSlot(ctx, wtSlotKey, holder, agentName, "execute"); acqErr != nil {
+			return "", noop, acqErr
+		}
+	}
+	cleanup := func() {
+		if slotter != nil {
+			_ = slotter.ReleaseSlot(context.WithoutCancel(ctx), wtSlotKey, holder)
+		}
+	}
+	return wtRes.WorktreePath, cleanup, nil
+}
+
+// CleanupRemoteIsolatedWorktree delegates worktree cleanup to the configured remote node's write session.
+func CleanupRemoteIsolatedWorktree(ctx context.Context, cfg *config.Config, remoteNodeName string, params node.WorktreeCleanupParams) (node.WorktreeCleanupResult, error) {
+	if cfg == nil {
+		return node.WorktreeCleanupResult{}, errcode.ErrConfigInvalid.WithMsg("workspace config is required")
+	}
+	rnCfg, ok := cfg.RemoteNodes[strings.TrimSpace(remoteNodeName)]
+	if !ok {
+		return node.WorktreeCleanupResult{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unknown remote node %q", remoteNodeName))
+	}
+	cli, err := node.NewClient(remoteNodeName, rnCfg)
+	if err != nil {
+		return node.WorktreeCleanupResult{}, err
+	}
+	defer func() { _ = cli.Close() }()
+	return cli.GitWorktreeCleanup(ctx, params)
 }

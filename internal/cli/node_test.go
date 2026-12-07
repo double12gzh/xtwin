@@ -70,6 +70,36 @@ func TestNodeCLIValidationAndStdioRoundTrip(t *testing.T) {
 	if blockedResp["error"] == nil {
 		t.Fatalf("expected readonly error on git.SwitchOrWorktree, got %#v", blockedResp)
 	}
+
+	// Verify dual-root flags (`--allowed-repo-roots` & `--allowed-worktree-roots`).
+	dualRepoRoot := filepath.Join(t.TempDir(), "repos")
+	dualWTRoot := filepath.Join(t.TempDir(), "wt")
+	if err := os.MkdirAll(dualRepoRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dualWTRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dualRepoRoot, "info.txt"), []byte("repo-data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dualCmd := NewRootCmd()
+	var dualOut bytes.Buffer
+	dualCmd.SetIn(strings.NewReader(`{"jsonrpc":"2.0","id":10,"method":"node.ping","params":{}}` + "\n" +
+		`{"jsonrpc":"2.0","id":11,"method":"fs.read","params":{"path":"info.txt"}}` + "\n"))
+	dualCmd.SetOut(&dualOut)
+	dualCmd.SetArgs([]string{
+		"node", "--stdio",
+		"--allowed-repo-roots", dualRepoRoot,
+		"--allowed-worktree-roots", dualWTRoot,
+	})
+	if err := dualCmd.Execute(); err != nil {
+		t.Fatalf("xtwin node --stdio dual-root failed: %v", err)
+	}
+	dualLines := strings.Split(strings.TrimSpace(dualOut.String()), "\n")
+	if len(dualLines) != 2 || !strings.Contains(dualLines[0], "allowed_repo_roots") || !strings.Contains(dualLines[1], "repo-data") {
+		t.Fatalf("unexpected dual-root CLI stdio output: %s", dualOut.String())
+	}
 }
 
 func TestApprovalCLIStructuredOptionsAndValidation(t *testing.T) {

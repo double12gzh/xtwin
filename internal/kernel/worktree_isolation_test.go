@@ -12,6 +12,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -394,5 +395,137 @@ func TestAgentIsolateWorktreeBranchesFromConfiguredDefaultBranchAnd3Segments(t *
 	}
 	if len(wtExec.cwds) != 1 {
 		t.Fatalf("expected executor not to run when default_branch missing, got %v", wtExec.cwds)
+	}
+}
+
+func TestHelperProcessKernelNodeStdio(t *testing.T) {
+	if os.Getenv("XTWIN_KERNEL_TEST_NODE_HELPER") != "1" {
+		return
+	}
+	repoRoots := filepath.SplitList(os.Getenv("XTWIN_KERNEL_TEST_REPO_ROOTS"))
+	wtRoots := filepath.SplitList(os.Getenv("XTWIN_KERNEL_TEST_WT_ROOTS"))
+	ro := os.Getenv("XTWIN_KERNEL_TEST_READONLY") == "1"
+	if err := node.ServeStdio(context.Background(), os.Stdin, os.Stdout, node.ServerOptions{
+		AllowedRepoRoots:     repoRoots,
+		AllowedWorktreeRoots: wtRoots,
+		Readonly:             ro,
+	}); err != nil {
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func TestAgentIsolateWorktreeRemoteNodeDualRootHooks(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	remoteRepoRoot := filepath.Join(wsRoot, "remote-repos")
+	remoteWTRoot := filepath.Join(wsRoot, "remote-worktrees")
+	if err := os.MkdirAll(remoteRepoRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(remoteWTRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(remoteRepoRoot, "gateway-svc")
+	initCleanGitRepoForTest(t, repoDir)
+
+	dataDir := filepath.Join(wsRoot, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "wt-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wtExec := &wtCaptureExecutor{}
+	cfg := &config.Config{
+		WorkspaceRoot: wsRoot,
+		Workspace:     config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:      config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Roles:         config.RolesConfig{Default: "dev-bot"},
+		Repos: map[string]config.RepoConfig{
+			"gateway": {
+				Path:          repoDir,
+				DefaultBranch: "main",
+				BranchPrefix:  "agent",
+				IssuePrefix:   "XT",
+			},
+		},
+		RemoteNodes: map[string]config.RemoteNodeConfig{
+			"build-1": {
+				AllowedRepoRoots:     []string{remoteRepoRoot},
+				AllowedWorktreeRoots: []string{remoteWTRoot},
+				Command: []string{
+					"/usr/bin/env",
+					"XTWIN_KERNEL_TEST_NODE_HELPER=1",
+					"XTWIN_KERNEL_TEST_REPO_ROOTS=" + remoteRepoRoot,
+					"XTWIN_KERNEL_TEST_WT_ROOTS=" + remoteWTRoot,
+					"XTWIN_KERNEL_TEST_READONLY=0",
+					os.Args[0],
+					"-test.run=^TestHelperProcessKernelNodeStdio$",
+				},
+			},
+		},
+		Agents: map[string]config.AgentConfig{
+			"dev-bot": {
+				RoutePrefix:        "/dev",
+				Executor:           "wt-exec",
+				CWD:                repoDir,
+				IsolateWorktree:    true,
+				OrchestratorTarget: map[string]string{"remote_node": "build-1"},
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "wt-exec", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: wtExec})
+
+	// 1. Dispatch creates remote isolated worktree inside allowed_worktree_roots (never in remoteRepoRoot).
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-rwt-1",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/dev fix remote retry",
+	}); err != nil {
+		t.Fatalf("HandleEvent with remote worktree isolation failed: %v", err)
+	}
+	if len(wtExec.cwds) != 1 {
+		t.Fatalf("expected 1 executor call, got %v", wtExec.cwds)
+	}
+	evalWTRoot, err := filepath.EvalSymlinks(remoteWTRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt1 := wtExec.cwds[0]
+	if !strings.HasPrefix(wt1, evalWTRoot+string(filepath.Separator)) {
+		t.Fatalf("expected remote worktree inside %q, got %q", evalWTRoot, wt1)
+	}
+	if _, statErr := os.Stat(filepath.Join(wt1, "main.go")); statErr != nil {
+		t.Fatalf("expected main.go checked out in remote worktree: %v", statErr)
+	}
+
+	// 2. CleanupRemoteIsolatedWorktree removes the clean remote worktree and prunes base repo.
+	cleanRes, err := CleanupRemoteIsolatedWorktree(ctx, cfg, "build-1", node.WorktreeCleanupParams{
+		Repos:      []string{repoDir},
+		ExactPaths: []string{wt1},
+	})
+	if err != nil || !cleanRes.OK || len(cleanRes.RemovedPaths) != 1 {
+		t.Fatalf("CleanupRemoteIsolatedWorktree failed: res=%+v err=%v", cleanRes, err)
+	}
+
+	// 3. Dirty remote base repository must fail closed before creating worktree.
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n// dirty remote\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, dirtyErr := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-rwt-dirty",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/dev dirty remote check",
+	})
+	if !errors.Is(dirtyErr, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked on dirty remote base repo, got %v", dirtyErr)
+	}
+	if len(wtExec.cwds) != 1 {
+		t.Fatalf("expected executor NOT to run on dirty remote repo, got %v", wtExec.cwds)
 	}
 }
