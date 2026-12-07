@@ -262,3 +262,72 @@ func TestScheduledActionsAtomicClaimCancelAndTaskHandoff(t *testing.T) {
 		t.Fatalf("expected new implement commit to clear prior review metadata/verdict, got %+v err=%v", tNewImpl, err)
 	}
 }
+
+func TestScheduledActionsExpiryGuardAndValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// expires_at <= run_at must be rejected.
+	if _, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:        "agent_dispatch",
+		TargetAgent: "ops-bot",
+		Prompt:      "Invalid expiry ordering",
+		RunAt:       base.Add(10 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:   base.Add(5 * time.Minute).Format(time.RFC3339),
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid when expires_at <= run_at, got %v", err)
+	}
+
+	// Overdue action with expires_at <= now transitions deterministically to expired with zero claims.
+	overdue, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:              "agent_dispatch",
+		TargetAgent:       "ops-bot",
+		Prompt:            "Should expire without execution",
+		RunAt:             base.Add(-10 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:         base.Add(-1 * time.Minute).Format(time.RFC3339),
+		PostCheckDelaySec: 120,
+		CreatedBy:         "ops-user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unexpired, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:        "agent_dispatch",
+		TargetAgent: "ops-bot",
+		Prompt:      "Still valid to run",
+		RunAt:       base.Add(-2 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:   base.Add(30 * time.Minute).Format(time.RFC3339),
+		CreatedBy:   "ops-user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := st.ClaimDueScheduledActions(ctx, base, 10)
+	if err != nil {
+		t.Fatalf("ClaimDueScheduledActions failed: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].ID != unexpired.ID {
+		t.Fatalf("expected only unexpired %s to be claimed, got %+v", unexpired.ID, claimed)
+	}
+
+	gotOverdue, err := st.GetScheduledAction(ctx, overdue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotOverdue.Status != ScheduledActionStatusExpired || gotOverdue.PostCheckStatus != PostCheckStatusNone {
+		t.Fatalf("expected overdue action status=expired post_check_status=none, got %+v", gotOverdue)
+	}
+
+	// Cancelling an expired action must fail cleanly.
+	if _, err := st.CancelScheduledAction(ctx, overdue.ID, "ops-user"); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid cancelling expired action, got %v", err)
+	}
+}

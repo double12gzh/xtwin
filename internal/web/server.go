@@ -38,26 +38,28 @@ var staticFiles embed.FS
 
 // DefaultAddr is the loopback-only default bind address for `xtwin serve --web`.
 const (
-	DefaultAddr         = "127.0.0.1:8080"
-	defaultAuthTokenEnv = config.DefaultWebAuthTokenEnv
-	sessionCookieName   = "xtwin_session"
-	csrfCookieName      = "xtwin_csrf"
-	csrfHeaderName      = "X-XTwin-CSRF"
-	sessionMaxAgeSec    = 8 * 3600
-	healthzCacheTTL     = 60 * time.Second
-	httpLatencyRingSize = 512
-	metricOtherValue    = "other"
-	routeHealthz        = "/healthz"
-	routeConsoleLogin   = "/console/login"
-	routeMetrics        = "/metrics"
-	routeV1Effects      = "/api/v1/effects"
-	routeV1Deferred     = "/api/v1/deferred"
-	routeV1KBSearch     = "/api/v1/kb/search"
-	routeV1KBSync       = "/api/v1/kb/sync"
-	routeV1KBLint       = "/api/v1/kb/lint"
-	routeV1KBDrafts     = "/api/v1/kb/drafts"
-	jsonKeyVaultID      = "vault_id"
-	queryParamVault     = "vault"
+	DefaultAddr             = "127.0.0.1:8080"
+	defaultAuthTokenEnv     = config.DefaultWebAuthTokenEnv
+	sessionCookieName       = "xtwin_session"
+	csrfCookieName          = "xtwin_csrf"
+	csrfHeaderName          = "X-XTwin-CSRF"
+	sessionMaxAgeSec        = 8 * 3600
+	healthzCacheTTL         = 60 * time.Second
+	httpLatencyRingSize     = 512
+	metricOtherValue        = "other"
+	routeHealthz            = "/healthz"
+	routeConsoleLogin       = "/console/login"
+	routeMetrics            = "/metrics"
+	routeV1Effects          = "/api/v1/effects"
+	routeV1Deferred         = "/api/v1/deferred"
+	routeV1ScheduledActions = "/api/v1/scheduled-actions"
+	routeV1Tasks            = "/api/v1/tasks"
+	routeV1KBSearch         = "/api/v1/kb/search"
+	routeV1KBSync           = "/api/v1/kb/sync"
+	routeV1KBLint           = "/api/v1/kb/lint"
+	routeV1KBDrafts         = "/api/v1/kb/drafts"
+	jsonKeyVaultID          = "vault_id"
+	queryParamVault         = "vault"
 
 	// PrincipalWebToken identifies an API caller authenticated via Bearer token.
 	PrincipalWebToken = "web:token"
@@ -80,12 +82,14 @@ type allowedHostRule struct {
 type ServerStore interface {
 	store.BackendDescriber
 	store.GateStore
+	store.TaskStore
 	store.AuditStore
 	store.CursorStore
 	store.ApprovalStore
 	store.UsageStore
 	store.EffectStore
 	store.DeferredEventStore
+	store.ScheduledActionStore
 	store.WebControlStore
 	store.KnowledgeStore
 	store.CausalTraceStore
@@ -304,6 +308,9 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("POST /api/v1/effects/{id}/reconcile", s.handleEffectReconcile)
 	apiMux.HandleFunc("GET "+routeV1Deferred, s.handleDeferredList)
 	apiMux.HandleFunc("POST /api/v1/deferred/replay", s.handleDeferredReplay)
+	apiMux.HandleFunc("GET "+routeV1ScheduledActions, s.handleScheduledActionsList)
+	apiMux.HandleFunc("POST /api/v1/scheduled-actions/{id}/cancel", s.handleScheduledActionCancel)
+	apiMux.HandleFunc("GET "+routeV1Tasks, s.handleTasksList)
 	apiMux.HandleFunc("POST "+routeV1KBSearch, s.handleKBSearch)
 	apiMux.HandleFunc("POST "+routeV1KBSync, s.handleKBSync)
 	apiMux.HandleFunc("GET "+routeV1KBLint, s.handleKBLint)

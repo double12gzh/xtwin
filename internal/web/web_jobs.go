@@ -175,3 +175,67 @@ func (s *Server) handleDeferredReplay(w http.ResponseWriter, r *http.Request) {
 		"result":   res,
 	})
 }
+
+func (s *Server) handleScheduledActionsList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	switch status {
+	case "", store.ScheduledActionStatusPending, store.ScheduledActionStatusConsumed,
+		store.ScheduledActionStatusCancelled, store.ScheduledActionStatusFailed, store.ScheduledActionStatusExpired:
+	default:
+		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported scheduled action status %q", status)))
+		return
+	}
+	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
+	items, err := s.opts.Store.ListScheduledActions(ctx, status, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	outStatus := status
+	if outStatus == "" {
+		outStatus = store.EffectFilterAll
+	}
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"status": outStatus,
+		"count":  len(items),
+		"items":  items,
+	})
+}
+
+func (s *Server) handleScheduledActionCancel(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamMissing.WithMsg("scheduled action id is required"))
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeFail(ctx, w, http.StatusBadRequest, err)
+		return
+	}
+	actor := s.principalFromRequest(r)
+	act, err := s.opts.Store.CancelScheduledAction(ctx, id, actor)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	summary := fmt.Sprintf("cancelled scheduled action %s (%s) via web console", act.ID, act.TargetAgent)
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		summary = fmt.Sprintf("%s: %s", summary, logger.RedactSecrets(reason))
+	}
+	_ = s.opts.Store.RecordAudit(ctx, store.AuditEntry{
+		RequestID: logger.RequestIDFromContext(ctx),
+		Actor:     actor,
+		Action:    "scheduled_action.cancel",
+		Target:    act.ID,
+		Status:    "ok",
+		Summary:   summary,
+	})
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"action": act,
+	})
+}

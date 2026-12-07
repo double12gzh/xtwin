@@ -21,6 +21,7 @@ const (
 	ScheduledActionStatusConsumed  = "consumed"
 	ScheduledActionStatusCancelled = "cancelled"
 	ScheduledActionStatusFailed    = "failed"
+	ScheduledActionStatusExpired   = "expired"
 
 	PostCheckStatusNone    = "none"
 	PostCheckStatusPending = "pending"
@@ -32,12 +33,13 @@ const (
 	ReviewVerdictRequestChanges = "REQUEST_CHANGES"
 	ReviewVerdictBlocked        = "BLOCKED"
 
-	defaultScheduledActionKind   = "agent_dispatch"
-	defaultMaxHandoffHops        = 8
-	handoffRoleImplement         = "implement"
-	handoffRoleReview            = "review"
-	reviewVerdictMigrationErrMsg = "review_verdict migration failed"
-	taskReviewColumns            = `id, task_id, coder_agent, reviewed_by, review_sha, verdict, summary, created_at`
+	defaultScheduledActionKind           = "agent_dispatch"
+	defaultMaxHandoffHops                = 8
+	handoffRoleImplement                 = "implement"
+	handoffRoleReview                    = "review"
+	reviewVerdictMigrationErrMsg         = "review_verdict migration failed"
+	scheduledActionExpiryMigrationErrMsg = "scheduled_action_expiry migration failed"
+	taskReviewColumns                    = `id, task_id, coder_agent, reviewed_by, review_sha, verdict, summary, created_at`
 )
 
 // TaskReview represents a persisted three-state code review verdict record for a task commit SHA.
@@ -57,6 +59,19 @@ func migrateReviewVerdictTx(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	return ensureColumnTx(ctx, tx, "tasks", "review_verdict", "TEXT NOT NULL DEFAULT ''")
+}
+
+func migrateScheduledActionExpiryTx(ctx context.Context, tx *sql.Tx) error {
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationScheduledActionExpiry, scheduledActionExpiryMigrationErrMsg); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "scheduled_actions", "expires_at", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_scheduled_actions_expires_at ON scheduled_actions(status, expires_at)`); err != nil {
+		return errcode.ErrInternal.WithMsg(scheduledActionExpiryMigrationErrMsg).Wrap(err)
+	}
+	return nil
 }
 
 // NewTaskReviewID generates a unique `REV-<hex>` identifier.
@@ -139,6 +154,7 @@ type ScheduledAction struct {
 	Prompt            string `json:"prompt"`
 	PayloadJSON       string `json:"payload_json,omitempty"`
 	RunAt             string `json:"run_at"`
+	ExpiresAt         string `json:"expires_at,omitempty"`
 	Status            string `json:"status"`
 	PostCheckDelaySec int    `json:"post_check_delay_sec,omitempty"`
 	PostCheckStatus   string `json:"post_check_status"`
@@ -222,6 +238,20 @@ func NormalizeScheduledActionForInsert(action ScheduledAction, now string) (Sche
 		}
 	}
 	action.RunAt = parsedRunAt.UTC().Format(time.RFC3339)
+	action.ExpiresAt = strings.TrimSpace(action.ExpiresAt)
+	if action.ExpiresAt != "" {
+		parsedExpiresAt, expErr := time.Parse(time.RFC3339Nano, action.ExpiresAt)
+		if expErr != nil {
+			parsedExpiresAt, expErr = time.Parse(time.RFC3339, action.ExpiresAt)
+			if expErr != nil {
+				return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action expires_at %q must be RFC3339", action.ExpiresAt))
+			}
+		}
+		if !parsedExpiresAt.After(parsedRunAt) {
+			return ScheduledAction{}, errcode.ErrParamInvalid.WithMsg("scheduled action expires_at must be after run_at")
+		}
+		action.ExpiresAt = parsedExpiresAt.UTC().Format(time.RFC3339)
+	}
 	action.Status = ScheduledActionStatusPending
 	if action.PostCheckDelaySec < 0 {
 		action.PostCheckDelaySec = 0
@@ -240,7 +270,7 @@ func NormalizeScheduledActionForInsert(action ScheduledAction, now string) (Sche
 	return action, nil
 }
 
-const scheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
+const scheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, expires_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
 
 func scanScheduledActionRow(scanner interface{ Scan(dest ...any) error }) (ScheduledAction, error) {
 	var a ScheduledAction
@@ -253,6 +283,7 @@ func scanScheduledActionRow(scanner interface{ Scan(dest ...any) error }) (Sched
 		&a.Prompt,
 		&a.PayloadJSON,
 		&a.RunAt,
+		&a.ExpiresAt,
 		&a.Status,
 		&a.PostCheckDelaySec,
 		&a.PostCheckStatus,
@@ -276,9 +307,9 @@ func (s *Store) CreateScheduledAction(ctx context.Context, action ScheduledActio
 	}
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO scheduled_actions (`+scheduledActionColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		norm.ID, norm.Kind, norm.TargetAgent, norm.Channel, norm.ThreadID,
-		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.Status,
+		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.ExpiresAt, norm.Status,
 		norm.PostCheckDelaySec, norm.PostCheckStatus, norm.CardRef,
 		norm.CreatedBy, norm.CreatedAt, norm.UpdatedAt,
 	)
@@ -345,7 +376,32 @@ func (s *Store) ListScheduledActions(ctx context.Context, statusFilter string, l
 	return out, rows.Err()
 }
 
-// ClaimDueScheduledActions atomically transitions due `pending` scheduled actions to `consumed` in SQLite so an action never fires twice.
+// ExpireOverdueScheduledActions deterministically transitions pending actions past expires_at to `expired` with zero execution.
+func (s *Store) ExpireOverdueScheduledActions(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	db, err := s.openDB()
+	if err != nil {
+		return 0, err
+	}
+	res, err := db.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = ?,
+		    post_check_status = CASE WHEN post_check_status = ? THEN ? ELSE post_check_status END,
+		    updated_at = ?
+		WHERE status = ? AND expires_at != '' AND expires_at <= ?`,
+		ScheduledActionStatusExpired, PostCheckStatusPending, PostCheckStatusNone, nowStr,
+		ScheduledActionStatusPending, nowStr)
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ClaimDueScheduledActions atomically expires overdue pending actions and transitions due unexpired `pending` actions to `consumed` in SQLite so an action never fires twice.
 func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, limit int) ([]ScheduledAction, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -361,9 +417,20 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, expErr := tx.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = ?,
+		    post_check_status = CASE WHEN post_check_status = ? THEN ? ELSE post_check_status END,
+		    updated_at = ?
+		WHERE status = ? AND expires_at != '' AND expires_at <= ?`,
+		ScheduledActionStatusExpired, PostCheckStatusPending, PostCheckStatusNone, nowStr,
+		ScheduledActionStatusPending, nowStr); expErr != nil {
+		return nil, errcode.ErrInternal.Wrap(expErr)
+	}
+
 	rows, err := tx.QueryContext(ctx,
-		`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? AND run_at <= ? ORDER BY run_at ASC, id ASC LIMIT ?`,
-		ScheduledActionStatusPending, nowStr, limit)
+		`SELECT `+scheduledActionColumns+` FROM scheduled_actions WHERE status = ? AND run_at <= ? AND (expires_at = '' OR expires_at > ?) ORDER BY run_at ASC, id ASC LIMIT ?`,
+		ScheduledActionStatusPending, nowStr, nowStr, limit)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -384,8 +451,8 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 	claimed := make([]ScheduledAction, 0, len(candidates))
 	for _, cand := range candidates {
 		res, updErr := tx.ExecContext(ctx,
-			`UPDATE scheduled_actions SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
-			ScheduledActionStatusConsumed, nowStr, cand.ID, ScheduledActionStatusPending)
+			`UPDATE scheduled_actions SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND (expires_at = '' OR expires_at > ?)`,
+			ScheduledActionStatusConsumed, nowStr, cand.ID, ScheduledActionStatusPending, nowStr)
 		if updErr != nil {
 			return nil, errcode.ErrInternal.Wrap(updErr)
 		}

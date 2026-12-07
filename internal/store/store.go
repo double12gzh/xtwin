@@ -418,6 +418,9 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 	if err := migrateReviewVerdictTx(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateScheduledActionExpiryTx(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}

@@ -12,7 +12,7 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
-const pgScheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
+const pgScheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, expires_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
 
 func scanPGScheduledAction(scanner interface{ Scan(dest ...any) error }) (store.ScheduledAction, error) {
 	var a store.ScheduledAction
@@ -25,6 +25,7 @@ func scanPGScheduledAction(scanner interface{ Scan(dest ...any) error }) (store.
 		&a.Prompt,
 		&a.PayloadJSON,
 		&a.RunAt,
+		&a.ExpiresAt,
 		&a.Status,
 		&a.PostCheckDelaySec,
 		&a.PostCheckStatus,
@@ -44,9 +45,9 @@ func (s *Store) CreateScheduledAction(ctx context.Context, action store.Schedule
 	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_actions (`+pgScheduledActionColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		norm.ID, norm.Kind, norm.TargetAgent, norm.Channel, norm.ThreadID,
-		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.Status,
+		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.ExpiresAt, norm.Status,
 		norm.PostCheckDelaySec, norm.PostCheckStatus, norm.CardRef,
 		norm.CreatedBy, norm.CreatedAt, norm.UpdatedAt,
 	)
@@ -108,7 +109,29 @@ func (s *Store) ListScheduledActions(ctx context.Context, statusFilter string, l
 	return out, rows.Err()
 }
 
-// ClaimDueScheduledActions atomically claims due `pending` actions using `FOR UPDATE SKIP LOCKED` in PostgreSQL.
+// ExpireOverdueScheduledActions deterministically transitions pending actions past expires_at to `expired` with zero execution in PostgreSQL.
+func (s *Store) ExpireOverdueScheduledActions(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = $1,
+		    post_check_status = CASE WHEN post_check_status = $2 THEN $3 ELSE post_check_status END,
+		    updated_at = $4
+		WHERE status = $5 AND expires_at != '' AND expires_at <= $6`,
+		store.ScheduledActionStatusExpired, store.PostCheckStatusPending, store.PostCheckStatusNone, nowStr,
+		store.ScheduledActionStatusPending, nowStr,
+	)
+	if err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ClaimDueScheduledActions atomically expires overdue pending actions and claims due unexpired `pending` actions using `FOR UPDATE SKIP LOCKED` in PostgreSQL.
 func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, limit int) ([]store.ScheduledAction, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -118,11 +141,29 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
 
-	rows, err := s.db.QueryContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, expErr := tx.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = $1,
+		    post_check_status = CASE WHEN post_check_status = $2 THEN $3 ELSE post_check_status END,
+		    updated_at = $4
+		WHERE status = $5 AND expires_at != '' AND expires_at <= $6`,
+		store.ScheduledActionStatusExpired, store.PostCheckStatusPending, store.PostCheckStatusNone, nowStr,
+		store.ScheduledActionStatusPending, nowStr,
+	); expErr != nil {
+		return nil, errcode.ErrInternal.Wrap(expErr)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
 		WITH due AS (
 			SELECT id
 			FROM scheduled_actions
-			WHERE status = $1 AND run_at <= $2
+			WHERE status = $1 AND run_at <= $2 AND (expires_at = '' OR expires_at > $2)
 			ORDER BY run_at ASC, id ASC
 			LIMIT $3
 			FOR UPDATE SKIP LOCKED
@@ -132,24 +173,30 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 		FROM due
 		WHERE sa.id = due.id
 		RETURNING sa.id, sa.kind, sa.target_agent, sa.channel, sa.thread_id, sa.prompt, sa.payload_json,
-		          sa.run_at, sa.status, sa.post_check_delay_sec, sa.post_check_status, sa.card_ref,
+		          sa.run_at, sa.expires_at, sa.status, sa.post_check_delay_sec, sa.post_check_status, sa.card_ref,
 		          sa.created_by, sa.created_at, sa.updated_at`,
 		store.ScheduledActionStatusPending, nowStr, limit, store.ScheduledActionStatusConsumed, nowStr,
 	)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	defer rows.Close()
-
 	claimed := make([]store.ScheduledAction, 0, 4)
 	for rows.Next() {
 		a, scanErr := scanPGScheduledAction(rows)
 		if scanErr != nil {
+			_ = rows.Close()
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}
 		claimed = append(claimed, a)
 	}
-	return claimed, rows.Err()
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	return claimed, nil
 }
 
 // CancelScheduledAction cancels a `pending` scheduled action cleanly before execution in PostgreSQL.

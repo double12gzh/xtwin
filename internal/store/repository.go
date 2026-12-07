@@ -263,6 +263,7 @@ type ScheduledActionStore interface {
 	GetScheduledAction(ctx context.Context, id string) (ScheduledAction, error)
 	ListScheduledActions(ctx context.Context, statusFilter string, limit int) ([]ScheduledAction, error)
 	ClaimDueScheduledActions(ctx context.Context, now time.Time, limit int) ([]ScheduledAction, error)
+	ExpireOverdueScheduledActions(ctx context.Context, now time.Time) (int64, error)
 	CancelScheduledAction(ctx context.Context, id, actor string) (ScheduledAction, error)
 	MarkScheduledActionFailed(ctx context.Context, id string) (ScheduledAction, error)
 	BindScheduledActionCardRef(ctx context.Context, id, cardRef string) error

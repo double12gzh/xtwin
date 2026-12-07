@@ -120,6 +120,7 @@ func classifyMetricRoute(rawPath string) string {
 		"/api/overview", "/api/doctor", "/api/chat", "/api/gate",
 		"/api/approvals", "/api/usage", "/api/security/scan", "/api/audit", "/api/jobs",
 		routeV1Effects, routeV1Deferred, "/api/v1/deferred/replay",
+		routeV1ScheduledActions, routeV1Tasks,
 		routeV1KBSearch, routeV1KBSync, routeV1KBLint, routeV1KBDrafts:
 		return rawPath
 	}
@@ -134,6 +135,8 @@ func classifyMetricRoute(rawPath string) string {
 		return "/api/jobs/run"
 	case strings.HasPrefix(rawPath, "/api/v1/effects/") && strings.HasSuffix(rawPath, "/reconcile"):
 		return "/api/v1/effects/reconcile"
+	case strings.HasPrefix(rawPath, "/api/v1/scheduled-actions/") && strings.HasSuffix(rawPath, "/cancel"):
+		return "/api/v1/scheduled-actions/cancel"
 	case strings.HasPrefix(rawPath, "/api/v1/why/"):
 		return "/api/v1/why/{ref}"
 	case rawPath == "/api/v1/route/dry-run":

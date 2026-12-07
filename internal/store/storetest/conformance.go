@@ -1136,6 +1136,37 @@ func runScheduledActionsAndTaskHandoffConformance(ctx context.Context, t *testin
 	}
 	_, _ = repo.CompleteScheduledActionPostCheck(ctx, shortAct.ID, store.PostCheckStatusPassed)
 
+	// Expiry guard conformance: overdue pending actions transition to expired with 0 executions.
+	expAct, err := repo.CreateScheduledAction(ctx, store.ScheduledAction{
+		Kind:              "agent_dispatch",
+		TargetAgent:       "ops-bot",
+		Prompt:            "Overdue expired action",
+		RunAt:             now.Add(-10 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:         now.Add(-2 * time.Minute).Format(time.RFC3339),
+		PostCheckDelaySec: 60,
+		CreatedBy:         "ops-user",
+	})
+	if err != nil {
+		t.Fatalf("CreateScheduledAction(expired) failed: %v", err)
+	}
+	expCount, err := repo.ExpireOverdueScheduledActions(ctx, now)
+	if err != nil || expCount < 1 {
+		t.Fatalf("ExpireOverdueScheduledActions failed: count=%d err=%v", expCount, err)
+	}
+	gotExp, err := repo.GetScheduledAction(ctx, expAct.ID)
+	if err != nil || gotExp.Status != store.ScheduledActionStatusExpired || gotExp.PostCheckStatus != store.PostCheckStatusNone {
+		t.Fatalf("expected expired scheduled action, got %+v err=%v", gotExp, err)
+	}
+	expClaimed, err := repo.ClaimDueScheduledActions(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("ClaimDueScheduledActions after expiry failed: %v", err)
+	}
+	for _, c := range expClaimed {
+		if c.ID == expAct.ID {
+			t.Fatalf("expired action %s must never be claimed", expAct.ID)
+		}
+	}
+
 	// Task handoff conformance (hop_count, coder_agent, distinct reviewer, maxHops gate).
 	ht, err := repo.CreateTask(ctx, "Handoff conformance task", "coder-a", store.TaskStatusOpen, "cli", "", "req-conf-ho")
 	if err != nil {

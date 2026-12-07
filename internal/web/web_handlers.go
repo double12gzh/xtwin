@@ -325,3 +325,31 @@ func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 		"items": items,
 	})
 }
+
+func (s *Server) handleTasksList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
+	var (
+		items []store.Task
+		err   error
+	)
+	if status != "" {
+		items, err = s.opts.Store.ListTasksByStatus(ctx, status, limit)
+	} else {
+		items, err = s.opts.Store.ListTasks(ctx, limit)
+	}
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	outStatus := status
+	if outStatus == "" {
+		outStatus = store.EffectFilterAll
+	}
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"status": outStatus,
+		"count":  len(items),
+		"items":  items,
+	})
+}
