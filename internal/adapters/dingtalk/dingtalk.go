@@ -61,6 +61,7 @@ const (
 	sendAsBot              = "bot"
 	replyModeQuote         = "quote"
 	replyModeSend          = "send"
+	msgFormatMarkdown      = "markdown"
 	kindAtMe               = "at-me"
 	kindSender             = "sender"
 	kindGroup              = "group"
@@ -410,7 +411,7 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 		return nil, errcode.ErrParamMissing.WithMsg("dingtalk Send requires threadID (conversation_id or dm:<openDingTalkId>) or channels.dingtalk.default_chat_id")
 	}
 
-	if format == "markdown" {
+	if format == msgFormatMarkdown {
 		args = append(args, "--markdown", text)
 	} else {
 		args = append(args, "--text", text)

@@ -1510,7 +1510,7 @@ func (c *Channel) isBotAlertMessage(item map[string]any, senderDenyRe *regexp.Re
 	}
 	msgType := strings.ToLower(strings.TrimSpace(firstNonEmptyString(item["msgtype"], item["msgType"], item["type"])))
 	switch msgType {
-	case "interactivecard", "actioncard", "card", "markdown":
+	case "interactivecard", "actioncard", "card", msgFormatMarkdown:
 		return true
 	}
 	if firstNonEmptyString(item["robotCode"], item["robot_code"], item["chatbotUserId"], item["senderChatbotUserId"], item["cardBizId"], item["templateId"]) != "" {
@@ -1556,7 +1556,7 @@ func extractAlertCardSnippet(item map[string]any) string {
 		}
 	}
 	title := firstMapString(containers, "title", "cardTitle", "header")
-	body := firstMapString(containers, "markdown", "summary", "body", "description", "text", "content")
+	body := firstMapString(containers, msgFormatMarkdown, "summary", "body", "description", "text", "content")
 	if title != "" && body != "" && !strings.Contains(body, title) {
 		return title + ": " + body
 	}

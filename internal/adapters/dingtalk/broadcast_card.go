@@ -243,7 +243,7 @@ func BuildWebhookMarkdownPayload(title, text string, atUserIDs []string) Webhook
 	}
 
 	payload := WebhookMarkdownPayload{
-		MsgType: "markdown",
+		MsgType: msgFormatMarkdown,
 		Markdown: WebhookMarkdownContent{
 			Title: cleanTitle,
 			Text:  bodyText,
