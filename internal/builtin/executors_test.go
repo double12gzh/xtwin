@@ -633,3 +633,54 @@ func TestCLIExecutorPrefersWorkspaceRootOverAmbientGitCheckout(t *testing.T) {
 		t.Fatalf("expected ErrSecurityHighRisk when falling back to ambient checkout with http.extraheader, got %v", err)
 	}
 }
+
+func TestCLIExecutorWiresCommandGuardPathAndStripsAmbientToken(t *testing.T) {
+	t.Setenv(config.EnvOutboxAuthToken, "ambient-leaked-token")
+	workerBin := filepath.Join(t.TempDir(), "worker-bin")
+	if err := os.MkdirAll(workerBin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ex := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: t.TempDir(),
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "printf '%s|%s' \"$PATH\" \"${XTWIN_OUTBOX_AUTH_TOKEN:-}\""},
+			Timeout: "5s",
+		},
+	})
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		RenderedPrompt: "ping",
+		Metadata: map[string]string{
+			config.MetaKeyWorkerBinDir: workerBin,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	parts := strings.SplitN(res.Output, "|", 2)
+	if len(parts) != 2 {
+		t.Fatalf("unexpected output %q", res.Output)
+	}
+	if !strings.HasPrefix(parts[0], workerBin+string(os.PathListSeparator)) {
+		t.Fatalf("expected PATH to start with %q, got %q", workerBin, parts[0])
+	}
+	if parts[1] != "" {
+		t.Fatalf("expected ambient %s stripped, got %q", config.EnvOutboxAuthToken, parts[1])
+	}
+
+	resAuth, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		RenderedPrompt: "ping",
+		Metadata: map[string]string{
+			config.MetaKeyWorkerBinDir:    workerBin,
+			config.MetaKeyOutboxAuthToken: "valid-one-time-token",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute with auth token failed: %v", err)
+	}
+	if !strings.HasSuffix(resAuth.Output, "|valid-one-time-token") {
+		t.Fatalf("expected explicit outbox token propagated, got %q", resAuth.Output)
+	}
+}

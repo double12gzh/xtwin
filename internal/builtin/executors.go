@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -605,20 +606,35 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	}
 	defer release()
 
-	cmd := exec.CommandContext(runCtx, c.cfg.Command[0], c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
+	workerBinDir := strings.TrimSpace(req.Metadata[config.MetaKeyWorkerBinDir])
+	if workerBinDir == "" && c.cfg.Env != nil {
+		workerBinDir = strings.TrimSpace(c.cfg.Env[config.EnvWorkerBinDir])
+	}
+	binPath := c.cfg.Command[0]
+	if workerBinDir != "" && !strings.ContainsAny(binPath, "/\\") {
+		shimCandidate := filepath.Join(workerBinDir, binPath)
+		if info, statErr := os.Stat(shimCandidate); statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			binPath = shimCandidate
+		}
+	}
+
+	cmd := exec.CommandContext(runCtx, binPath, c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
 	if effectiveCWD != "" {
 		cmd.Dir = effectiveCWD
 	}
-	cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
+	env := config.StripEnvVars(gitutil.CleanGitEnv(os.Environ()), config.EnvOutboxAuthToken)
+	env = append(env,
 		"XTWIN_AGENT="+req.AgentName,
 		"XTWIN_REQUEST_ID="+req.RequestID,
 		"XTWIN_THREAD_ID="+req.ThreadID,
 	)
 	for k, v := range c.cfg.Env {
 		if strings.TrimSpace(k) != "" {
-			cmd.Env = append(cmd.Env, k+"="+v)
+			env = append(env, k+"="+v)
 		}
 	}
+	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
+	cmd.Env = config.ApplyCommandGuardEnv(env, workerBinDir, outboxToken)
 	cmd.Stdin = strings.NewReader(req.RenderedPrompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

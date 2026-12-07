@@ -499,24 +499,60 @@ func TestGroupTopicChainSessionKeyIsolationAndReset(t *testing.T) {
 	}
 }
 
-func TestPiExecutorAcquiresSubprocessSlot(t *testing.T) {
+func TestPiExecutorAcquiresAgentConcurrencySlotAndSkipsSubprocessBudget(t *testing.T) {
 	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
 	ex.runner = &stubRunner{
 		stream: `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}` + "\n" + `{"type":"agent_settled","aborted":false}`,
 	}
-	var acquires, releases int
-	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), func(_ context.Context, interactive bool) (func(), error) {
-		if !interactive {
-			t.Error("expected interactive=true")
+	var agentAcquires, agentReleases, subAcquires int
+	ctx := sdk.WithSubprocessLimiter(sdk.WithInteractiveExecution(context.Background(), true), func(_ context.Context, _ bool) (func(), error) {
+		subAcquires++
+		return func() {}, nil
+	})
+	ctx = config.WithAgentConcurrencyLimiter(ctx, func(_ context.Context, agentName string) (func(), error) {
+		if agentName != "coder" {
+			t.Errorf("expected agentName=coder, got %q", agentName)
 		}
-		acquires++
-		return func() { releases++ }, nil
+		agentAcquires++
+		return func() { agentReleases++ }, nil
 	})
 	if _, err := ex.Execute(ctx, sdk.DispatchRequest{AgentName: "coder", RenderedPrompt: "hi"}); err != nil {
 		t.Fatalf("Execute failed: %v", err)
 	}
-	if acquires != 1 || releases != 1 {
-		t.Fatalf("expected 1 subprocess acquire/release in PiExecutor, got acquires=%d releases=%d", acquires, releases)
+	if agentAcquires != 1 || agentReleases != 1 {
+		t.Fatalf("expected 1 agent concurrency acquire/release in PiExecutor, got acquires=%d releases=%d", agentAcquires, agentReleases)
+	}
+	if subAcquires != 0 {
+		t.Fatalf("expected PiExecutor not to acquire leaf SubprocessBudget, got %d acquires", subAcquires)
+	}
+}
+
+func TestPiBuildEnvPrependsWorkerBinAndStripsAmbientOutboxToken(t *testing.T) {
+	t.Setenv(config.EnvOutboxAuthToken, "ambient-leaked-token")
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	workerBin := filepath.Join(t.TempDir(), "worker-bin")
+
+	env := ex.buildEnv(sdk.DispatchRequest{
+		RequestID: "req-env-1",
+		AgentName: "coder",
+		Metadata: map[string]string{
+			config.MetaKeyWorkerBinDir: workerBin,
+		},
+	})
+	var pathVal, tokenVal string
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "PATH=") {
+			pathVal = strings.TrimPrefix(entry, "PATH=")
+		}
+		if strings.HasPrefix(entry, config.EnvOutboxAuthToken+"=") {
+			tokenVal = strings.TrimPrefix(entry, config.EnvOutboxAuthToken+"=")
+		}
+	}
+	if !strings.HasPrefix(pathVal, workerBin+string(os.PathListSeparator)) {
+		t.Fatalf("expected PATH to start with %q, got %q", workerBin, pathVal)
+	}
+	if tokenVal != "" {
+		t.Fatalf("expected ambient %s to be stripped, got %q", config.EnvOutboxAuthToken, tokenVal)
 	}
 }
 

@@ -3,11 +3,17 @@ package kernel
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -108,8 +114,37 @@ func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.E
 	if strings.TrimSpace(req.AgentName) != "" {
 		ctx = sdk.WithAgentName(ctx, req.AgentName)
 	}
+	if limiter := e.AgentConcurrencyLimiter(); limiter != nil && config.AgentConcurrencyLimiterFromContext(ctx) == nil {
+		ctx = config.WithAgentConcurrencyLimiter(ctx, limiter.Acquire)
+	}
 	ctx = e.withSubprocessContext(ctx, interactive)
-	return execImpl.Execute(ctx, req)
+
+	var (
+		guardMgr *CommandGuardManager
+		minted   string
+	)
+	if mgr := e.commandGuardManager(ctx); mgr != nil {
+		if err := mgr.EnsureShims(); err != nil {
+			return sdk.DispatchResult{}, err
+		}
+		guardMgr = mgr
+		req.Metadata = cloneMetadataMap(req.Metadata)
+		req.Metadata[config.MetaKeyWorkerBinDir] = mgr.WorkerBinDir()
+		if IsOutboxCommandAuthorized(ctx) {
+			tok, err := mgr.MintOutboxAuthToken()
+			if err != nil {
+				return sdk.DispatchResult{}, err
+			}
+			minted = tok
+			req.Metadata[config.MetaKeyOutboxAuthToken] = tok
+		}
+	}
+
+	res, err := execImpl.Execute(ctx, req)
+	if minted != "" && guardMgr != nil {
+		_ = guardMgr.RevokeOutboxAuthToken(minted)
+	}
+	return res, err
 }
 
 // AttachSubprocessContext attaches the Engine's SubprocessBudget limiter (when unset on ctx)
@@ -162,4 +197,141 @@ func (e *Engine) SetSubprocessBudget(b *SubprocessBudget) {
 	e.procBudgetMu.Lock()
 	e.procBudget = b
 	e.procBudgetMu.Unlock()
+}
+
+type engineBudgetExtras struct {
+	mu           sync.Mutex
+	agentLimiter *AgentConcurrencyLimiter
+	commandGuard *CommandGuardManager
+	tempGuardDir string
+}
+
+var (
+	engineExtrasMu sync.Mutex
+	engineExtras   = make(map[weak.Pointer[Engine]]*engineBudgetExtras)
+)
+
+func getEngineBudgetExtras(e *Engine) *engineBudgetExtras {
+	if e == nil {
+		return nil
+	}
+	wp := weak.Make(e)
+	engineExtrasMu.Lock()
+	defer engineExtrasMu.Unlock()
+	if ex, ok := engineExtras[wp]; ok {
+		return ex
+	}
+	ex := &engineBudgetExtras{}
+	engineExtras[wp] = ex
+	runtime.AddCleanup(e, func(target weak.Pointer[Engine]) {
+		engineExtrasMu.Lock()
+		removed := engineExtras[target]
+		delete(engineExtras, target)
+		engineExtrasMu.Unlock()
+		if removed != nil && removed.tempGuardDir != "" {
+			_ = os.RemoveAll(removed.tempGuardDir)
+		}
+	}, wp)
+	return ex
+}
+
+// AgentConcurrencyLimiter returns the Engine's per-agent concurrency limiter,
+// lazily initializing one from e.cfg when unset.
+func (e *Engine) AgentConcurrencyLimiter() *AgentConcurrencyLimiter {
+	if e == nil {
+		return nil
+	}
+	ex := getEngineBudgetExtras(e)
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	if ex.agentLimiter == nil {
+		ex.agentLimiter = NewAgentConcurrencyLimiterFromConfig(e.cfg)
+	}
+	return ex.agentLimiter
+}
+
+// SetAgentConcurrencyLimiter attaches a custom per-agent concurrency limiter to Engine.
+func (e *Engine) SetAgentConcurrencyLimiter(l *AgentConcurrencyLimiter) {
+	if e == nil {
+		return
+	}
+	ex := getEngineBudgetExtras(e)
+	ex.mu.Lock()
+	ex.agentLimiter = l
+	ex.mu.Unlock()
+}
+
+// CommandGuardManager returns the Engine's declarative command-guard shim manager,
+// lazily initializing it when workspace paths or explicit command_guards are configured.
+func (e *Engine) CommandGuardManager() *CommandGuardManager {
+	return e.commandGuardManager(context.Background())
+}
+
+func (e *Engine) commandGuardManager(ctx context.Context) *CommandGuardManager {
+	if e == nil {
+		return nil
+	}
+	ex := getEngineBudgetExtras(e)
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	if ex.commandGuard != nil {
+		return ex.commandGuard
+	}
+	if e.cfg == nil {
+		return nil
+	}
+
+	var dataDir string
+	if d := strings.TrimSpace(e.cfg.Workspace.DataDir); d != "" {
+		dataDir = d
+	} else if ws := strings.TrimSpace(e.cfg.WorkspaceRoot); ws != "" {
+		dataDir = filepath.Join(ws, "data")
+	}
+
+	if dataDir == "" {
+		if len(e.cfg.CommandGuards) == 0 {
+			return nil
+		}
+		tmpDir, err := os.MkdirTemp("", "xtwin-command-guard-*")
+		if err != nil {
+			logger.Warn(ctx, "failed to create temporary command guard directory", zap.Error(err))
+			return nil
+		}
+		ex.tempGuardDir = tmpDir
+		dataDir = tmpDir
+	}
+
+	mgr, err := NewCommandGuardManager(
+		filepath.Join(dataDir, "worker-bin"),
+		filepath.Join(dataDir, "worker-tokens"),
+		e.cfg.CommandGuards,
+	)
+	if err != nil {
+		logger.Warn(ctx, "failed to initialize command guard manager", zap.Error(err))
+		return nil
+	}
+	ex.commandGuard = mgr
+	return mgr
+}
+
+// SetCommandGuardManager attaches a custom CommandGuardManager to Engine.
+func (e *Engine) SetCommandGuardManager(m *CommandGuardManager) {
+	if e == nil {
+		return
+	}
+	ex := getEngineBudgetExtras(e)
+	ex.mu.Lock()
+	ex.commandGuard = m
+	ex.mu.Unlock()
+}
+
+func cloneMetadataMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return make(map[string]string, 2)
+	}
+	out := make(map[string]string, len(in)+2)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }

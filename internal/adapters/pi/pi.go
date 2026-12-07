@@ -103,6 +103,14 @@ func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStor
 // Name returns "pi".
 func (e *Executor) Name() string { return defaultExecutorName }
 
+// SetRunner overrides the underlying subprocess stream Runner (primarily for testing or custom transports).
+func (e *Executor) SetRunner(r Runner) {
+	if e == nil || r == nil {
+		return
+	}
+	e.runner = r
+}
+
 // ResolvedDialect resolves "auto" into DialectPi or DialectOMP based on cli_bin.
 func (e *Executor) ResolvedDialect() string {
 	switch strings.ToLower(strings.TrimSpace(e.cfg.Dialect)) {
@@ -178,10 +186,11 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		parsed   parsedStream
 		parseErr error
 	)
-	release, acqErr := sdk.AcquireSubprocess(runCtx)
+	release, acqErr := config.AcquireAgentConcurrency(runCtx, req.AgentName)
 	if acqErr != nil {
 		return sdk.DispatchResult{}, acqErr
 	}
+	defer release()
 	stderr, runErr := e.runner.Run(runCtx, spec, func(stdout io.Reader) error {
 		parsed, parseErr = parseJSONLStream(stdout, func(status string) {
 			sdk.ReportProgress(runCtx, status)
@@ -465,7 +474,8 @@ func (e *Executor) withTimeout(ctx context.Context) (context.Context, context.Ca
 }
 
 func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
-	env := append(gitutil.CleanGitEnv(os.Environ()),
+	env := config.StripEnvVars(gitutil.CleanGitEnv(os.Environ()), config.EnvOutboxAuthToken)
+	env = append(env,
 		"XTWIN_AGENT="+req.AgentName,
 		"XTWIN_REQUEST_ID="+req.RequestID,
 		"PI_NO_TITLE=1",
@@ -475,7 +485,9 @@ func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
 			env = append(env, k+"="+v)
 		}
 	}
-	return env
+	workerBinDir := firstNonEmpty(req.Metadata[config.MetaKeyWorkerBinDir], e.cfg.Env[config.EnvWorkerBinDir])
+	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
+	return config.ApplyCommandGuardEnv(env, workerBinDir, outboxToken)
 }
 
 func (e *Executor) lockSession(sessionKey string) func() {

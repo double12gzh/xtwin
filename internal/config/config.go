@@ -131,6 +131,7 @@ type AgentConfig struct {
 	CWD              string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
 	Model            string            `json:"model,omitempty" yaml:"model,omitempty"`
 	Tools            []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	MaxConcurrent    int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
 	Env              map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
@@ -752,6 +753,7 @@ type Config struct {
 	RemoteNodes   map[string]RemoteNodeConfig `json:"remote_nodes,omitempty" yaml:"remote_nodes,omitempty"`
 	Plugins       []sdk.PluginManifest        `json:"plugins,omitempty" yaml:"plugins,omitempty"`
 	MCPServers    []MCPServerConfig           `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
+	CommandGuards []CommandGuardConfig        `json:"command_guards,omitempty" yaml:"command_guards,omitempty"`
 	WorkspaceRoot string                      `json:"workspace_root" yaml:"-"`
 	ConfigPath    string                      `json:"config_path" yaml:"-"`
 }
