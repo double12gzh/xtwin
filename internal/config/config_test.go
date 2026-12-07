@@ -762,3 +762,47 @@ executor:
 		t.Fatalf("expected ErrConfigInvalid for negative sla_reminder_intervals, got %v", err)
 	}
 }
+
+func TestLoadExpandsYAMLStringEnvPlaceholdersSafely(t *testing.T) {
+	ws := t.TempDir()
+	t.Setenv("TEST_THREAD_ID", "cid_expanded_123")
+	t.Setenv("TEST_NODE_HOST", "build-node-1.internal.example")
+
+	cfgYAML := `version: "1"
+preset: team
+workspace:
+  name: env-expand-ws
+gate:
+  mode: ALL_MANUAL
+roles:
+  default: triage
+agents:
+  triage:
+    route_prefix: /triage
+    match_threads:
+      - "${TEST_THREAD_ID}"
+      - "${UNSET_PLACEHOLDER_VAR}"
+remote_nodes:
+  build-node-1:
+    host: "${TEST_NODE_HOST}"
+    user: deploy
+    allowed_repo_roots:
+      - /srv/repos
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	threads := cfg.Agents["triage"].MatchThreads
+	if len(threads) != 2 || threads[0] != "cid_expanded_123" || threads[1] != "${UNSET_PLACEHOLDER_VAR}" {
+		t.Fatalf("unexpected expanded match_threads: %#v", threads)
+	}
+	if cfg.RemoteNodes["build-node-1"].Host != "build-node-1.internal.example" {
+		t.Fatalf("expected remote_nodes.build-node-1.host expanded, got %q", cfg.RemoteNodes["build-node-1"].Host)
+	}
+}

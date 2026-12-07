@@ -606,17 +606,41 @@ type TrackersConfig struct {
 	FeishuBase *FeishuBaseTrackerConfig `json:"feishu_base,omitempty" yaml:"feishu_base,omitempty"`
 }
 
+// CronJobConfig declares a 5-field timezone-aware cron job in config.yaml for solo/local scheduling.
+type CronJobConfig struct {
+	Name        string `json:"name" yaml:"name"`
+	Schedule    string `json:"schedule" yaml:"schedule"`
+	Timezone    string `json:"timezone,omitempty" yaml:"timezone,omitempty"`
+	TargetAgent string `json:"target_agent,omitempty" yaml:"target_agent,omitempty"`
+	Prompt      string `json:"prompt" yaml:"prompt"`
+	Channel     string `json:"channel,omitempty" yaml:"channel,omitempty"`
+	ThreadID    string `json:"thread_id,omitempty" yaml:"thread_id,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+}
+
+// IsEnabled reports whether the cron job is enabled (defaults to true when omitted).
+func (c CronJobConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
 // SchedulerConfig configures the unified 0-Token background job runner in `xtwin serve`.
 type SchedulerConfig struct {
-	Enabled                  bool     `json:"enabled" yaml:"enabled"`
-	PRReconcileInterval      string   `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
-	TrackerWatchInterval     string   `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
-	WatchdogInterval         string   `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
-	RadarAutoResolveInterval string   `json:"radar_auto_resolve_interval,omitempty" yaml:"radar_auto_resolve_interval,omitempty"`
-	RadarDigestEnabled       bool     `json:"radar_digest_enabled,omitempty" yaml:"radar_digest_enabled,omitempty"`
-	AlertCooldown            string   `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
-	CleanupWorktree          bool     `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
-	SLAReminderIntervals     []string `json:"sla_reminder_intervals,omitempty" yaml:"sla_reminder_intervals,omitempty"`
+	Enabled                  bool                `json:"enabled" yaml:"enabled"`
+	PRReconcileInterval      string              `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
+	TrackerWatchInterval     string              `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
+	WatchdogInterval         string              `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
+	RadarAutoResolveInterval string              `json:"radar_auto_resolve_interval,omitempty" yaml:"radar_auto_resolve_interval,omitempty"`
+	RadarDigestEnabled       bool                `json:"radar_digest_enabled,omitempty" yaml:"radar_digest_enabled,omitempty"`
+	AlertCooldown            string              `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
+	CleanupWorktree          bool                `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
+	SLAReminderIntervals     []string            `json:"sla_reminder_intervals,omitempty" yaml:"sla_reminder_intervals,omitempty"`
+	PostCheckCommand         []string            `json:"post_check_command,omitempty" yaml:"post_check_command,omitempty"`
+	PostCheckCommands        map[string][]string `json:"post_check_commands,omitempty" yaml:"post_check_commands,omitempty"`
+	PostCheckTimeout         string              `json:"post_check_timeout,omitempty" yaml:"post_check_timeout,omitempty"`
+	CronJobs                 []CronJobConfig     `json:"cron_jobs,omitempty" yaml:"cron_jobs,omitempty"`
 }
 
 var defaultSLAReminderIntervals = []time.Duration{8 * time.Minute, 30 * time.Minute}
@@ -1250,9 +1274,17 @@ func Load(workspaceDir, explicitConfigPath string) (*Config, error) {
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed to read config: %v", err)).Wrap(err)
 	}
 
-	var cfg Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", cfgPath, err)).Wrap(err)
+	}
+	expandYAMLStringEnvPlaceholders(&doc)
+
+	var cfg Config
+	if doc.Kind != 0 {
+		if err := doc.Decode(&cfg); err != nil {
+			return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", cfgPath, err)).Wrap(err)
+		}
 	}
 
 	cfg.WorkspaceRoot = wsRoot
@@ -2193,4 +2225,35 @@ func (c *Config) CodeRoots() []string {
 		out = append(out, abs)
 	}
 	return out
+}
+
+var reYAMLEnvPlaceholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandYAMLStringEnvPlaceholders expands ${VAR_NAME} placeholders inside YAML string scalar values
+// when the corresponding environment variable is set and non-empty (leaving unset placeholders intact
+// for offline verification and preventing YAML structural injection).
+func expandYAMLStringEnvPlaceholders(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			expandYAMLStringEnvPlaceholders(child)
+		}
+	case yaml.MappingNode:
+		for i := 1; i < len(node.Content); i += 2 {
+			expandYAMLStringEnvPlaceholders(node.Content[i])
+		}
+	case yaml.ScalarNode:
+		if (node.Tag == "!!str" || node.Tag == "") && strings.Contains(node.Value, "${") {
+			node.Value = reYAMLEnvPlaceholder.ReplaceAllStringFunc(node.Value, func(match string) string {
+				name := match[2 : len(match)-1]
+				if val, ok := os.LookupEnv(name); ok && strings.TrimSpace(val) != "" {
+					return val
+				}
+				return match
+			})
+		}
+	}
 }
