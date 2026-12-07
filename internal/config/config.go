@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1636,6 +1637,9 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	if cfg.Executors.Multica != nil {
+		if v := strings.TrimSpace(os.Getenv("MULTICA_PROFILE")); v != "" {
+			cfg.Executors.Multica.Profile = v
+		}
 		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_ID")); v != "" {
 			cfg.Executors.Multica.WorkspaceID = v
 		}
@@ -1645,6 +1649,30 @@ func applyEnvOverrides(cfg *Config) {
 		if v := strings.TrimSpace(os.Getenv("MULTICA_CLI_COMMAND")); v != "" {
 			cfg.Executors.Multica.CLIBin = v
 		}
+	}
+	for name, rn := range cfg.RemoteNodes {
+		prefix := "XTWIN_NODE_" + strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_")) + "_"
+		if v := strings.TrimSpace(os.Getenv(prefix + "HOST")); v != "" {
+			rn.Host = v
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "USER")); v != "" {
+			rn.User = v
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "PORT")); v != "" {
+			if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
+				rn.Port = p
+			}
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "XTWIN_BIN")); v != "" {
+			rn.XTwinBin = v
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
+			rn.AllowedRepoRoots = ParseCSV(v)
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_WORKTREE_ROOTS")); v != "" {
+			rn.AllowedWorktreeRoots = ParseCSV(v)
+		}
+		cfg.RemoteNodes[name] = rn
 	}
 	if cfg.Executors.Pi != nil {
 		if v := strings.TrimSpace(os.Getenv("PI_CLI_COMMAND")); v != "" {
