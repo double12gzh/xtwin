@@ -652,20 +652,19 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 
 	untrusted := nonEmpty(payload.Prompt, apr.Subject)
-	ownerNote := strings.TrimSpace(nonEmpty(act.Metadata[metaKeyOwnerDecisionNote], nonEmpty(act.EditedDraftReply, act.Metadata["context_value"])))
 	if payload.Metadata[metaKeyDecisionGate] == metaFlagTrue {
 		meta["approved_by_owner"] = metaFlagTrue
 		meta["decision_approved"] = metaFlagTrue
 		if meta["intent"] == "" || meta["intent"] == IntentDecision {
 			meta["intent"] = nonEmpty(payload.Metadata[metaKeyDecisionDownstream], IntentTriage)
 		}
-	}
-	if ownerNote != "" {
-		meta[metaKeyOwnerDecisionNote] = ownerNote
-		if untrusted != "" {
-			untrusted = untrusted + "\n\n[Owner Decision Note]\n" + ownerNote
-		} else {
-			untrusted = ownerNote
+		if ownerNote := strings.TrimSpace(nonEmpty(act.Metadata[metaKeyOwnerDecisionNote], nonEmpty(act.EditedDraftReply, act.Metadata["context_value"]))); ownerNote != "" {
+			meta[metaKeyOwnerDecisionNote] = ownerNote
+			if untrusted != "" {
+				untrusted = untrusted + "\n\n[Owner Decision Note]\n" + ownerNote
+			} else {
+				untrusted = ownerNote
+			}
 		}
 	}
 	if e.plugins != nil {

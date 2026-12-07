@@ -439,3 +439,87 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 		t.Fatalf("expected owner_decision_note in downstream UntrustedContent, got %q", capExec.lastReq.UntrustedContent)
 	}
 }
+
+func TestNonDecisionTaskDispatchIgnoresOwnerDecisionNote(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Version: "1",
+		Preset:  config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			Name:         "non-decision-task-dispatch",
+			TaskIDPrefix: "N",
+			DataDir:      filepath.Join(ws, "data"),
+			LogDir:       filepath.Join(ws, "logs"),
+		},
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"ou_owner"}},
+		Roles:    config.RolesConfig{Default: "sre"},
+		Agents:   map[string]config.AgentConfig{"sre": {RoutePrefix: "/sre"}},
+		Executor: config.ExecutorConfig{Type: "echo", RenderMode: "markdown"},
+	}
+
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, cfg.Workspace.TaskIDPrefix, cfg.Gate.Mode, cfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	capExec := &capturePromptExecutor{}
+	mockCh := &mockRadarInteractiveChannel{name: "feishu"}
+	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec, channels: []sdk.Channel{mockCh}})
+
+	for _, tc := range []struct {
+		name  string
+		event sdk.ActionEvent
+	}{
+		{
+			name: "edited_draft_reply",
+			event: sdk.ActionEvent{
+				Action:           sdk.ApprovalActionApprove,
+				ActorID:          "ou_owner",
+				Channel:          "feishu",
+				EditedDraftReply: "INJECTED_VIA_EDITED_DRAFT",
+			},
+		},
+		{
+			name: "context_value",
+			event: sdk.ActionEvent{
+				Action:   sdk.ApprovalActionApprove,
+				ActorID:  "ou_owner",
+				Channel:  "feishu",
+				Metadata: map[string]string{"context_value": "INJECTED_VIA_CONTEXT_VALUE"},
+			},
+		},
+		{
+			name: "owner_decision_note",
+			event: sdk.ActionEvent{
+				Action:   sdk.ApprovalActionApprove,
+				ActorID:  "ou_owner",
+				Channel:  "feishu",
+				Metadata: map[string]string{metaKeyOwnerDecisionNote: "INJECTED_VIA_OWNER_NOTE"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apr, reqErr := eng.RequestApproval(ctx, store.ApprovalKindTaskDispatch, "sre", "Check pod restarts", ApprovalPayload{
+				Prompt: "inspect order-api restarts",
+			}, "feishu", "oc_ops_group")
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			ev := tc.event
+			ev.ApprovalID = apr.ID
+			out, actErr := eng.HandleAction(ctx, ev)
+			if actErr != nil || out.Status != store.ApprovalApproved {
+				t.Fatalf("expected approval to succeed, got out=%+v err=%v", out, actErr)
+			}
+			if capExec.lastReq.UntrustedContent != "inspect order-api restarts" {
+				t.Fatalf("expected unmodified UntrustedContent, got %q", capExec.lastReq.UntrustedContent)
+			}
+			if _, ok := capExec.lastReq.Metadata[metaKeyOwnerDecisionNote]; ok {
+				t.Fatalf("unexpected %s in metadata: %#v", metaKeyOwnerDecisionNote, capExec.lastReq.Metadata)
+			}
+		})
+	}
+}
