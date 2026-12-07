@@ -32,19 +32,23 @@ var (
 )
 
 const (
-	a2uiProtocolVersion   = "v1.0"
-	a2uiPublicCatalogURL  = "https://dingtalk.com/card/a2ui/catalogs/public/catalog.json"
-	flowStatusProcessing  = "PROCESSING"
-	flowStatusInputting   = "INPUTTING"
-	flowStatusFinish      = "FINISH"
-	flowStatusError       = "ERROR"
-	maxActiveCards        = 20
-	maxCardHistoryEntries = 256
-	maxSideBySideWidth    = 17
-	numActionSlots        = 4
-	buttonVariantDefault  = "default"
-	buttonVariantPrimary  = "primary"
-	menuSurfaceID         = "xtwin-menu"
+	a2uiProtocolVersion    = "v1.0"
+	a2uiPublicCatalogURL   = "https://dingtalk.com/card/a2ui/catalogs/public/catalog.json"
+	flowStatusProcessing   = "PROCESSING"
+	flowStatusInputting    = "INPUTTING"
+	flowStatusFinish       = "FINISH"
+	flowStatusError        = "ERROR"
+	maxActiveCards         = 20
+	maxCardHistoryEntries  = 256
+	maxSideBySideWidth     = 17
+	numActionSlots         = 4
+	tileBGDefaultColor     = "common_fg_z1_color"
+	tileBGPrimaryColor     = "extended_blue0_color"
+	tileBorderDefaultColor = "common_line_light_color"
+	tileBorderPrimaryColor = "extended_blue1_color"
+	tileTextDefaultColor   = "common_level1_base_color"
+	tileTextPrimaryColor   = "common_link_color"
+	menuSurfaceID          = "xtwin-menu"
 )
 
 // CardButtonSpec describes one interactive button rendered inside an A2UI v1.0 card.
@@ -489,25 +493,45 @@ func LayoutActionButtons(idPrefix string, specs []CardButtonSpec) (components []
 			}
 			evObj["context"] = ctxCopy
 		}
-		btnVariant := buttonVariantDefault
+		bgColor := tileBGDefaultColor
+		borderColor := tileBorderDefaultColor
+		textColor := tileTextDefaultColor
 		if spec.Primary {
-			btnVariant = buttonVariantPrimary
+			bgColor = tileBGPrimaryColor
+			borderColor = tileBorderPrimaryColor
+			textColor = tileTextPrimaryColor
+		}
+		a11y := map[string]any{
+			"label":       label,
+			"description": label,
+		}
+		lblComp := map[string]any{
+			"id":            lblID,
+			"component":     "Text",
+			"text":          label,
+			"variant":       "caption",
+			"bold":          spec.Primary,
+			"maxLine":       1,
+			"colorToken":    textColor,
+			"accessibility": a11y,
 		}
 		btnComp := map[string]any{
-			"id":        btnID,
-			"component": "Button",
-			"variant":   btnVariant,
-			"child":     lblID,
+			"id":                   btnID,
+			"component":            "Row",
+			"children":             []string{lblID},
+			"align":                "center",
+			"justify":              "center",
+			"padding":              8,
+			"cornerRadius":         6,
+			"backgroundColorToken": bgColor,
+			"borderColorToken":     borderColor,
+			"borderWidth":          0.5,
+			"accessibility":        a11y,
 			"action": map[string]any{
 				"event": evObj,
 			},
 		}
-		lblComp := map[string]any{
-			"id":        lblID,
-			"component": "Text",
-			"text":      label,
-		}
-		components = append(components, btnComp, lblComp)
+		components = append(components, lblComp, btnComp)
 
 		if DisplayWidth(label) <= maxSideBySideWidth {
 			if pendingShortBtnID == "" {
@@ -516,10 +540,13 @@ func LayoutActionButtons(idPrefix string, specs []CardButtonSpec) (components []
 				rowIdx++
 				rowID := fmt.Sprintf("%s-row%d", pfx, rowIdx)
 				components = append(components, map[string]any{
-					"id":        rowID,
-					"component": "Row",
-					"gap":       8,
-					"children":  []string{pendingShortBtnID, btnID},
+					"id":           rowID,
+					"component":    "ColumnLayout",
+					"columns":      2,
+					"columnWidths": []int{1, 1},
+					"responsive":   false,
+					"gap":          8,
+					"children":     []string{pendingShortBtnID, btnID},
 				})
 				rootChildren = append(rootChildren, rowID)
 				pendingShortBtnID = ""
@@ -551,20 +578,68 @@ func EncodeA2UIMessages(msgs []map[string]any) (string, error) {
 	return string(outer), nil
 }
 
+// normalizeDingTalkMarkdown preserves intended single-newline breaks in DingTalk's
+// Markdown renderer, which otherwise collapses consecutive plain lines into one paragraph.
+func normalizeDingTalkMarkdown(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) <= 1 {
+		return normalized
+	}
+	inFence := false
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			out[i] = line
+			continue
+		}
+		if inFence || trimmed == "" || i == len(lines)-1 {
+			out[i] = line
+			continue
+		}
+		nextTrimmed := strings.TrimSpace(lines[i+1])
+		if nextTrimmed == "" ||
+			strings.HasPrefix(trimmed, "#") ||
+			strings.HasPrefix(trimmed, "- ") ||
+			strings.HasPrefix(trimmed, "* ") ||
+			strings.HasPrefix(trimmed, "> ") ||
+			strings.HasPrefix(trimmed, "|") ||
+			strings.HasPrefix(nextTrimmed, "```") ||
+			strings.HasPrefix(nextTrimmed, "#") ||
+			strings.HasPrefix(nextTrimmed, "- ") ||
+			strings.HasPrefix(nextTrimmed, "* ") ||
+			strings.HasPrefix(nextTrimmed, "> ") ||
+			strings.HasPrefix(nextTrimmed, "|") {
+			out[i] = line
+			continue
+		}
+		if strings.HasSuffix(line, "  ") {
+			out[i] = line
+		} else {
+			out[i] = line + "  "
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func buildA2UICardComponentsWithField(title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec) []map[string]any {
-	children := make([]string, 0, 3+numActionSlots)
+	children := make([]string, 0, 4+numActionSlots)
 	children = append(children, "title", "body")
 
 	comps := []map[string]any{
 		{
-			"id":        "title",
-			"component": "Text",
-			"text":      nonEmpty(title, "XTwin"),
+			"id":         "title",
+			"component":  "Text",
+			"text":       nonEmpty(title, "XTwin"),
+			"bold":       true,
+			"colorToken": tileTextDefaultColor,
 		},
 		{
 			"id":        "body",
 			"component": "Markdown",
-			"content":   nonEmpty(markdownBody, "-"),
+			"content":   normalizeDingTalkMarkdown(nonEmpty(markdownBody, "-")),
 		},
 	}
 
@@ -582,6 +657,15 @@ func buildA2UICardComponentsWithField(title, markdownBody string, buttons []Card
 			"variant":   variant,
 		})
 	}
+
+	children = append(children, "divider")
+	comps = append(comps, map[string]any{
+		"id":               "divider",
+		"component":        "Divider",
+		"borderColorToken": tileBorderDefaultColor,
+		"borderWidth":      0.5,
+		"visible":          len(buttons) > 0,
+	})
 
 	var btnChildren []string
 	if len(buttons) > 0 {
@@ -615,6 +699,7 @@ func buildA2UICardComponentsWithField(title, markdownBody string, buttons []Card
 	root := map[string]any{
 		"id":        "root",
 		"component": "Column",
+		"gap":       10,
 		"children":  children,
 	}
 	return append([]map[string]any{root}, comps...)
@@ -971,9 +1056,11 @@ func buildInitialAckDeltaMessages(surfaceID, title string) []map[string]any {
 				"surfaceId": sid,
 				"components": []map[string]any{
 					{
-						"id":        "title",
-						"component": "Text",
-						"text":      nonEmpty(title, "XTwin"),
+						"id":         "title",
+						"component":  "Text",
+						"text":       nonEmpty(title, "XTwin"),
+						"bold":       true,
+						"colorToken": tileTextDefaultColor,
 					},
 				},
 			},

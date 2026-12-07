@@ -427,7 +427,7 @@ func TestMenuSnapshotCacheMonotonicRevisionAndImmediateInvalidation(t *testing.T
 		ActorID: "u_owner",
 		Text:    "/menu",
 	})
-	if err != nil || !strings.Contains(resAfterGate.MenuCard.Markdown, "**Gate**: `AUTO`") {
+	if err != nil || !strings.Contains(resAfterGate.MenuCard.Markdown, "**Gate**: AUTO") {
 		t.Fatalf("expected immediate fresh Gate=AUTO after invalidation, got md=%q err=%v", resAfterGate.MenuCard.Markdown, err)
 	}
 
@@ -450,7 +450,7 @@ func TestMenuSnapshotCacheMonotonicRevisionAndImmediateInvalidation(t *testing.T
 		ActorID: "u_owner",
 		Text:    "/menu",
 	})
-	if err != nil || !strings.Contains(resAfterRadar.MenuCard.Markdown, "**Radar**: `OFF`") {
+	if err != nil || !strings.Contains(resAfterRadar.MenuCard.Markdown, "**Radar**: OFF") {
 		t.Fatalf("expected immediate fresh Radar=OFF after invalidation, got md=%q err=%v", resAfterRadar.MenuCard.Markdown, err)
 	}
 

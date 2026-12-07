@@ -1143,10 +1143,15 @@ func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, re
 
 	items := make([]menuListItem, 0, len(approvals)+len(tasks))
 	for _, apr := range approvals {
+		agentLabel := formatMenuAgentLabel(apr.TargetAgent)
+		line := fmt.Sprintf("- **%s** · %s", apr.ID, truncateRunes(apr.Subject, 56))
+		if agentLabel != "" {
+			line += " · " + agentLabel
+		}
 		items = append(items, menuListItem{
 			kind:       "approval",
 			approvalID: apr.ID,
-			line:       fmt.Sprintf("- [Approval `%s`] %s (%s)", apr.ID, truncateRunes(apr.Subject, 60), apr.TargetAgent),
+			line:       line,
 		})
 	}
 	for _, t := range tasks {
@@ -1154,9 +1159,14 @@ func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, re
 		if st == "done" || st == "merged" || st == "closed" || st == "cancelled" || st == "rejected" {
 			continue
 		}
+		agentLabel := formatMenuAgentLabel(t.AgentName)
+		line := fmt.Sprintf("- **%s** (%s) · %s", t.ID, t.Status, truncateRunes(t.Title, 52))
+		if agentLabel != "" {
+			line += " · " + agentLabel
+		}
 		items = append(items, menuListItem{
 			kind: "task",
-			line: fmt.Sprintf("- [Task `%s` | %s] %s (%s)", t.ID, t.Status, truncateRunes(t.Title, 60), t.AgentName),
+			line: line,
 		})
 	}
 
@@ -1192,9 +1202,17 @@ func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, re
 	if strings.TrimSpace(banner) != "" {
 		mdLines = append(mdLines, "**Update**: "+strings.TrimSpace(banner), "")
 	}
+	statusParts := []string{
+		fmt.Sprintf("**Gate**: %s", gate.Mode),
+		fmt.Sprintf("**Radar**: %s", radar),
+		fmt.Sprintf("**Executor**: %s", activeExec),
+	}
+	if gate.Paused {
+		statusParts = append(statusParts, "**Paused**: true")
+	}
 	mdLines = append(mdLines,
-		fmt.Sprintf("**Gate**: `%s` | **Paused**: `%v` | **Radar**: `%s` | **Executor**: `%s`", gate.Mode, gate.Paused, radar, activeExec),
-		fmt.Sprintf("**Pending Approvals**: %d | **Page**: %d/%d", len(approvals), page, totalPages),
+		strings.Join(statusParts, " · "),
+		fmt.Sprintf("**Pending Approvals**: %d · **Page**: %d/%d", len(approvals), page, totalPages),
 	)
 	if len(pageSlice) == 0 {
 		mdLines = append(mdLines, "", "_No pending approvals or active tasks._")
@@ -1279,6 +1297,30 @@ func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, re
 	}
 	reply := fmt.Sprintf("%s Control Menu (Page %d/%d)\n%s", e.cfg.Identity.ReplyPrefix, page, totalPages, md)
 	return gate, view, reply, nil
+}
+
+func formatMenuAgentLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || looksLikeUUID(s) {
+		return ""
+	}
+	return s
+}
+
+func looksLikeUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) buildMenuPreviewProjection(ctx context.Context, channelName string, intent MenuIntent) (*MenuCardView, string, error) {

@@ -1758,19 +1758,22 @@ func TestDingTalkA2UIFixedActionSlotsAndExplicitButtonVariant(t *testing.T) {
 	for _, comp := range newComps {
 		id, _ := comp["id"].(string)
 		byID[id] = comp
-		if comp["component"] == "Button" {
+		if strings.HasPrefix(id, "act-b") {
 			buttonCount++
-			v, _ := comp["variant"].(string)
-			if v != buttonVariantPrimary && v != buttonVariantDefault {
-				t.Fatalf("expected explicit Button variant ('primary' or 'default'), got %q on %+v", v, comp)
+			if comp["component"] != "Row" {
+				t.Fatalf("expected styled clickable Row tile for %s, got %+v", id, comp)
+			}
+			bg, _ := comp["backgroundColorToken"].(string)
+			if bg != tileBGPrimaryColor && bg != tileBGDefaultColor {
+				t.Fatalf("expected explicit tile backgroundColorToken, got %q on %+v", bg, comp)
 			}
 		}
 	}
 	if buttonCount != len(page1Buttons) {
-		t.Fatalf("expected %d Button components, got %d", len(page1Buttons), buttonCount)
+		t.Fatalf("expected %d action tile components, got %d", len(page1Buttons), buttonCount)
 	}
 	rootChildren, _ := byID["root"]["children"].([]string)
-	wantRoot := []string{"title", "body", "act-slot-1", "act-slot-2", "act-slot-3", "act-slot-4"}
+	wantRoot := []string{"title", "body", "divider", "act-slot-1", "act-slot-2", "act-slot-3", "act-slot-4"}
 	if !slices.Equal(rootChildren, wantRoot) {
 		t.Fatalf("expected root.children=%v, got %v", wantRoot, rootChildren)
 	}
@@ -1812,9 +1815,9 @@ func TestDingTalkA2UIFixedActionSlotsAndExplicitButtonVariant(t *testing.T) {
 		id, _ := comp["id"].(string)
 		deltaByID[id] = comp
 	}
-	// act-b3 was Primary ("primary") on page 1, and is non-primary ("Prev (1/2)") on page 2 -> must explicitly overwrite variant!
-	if v3, _ := deltaByID["act-b3"]["variant"].(string); v3 != buttonVariantDefault {
-		t.Fatalf("expected act-b3 variant explicitly reset to 'default' on page 2 delta, got %q (%+v)", v3, deltaByID["act-b3"])
+	// act-b3 was Primary on page 1, and is non-primary ("Prev (1/2)") on page 2 -> must explicitly overwrite tile style tokens!
+	if bg3, _ := deltaByID["act-b3"]["backgroundColorToken"].(string); bg3 != tileBGDefaultColor {
+		t.Fatalf("expected act-b3 backgroundColorToken explicitly reset to %q on page 2 delta, got %q (%+v)", tileBGDefaultColor, bg3, deltaByID["act-b3"])
 	}
 	for _, emptySlotID := range []string{"act-slot-3", "act-slot-4"} {
 		slot := deltaByID[emptySlotID]
