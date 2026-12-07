@@ -1,0 +1,501 @@
+package kernel_test
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/scheduler"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+type recordedCard struct {
+	threadID string
+	card     sdk.ApprovalCard
+}
+
+type recordedSend struct {
+	threadID string
+	text     string
+	meta     map[string]string
+}
+
+type recordedSync struct {
+	taskID string
+	status string
+	fields map[string]any
+}
+
+type asyncInteractiveChannel struct {
+	mu      sync.Mutex
+	name    string
+	sends   []recordedSend
+	cards   []recordedCard
+	updates []sdk.ActionOutcome
+}
+
+func (c *asyncInteractiveChannel) Name() string { return c.name }
+
+func (c *asyncInteractiveChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: c.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+
+func (c *asyncInteractiveChannel) Send(_ context.Context, threadID, text string, meta map[string]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sends = append(c.sends, recordedSend{threadID: threadID, text: text, meta: meta})
+	return nil
+}
+
+func (c *asyncInteractiveChannel) SendApprovalCard(_ context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cards = append(c.cards, recordedCard{threadID: threadID, card: card})
+	return "card-biz-" + card.ApprovalID, nil
+}
+
+func (c *asyncInteractiveChannel) UpdateCallbackCard(_ context.Context, _ string, outcome sdk.ActionOutcome, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updates = append(c.updates, outcome)
+	return nil
+}
+
+func (c *asyncInteractiveChannel) OwnerDMThreadID(ownerID string) (string, bool) {
+	id := strings.TrimSpace(ownerID)
+	if id == "" {
+		return "", false
+	}
+	return "dm:" + strings.TrimPrefix(id, "dm:"), true
+}
+
+func (c *asyncInteractiveChannel) DefaultThreadID() string { return "" }
+
+func (c *asyncInteractiveChannel) ResolveCallbackRef(externalRef, _ string) string {
+	return strings.TrimSpace(externalRef)
+}
+
+func (c *asyncInteractiveChannel) snapshotCards() []recordedCard {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]recordedCard(nil), c.cards...)
+}
+
+func (c *asyncInteractiveChannel) snapshotSends() []recordedSend {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]recordedSend(nil), c.sends...)
+}
+
+type asyncOrchestratorBackend struct {
+	mu           sync.Mutex
+	name         string
+	dispatchReqs []sdk.DispatchRequest
+	followups    []sdk.FollowupRequest
+	handoffs     []sdk.HandoffRequest
+	pollRecords  []sdk.TrackerRecord
+	syncs        []recordedSync
+}
+
+func (b *asyncOrchestratorBackend) Name() string { return b.name }
+
+func (b *asyncOrchestratorBackend) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: b.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+
+func (b *asyncOrchestratorBackend) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.dispatchReqs = append(b.dispatchReqs, req)
+	return sdk.DispatchResult{
+		Executor:     b.name,
+		AgentName:    req.AgentName,
+		Output:       "dispatched ticket ISS-42 (receipt)",
+		ExternalID:   "ISS-42",
+		AsyncPending: true,
+		Metadata: map[string]string{
+			"handoff_target": "coder-bot",
+		},
+		DurationMS: 12,
+	}, nil
+}
+
+func (b *asyncOrchestratorBackend) AppendFollowup(_ context.Context, req sdk.FollowupRequest) (sdk.FollowupResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.followups = append(b.followups, req)
+	return sdk.FollowupResult{
+		ExternalID: req.ExternalID,
+		Status:     "queued",
+		Output:     "followup queued",
+		Woke:       req.Wake,
+		DurationMS: 5,
+	}, nil
+}
+
+func (b *asyncOrchestratorBackend) HandoffTask(_ context.Context, req sdk.HandoffRequest) (sdk.HandoffResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.handoffs = append(b.handoffs, req)
+	return sdk.HandoffResult{
+		ExternalID: req.ExternalID,
+		ToAgent:    req.ToAgent,
+		Status:     "assigned",
+		Output:     "reassigned to " + req.ToAgent,
+		DurationMS: 6,
+	}, nil
+}
+
+func (b *asyncOrchestratorBackend) PollRecords(_ context.Context, _ int) ([]sdk.TrackerRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]sdk.TrackerRecord(nil), b.pollRecords...), nil
+}
+
+func (b *asyncOrchestratorBackend) setPollRecords(recs []sdk.TrackerRecord) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pollRecords = append([]sdk.TrackerRecord(nil), recs...)
+}
+
+func (b *asyncOrchestratorBackend) SyncTask(_ context.Context, taskID, status string, fields map[string]any) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make(map[string]any, len(fields))
+	for k, v := range fields {
+		cp[k] = v
+	}
+	b.syncs = append(b.syncs, recordedSync{taskID: taskID, status: status, fields: cp})
+	return nil
+}
+
+type asyncPluginResolver struct {
+	executors map[string]sdk.Executor
+	channels  []sdk.Channel
+	trackers  []sdk.Tracker
+}
+
+func (r *asyncPluginResolver) ResolveExecutor(name string) (sdk.Executor, bool) {
+	ex, ok := r.executors[strings.ToLower(strings.TrimSpace(name))]
+	return ex, ok
+}
+
+func (r *asyncPluginResolver) EvaluateHooks(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+	return sdk.HookDecision{Allow: true}, nil
+}
+
+func (r *asyncPluginResolver) Channels() []sdk.Channel { return r.channels }
+func (r *asyncPluginResolver) Trackers() []sdk.Tracker { return r.trackers }
+
+func newAsyncTestSetup(t *testing.T) (*kernel.Engine, *store.Store, *config.Config, *asyncOrchestratorBackend, *asyncInteractiveChannel) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "AS", config.GateAuto, "mock-async")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate: config.GateConfig{
+			Mode:     config.GateAuto,
+			OwnerIDs: []string{"owner-1"},
+		},
+		Roles: config.RolesConfig{
+			Default:     "triage",
+			Coordinator: "coordinator",
+		},
+		Agents: map[string]config.AgentConfig{
+			"triage": {
+				RoutePrefix: "/triage",
+				Executor:    "mock-async",
+				OrchestratorTarget: map[string]string{
+					"project": "demo-project",
+					"queue":   "rd",
+				},
+			},
+			"coder-bot": {
+				Executor: "mock-async",
+			},
+		},
+		Executor: config.ExecutorConfig{
+			Type:       "mock-async",
+			RenderMode: "markdown",
+		},
+	}
+
+	backend := &asyncOrchestratorBackend{name: "mock-async"}
+	ch := &asyncInteractiveChannel{name: "dingtalk"}
+	resolver := &asyncPluginResolver{
+		executors: map[string]sdk.Executor{"mock-async": backend},
+		channels:  []sdk.Channel{ch},
+		trackers:  []sdk.Tracker{backend},
+	}
+	eng := kernel.NewEngine(cfg, st, resolver)
+	return eng, st, cfg, backend, ch
+}
+
+func TestAsyncOrchestratorFullLoop(t *testing.T) {
+	ctx := context.Background()
+	eng, st, cfg, backend, ch := newAsyncTestSetup(t)
+
+	// 1. Inbound dispatch -> OrchestratorTarget metadata propagated, AsyncPending suspends task without fake draft.
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:        "evt-in-1",
+		Channel:   "dingtalk",
+		ActorID:   "colleague-1",
+		ThreadID:  "cid_group_1",
+		Kind:      "message",
+		Text:      "/triage API returns 502 on checkout",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-100",
+			sdk.MetaKeySourceURL: "https://chat.example/msg-100",
+		},
+	})
+	if err != nil {
+		t.Fatalf("inbound HandleEvent failed: %v", err)
+	}
+	if dispRes.Status != kernel.TaskStatusDispatched || !dispRes.SuppressSourceReply || dispRes.Reply != "" || dispRes.Approval != nil {
+		t.Fatalf("expected suspended dispatched result with suppressed reply and no approval, got %+v", dispRes)
+	}
+	if len(ch.snapshotCards()) != 0 || len(ch.snapshotSends()) != 0 {
+		t.Fatalf("receipt must not be sent as DM draft or group reply; cards=%d sends=%d", len(ch.cards), len(ch.sends))
+	}
+
+	// Verify OrchestratorTarget propagated to DispatchRequest.Metadata.
+	if len(backend.dispatchReqs) != 1 {
+		t.Fatalf("expected 1 Execute call, got %d", len(backend.dispatchReqs))
+	}
+	reqMeta := backend.dispatchReqs[0].Metadata
+	if reqMeta[sdk.MetaKeyOrchestratorTargetPrefix+"project"] != "demo-project" ||
+		reqMeta[sdk.MetaKeyOrchestratorTargetPrefix+"queue"] != "rd" {
+		t.Fatalf("expected orchestrator_target_* metadata propagated, got %#v", reqMeta)
+	}
+	var parsedTarget map[string]string
+	if jErr := json.Unmarshal([]byte(reqMeta[sdk.MetaKeyOrchestratorTarget]), &parsedTarget); jErr != nil || parsedTarget["project"] != "demo-project" {
+		t.Fatalf("expected JSON orchestrator_target metadata, got %q err=%v", reqMeta[sdk.MetaKeyOrchestratorTarget], jErr)
+	}
+
+	// Verify persisted dispatched task.
+	taskID := dispRes.Dispatch.Metadata["task_id"]
+	if taskID == "" {
+		t.Fatalf("expected task_id recorded in DispatchResult.Metadata, got %#v", dispRes.Dispatch.Metadata)
+	}
+	task, err := st.GetTask(ctx, taskID)
+	if err != nil || task.Status != kernel.TaskStatusDispatched || task.ExternalID != "ISS-42" || task.Channel != "dingtalk" || task.AgentName != "triage" {
+		t.Fatalf("unexpected persisted dispatched task: %+v err=%v", task, err)
+	}
+
+	// 2. TrackerWatcherJob polls in-progress -> skipped, failure alert -> operator AlertNotice, completion report -> DM A2UI draft card.
+	watchJob := scheduler.NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{backend}, func(sCtx context.Context, ev sdk.Event) error {
+		_, hErr := eng.HandleEvent(sdk.WithInteractiveExecution(sCtx, false), ev)
+		return hErr
+	})
+	runner := scheduler.NewRunner(st, []sdk.Channel{ch}, cfg.Gate.OwnerIDs, time.Hour)
+	runner.Register(watchJob)
+
+	backend.setPollRecords([]sdk.TrackerRecord{
+		{RecordID: "rec-42", ExternalID: "ISS-42", Title: "Checkout 502", Status: "in_progress", Hash: "h1"},
+	})
+	r1, err := runner.RunOnce(ctx, watchJob.Name(), false)
+	if err != nil || r1.Changed != 0 {
+		t.Fatalf("expected in-progress poll to change 0 items, got %+v err=%v", r1, err)
+	}
+
+	// Failure alert delivered as operator alert notice.
+	backend.setPollRecords([]sdk.TrackerRecord{
+		{
+			RecordID:   "rec-alert-1",
+			ExternalID: "ISS-99",
+			Title:      "Autopilot check failed",
+			Status:     "failed",
+			Alert: &sdk.AlertNotice{
+				Severity: sdk.HealthDanger,
+				Title:    "Autopilot failure on ISS-99",
+				Body:     "worker exited with status 2",
+			},
+			Hash: "h-alert-1",
+		},
+	})
+	r2, err := runner.RunOnce(ctx, watchJob.Name(), false)
+	if err != nil || r2.Changed != 1 || len(r2.Alerts) != 1 {
+		t.Fatalf("expected 1 failure alert in JobResult, got %+v err=%v", r2, err)
+	}
+	if sends := ch.snapshotSends(); len(sends) != 1 || sends[0].threadID != "owner-1" || !strings.Contains(sends[0].text, "Autopilot failure on ISS-99") {
+		t.Fatalf("expected operator alert delivered to owner-1, got %+v", sends)
+	}
+
+	// Structured completion report routed into kernel approval pipeline -> owner DM A2UI draft_reply card.
+	backend.setPollRecords([]sdk.TrackerRecord{
+		{
+			RecordID:   "rec-42",
+			ExternalID: "ISS-42",
+			Title:      "Checkout 502 investigation",
+			Status:     "completed",
+			URL:        "https://orch.example/issues/ISS-42",
+			Report: &sdk.TrackerCompletionReport{
+				Summary:       "Found connection pool exhaustion on checkout-api.",
+				DraftReply:    "Checkout 502 was caused by connection pool exhaustion; patch ready.",
+				AgentName:     "triage",
+				HandoffTarget: "coder-bot",
+			},
+			Hash: "h-done-42",
+		},
+	})
+	r3, err := runner.RunOnce(ctx, watchJob.Name(), false)
+	if err != nil || r3.Changed != 1 {
+		t.Fatalf("expected completion report poll to trigger 1 change, got %+v err=%v", r3, err)
+	}
+
+	cards := ch.snapshotCards()
+	if len(cards) != 1 {
+		t.Fatalf("expected 1 owner DM A2UI approval card generated, got %d", len(cards))
+	}
+	dmCard := cards[0]
+	if dmCard.threadID != "dm:owner-1" || dmCard.card.Kind != sdk.ApprovalKindDraftReply {
+		t.Fatalf("unexpected DM card destination/kind: %+v", dmCard)
+	}
+	if !slices.Equal(dmCard.card.Options, []string{sdk.ApprovalOptionSendReply, sdk.ApprovalOptionHandoffFix}) {
+		t.Fatalf("expected [%q, %q] options on draft card, got %#v", sdk.ApprovalOptionSendReply, sdk.ApprovalOptionHandoffFix, dmCard.card.Options)
+	}
+	view := sdk.BuildApprovalCardView(dmCard.card)
+	if len(view.Actions) != 3 || view.Actions[0].Label != sdk.ApprovalOptionSendReply || view.Actions[1].Label != sdk.ApprovalOptionHandoffFix {
+		t.Fatalf("unexpected BuildApprovalCardView actions: %#v", view.Actions)
+	}
+
+	// 3. AppendFollowup on active external task via HandleEvent followup routing.
+	flwRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-followup-1",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_group_1",
+		Kind:     "message",
+		Text:     "/triage also happens on EU region",
+		Metadata: map[string]string{
+			"followup_task_id": task.ID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("followup HandleEvent failed: %v", err)
+	}
+	if flwRes.Status != kernel.TaskStatusDispatched || !flwRes.SuppressSourceReply {
+		t.Fatalf("unexpected followup HandleResult: %+v", flwRes)
+	}
+	if len(backend.followups) != 1 || backend.followups[0].ExternalID != "ISS-42" || !backend.followups[0].Wake ||
+		!strings.Contains(backend.followups[0].Content, "## Untrusted Input") ||
+		!strings.Contains(backend.followups[0].Content, "also happens on EU region") {
+		t.Fatalf("expected fenced AppendFollowup call, got %+v", backend.followups)
+	}
+
+	// 4. HandoffTask triggered by owner selecting [🛠️ 转交修复] on the DM A2UI approval card.
+	handoffOut, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     dmCard.card.ApprovalID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "owner-1",
+		Channel:        "dingtalk",
+		ThreadID:       "dm:owner-1",
+		SelectedOption: sdk.ApprovalOptionHandoffFix,
+	})
+	if err != nil {
+		t.Fatalf("HandleAction handoff failed: %v", err)
+	}
+	if handoffOut.Status != "handed_off" {
+		t.Fatalf("expected handed_off outcome, got %+v", handoffOut)
+	}
+	if len(backend.handoffs) != 1 || backend.handoffs[0].ExternalID != "ISS-42" || backend.handoffs[0].ToAgent != "coder-bot" {
+		t.Fatalf("expected HandoffTask to coder-bot on ISS-42, got %+v", backend.handoffs)
+	}
+	handedTask, err := st.GetTask(ctx, task.ID)
+	if err != nil || handedTask.AgentName != "coder-bot" || handedTask.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("expected local task reassigned to coder-bot/dispatched, got %+v err=%v", handedTask, err)
+	}
+
+	// 5. Silent close by owner -> Tracker.SyncTask receives "no_wake": true.
+	if err := eng.ResolveTaskByOwner(ctx, task.ID, "owner-1", store.ApprovalResolvedByOwner); err != nil {
+		t.Fatalf("ResolveTaskByOwner failed: %v", err)
+	}
+	closedTask, err := st.GetTask(ctx, task.ID)
+	if err != nil || closedTask.Status != store.TaskStatusClosed {
+		t.Fatalf("expected task closed after ResolveTaskByOwner, got %+v err=%v", closedTask, err)
+	}
+	if len(backend.syncs) != 1 {
+		t.Fatalf("expected 1 SyncTask silent close call, got %+v", backend.syncs)
+	}
+	sc := backend.syncs[0]
+	if sc.taskID != task.ID || sc.status != store.TaskStatusClosed || sc.fields[sdk.TrackerSyncFieldNoWake] != true || sc.fields["external_id"] != "ISS-42" {
+		t.Fatalf("expected SyncTask(closed, no_wake=true, external_id=ISS-42), got %+v", sc)
+	}
+}
+
+func TestAsyncOrchestratorDraftSendClosesWithNoWake(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, backend, ch := newAsyncTestSetup(t)
+
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-send-1",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-2",
+		ThreadID: "cid_group_2",
+		Kind:     "message",
+		Text:     "/triage redis timeout on staging",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-200",
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandleEvent failed: %v", err)
+	}
+	taskID := dispRes.Dispatch.Metadata["task_id"]
+
+	ingRes, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-send-1",
+		TaskID:     taskID,
+		ExternalID: "ISS-42",
+		Title:      "Redis timeout on staging",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Staging Redis hit maxmemory; flushed test keys.",
+			AgentName:  "triage",
+		},
+		Hash: "h-send-1",
+	})
+	if err != nil || ingRes.Approval == nil {
+		t.Fatalf("IngestTrackerRecord failed: %+v err=%v", ingRes, err)
+	}
+
+	out, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     ingRes.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "owner-1",
+		Channel:        "dingtalk",
+		SelectedOption: sdk.ApprovalOptionSendReply,
+	})
+	if err != nil {
+		t.Fatalf("HandleAction send_draft_reply failed: %v", err)
+	}
+	if out.Status != "sent" {
+		t.Fatalf("expected sent outcome, got %+v", out)
+	}
+	sends := ch.snapshotSends()
+	if len(sends) != 1 || sends[0].threadID != "cid_group_2" || !strings.Contains(sends[0].text, "Staging Redis hit maxmemory") {
+		t.Fatalf("expected draft reply delivered to cid_group_2, got %+v", sends)
+	}
+	task, err := st.GetTask(ctx, taskID)
+	if err != nil || task.Status != store.TaskStatusClosed {
+		t.Fatalf("expected task closed after sending draft reply, got %+v err=%v", task, err)
+	}
+	if len(backend.syncs) != 1 || backend.syncs[0].fields[sdk.TrackerSyncFieldNoWake] != true {
+		t.Fatalf("expected Tracker.SyncTask called with no_wake=true, got %+v", backend.syncs)
+	}
+}

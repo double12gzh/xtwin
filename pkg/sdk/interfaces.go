@@ -12,6 +12,13 @@ type Executor interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// SessionOrchestrator is an optional extension for async multi-agent orchestration backends
+// supporting follow-ups and specialist handoffs on already-dispatched external tasks.
+type SessionOrchestrator interface {
+	AppendFollowup(ctx context.Context, req FollowupRequest) (FollowupResult, error)
+	HandoffTask(ctx context.Context, req HandoffRequest) (HandoffResult, error)
+}
+
 // Hook intercepts microkernel pipeline stages for security, compliance, or telemetry.
 type Hook interface {
 	Name() string

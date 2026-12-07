@@ -2,8 +2,10 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -146,6 +148,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 				DurationMS: time.Since(start).Milliseconds(),
 			}, nil
 		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), sdk.EventKindTrackerReport) {
+		return e.handleTrackerReportEvent(ctx, ev, start)
 	}
 
 	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
@@ -312,6 +318,48 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
 
+	if followupTaskID, followupExtID := strings.TrimSpace(meta["followup_task_id"]), strings.TrimSpace(meta["followup_external_id"]); followupTaskID != "" || followupExtID != "" {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
+			wake := !strings.EqualFold(strings.TrimSpace(meta["wake"]), "false")
+			fRes, fErr := e.AppendTaskFollowup(ctx, FollowupTaskInput{
+				TaskID:     followupTaskID,
+				ExternalID: followupExtID,
+				Executor:   execImpl.Name(),
+				AgentName:  route.AgentName,
+				Channel:    ev.Channel,
+				ThreadID:   ev.ThreadID,
+				ActorID:    ev.ActorID,
+				Content:    untrusted,
+				Wake:       wake,
+				Metadata:   meta,
+			})
+			if fErr != nil {
+				return HandleResult{}, fErr
+			}
+			p.executed = true
+			durationMS := time.Since(start).Milliseconds()
+			disp := sdk.DispatchResult{
+				Executor:     execImpl.Name(),
+				AgentName:    route.AgentName,
+				Output:       fRes.Output,
+				ExternalID:   fRes.ExternalID,
+				AsyncPending: true,
+				Metadata:     fRes.Metadata,
+				DurationMS:   durationMS,
+			}
+			return HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              TaskStatusDispatched,
+				Route:               route,
+				Reply:               "",
+				SuppressSourceReply: true,
+				Dispatch:            &disp,
+				GateState:           &gate,
+				DurationMS:          durationMS,
+			}, nil
+		}
+	}
+
 	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
 	if ex != nil {
 		if ex.keepClaim {
@@ -335,6 +383,11 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		return exit.result, exit.err
 	}
 	dispRes = e.consolidateStormLeader(p, stormFlight, isLeader, dispRes)
+
+	if dispRes.AsyncPending {
+		return e.completeAsyncDispatch(ctx, ev, route, gate, dispRes, meta, start)
+	}
+
 	output := dispRes.Output
 
 	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
@@ -367,6 +420,7 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	}
 	defer releaseWT()
 
+	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
 	req := sdk.DispatchRequest{
 		RequestID:        ev.RequestID,
 		AgentName:        route.AgentName,
@@ -380,7 +434,7 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 		UntrustedContent: p.untrusted,
 		RenderedPrompt:   rendered,
 		RenderMode:       e.cfg.Executor.RenderMode,
-		Metadata:         meta,
+		Metadata:         reqMeta,
 	}
 
 	logger.Info(ctx, "dispatching event to executor",
@@ -931,4 +985,81 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 		}, keepClaim: true}
 	}
 	return flight, isLeader, nil
+}
+
+func applyOrchestratorTargetMeta(meta, target map[string]string) map[string]string {
+	out := cloneMap(meta)
+	if len(target) == 0 {
+		return out
+	}
+	clean := make(map[string]string, len(target))
+	keys := make([]string, 0, len(target))
+	for k, v := range target {
+		ck := strings.TrimSpace(k)
+		cv := strings.TrimSpace(v)
+		if ck == "" || cv == "" {
+			continue
+		}
+		clean[ck] = cv
+		keys = append(keys, ck)
+	}
+	if len(clean) == 0 {
+		return out
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		prefKey := sdk.MetaKeyOrchestratorTargetPrefix + k
+		if strings.TrimSpace(out[prefKey]) == "" {
+			out[prefKey] = clean[k]
+		}
+	}
+	if strings.TrimSpace(out[sdk.MetaKeyOrchestratorTarget]) == "" {
+		if raw, err := json.Marshal(clean); err == nil {
+			out[sdk.MetaKeyOrchestratorTarget] = string(raw)
+		}
+	}
+	return out
+}
+
+func (e *Engine) completeAsyncDispatch(
+	ctx context.Context,
+	ev sdk.Event,
+	route RouteResult,
+	gate store.GateState,
+	dispRes sdk.DispatchResult,
+	meta map[string]string,
+	start time.Time,
+) (HandleResult, error) {
+	if e.store != nil {
+		task, err := e.persistAsyncDispatchTask(ctx, ev, route.AgentName, dispRes, meta)
+		if err != nil {
+			return HandleResult{}, err
+		}
+		if dispRes.Metadata == nil {
+			dispRes.Metadata = make(map[string]string, 2)
+		}
+		if task.ID != "" {
+			dispRes.Metadata["task_id"] = task.ID
+		}
+	}
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(
+		ctx,
+		ev.ActorID,
+		"event.dispatch_async",
+		route.AgentName,
+		TaskStatusDispatched,
+		fmt.Sprintf("executor=%s external_id=%s", dispRes.Executor, nonEmpty(dispRes.ExternalID, "-")),
+		durationMS,
+	)
+	return HandleResult{
+		RequestID:           ev.RequestID,
+		Status:              TaskStatusDispatched,
+		Route:               route,
+		Reply:               "",
+		SuppressSourceReply: true,
+		Dispatch:            &dispRes,
+		GateState:           &gate,
+		DurationMS:          durationMS,
+	}, nil
 }

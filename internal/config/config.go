@@ -114,25 +114,26 @@ type RolesConfig struct {
 
 // AgentConfig defines one specialist or personal twin persona.
 type AgentConfig struct {
-	Description      string            `json:"description,omitempty" yaml:"description,omitempty"`
-	SoulFile         string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
-	MemoryFile       string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
-	RoutePrefix      string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
-	RouteLabel       string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
-	MentionAliases   []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
-	MatchChannels    []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
-	MatchThreads     []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
-	MatchThreadNames []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
-	MatchKeywords    []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
-	ExclusiveThread  bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
-	Executor         string            `json:"executor,omitempty" yaml:"executor,omitempty"`
-	AdmissionMode    string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
-	IsolateWorktree  bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
-	CWD              string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
-	Model            string            `json:"model,omitempty" yaml:"model,omitempty"`
-	Tools            []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
-	MaxConcurrent    int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
-	Env              map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Description        string            `json:"description,omitempty" yaml:"description,omitempty"`
+	SoulFile           string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	MemoryFile         string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
+	RoutePrefix        string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel         string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	MentionAliases     []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
+	MatchChannels      []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
+	MatchThreads       []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
+	MatchThreadNames   []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
+	MatchKeywords      []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
+	ExclusiveThread    bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
+	Executor           string            `json:"executor,omitempty" yaml:"executor,omitempty"`
+	OrchestratorTarget map[string]string `json:"orchestrator_target,omitempty" yaml:"orchestrator_target,omitempty"`
+	AdmissionMode      string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	IsolateWorktree    bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
+	CWD                string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	Model              string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools              []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	MaxConcurrent      int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
+	Env                map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // ExecutorConfig configures the active execution backend.

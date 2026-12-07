@@ -111,3 +111,132 @@ func TestHookDecisionJSONBackwardCompatibility(t *testing.T) {
 		t.Fatalf("round-trip mismatch:\ngot:  %#v\nwant: %#v", got, want)
 	}
 }
+
+type stubOrchestrator struct {
+	stubExecutor
+	followups []FollowupRequest
+	handoffs  []HandoffRequest
+}
+
+func (s *stubOrchestrator) AppendFollowup(_ context.Context, req FollowupRequest) (FollowupResult, error) {
+	s.followups = append(s.followups, req)
+	return FollowupResult{ExternalID: req.ExternalID, Status: "queued", Woke: req.Wake}, nil
+}
+
+func (s *stubOrchestrator) HandoffTask(_ context.Context, req HandoffRequest) (HandoffResult, error) {
+	s.handoffs = append(s.handoffs, req)
+	return HandoffResult{ExternalID: req.ExternalID, ToAgent: req.ToAgent, Status: "handed_off"}, nil
+}
+
+func TestSessionOrchestratorAndAsyncDispatchContract(t *testing.T) {
+	var legacy Executor = stubExecutor{name: "legacy"}
+	if _, ok := any(legacy).(SessionOrchestrator); ok {
+		t.Fatal("legacy 3-method Executor must not be forced to implement SessionOrchestrator")
+	}
+
+	orchExec := &stubOrchestrator{stubExecutor: stubExecutor{name: "orch"}}
+	var ex Executor = orchExec
+	orch, ok := any(ex).(SessionOrchestrator)
+	if !ok {
+		t.Fatal("expected stubOrchestrator to implement SessionOrchestrator")
+	}
+
+	fRes, err := orch.AppendFollowup(context.Background(), FollowupRequest{
+		TaskID:     "T-001",
+		ExternalID: "EXT-1",
+		Content:    "more logs",
+		Wake:       true,
+	})
+	if err != nil || fRes.ExternalID != "EXT-1" || !fRes.Woke || len(orchExec.followups) != 1 {
+		t.Fatalf("unexpected AppendFollowup result: %+v err=%v", fRes, err)
+	}
+
+	hRes, err := orch.HandoffTask(context.Background(), HandoffRequest{
+		TaskID:     "T-001",
+		ExternalID: "EXT-1",
+		FromAgent:  "triage",
+		ToAgent:    "coder",
+		Summary:    "needs fix",
+	})
+	if err != nil || hRes.ToAgent != "coder" || len(orchExec.handoffs) != 1 {
+		t.Fatalf("unexpected HandoffTask result: %+v err=%v", hRes, err)
+	}
+
+	// Verify DispatchResult JSON backward compatibility for async_pending omitempty.
+	rawLegacy, err := json.Marshal(DispatchResult{Executor: "echo", AgentName: "assistant", Output: "ok"})
+	if err != nil {
+		t.Fatalf("marshal legacy DispatchResult: %v", err)
+	}
+	var legacyMap map[string]any
+	if err := json.Unmarshal(rawLegacy, &legacyMap); err != nil {
+		t.Fatalf("unmarshal legacy DispatchResult map: %v", err)
+	}
+	if _, exists := legacyMap["async_pending"]; exists {
+		t.Fatalf("expected async_pending omitted when false, got %s", string(rawLegacy))
+	}
+
+	wantDisp := DispatchResult{
+		Executor:     "orch",
+		AgentName:    "triage",
+		Output:       "dispatched",
+		ExternalID:   "EXT-1",
+		AsyncPending: true,
+	}
+	rawAsync, err := json.Marshal(wantDisp)
+	if err != nil {
+		t.Fatalf("marshal async DispatchResult: %v", err)
+	}
+	var gotDisp DispatchResult
+	if err := json.Unmarshal(rawAsync, &gotDisp); err != nil {
+		t.Fatalf("unmarshal async DispatchResult: %v", err)
+	}
+	if !reflect.DeepEqual(gotDisp, wantDisp) {
+		t.Fatalf("DispatchResult round-trip mismatch:\ngot:  %#v\nwant: %#v", gotDisp, wantDisp)
+	}
+
+	// Verify TrackerRecord completion report & alert round-trip.
+	wantRec := TrackerRecord{
+		RecordID:   "rec-1",
+		Title:      "Fix auth timeout",
+		Status:     "completed",
+		TaskID:     "T-001",
+		ExternalID: "EXT-1",
+		Report: &TrackerCompletionReport{
+			Summary:       "Fixed token refresh race",
+			DraftReply:    "Root cause was missing mutex.",
+			AgentName:     "triage",
+			Options:       []string{ApprovalOptionSendReply, ApprovalOptionHandoffFix},
+			HandoffTarget: "coder",
+		},
+		Alert: &AlertNotice{
+			Key:      "orch:EXT-1",
+			Severity: HealthWarning,
+			Title:    "Slow step",
+			Body:     "retried once",
+		},
+		Hash: "h1",
+	}
+	rawRec, err := json.Marshal(wantRec)
+	if err != nil {
+		t.Fatalf("marshal TrackerRecord: %v", err)
+	}
+	var gotRec TrackerRecord
+	if err := json.Unmarshal(rawRec, &gotRec); err != nil {
+		t.Fatalf("unmarshal TrackerRecord: %v", err)
+	}
+	if !reflect.DeepEqual(gotRec, wantRec) {
+		t.Fatalf("TrackerRecord round-trip mismatch:\ngot:  %#v\nwant: %#v", gotRec, wantRec)
+	}
+
+	// Verify draft_reply card with async options projects both buttons + Reject.
+	view := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-1",
+		Kind:       ApprovalKindDraftReply,
+		Subject:    "Auth timeout",
+		Summary:    "Root cause was missing mutex.",
+		Options:    []string{ApprovalOptionSendReply, ApprovalOptionHandoffFix},
+	})
+	if len(view.Actions) != 3 || view.Actions[0].Label != ApprovalOptionSendReply || view.Actions[1].Label != ApprovalOptionHandoffFix || view.Actions[2].ID != ApprovalActionReject {
+		t.Fatalf("unexpected draft_reply option actions: %#v", view.Actions)
+	}
+}

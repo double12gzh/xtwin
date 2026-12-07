@@ -35,6 +35,14 @@ const (
 	MetaKeySelectedOptionIndex = "selected_option_index"
 	MetaKeyConfirmURL          = "confirm_url"
 
+	// Async orchestration metadata and tracker sync contract keys.
+	MetaKeyOrchestratorTarget       = "orchestrator_target"
+	MetaKeyOrchestratorTargetPrefix = "orchestrator_target_"
+	EventKindTrackerReport          = "tracker_report"
+	TrackerSyncFieldNoWake          = "no_wake"
+	ApprovalOptionSendReply         = "📤 发送"
+	ApprovalOptionHandoffFix        = "🛠️ 转交修复"
+
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"
 )
@@ -142,13 +150,60 @@ type UsageMetrics struct {
 
 // DispatchResult is returned by an Executor after handling a DispatchRequest.
 type DispatchResult struct {
-	Executor   string            `json:"executor"`
-	AgentName  string            `json:"agent_name"`
-	Output     string            `json:"output"`
-	ExternalID string            `json:"external_id,omitempty"`
+	Executor     string            `json:"executor"`
+	AgentName    string            `json:"agent_name"`
+	Output       string            `json:"output"`
+	ExternalID   string            `json:"external_id,omitempty"`
+	AsyncPending bool              `json:"async_pending,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	Usage        *UsageMetrics     `json:"usage,omitempty"`
+	DurationMS   int64             `json:"duration_ms"`
+}
+
+// FollowupRequest carries fenced follow-up context to append to an existing external orchestration session.
+type FollowupRequest struct {
+	RequestID  string            `json:"request_id,omitempty"`
+	TaskID     string            `json:"task_id,omitempty"`
+	ExternalID string            `json:"external_id"`
+	AgentName  string            `json:"agent_name,omitempty"`
+	Channel    string            `json:"channel,omitempty"`
+	ThreadID   string            `json:"thread_id,omitempty"`
+	Content    string            `json:"content"`
+	Wake       bool              `json:"wake,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
-	Usage      *UsageMetrics     `json:"usage,omitempty"`
-	DurationMS int64             `json:"duration_ms"`
+}
+
+// FollowupResult summarizes the outcome of appending a follow-up to an external orchestration session.
+type FollowupResult struct {
+	ExternalID string            `json:"external_id"`
+	Status     string            `json:"status,omitempty"`
+	Output     string            `json:"output,omitempty"`
+	Woke       bool              `json:"woke,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	DurationMS int64             `json:"duration_ms,omitempty"`
+}
+
+// HandoffRequest delegates an externally orchestrated task to another specialist agent.
+type HandoffRequest struct {
+	RequestID  string            `json:"request_id,omitempty"`
+	TaskID     string            `json:"task_id,omitempty"`
+	ExternalID string            `json:"external_id"`
+	FromAgent  string            `json:"from_agent,omitempty"`
+	ToAgent    string            `json:"to_agent"`
+	Role       string            `json:"role,omitempty"`
+	Summary    string            `json:"summary"`
+	Wake       bool              `json:"wake,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+}
+
+// HandoffResult summarizes an external orchestrator handoff outcome.
+type HandoffResult struct {
+	ExternalID string            `json:"external_id"`
+	ToAgent    string            `json:"to_agent"`
+	Status     string            `json:"status,omitempty"`
+	Output     string            `json:"output,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	DurationMS int64             `json:"duration_ms,omitempty"`
 }
 
 // HookStage identifies when a governance Hook runs in the microkernel pipeline.
@@ -238,14 +293,29 @@ type ActionOutcome struct {
 	Body       string `json:"body"`
 }
 
+// TrackerCompletionReport carries a structured completion report from an externally orchestrated task.
+type TrackerCompletionReport struct {
+	Summary       string   `json:"summary,omitempty"`
+	DraftReply    string   `json:"draft_reply,omitempty"`
+	AgentName     string   `json:"agent_name,omitempty"`
+	Options       []string `json:"options,omitempty"`
+	HandoffTarget string   `json:"handoff_target,omitempty"`
+	ArtifactURL   string   `json:"artifact_url,omitempty"`
+	CompletedAt   string   `json:"completed_at,omitempty"`
+}
+
 // TrackerRecord is a normalized row/issue snapshot returned by a WatchableTracker.
 type TrackerRecord struct {
-	RecordID string         `json:"record_id"`
-	Title    string         `json:"title"`
-	Status   string         `json:"status"`
-	URL      string         `json:"url,omitempty"`
-	Fields   map[string]any `json:"fields,omitempty"`
-	Hash     string         `json:"hash"`
+	RecordID   string                   `json:"record_id"`
+	Title      string                   `json:"title"`
+	Status     string                   `json:"status"`
+	URL        string                   `json:"url,omitempty"`
+	TaskID     string                   `json:"task_id,omitempty"`
+	ExternalID string                   `json:"external_id,omitempty"`
+	Report     *TrackerCompletionReport `json:"report,omitempty"`
+	Alert      *AlertNotice             `json:"alert,omitempty"`
+	Fields     map[string]any           `json:"fields,omitempty"`
+	Hash       string                   `json:"hash"`
 }
 
 // AlertNotice represents a cooldown-guarded operational alert emitted by a background Job.

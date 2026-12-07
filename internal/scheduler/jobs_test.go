@@ -469,3 +469,108 @@ func TestRadarAutoResolveJobDingTalkAtMeZeroCallsWhenIdleAndPollsWhenPending(t *
 		t.Fatalf("expected draftApr resolved_by_owner by DdOwner01, got %+v err=%v", resolved, err)
 	}
 }
+
+func TestTrackerWatcherJobHandlesAsyncReportsAndFailureAlerts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "TW", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := &config.Config{
+		Trackers: config.TrackersConfig{
+			FeishuBase: &config.FeishuBaseTrackerConfig{
+				TriggerStatuses: []string{"pending"},
+			},
+		},
+	}
+
+	tr := &stubTracker{
+		records: []sdk.TrackerRecord{
+			{
+				// In-progress external issue without report or alert -> must be skipped.
+				RecordID:   "ext-running",
+				ExternalID: "EXT-100",
+				Title:      "Still running",
+				Status:     "in_progress",
+				Hash:       "h-run",
+			},
+			{
+				// Structured completion report -> bypasses TriggerStatuses ("pending") and emits EventKindTrackerReport.
+				RecordID:   "ext-done",
+				TaskID:     "TW-001",
+				ExternalID: "EXT-101",
+				Title:      "Investigate payment timeout",
+				Status:     "completed",
+				URL:        "https://orch.example/issues/EXT-101",
+				Report: &sdk.TrackerCompletionReport{
+					Summary:       "Found connection pool exhaustion",
+					DraftReply:    "Pool limit was 5; raised to 32.",
+					AgentName:     "sre",
+					HandoffTarget: "coder",
+				},
+				Hash: "h-done-1",
+			},
+			{
+				// Failure alert -> emits operator AlertNotice without triggering draft_reply event.
+				RecordID:   "ext-fail",
+				TaskID:     "TW-002",
+				ExternalID: "EXT-102",
+				Title:      "Autopilot nightly job failed",
+				Status:     "failed",
+				Alert: &sdk.AlertNotice{
+					Severity:   sdk.HealthDanger,
+					Title:      "External autopilot failed",
+					Body:       "exit status 1 on worker node",
+					ActionHint: "inspect remote worker logs",
+				},
+				Hash: "h-fail-1",
+			},
+		},
+	}
+
+	var emitted []sdk.Event
+	job := NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{tr}, func(_ context.Context, ev sdk.Event) error {
+		emitted = append(emitted, ev)
+		return nil
+	})
+
+	res, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("TrackerWatcherJob.Run failed: %v", err)
+	}
+	if res.Checked != 3 || res.Changed != 2 {
+		t.Fatalf("expected checked=3 changed=2 (skipped in_progress), got %+v", res)
+	}
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 emitted completion event, got %d (%+v)", len(emitted), emitted)
+	}
+	ev := emitted[0]
+	if ev.Kind != sdk.EventKindTrackerReport || ev.Metadata["external_id"] != "EXT-101" || ev.Metadata["task_id"] != "TW-001" || ev.Metadata["handoff_target"] != "coder" {
+		t.Fatalf("unexpected emitted tracker report event: %+v", ev)
+	}
+	if len(res.Alerts) != 1 || res.Alerts[0].Severity != sdk.HealthDanger || res.Alerts[0].Title != "External autopilot failed" {
+		t.Fatalf("expected 1 HealthDanger AlertNotice, got %+v", res.Alerts)
+	}
+
+	// Second run with identical hashes must deduplicate cleanly.
+	res2, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("second TrackerWatcherJob.Run failed: %v", err)
+	}
+	if res2.Changed != 0 || len(emitted) != 1 || len(res2.Alerts) != 0 {
+		t.Fatalf("expected duplicate poll to produce 0 changes/alerts, got %+v", res2)
+	}
+
+	// Verify tracker_row:* cursors are preserved for doctor sync_freshness compatibility.
+	cursors, err := st.ListCursors(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cursors {
+		if !strings.HasPrefix(c.Key, "tracker_row:") {
+			t.Fatalf("expected tracker_row:* cursor key prefix, got %q", c.Key)
+		}
+	}
+}
