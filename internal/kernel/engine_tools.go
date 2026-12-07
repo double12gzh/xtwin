@@ -6,9 +6,9 @@ import (
 )
 
 // BuiltinToolProvider composes Engine's built-in resource__read_chunk, task__handback_followup,
-// task__handoff, and schedule__* providers with optional extra providers (e.g. KB + MCP).
+// task__handoff, task__search, and schedule__* providers with optional extra providers (e.g. KB + MCP).
 func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider {
-	all := make([]sdk.ToolProvider, 0, len(extra)+5)
+	all := make([]sdk.ToolProvider, 0, len(extra)+6)
 	if e != nil {
 		if e.tools.resource != nil {
 			all = append(all, e.tools.resource)
@@ -21,6 +21,11 @@ func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider
 		}
 		if e.tools.skillRefs != nil {
 			all = append(all, e.tools.skillRefs)
+		}
+		if searchStore, ok := e.store.(store.TaskAuditSearchStore); ok && !store.IsNil(searchStore) {
+			if tsp := NewTaskSearchToolProvider(searchStore); tsp != nil {
+				all = append(all, tsp)
+			}
 		}
 		if schedStore, ok := e.store.(store.ScheduledActionStore); ok && !store.IsNil(schedStore) {
 			if stp := NewScheduleToolProvider(schedStore, e.store, e.router, e.cfg); stp != nil {

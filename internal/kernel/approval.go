@@ -196,7 +196,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 				return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("knowledge engine is disabled or kb_promote handler is not configured")
 			}
 			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
-			promoteReq := buildKBPromoteRequest(current, pendingPayload, act.ActorID, allowOverwrite)
+			promoteReq := e.buildKBPromoteRequest(current, pendingPayload, act.ActorID, act.SelectedOption, allowOverwrite)
 			if verifyErr := promoter.VerifyDraft(ctx, promoteReq); verifyErr != nil {
 				if errors.Is(verifyErr, errcode.ErrFingerprintMismatch) {
 					e.recordAudit(ctx, act.ActorID, "approval.fingerprint_mismatch", current.ID, approvalAuditDenied, logger.RedactSecrets(verifyErr.Error()), time.Since(start).Milliseconds())
@@ -206,7 +206,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}
 		if strings.EqualFold(current.Kind, ApprovalKindKBGraduate) && targetStatus == store.ApprovalApproved {
 			allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
-			gradReq := e.buildKBGraduateRequest(current, pendingPayload, act.ActorID, allowOverwrite)
+			gradReq := e.buildKBGraduateRequest(current, pendingPayload, act.ActorID, act.SelectedOption, allowOverwrite)
 			if verifyErr := e.verifyKBGraduate(ctx, gradReq); verifyErr != nil {
 				if errors.Is(verifyErr, errcode.ErrFingerprintMismatch) {
 					e.recordAudit(ctx, act.ActorID, "approval.fingerprint_mismatch", current.ID, approvalAuditDenied, logger.RedactSecrets(verifyErr.Error()), time.Since(start).Milliseconds())

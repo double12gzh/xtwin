@@ -369,22 +369,28 @@ func (s *Store) GetTask(ctx context.Context, taskID string) (Task, error) {
 
 // UpdateTaskStatus transitions a task's canonical status and optionally updates PR metadata.
 func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error {
-	n, err := s.q().UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
-		Status:    status,
-		Repo:      repo,
-		PrNumber:  int64(prNumber),
-		PrUrl:     prURL,
-		Worktree:  worktree,
-		UpdatedAt: nowRFC3339(),
-		ID:        taskID,
+	return s.withWriteTxHandle(ctx, func(tx *sql.Tx, q *sqlcgen.Queries) error {
+		n, err := q.UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
+			Status:    status,
+			Repo:      repo,
+			PrNumber:  int64(prNumber),
+			PrUrl:     prURL,
+			Worktree:  worktree,
+			UpdatedAt: nowRFC3339(),
+			ID:        taskID,
+		})
+		if err != nil {
+			return s.wrapSQLiteErr(err)
+		}
+		if n == 0 {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
+		}
+		row, getErr := q.GetTask(ctx, taskID)
+		if getErr != nil {
+			return s.wrapSQLiteErr(getErr)
+		}
+		return upsertTaskFTSTx(ctx, tx, taskFromSQLC(row))
 	})
-	if err != nil {
-		return errcode.ErrInternal.Wrap(err)
-	}
-	if n == 0 {
-		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
-	}
-	return nil
 }
 
 // UpdateTask updates non-empty status, repo, PR, worktree, source_ref, external_id, and handoff fields on a task and returns the updated record.
@@ -406,31 +412,43 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch TaskPatch) 
 			return Task{}, vErr
 		}
 	}
-	n, err := s.q().UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
-		AgentName:     strings.TrimSpace(patch.AgentName),
-		Status:        strings.TrimSpace(patch.Status),
-		Repo:          strings.TrimSpace(patch.Repo),
-		PrNumber:      int64(patch.PRNumber),
-		PrUrl:         strings.TrimSpace(patch.PRURL),
-		Worktree:      strings.TrimSpace(patch.Worktree),
-		SourceRef:     strings.TrimSpace(patch.SourceRef),
-		ExternalID:    strings.TrimSpace(patch.ExternalID),
-		SetHopCount:   setHop,
-		HopCount:      hopVal,
-		CoderAgent:    strings.TrimSpace(patch.CoderAgent),
-		ReviewedBy:    strings.TrimSpace(patch.ReviewedBy),
-		ReviewSha:     strings.TrimSpace(patch.ReviewSHA),
-		ReviewVerdict: reviewVerdict,
-		UpdatedAt:     nowRFC3339(),
-		ID:            id,
+	var updated Task
+	err := s.withWriteTxHandle(ctx, func(tx *sql.Tx, q *sqlcgen.Queries) error {
+		n, err := q.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
+			AgentName:     strings.TrimSpace(patch.AgentName),
+			Status:        strings.TrimSpace(patch.Status),
+			Repo:          strings.TrimSpace(patch.Repo),
+			PrNumber:      int64(patch.PRNumber),
+			PrUrl:         strings.TrimSpace(patch.PRURL),
+			Worktree:      strings.TrimSpace(patch.Worktree),
+			SourceRef:     strings.TrimSpace(patch.SourceRef),
+			ExternalID:    strings.TrimSpace(patch.ExternalID),
+			SetHopCount:   setHop,
+			HopCount:      hopVal,
+			CoderAgent:    strings.TrimSpace(patch.CoderAgent),
+			ReviewedBy:    strings.TrimSpace(patch.ReviewedBy),
+			ReviewSha:     strings.TrimSpace(patch.ReviewSHA),
+			ReviewVerdict: reviewVerdict,
+			UpdatedAt:     nowRFC3339(),
+			ID:            id,
+		})
+		if err != nil {
+			return s.wrapSQLiteErr(err)
+		}
+		if n == 0 {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", id))
+		}
+		row, getErr := q.GetTask(ctx, id)
+		if getErr != nil {
+			return s.wrapSQLiteErr(getErr)
+		}
+		updated = taskFromSQLC(row)
+		return upsertTaskFTSTx(ctx, tx, updated)
 	})
 	if err != nil {
-		return Task{}, errcode.ErrInternal.Wrap(err)
+		return Task{}, err
 	}
-	if n == 0 {
-		return Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", id))
-	}
-	return s.GetTask(ctx, id)
+	return updated, nil
 }
 
 // ListTasksByStatus returns tasks matching canonical status (e.g. "pr_open").

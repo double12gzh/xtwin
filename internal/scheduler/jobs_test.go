@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -831,5 +833,147 @@ func TestForgePRReconcilerDualConditionIssueAutoCloseAndNoWakeSync(t *testing.T)
 	}
 	if res2.Changed != 0 {
 		t.Fatalf("expected 0 changes on idempotent second run, got %+v", res2)
+	}
+}
+
+type stubResolvedTaskCurator struct {
+	mu    sync.Mutex
+	calls []string
+	err   error
+}
+
+func (s *stubResolvedTaskCurator) CurateFromResolvedTask(_ context.Context, task store.Task, resolutionSummary string) (knowledge.DraftProposeResult, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, task.ID+"|"+resolutionSummary)
+	s.mu.Unlock()
+	if s.err != nil {
+		return knowledge.DraftProposeResult{}, s.err
+	}
+	return knowledge.DraftProposeResult{DraftID: "dft-" + task.ID, VaultID: "default"}, nil
+}
+
+func TestForgePRReconcilerTriggersCurateOnMergedMRAndFailsOpen(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "WT", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tMerged, err := st.CreateTask(ctx, "Fix HTTP 503 pg pool exhaustion", "dev", store.TaskStatusPROpen, "cli", "", "req-m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, tMerged.ID, store.TaskStatusPROpen, "svc", 301, "https://forge.example/pr/301", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	tClosed, err := st.CreateTask(ctx, "Abandoned experiment", "dev", store.TaskStatusPROpen, "cli", "", "req-cl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, tClosed.ID, store.TaskStatusPROpen, "svc", 302, "https://forge.example/pr/302", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Repos: map[string]config.RepoConfig{
+			"svc": {Forge: "github", Owner: "org", Repo: "svc"},
+		},
+		Scheduler: config.SchedulerConfig{PRReconcileInterval: "5m"},
+	}
+
+	job := NewForgePRReconcilerJob(cfg, st, nil)
+	job.fetcher = func(_ context.Context, _ config.RepoConfig, prNumber int) (sdk.PRSummary, error) {
+		switch prNumber {
+		case 301:
+			return sdk.PRSummary{Number: 301, State: "merged", Merged: true, Title: "Fix pool exhaustion", HTMLURL: "https://forge.example/pr/301"}, nil
+		case 302:
+			return sdk.PRSummary{Number: 302, State: "closed", Merged: false, Title: "Abandoned PR", HTMLURL: "https://forge.example/pr/302"}, nil
+		default:
+			return sdk.PRSummary{}, errors.New("unexpected PR")
+		}
+	}
+
+	curator := &stubResolvedTaskCurator{err: errors.New("transient vault write error")}
+	job.SetCurator(curator)
+
+	// Dry run must NOT curate or mutate tasks.
+	if _, err := job.Run(ctx, true); err != nil {
+		t.Fatalf("dry-run ForgePRReconcilerJob failed: %v", err)
+	}
+	if len(curator.calls) != 0 {
+		t.Fatalf("expected 0 curation calls on dry-run, got %v", curator.calls)
+	}
+
+	// Real run: merged PR triggers curation, closed-without-merge does not, and curator failure does NOT fail reconciliation.
+	res, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("expected fail-open reconciliation when curator errors, got %v", err)
+	}
+	if res.Changed != 2 {
+		t.Fatalf("expected 2 reconciled tasks, got %+v", res)
+	}
+	if len(curator.calls) != 1 || !strings.HasPrefix(curator.calls[0], tMerged.ID+"|") {
+		t.Fatalf("expected exactly 1 curation call for merged task %s, got %v", tMerged.ID, curator.calls)
+	}
+	gotMerged, err := st.GetTask(ctx, tMerged.ID)
+	if err != nil || gotMerged.Status != store.TaskStatusMerged {
+		t.Fatalf("expected merged task archived even when curator fails, got %+v err=%v", gotMerged, err)
+	}
+
+	// Verify real AutoCurateOnClose config + local vault path creates 5-section SRE Runbook candidate draft.
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "00-Drafts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	tAuto, err := st.CreateTask(ctx, "Auto-curate PR #303 pool fix", "dev", store.TaskStatusPROpen, "cli", "", "req-auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTaskStatus(ctx, tAuto.ID, store.TaskStatusPROpen, "svc", 303, "https://forge.example/pr/303", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgAuto := &config.Config{
+		Repos: map[string]config.RepoConfig{
+			"svc": {Forge: "github", Owner: "org", Repo: "svc"},
+		},
+		Scheduler: config.SchedulerConfig{PRReconcileInterval: "5m"},
+		Knowledge: config.KnowledgeConfig{
+			Enabled:           true,
+			AutoCurateOnClose: true,
+			Vaults: []config.VaultConfig{
+				{
+					ID:           "default",
+					Mode:         config.VaultModeLocal,
+					RootPath:     vaultDir,
+					DraftsDir:    "00-Drafts",
+					PublishedDir: "01-Notes",
+				},
+			},
+		},
+	}
+	jobAuto := NewForgePRReconcilerJob(cfgAuto, st, nil)
+	jobAuto.fetcher = func(_ context.Context, _ config.RepoConfig, prNumber int) (sdk.PRSummary, error) {
+		return sdk.PRSummary{Number: prNumber, State: "merged", Merged: true, Title: "Tune DB pool", HTMLURL: "https://forge.example/pr/303"}, nil
+	}
+	if _, err := jobAuto.Run(ctx, false); err != nil {
+		t.Fatalf("jobAuto.Run failed: %v", err)
+	}
+	drafts, err := st.ListKBDrafts(ctx, "default", store.KBDraftStatusPendingReview, 10)
+	if err != nil || len(drafts) != 1 {
+		t.Fatalf("expected 1 auto-curated pending draft after MR merge, got %+v err=%v", drafts, err)
+	}
+	rawDraft, err := os.ReadFile(filepath.Join(vaultDir, filepath.FromSlash(drafts[0].DraftRelPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawDraft), "## 1. Applicable Scenarios & Trigger Signals") {
+		t.Fatalf("expected 5-section SRE runbook headings in auto-curated draft:\n%s", string(rawDraft))
 	}
 }

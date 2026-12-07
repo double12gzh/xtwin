@@ -330,10 +330,11 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		searcher.SetCodeRoots(cfg.CodeRoots()...)
 		kbTools := knowledge.NewToolProvider(cfg.Knowledge, st, searcher, vaults...)
 		gov := knowledge.NewGovernor(cfg.Knowledge, st, searcher, syncer, vaults...)
+		gov.SetPluginsDir(cfg.Workspace.PluginsDir)
 		kbTools.SetDraftProposer(gov.ProposeDraft)
 		toolProviders = append(toolProviders, kbTools)
 		kbRetriever = knowledge.NewPreDispatchRetriever(searcher, st)
-		kbPromoter = &promptAwareKBPromoterAdapter{inner: &kernelKBPromoterAdapter{gov: gov}}
+		kbPromoter = &promptAwareKBPromoterAdapter{inner: &kernelKBPromoterAdapter{gov: gov, pluginsDir: cfg.Workspace.PluginsDir}}
 		kbDraftProposer = &kernelKBDraftProposerAdapter{gov: gov}
 		kbGraduator = &kernelKBGraduatorAdapter{gov: gov, pluginsDir: cfg.Workspace.PluginsDir}
 	}
@@ -488,6 +489,10 @@ func (a *promptAwareKBPromoterAdapter) VerifyDraft(ctx context.Context, req kern
 	if req.Prompt == "" {
 		return a.inner.VerifyDraft(ctx, req)
 	}
+	pluginsDir := strings.TrimSpace(req.PluginsDir)
+	if pluginsDir == "" && a.inner != nil {
+		pluginsDir = a.inner.pluginsDir
+	}
 	return a.inner.gov.VerifyDraft(ctx, knowledge.PromoteRequest{
 		ApprovalID:        req.ApprovalID,
 		TargetFingerprint: req.TargetFingerprint,
@@ -499,12 +504,23 @@ func (a *promptAwareKBPromoterAdapter) VerifyDraft(ctx context.Context, req kern
 		DraftSHA256:       req.DraftSHA256,
 		Prompt:            req.Prompt,
 		AllowOverwrite:    req.AllowOverwrite,
+		SelectedOption:    req.SelectedOption,
+		ArchiveMode:       req.ArchiveMode,
+		KBDir:             req.KBDir,
+		RunbooksDir:       req.RunbooksDir,
+		PluginsDir:        pluginsDir,
+		TargetSkill:       req.TargetSkill,
+		TargetRefFile:     req.TargetRefFile,
 	})
 }
 
 func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBPromoteRequest) (kernel.KBPromoteResult, error) {
 	if req.Prompt == "" {
 		return a.inner.Promote(ctx, req)
+	}
+	pluginsDir := strings.TrimSpace(req.PluginsDir)
+	if pluginsDir == "" && a.inner != nil {
+		pluginsDir = a.inner.pluginsDir
 	}
 	res, err := a.inner.gov.PromoteDraft(ctx, knowledge.PromoteRequest{
 		ApprovalID:        req.ApprovalID,
@@ -517,6 +533,13 @@ func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.K
 		DraftSHA256:       req.DraftSHA256,
 		Prompt:            req.Prompt,
 		AllowOverwrite:    req.AllowOverwrite,
+		SelectedOption:    req.SelectedOption,
+		ArchiveMode:       req.ArchiveMode,
+		KBDir:             req.KBDir,
+		RunbooksDir:       req.RunbooksDir,
+		PluginsDir:        pluginsDir,
+		TargetSkill:       req.TargetSkill,
+		TargetRefFile:     req.TargetRefFile,
 	})
 	if err != nil {
 		return kernel.KBPromoteResult{}, err
@@ -527,6 +550,9 @@ func (a *promptAwareKBPromoterAdapter) Promote(ctx context.Context, req kernel.K
 		DraftRelPath:   res.DraftRelPath,
 		TargetRelPath:  res.TargetRelPath,
 		Status:         res.Status,
+		ArchiveMode:    res.ArchiveMode,
+		TargetSkill:    res.TargetSkill,
+		SkillRefPath:   res.SkillRefPath,
 		RewrittenFiles: res.RewrittenFiles,
 		Ref:            res.Ref,
 		Mode:           res.Mode,
@@ -562,6 +588,12 @@ func (a *kernelKBGraduatorAdapter) VerifyGraduation(ctx context.Context, req ker
 		PromptFallback: req.Prompt,
 		ActorID:        req.ActorID,
 		AllowOverwrite: req.AllowOverwrite,
+		SelectedOption: req.SelectedOption,
+		ArchiveMode:    req.ArchiveMode,
+		KBDir:          req.KBDir,
+		RunbooksDir:    req.RunbooksDir,
+		TargetSkill:    req.TargetSkill,
+		TargetRefFile:  req.TargetRefFile,
 	})
 }
 
@@ -584,6 +616,12 @@ func (a *kernelKBGraduatorAdapter) Graduate(ctx context.Context, req kernel.KBGr
 		PromptFallback: req.Prompt,
 		ActorID:        req.ActorID,
 		AllowOverwrite: req.AllowOverwrite,
+		SelectedOption: req.SelectedOption,
+		ArchiveMode:    req.ArchiveMode,
+		KBDir:          req.KBDir,
+		RunbooksDir:    req.RunbooksDir,
+		TargetSkill:    req.TargetSkill,
+		TargetRefFile:  req.TargetRefFile,
 	})
 	if err != nil {
 		return kernel.KBGraduateResult{}, err
@@ -592,10 +630,13 @@ func (a *kernelKBGraduatorAdapter) Graduate(ctx context.Context, req kernel.KBGr
 		VaultID:      res.VaultID,
 		NoteID:       res.NoteID,
 		RelPath:      res.RelPath,
+		ArchiveMode:  res.ArchiveMode,
 		PackSlug:     res.PackSlug,
 		PackDir:      res.PackDir,
 		ManifestPath: res.ManifestPath,
 		SkillPath:    res.SkillPath,
+		TargetPath:   res.TargetPath,
+		DeepLink:     res.DeepLink,
 	}, nil
 }
 

@@ -61,9 +61,16 @@ type PromoteRequest struct {
 	DraftSHA256       string
 	Prompt            string
 	AllowOverwrite    bool
+	SelectedOption    string
+	ArchiveMode       string
+	KBDir             string
+	RunbooksDir       string
+	PluginsDir        string
+	TargetSkill       string
+	TargetRefFile     string
 }
 
-// PromoteResult captures the outcome of promoting a draft note to published_dir.
+// PromoteResult captures the outcome of promoting a draft note to published_dir or an archival target.
 type PromoteResult struct {
 	DraftID        string          `json:"draft_id"`
 	ApprovalID     string          `json:"approval_id,omitempty"`
@@ -71,6 +78,9 @@ type PromoteResult struct {
 	DraftRelPath   string          `json:"draft_rel_path"`
 	TargetRelPath  string          `json:"target_rel_path"`
 	Status         string          `json:"status"`
+	ArchiveMode    string          `json:"archive_mode,omitempty"`
+	TargetSkill    string          `json:"target_skill,omitempty"`
+	SkillRefPath   string          `json:"skill_ref_path,omitempty"`
 	RewrittenFiles int             `json:"rewritten_files"`
 	Ref            string          `json:"ref,omitempty"`
 	Mode           string          `json:"mode,omitempty"`
@@ -130,6 +140,54 @@ type Governor struct {
 	vaults       map[string]VaultProvider
 	vaultConfigs map[string]config.VaultConfig
 	vaultOrder   []string
+	pluginsDir   string
+	kbDir        string
+	runbooksDir  string
+	runbookLLM   RunbookLLMCompleter
+}
+
+// SetPluginsDir configures the workspace L1 plugins directory used for skills_fts overlap detection
+// and incremental references/<topic>.md archival updates.
+func (g *Governor) SetPluginsDir(dir string) {
+	if g == nil {
+		return
+	}
+	g.pluginsDir = strings.TrimSpace(dir)
+}
+
+// SetArchiveDirs overrides the default 3-way archival vault directories ("01-Project-Knowledge" and "02-Runbooks").
+func (g *Governor) SetArchiveDirs(kbDir, runbooksDir string) {
+	if g == nil {
+		return
+	}
+	if s := strings.TrimSpace(kbDir); s != "" {
+		g.kbDir = s
+	}
+	if s := strings.TrimSpace(runbooksDir); s != "" {
+		g.runbooksDir = s
+	}
+}
+
+// SetRunbookCompleter attaches an optional Data-Only LLM completer for 5-section SRE Runbook distillation.
+func (g *Governor) SetRunbookCompleter(fn RunbookLLMCompleter) {
+	if g == nil {
+		return
+	}
+	g.runbookLLM = fn
+}
+
+func (g *Governor) effectiveKBDir() string {
+	if g != nil && strings.TrimSpace(g.kbDir) != "" {
+		return strings.TrimSpace(g.kbDir)
+	}
+	return DefaultArchiveKBDir
+}
+
+func (g *Governor) effectiveRunbooksDir() string {
+	if g != nil && strings.TrimSpace(g.runbooksDir) != "" {
+		return strings.TrimSpace(g.runbooksDir)
+	}
+	return DefaultArchiveRunbooksDir
 }
 
 // NewGovernor constructs a Governor wired with store, searcher, syncer, and configured vaults.
@@ -170,9 +228,20 @@ func NewGovernor(cfg config.KnowledgeConfig, st GovernStore, searcher *Searcher,
 	}
 }
 
+type draftProposeOptions struct {
+	Question      string
+	Options       []string
+	ExtraMetadata map[string]string
+	SkillOverlaps []SkillOverlapMatch
+}
+
 // ProposeDraft redacts secrets, checks lexical overlap without polluting telemetry, writes only to drafts_dir,
 // persists a kb_drafts row, and creates a pending kb_promote approval with deterministic target_fingerprint.
 func (g *Governor) ProposeDraft(ctx context.Context, req DraftProposeRequest) (DraftProposeResult, error) {
+	return g.proposeDraftWithOptions(ctx, req, draftProposeOptions{})
+}
+
+func (g *Governor) proposeDraftWithOptions(ctx context.Context, req DraftProposeRequest, opts draftProposeOptions) (DraftProposeResult, error) {
 	if g == nil || g.store == nil {
 		return DraftProposeResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor requires initialized store")
 	}
@@ -272,17 +341,39 @@ func (g *Governor) ProposeDraft(ctx context.Context, req DraftProposeRequest) (D
 		return DraftProposeResult{}, err
 	}
 
+	payloadMeta := map[string]string{
+		store.ApprovalMetaDraftID:       draft.ID,
+		store.ApprovalMetaVaultID:       vault.ID(),
+		store.ApprovalMetaDraftRelPath:  draftRelPath,
+		store.ApprovalMetaTargetRelPath: targetRelPath,
+		store.ApprovalMetaDraftSHA256:   draftSHA256,
+	}
+	for k, v := range opts.ExtraMetadata {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			if _, exists := payloadMeta[k]; !exists {
+				payloadMeta[k] = v
+			}
+		}
+	}
+	skillOverlaps := opts.SkillOverlaps
+	if len(skillOverlaps) == 0 && strings.TrimSpace(g.pluginsDir) != "" {
+		skillOverlaps = g.DetectSkillOverlaps(ctx, g.pluginsDir, redactedTitle, redactedSummary, redactedBody)
+	}
+	if len(skillOverlaps) > 0 {
+		if rawSkills, mErr := json.Marshal(skillOverlaps); mErr == nil {
+			payloadMeta[ApprovalMetaSkillOverlapJSON] = string(rawSkills)
+		}
+		if payloadMeta[ApprovalMetaTargetSkill] == "" && skillOverlaps[0].PackSlug != "" {
+			payloadMeta[ApprovalMetaTargetSkill] = skillOverlaps[0].PackSlug
+		}
+	}
 	payload := store.ApprovalPayload{
-		TaskID: draft.ID,
-		Repo:   vault.ID(),
-		Prompt: string(rawBytes),
-		Metadata: map[string]string{
-			store.ApprovalMetaDraftID:       draft.ID,
-			store.ApprovalMetaVaultID:       vault.ID(),
-			store.ApprovalMetaDraftRelPath:  draftRelPath,
-			store.ApprovalMetaTargetRelPath: targetRelPath,
-			store.ApprovalMetaDraftSHA256:   draftSHA256,
-		},
+		TaskID:   draft.ID,
+		Repo:     vault.ID(),
+		Prompt:   string(rawBytes),
+		Question: strings.TrimSpace(opts.Question),
+		Options:  append([]string(nil), opts.Options...),
+		Metadata: payloadMeta,
 	}
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
@@ -368,6 +459,11 @@ func (g *Governor) VerifyDraft(ctx context.Context, req PromoteRequest) error {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
 
+	mode, modeOK := ResolveArchiveOption(req.SelectedOption, req.ArchiveMode)
+	if !modeOK {
+		return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("unsupported archival option %q", nonEmptyStr(req.SelectedOption, req.ArchiveMode)))
+	}
+
 	cleanDraft, err := NormalizeRelPath(draftRelPath)
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
@@ -375,19 +471,41 @@ func (g *Governor) VerifyDraft(ctx context.Context, req PromoteRequest) error {
 	if valErr := validateReadableRelPath(cleanDraft, false); valErr != nil {
 		return errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 	}
-	effectiveTarget := nonEmptyStr(targetRelPath, path.Join(publishedDir, path.Base(cleanDraft)))
-	resolvedTarget, valErr := validatePromoteTargetRelPath(effectiveTarget, draftsDir, publishedDir)
-	if valErr != nil {
-		return errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
-	}
 
 	vf, err := vault.ReadFile(ctx, cleanDraft)
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("draft file %q is missing or unreadable", cleanDraft)).Wrap(err)
 	}
-
 	if err := verifyDraftDiskIntegrity(cleanDraft, vf.Content, req, true); err != nil {
 		return err
+	}
+
+	if mode == ArchiveModeSkillReference {
+		pluginsDir := nonEmptyStr(req.PluginsDir, g.pluginsDir)
+		doc, _ := ParseDocument(vf.Content)
+		targetSkill := strings.TrimSpace(req.TargetSkill)
+		refFile := normalizeSkillRefTopic(req.TargetRefFile, cleanDraft, doc.Frontmatter.Title, req.DraftID)
+		return ValidateExistingSkillReferenceTarget(pluginsDir, targetSkill, refFile)
+	}
+
+	var resolvedTarget string
+	switch mode {
+	case ArchiveModeKB:
+		kbDir := nonEmptyStr(req.KBDir, g.effectiveKBDir())
+		doc, _ := ParseDocument(vf.Content)
+		fileName := deriveMarkdownFilename(cleanDraft, doc.Frontmatter.Title, req.DraftID)
+		resolvedTarget, err = validateArchivalVaultTargetRelPath(path.Join(kbDir, fileName), draftsDir)
+	case ArchiveModeRunbook:
+		rbDir := nonEmptyStr(req.RunbooksDir, g.effectiveRunbooksDir())
+		doc, _ := ParseDocument(vf.Content)
+		fileName := deriveMarkdownFilename(cleanDraft, doc.Frontmatter.Title, req.DraftID)
+		resolvedTarget, err = validateArchivalVaultTargetRelPath(path.Join(rbDir, fileName), draftsDir)
+	default:
+		effectiveTarget := nonEmptyStr(targetRelPath, path.Join(publishedDir, path.Base(cleanDraft)))
+		resolvedTarget, err = validatePromoteTargetRelPath(effectiveTarget, draftsDir, publishedDir)
+	}
+	if err != nil {
+		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
 
 	if !req.AllowOverwrite {
@@ -440,6 +558,11 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
 
+	mode, modeOK := ResolveArchiveOption(req.SelectedOption, req.ArchiveMode)
+	if !modeOK {
+		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("unsupported archival option %q", nonEmptyStr(req.SelectedOption, req.ArchiveMode)))
+	}
+
 	draftRelPath, err := NormalizeRelPath(draftRelRaw)
 	if err != nil {
 		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
@@ -448,19 +571,14 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 	}
 
-	targetRaw := nonEmptyStr(req.TargetRelPath, draft.TargetRelPath)
-	if targetRaw == "" {
-		targetRaw = path.Join(publishedDir, path.Base(draftRelPath))
-	}
-	targetRelPath, err := validatePromoteTargetRelPath(targetRaw, draftsDir, publishedDir)
-	if err != nil {
-		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
-	}
-
-	if _, statErr := vault.ReadFile(ctx, targetRelPath); statErr == nil && !req.AllowOverwrite {
-		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target note %q already exists in published_dir", targetRelPath))
-	} else if statErr != nil && !errors.Is(statErr, errcode.ErrTaskNotFound) {
-		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("failed inspecting target path %q", targetRelPath)).Wrap(statErr)
+	if mode == "" {
+		targetRaw := nonEmptyStr(req.TargetRelPath, draft.TargetRelPath)
+		if targetRaw == "" {
+			targetRaw = path.Join(publishedDir, path.Base(draftRelPath))
+		}
+		if _, valErr := validatePromoteTargetRelPath(targetRaw, draftsDir, publishedDir); valErr != nil {
+			return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
+		}
 	}
 
 	vf, err := vault.ReadFile(ctx, draftRelPath)
@@ -472,7 +590,73 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 		return PromoteResult{}, err
 	}
 
-	updatedDraftBytes, err := UpdateFrontmatter(vf.Content, map[string]any{
+	if mode == ArchiveModeSkillReference {
+		return g.promoteDraftToSkillReference(ctx, vault, draft, draftRelPath, vf, req)
+	}
+
+	var targetRelPath string
+	switch mode {
+	case ArchiveModeKB:
+		kbDir := nonEmptyStr(req.KBDir, g.effectiveKBDir())
+		doc, _ := ParseDocument(vf.Content)
+		fileName := deriveMarkdownFilename(draftRelPath, doc.Frontmatter.Title, req.DraftID)
+		targetRelPath, err = validateArchivalVaultTargetRelPath(path.Join(kbDir, fileName), draftsDir)
+	case ArchiveModeRunbook:
+		rbDir := nonEmptyStr(req.RunbooksDir, g.effectiveRunbooksDir())
+		doc, _ := ParseDocument(vf.Content)
+		fileName := deriveMarkdownFilename(draftRelPath, doc.Frontmatter.Title, req.DraftID)
+		targetRelPath, err = validateArchivalVaultTargetRelPath(path.Join(rbDir, fileName), draftsDir)
+	default:
+		targetRaw := nonEmptyStr(req.TargetRelPath, draft.TargetRelPath)
+		if targetRaw == "" {
+			targetRaw = path.Join(publishedDir, path.Base(draftRelPath))
+		}
+		targetRelPath, err = validatePromoteTargetRelPath(targetRaw, draftsDir, publishedDir)
+	}
+	if err != nil {
+		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+
+	if _, statErr := vault.ReadFile(ctx, targetRelPath); statErr == nil && !req.AllowOverwrite {
+		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target note %q already exists in vault", targetRelPath))
+	} else if statErr != nil && !errors.Is(statErr, errcode.ErrTaskNotFound) {
+		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("failed inspecting target path %q", targetRelPath)).Wrap(statErr)
+	}
+
+	contentForPublish := vf.Content
+	if mode == ArchiveModeRunbook {
+		parsedDoc, parseErr := ParseDocument(vf.Content)
+		if parseErr != nil {
+			parsedDoc = Document{Body: string(vf.Content)}
+		}
+		distilled := DistillSRE5SectionRunbook(ctx, DistillRunbookRequest{
+			Title:         parsedDoc.Frontmatter.Title,
+			ReportText:    parsedDoc.Body,
+			IncludeBanner: false,
+		}, g.runbookLLM)
+		parsedDoc.Body = "\n" + strings.TrimSpace(distilled.MarkdownBody) + "\n"
+		fmUpdates := map[string]any{
+			FMKeyTitle:        distilled.Title,
+			FMKeyStatus:       store.KBStatusPublished,
+			FMKeyCurationTier: store.KBTierPublished,
+		}
+		if distilled.Summary != "" {
+			fmUpdates[FMKeySummary] = distilled.Summary
+		}
+		if len(distilled.CodeRefs) > 0 {
+			fmUpdates[FMKeyCodeRefs] = distilled.CodeRefs
+		}
+		if setErr := parsedDoc.SetFields(fmUpdates); setErr != nil {
+			return PromoteResult{}, errcode.ErrEffectRejected.WithMsg("failed building runbook frontmatter").Wrap(setErr)
+		}
+		rendered, rErr := parsedDoc.Render()
+		if rErr != nil {
+			return PromoteResult{}, errcode.ErrEffectRejected.WithMsg("failed rendering runbook markdown").Wrap(rErr)
+		}
+		contentForPublish = rendered
+	}
+
+	updatedDraftBytes, err := UpdateFrontmatter(contentForPublish, map[string]any{
 		FMKeyStatus:       store.KBStatusPublished,
 		FMKeyCurationTier: store.KBTierPublished,
 	})
@@ -579,6 +763,7 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 		DraftRelPath:   draftRelPath,
 		TargetRelPath:  targetRelPath,
 		Status:         store.KBDraftStatusPromoted,
+		ArchiveMode:    mode,
 		RewrittenFiles: rewrittenFiles,
 		Ref:            wb.Ref,
 		Mode:           wb.Mode,
@@ -804,21 +989,21 @@ func (g *Governor) SupersedeNote(ctx context.Context, vaultID, oldRelPath, newRe
 	}, nil
 }
 
-// CurateFromResolvedTask creates a secret-redacted candidate knowledge draft in drafts_dir from a resolved task
-// without auto-publishing.
+// CurateFromResolvedTask creates a secret-redacted Data-Only 5-section SRE Runbook candidate draft
+// in drafts_dir from a resolved task without auto-publishing, carrying 3-way archival options and skill overlap metadata.
 func (g *Governor) CurateFromResolvedTask(ctx context.Context, task store.Task, resolutionSummary string) (DraftProposeResult, error) {
 	if g == nil || g.store == nil {
 		return DraftProposeResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor requires initialized store")
 	}
-	cleanTitle := strings.TrimSpace(sanitizeDraftText(task.Title))
-	if cleanTitle == "" {
-		cleanTitle = fmt.Sprintf("Task Resolution %s", strings.TrimSpace(task.ID))
-	}
-	cleanSummary := strings.TrimSpace(sanitizeDraftText(resolutionSummary))
-	shortSummary := firstSentence(cleanSummary, 140)
-	if shortSummary == "" {
-		shortSummary = fmt.Sprintf("Candidate runbook note captured from resolved task %s.", strings.TrimSpace(task.ID))
-	}
+
+	skillOverlaps := g.DetectSkillOverlaps(ctx, g.pluginsDir, task.Title, resolutionSummary, resolutionSummary)
+	distilled := DistillSRE5SectionRunbook(ctx, DistillRunbookRequest{
+		Title:         task.Title,
+		Task:          &task,
+		ReportText:    resolutionSummary,
+		MatchedSkills: skillOverlaps,
+		IncludeBanner: true,
+	}, g.runbookLLM)
 
 	var tags []string
 	if ag := strings.TrimSpace(sanitizeDraftText(task.AgentName)); ag != "" {
@@ -827,37 +1012,135 @@ func (g *Governor) CurateFromResolvedTask(ctx context.Context, task store.Task, 
 	if repo := strings.TrimSpace(sanitizeDraftText(task.Repo)); repo != "" {
 		tags = append(tags, repo)
 	}
-	tags = append(tags, "auto-curated")
+	tags = append(tags, "auto-curated", "runbook")
 
-	var body strings.Builder
-	body.WriteString("## Source Task\n\n")
-	if strings.TrimSpace(task.ID) != "" {
-		fmt.Fprintf(&body, "- **Task ID**: `%s`\n", sanitizeDraftText(task.ID))
+	targetSkill, targetRefFile := resolveSkillTargetFromOverlaps(skillOverlaps, "", distilled.Title, task.ID)
+	extraMeta := map[string]string{
+		ApprovalMetaArchiveKBDir:      g.effectiveKBDir(),
+		ApprovalMetaArchiveRunbookDir: g.effectiveRunbooksDir(),
+		ApprovalMetaTargetRefFile:     targetRefFile,
 	}
-	if strings.TrimSpace(task.AgentName) != "" {
-		fmt.Fprintf(&body, "- **Agent**: `%s`\n", sanitizeDraftText(task.AgentName))
-	}
-	if strings.TrimSpace(task.Repo) != "" {
-		fmt.Fprintf(&body, "- **Repository**: `%s`\n", sanitizeDraftText(task.Repo))
-	}
-	if strings.TrimSpace(task.PRURL) != "" {
-		fmt.Fprintf(&body, "- **PR**: %s\n", sanitizeDraftText(task.PRURL))
-	}
-	body.WriteString("\n## Resolution Summary\n\n")
-	if cleanSummary != "" {
-		body.WriteString(cleanSummary)
-		body.WriteByte('\n')
-	} else {
-		body.WriteString("Task resolved; review and enrich concrete root-cause details before promoting.\n")
+	if targetSkill != "" {
+		extraMeta[ApprovalMetaTargetSkill] = targetSkill
 	}
 
-	return g.ProposeDraft(ctx, DraftProposeRequest{
-		Title:        cleanTitle,
-		Summary:      shortSummary,
+	return g.proposeDraftWithOptions(ctx, DraftProposeRequest{
+		Title:        distilled.Title,
+		Summary:      distilled.Summary,
 		Tags:         tags,
-		MarkdownBody: body.String(),
+		MarkdownBody: distilled.MarkdownBody,
 		CreatedBy:    "task-curator",
+	}, draftProposeOptions{
+		Question:      "Choose archival destination for this curated task runbook:",
+		Options:       Build3WayArchivalOptions(g.effectiveKBDir(), g.effectiveRunbooksDir(), targetSkill, targetRefFile),
+		ExtraMetadata: extraMeta,
+		SkillOverlaps: skillOverlaps,
 	})
+}
+
+// DetectSkillOverlaps queries the installed L1 plugin skills_fts index for overlapping SKILL.md / references/*.md.
+func (g *Governor) DetectSkillOverlaps(ctx context.Context, pluginsDir, title, summary, body string) []SkillOverlapMatch {
+	effDir := nonEmptyStr(pluginsDir, g.pluginsDir)
+	if effDir == "" {
+		return nil
+	}
+	idx, err := BuildSkillsFTSIndex(effDir)
+	if err != nil {
+		logger.Warn(ctx, "fail-open skills_fts overlap scan failed",
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+		return nil
+	}
+	queryParts := []string{strings.TrimSpace(title), strings.TrimSpace(summary)}
+	if snippet := strings.TrimSpace(truncateRunes(body, overlapBodySnippetRunes)); snippet != "" {
+		queryParts = append(queryParts, snippet)
+	}
+	query := strings.TrimSpace(strings.Join(queryParts, " "))
+	if query == "" || !hasLetterOrDigit(query) {
+		return nil
+	}
+	return idx.Search(query, overlapTopK)
+}
+
+func (g *Governor) promoteDraftToSkillReference(
+	ctx context.Context,
+	vault VaultProvider,
+	draft store.KBDraft,
+	draftRelPath string,
+	vf VaultFile,
+	req PromoteRequest,
+) (PromoteResult, error) {
+	pluginsDir := nonEmptyStr(req.PluginsDir, g.pluginsDir)
+	doc, parseErr := ParseDocument(vf.Content)
+	if parseErr != nil {
+		doc = Document{Body: string(vf.Content)}
+	}
+	title := nonEmptyStr(strings.TrimSpace(doc.Frontmatter.Title), extractFirstMarkdownHeading(doc.Body))
+	if title == "" {
+		title = filenameStem(draftRelPath)
+	}
+	targetSkill := strings.TrimSpace(req.TargetSkill)
+	refFile := normalizeSkillRefTopic(req.TargetRefFile, draftRelPath, title, req.DraftID)
+
+	if err := ValidateExistingSkillReferenceTarget(pluginsDir, targetSkill, refFile); err != nil {
+		return PromoteResult{}, err
+	}
+	body := strings.TrimSpace(doc.Body)
+	if body == "" {
+		body = strings.TrimSpace(string(vf.Content))
+	}
+	packDir, refPath, err := UpsertConfinedSkillReference(
+		pluginsDir,
+		targetSkill,
+		refFile,
+		title,
+		vault.ID(),
+		draftRelPath,
+		nonEmptyStr(draft.ID, req.DraftID),
+		ComputeSHA256Hex(vf.Content),
+		body,
+	)
+	if err != nil {
+		return PromoteResult{}, err
+	}
+	_ = packDir
+	relSkillTarget := path.Join(targetSkill, "references", refFile)
+
+	actor := nonEmptyStr(req.ActorID, defaultActorOperator)
+	wb, err := vault.ApplyMutations(ctx, []VaultMutation{
+		{
+			Kind:    MutationDelete,
+			RelPath: draftRelPath,
+			Reason:  "kb.promote.skill_reference",
+			Author:  actor,
+		},
+	})
+	if err != nil {
+		return PromoteResult{}, err
+	}
+	if draft.ID != "" {
+		if _, updErr := g.store.UpdateKBDraft(ctx, draft.ID, store.KBDraftStatusPromoted, relSkillTarget, req.ApprovalID, actor); updErr != nil {
+			return PromoteResult{}, updErr
+		}
+	}
+	if g.syncer != nil {
+		_, _ = g.syncer.SyncVault(ctx, vault, false)
+	}
+
+	return PromoteResult{
+		DraftID:       draft.ID,
+		ApprovalID:    nonEmptyStr(req.ApprovalID, draft.ApprovalID),
+		VaultID:       vault.ID(),
+		DraftRelPath:  draftRelPath,
+		TargetRelPath: relSkillTarget,
+		Status:        store.KBDraftStatusPromoted,
+		ArchiveMode:   ArchiveModeSkillReference,
+		TargetSkill:   targetSkill,
+		SkillRefPath:  refPath,
+		Ref:           wb.Ref,
+		Mode:          wb.Mode,
+		Writeback:     wb,
+	}, nil
 }
 
 func (g *Governor) resolveVault(rawVaultID string) (VaultProvider, config.VaultConfig, error) {

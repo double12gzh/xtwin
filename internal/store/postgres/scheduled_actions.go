@@ -360,10 +360,14 @@ func (s *Store) HandoffTask(ctx context.Context, req store.TaskHandoffRequest) (
 	if err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
 	}
+	updatedTask := taskFromSQLC(updatedRow)
+	if err := upsertTaskFTSTx(ctx, tx, updatedTask); err != nil {
+		return store.Task{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
 	}
-	return taskFromSQLC(updatedRow), nil
+	return updatedTask, nil
 }
 
 // ListTaskReviews returns immutable three-state review verdict records for taskID in PostgreSQL, newest first.

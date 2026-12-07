@@ -19,6 +19,13 @@ type KBPromoteRequest struct {
 	DraftSHA256       string
 	Prompt            string
 	AllowOverwrite    bool
+	SelectedOption    string
+	ArchiveMode       string
+	KBDir             string
+	RunbooksDir       string
+	PluginsDir        string
+	TargetSkill       string
+	TargetRefFile     string
 }
 
 // KBPromoteResult summarizes the outcome of promoting a governed knowledge draft.
@@ -28,6 +35,9 @@ type KBPromoteResult struct {
 	DraftRelPath   string `json:"draft_rel_path"`
 	TargetRelPath  string `json:"target_rel_path"`
 	Status         string `json:"status"`
+	ArchiveMode    string `json:"archive_mode,omitempty"`
+	TargetSkill    string `json:"target_skill,omitempty"`
+	SkillRefPath   string `json:"skill_ref_path,omitempty"`
 	RewrittenFiles int    `json:"rewritten_files"`
 	Ref            string `json:"ref,omitempty"`
 	Mode           string `json:"mode,omitempty"`
@@ -64,7 +74,7 @@ type KBDraftProposer interface {
 	ProposeDraft(ctx context.Context, req KBDraftProposeRequest) (KBDraftProposeResult, error)
 }
 
-// KBGraduateRequest carries verified approval target parameters for graduating a knowledge note to an L1 SKILL.md pack.
+// KBGraduateRequest carries verified approval target parameters for graduating a knowledge note to an L1 SKILL.md pack or 3-way archival destination.
 type KBGraduateRequest struct {
 	ApprovalID     string
 	ActorID        string
@@ -76,17 +86,26 @@ type KBGraduateRequest struct {
 	PluginsDir     string
 	Prompt         string
 	AllowOverwrite bool
+	SelectedOption string
+	ArchiveMode    string
+	KBDir          string
+	RunbooksDir    string
+	TargetSkill    string
+	TargetRefFile  string
 }
 
-// KBGraduateResult summarizes the L1 declarative plugin pack created by a kb_graduate approval.
+// KBGraduateResult summarizes the L1 declarative plugin pack or 3-way archival destination created by a kb_graduate approval.
 type KBGraduateResult struct {
 	VaultID      string `json:"vault_id,omitempty"`
 	NoteID       string `json:"note_id"`
 	RelPath      string `json:"rel_path,omitempty"`
-	PackSlug     string `json:"pack_slug"`
-	PackDir      string `json:"pack_dir"`
-	ManifestPath string `json:"manifest_path"`
-	SkillPath    string `json:"skill_path"`
+	ArchiveMode  string `json:"archive_mode,omitempty"`
+	PackSlug     string `json:"pack_slug,omitempty"`
+	PackDir      string `json:"pack_dir,omitempty"`
+	ManifestPath string `json:"manifest_path,omitempty"`
+	SkillPath    string `json:"skill_path,omitempty"`
+	TargetPath   string `json:"target_path,omitempty"`
+	DeepLink     string `json:"deep_link,omitempty"`
 }
 
 // KBGraduator verifies and executes kb_graduate approvals without importing internal/knowledge.

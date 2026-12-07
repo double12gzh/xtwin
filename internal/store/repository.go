@@ -284,6 +284,40 @@ type TaskReviewStore interface {
 	ListTaskReviews(ctx context.Context, taskID string, limit int) ([]TaskReview, error)
 }
 
+// TaskSearchMatch pairs a matched Task with its relevance score (BM25 on SQLite, ts_rank_cd on PostgreSQL).
+type TaskSearchMatch struct {
+	Task  Task    `json:"task"`
+	Score float64 `json:"score"`
+}
+
+// AuditSearchMatch pairs a matched AuditEntry with its relevance score.
+type AuditSearchMatch struct {
+	Audit AuditEntry `json:"audit"`
+	Score float64    `json:"score"`
+}
+
+// TaskSearchFilter narrows SearchTasksFTS results.
+type TaskSearchFilter struct {
+	Status    string `json:"status,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	AgentName string `json:"agent_name,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+// AuditSearchFilter narrows SearchAuditsFTS results.
+type AuditSearchFilter struct {
+	Action string `json:"action,omitempty"`
+	Actor  string `json:"actor,omitempty"`
+	Target string `json:"target,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// TaskAuditSearchStore provides BM25 / full-text search over persisted tasks and audit_logs.
+type TaskAuditSearchStore interface {
+	SearchTasksFTS(ctx context.Context, query string, filter TaskSearchFilter) ([]TaskSearchMatch, error)
+	SearchAuditsFTS(ctx context.Context, query string, filter AuditSearchFilter) ([]AuditSearchMatch, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {
@@ -323,7 +357,8 @@ func IsNil(v any) bool {
 }
 
 var (
-	_ Repository      = (*Store)(nil)
-	_ LocalBackupable = (*Store)(nil)
-	_ TaskReviewStore = (*Store)(nil)
+	_ Repository           = (*Store)(nil)
+	_ LocalBackupable      = (*Store)(nil)
+	_ TaskReviewStore      = (*Store)(nil)
+	_ TaskAuditSearchStore = (*Store)(nil)
 )

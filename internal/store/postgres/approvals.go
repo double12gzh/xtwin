@@ -55,7 +55,14 @@ func (s *Store) GetTask(ctx context.Context, taskID string) (store.Task, error) 
 
 // UpdateTaskStatus transitions a task's canonical status and optionally updates PR metadata.
 func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo string, prNumber int, prURL, worktree string) error {
-	n, err := s.queries.UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	qtx := s.queries.WithTx(tx)
+	n, err := qtx.UpdateTaskStatus(ctx, sqlcgen.UpdateTaskStatusParams{
 		Status:    status,
 		Repo:      repo,
 		PrNumber:  int32(prNumber),
@@ -69,6 +76,16 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID, status, repo strin
 	}
 	if n == 0 {
 		return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", taskID))
+	}
+	row, err := qtx.GetTask(ctx, taskID)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if err := upsertTaskFTSTx(ctx, tx, taskFromSQLC(row)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errcode.ErrInternal.Wrap(err)
 	}
 	return nil
 }
@@ -92,7 +109,15 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskP
 			return store.Task{}, vErr
 		}
 	}
-	n, err := s.queries.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	qtx := s.queries.WithTx(tx)
+	n, err := qtx.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
 		AgentName:     strings.TrimSpace(patch.AgentName),
 		Status:        strings.TrimSpace(patch.Status),
 		Repo:          strings.TrimSpace(patch.Repo),
@@ -116,7 +141,18 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskP
 	if n == 0 {
 		return store.Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", id))
 	}
-	return s.GetTask(ctx, id)
+	row, err := qtx.GetTask(ctx, id)
+	if err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	updated := taskFromSQLC(row)
+	if err := upsertTaskFTSTx(ctx, tx, updated); err != nil {
+		return store.Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	return updated, nil
 }
 
 // ListTasksByStatus returns tasks matching canonical status (e.g. "pr_open").

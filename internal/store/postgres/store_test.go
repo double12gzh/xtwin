@@ -70,8 +70,8 @@ func TestEmbeddedMigrationsAndOpenValidation(t *testing.T) {
 	if len(files) < 2 || files[0] != "001_schema.sql" || files[1] != "002_deferred_lease.sql" {
 		t.Fatalf("unexpected embedded postgres migrations: %v", files)
 	}
-	if files[len(files)-1] != "008_scheduled_action_expiry.sql" {
-		t.Fatalf("expected latest postgres migration 008_scheduled_action_expiry.sql, got %v", files)
+	if files[len(files)-1] != "009_tasks_audit_fts.sql" {
+		t.Fatalf("expected latest postgres migration 009_tasks_audit_fts.sql, got %v", files)
 	}
 
 	ctx := context.Background()

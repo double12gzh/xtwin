@@ -24,6 +24,7 @@ const (
 	migrationAwaitingClues         = "007_awaiting_clues.sql"
 	migrationReviewVerdict         = "008_review_verdict.sql"
 	migrationScheduledActionExpiry = "009_scheduled_action_expiry.sql"
+	migrationTasksAuditFTS5        = "010_tasks_audit_fts5.sql"
 )
 
 const schemaMigrationsDDL = `

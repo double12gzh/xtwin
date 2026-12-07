@@ -633,10 +633,12 @@ func (a *app) newKBCmd() *cobra.Command {
 			syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
 			searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
 			gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, vaults...)
+			gov.SetPluginsDir(deps.cfg.Workspace.PluginsDir)
 			plan, err := gov.QueueGraduations(ctx, knowledge.GraduateRequest{
 				VaultID:     gradVaultID,
 				NoteRelPath: gradNote,
 				MinHits:     gradMinHits,
+				PluginsDir:  deps.cfg.Workspace.PluginsDir,
 				ActorID:     gradActor,
 			})
 			if err != nil {
@@ -680,10 +682,15 @@ func knowledgeDisabledError() error {
 }
 
 type kernelKBPromoterAdapter struct {
-	gov *knowledge.Governor
+	gov        *knowledge.Governor
+	pluginsDir string
 }
 
 func (a *kernelKBPromoterAdapter) VerifyDraft(ctx context.Context, req kernel.KBPromoteRequest) error {
+	pluginsDir := strings.TrimSpace(req.PluginsDir)
+	if pluginsDir == "" {
+		pluginsDir = a.pluginsDir
+	}
 	return a.gov.VerifyDraft(ctx, knowledge.PromoteRequest{
 		ApprovalID:        req.ApprovalID,
 		TargetFingerprint: req.TargetFingerprint,
@@ -694,10 +701,21 @@ func (a *kernelKBPromoterAdapter) VerifyDraft(ctx context.Context, req kernel.KB
 		TargetRelPath:     req.TargetRelPath,
 		DraftSHA256:       req.DraftSHA256,
 		AllowOverwrite:    req.AllowOverwrite,
+		SelectedOption:    req.SelectedOption,
+		ArchiveMode:       req.ArchiveMode,
+		KBDir:             req.KBDir,
+		RunbooksDir:       req.RunbooksDir,
+		PluginsDir:        pluginsDir,
+		TargetSkill:       req.TargetSkill,
+		TargetRefFile:     req.TargetRefFile,
 	})
 }
 
 func (a *kernelKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBPromoteRequest) (kernel.KBPromoteResult, error) {
+	pluginsDir := strings.TrimSpace(req.PluginsDir)
+	if pluginsDir == "" {
+		pluginsDir = a.pluginsDir
+	}
 	res, err := a.gov.PromoteDraft(ctx, knowledge.PromoteRequest{
 		ApprovalID:        req.ApprovalID,
 		TargetFingerprint: req.TargetFingerprint,
@@ -708,6 +726,13 @@ func (a *kernelKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBProm
 		TargetRelPath:     req.TargetRelPath,
 		DraftSHA256:       req.DraftSHA256,
 		AllowOverwrite:    req.AllowOverwrite,
+		SelectedOption:    req.SelectedOption,
+		ArchiveMode:       req.ArchiveMode,
+		KBDir:             req.KBDir,
+		RunbooksDir:       req.RunbooksDir,
+		PluginsDir:        pluginsDir,
+		TargetSkill:       req.TargetSkill,
+		TargetRefFile:     req.TargetRefFile,
 	})
 	if err != nil {
 		return kernel.KBPromoteResult{}, err
@@ -718,6 +743,9 @@ func (a *kernelKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBProm
 		DraftRelPath:   res.DraftRelPath,
 		TargetRelPath:  res.TargetRelPath,
 		Status:         res.Status,
+		ArchiveMode:    res.ArchiveMode,
+		TargetSkill:    res.TargetSkill,
+		SkillRefPath:   res.SkillRefPath,
 		RewrittenFiles: res.RewrittenFiles,
 		Ref:            res.Ref,
 		Mode:           res.Mode,

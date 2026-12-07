@@ -28,6 +28,11 @@ import (
 // PRFetcher overrides remote Forge PR lookup in tests.
 type PRFetcher func(ctx context.Context, repoCfg config.RepoConfig, prNumber int) (sdk.PRSummary, error)
 
+// ResolvedTaskCurator curates a knowledge candidate draft when a Forge PR merges.
+type ResolvedTaskCurator interface {
+	CurateFromResolvedTask(ctx context.Context, task store.Task, resolutionSummary string) (knowledge.DraftProposeResult, error)
+}
+
 // ReconcilerStore defines the persistence contract required by ForgePRReconcilerJob.
 type ReconcilerStore interface {
 	store.TaskStore
@@ -46,6 +51,7 @@ type ForgePRReconcilerJob struct {
 	fetcher      PRFetcher
 	forgeFactory func(config.RepoConfig) (sdk.Forge, error)
 	issueForge   sdk.IssueForge
+	curator      ResolvedTaskCurator
 }
 
 // NewForgePRReconcilerJob builds the 0-Token Forge PR reconciliation job.
@@ -59,6 +65,14 @@ func NewForgePRReconcilerJob(cfg *config.Config, st ReconcilerStore, trackers []
 		trackers: trackers,
 		interval: config.ParseDurationOr(cfg.Scheduler.PRReconcileInterval, 5*time.Minute),
 	}
+}
+
+// SetCurator attaches a custom ResolvedTaskCurator (used for dependency injection and testing).
+func (j *ForgePRReconcilerJob) SetCurator(c ResolvedTaskCurator) {
+	if j == nil {
+		return
+	}
+	j.curator = c
 }
 
 // Name returns "forge_pr_reconciler".
@@ -149,6 +163,9 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 		if isMerged && isLocalTaskCompleted(task) {
 			j.autoCloseLinkedIssues(ctx, task, repoName, repoCfg, pr, prURL, closedAuditKeys, &res)
 		}
+		if isMerged {
+			j.curateMergedTask(ctx, task, repoName, pr, prURL)
+		}
 
 		// Conservative opt-in worktree cleanup (strictly confined inside <workspace_root>/.worktrees).
 		if j.cfg.Scheduler.CleanupWorktree && task.Worktree != "" && repoCfg.Path != "" {
@@ -234,6 +251,68 @@ func (j *ForgePRReconcilerJob) Run(ctx context.Context, dryRun bool) (sdk.JobRes
 
 	res.Summary = fmt.Sprintf("checked %d open PR task(s), archived %d", res.Checked, res.Changed)
 	return res, nil
+}
+
+func (j *ForgePRReconcilerJob) resolveCurator() ResolvedTaskCurator {
+	if j == nil {
+		return nil
+	}
+	if j.curator != nil {
+		return j.curator
+	}
+	if j.cfg == nil || !j.cfg.Knowledge.Enabled || !j.cfg.Knowledge.AutoCurateOnClose || len(j.cfg.Knowledge.Vaults) == 0 {
+		return nil
+	}
+	govStore, govOK := j.store.(knowledge.GovernStore)
+	kbStore, kbOK := j.store.(store.KnowledgeStore)
+	if !govOK || !kbOK || store.IsNil(j.store) {
+		return nil
+	}
+	var gitOpts []knowledge.GitVaultOption
+	if cs, ok := j.store.(store.CursorStore); ok && !store.IsNil(cs) {
+		gitOpts = append(gitOpts, knowledge.WithGitStore(cs))
+	}
+	vaults, _, err := knowledge.BuildVaults(j.cfg.Knowledge, gitOpts...)
+	if err != nil || len(vaults) == 0 {
+		return nil
+	}
+	syncer := knowledge.NewConfiguredSyncer(kbStore, j.cfg.Knowledge)
+	searcher := knowledge.NewConfiguredSearcher(kbStore, j.cfg.Knowledge, vaults...)
+	gov := knowledge.NewGovernor(j.cfg.Knowledge, govStore, searcher, syncer, vaults...)
+	if pluginsDir := strings.TrimSpace(j.cfg.Workspace.PluginsDir); pluginsDir != "" {
+		gov.SetPluginsDir(pluginsDir)
+	}
+	return gov
+}
+
+func (j *ForgePRReconcilerJob) curateMergedTask(ctx context.Context, task store.Task, repoName string, pr sdk.PRSummary, prURL string) {
+	curator := j.resolveCurator()
+	if curator == nil {
+		return
+	}
+	summaryParts := []string{fmt.Sprintf("PR #%d merged in %s", task.PRNumber, repoName)}
+	if prURL != "" {
+		summaryParts = append(summaryParts, prURL)
+	}
+	if title := strings.TrimSpace(pr.Title); title != "" {
+		summaryParts = append(summaryParts, title)
+	}
+	curated, err := curator.CurateFromResolvedTask(ctx, task, strings.Join(summaryParts, " — "))
+	if err != nil {
+		logger.Warn(ctx, "failed curating resolved task after pr merge",
+			zap.String("task_id", task.ID),
+			zap.String("repo", repoName),
+			zap.Int("pr_number", task.PRNumber),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+		return
+	}
+	logger.Debug(ctx, "curated resolved task candidate draft after pr merge",
+		zap.String("task_id", task.ID),
+		zap.String("draft_id", curated.DraftID),
+		zap.String("vault_id", curated.VaultID),
+		zap.String("rel_path", curated.DraftRelPath),
+	)
 }
 
 func (j *ForgePRReconcilerJob) syncTaskTrackers(ctx context.Context, task store.Task, repoName, status, prURL, prHead string, res *sdk.JobResult) {

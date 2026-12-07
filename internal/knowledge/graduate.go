@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -25,28 +26,59 @@ import (
 // DefaultGraduateMinHits is the Rule-of-Three threshold of distinct request_id hits before graduating a note to L1 SKILL.md.
 const DefaultGraduateMinHits = 3
 
-var reValidPackSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)
+// Canonical 3-way archival destinations, option labels, and approval metadata keys.
+const (
+	DefaultArchiveKBDir       = "01-Project-Knowledge"
+	DefaultArchiveRunbooksDir = "02-Runbooks"
+
+	ArchiveModeKB             = "kb"
+	ArchiveModeRunbook        = "runbook"
+	ArchiveModeSkillReference = "skill_reference"
+	ArchiveModeSkillPack      = "skill_pack"
+
+	ArchiveOptionKB             = "Write to KB (01-Project-Knowledge)"
+	ArchiveOptionRunbook        = "Write 5-Section Runbook (02-Runbooks)"
+	ArchiveOptionSkillReference = "Update L1 Skill Reference"
+
+	defaultDraftSlugStem = "draft"
+
+	ApprovalMetaArchiveKBDir      = "archive_kb_dir"
+	ApprovalMetaArchiveRunbookDir = "archive_runbook_dir"
+	ApprovalMetaTargetSkill       = "target_skill"
+	ApprovalMetaTargetRefFile     = "target_ref_file"
+	ApprovalMetaSkillOverlapJSON  = "skill_overlap_json"
+)
+
+var (
+	reValidPackSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)
+	reSafeRefTopic  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}\.md$`)
+)
 
 // GraduateRequest configures Rule-of-Three candidate discovery or explicit note graduation queueing.
 type GraduateRequest struct {
 	VaultID     string
 	NoteRelPath string
 	MinHits     int
+	PluginsDir  string
 	ActorID     string
 }
 
-// GraduateCandidate describes one published note queued (or eligible) for L1 SKILL.md graduation.
+// GraduateCandidate describes one published note queued (or eligible) for L1 SKILL.md or 3-way archival graduation.
 type GraduateCandidate struct {
-	VaultID           string `json:"vault_id"`
-	NoteID            string `json:"note_id"`
-	RelPath           string `json:"rel_path"`
-	Title             string `json:"title"`
-	ContentSHA256     string `json:"content_sha256"`
-	PackSlug          string `json:"pack_slug"`
-	DistinctHits      int64  `json:"distinct_hits"`
-	ApprovalID        string `json:"approval_id,omitempty"`
-	TargetFingerprint string `json:"target_fingerprint,omitempty"`
-	AlreadyPending    bool   `json:"already_pending,omitempty"`
+	VaultID           string              `json:"vault_id"`
+	NoteID            string              `json:"note_id"`
+	RelPath           string              `json:"rel_path"`
+	Title             string              `json:"title"`
+	ContentSHA256     string              `json:"content_sha256"`
+	PackSlug          string              `json:"pack_slug"`
+	DistinctHits      int64               `json:"distinct_hits"`
+	ApprovalID        string              `json:"approval_id,omitempty"`
+	TargetFingerprint string              `json:"target_fingerprint,omitempty"`
+	AlreadyPending    bool                `json:"already_pending,omitempty"`
+	SuggestedAction   string              `json:"suggested_action,omitempty"`
+	TargetSkill       string              `json:"target_skill,omitempty"`
+	TargetRefFile     string              `json:"target_ref_file,omitempty"`
+	SkillOverlap      []SkillOverlapMatch `json:"skill_overlap,omitempty"`
 }
 
 // GraduatePlan summarizes the graduation candidates queued for human approval.
@@ -56,7 +88,7 @@ type GraduatePlan struct {
 	Queued  []GraduateCandidate `json:"queued"`
 }
 
-// ExecuteGraduateRequest carries verified approval parameters for writing a graduated L1 declarative skill pack.
+// ExecuteGraduateRequest carries verified approval parameters for writing a graduated L1 skill pack or 3-way archival target.
 type ExecuteGraduateRequest struct {
 	ApprovalID     string
 	VaultID        string
@@ -68,17 +100,26 @@ type ExecuteGraduateRequest struct {
 	PromptFallback string
 	ActorID        string
 	AllowOverwrite bool
+	SelectedOption string
+	ArchiveMode    string
+	KBDir          string
+	RunbooksDir    string
+	TargetSkill    string
+	TargetRefFile  string
 }
 
-// ExecuteGraduateResult captures the generated L1 declarative skill pack paths.
+// ExecuteGraduateResult captures the generated L1 declarative skill pack or 3-way archival target paths.
 type ExecuteGraduateResult struct {
 	VaultID      string `json:"vault_id,omitempty"`
 	NoteID       string `json:"note_id"`
 	RelPath      string `json:"rel_path,omitempty"`
-	PackSlug     string `json:"pack_slug"`
-	PackDir      string `json:"pack_dir"`
-	ManifestPath string `json:"manifest_path"`
-	SkillPath    string `json:"skill_path"`
+	ArchiveMode  string `json:"archive_mode,omitempty"`
+	PackSlug     string `json:"pack_slug,omitempty"`
+	PackDir      string `json:"pack_dir,omitempty"`
+	ManifestPath string `json:"manifest_path,omitempty"`
+	SkillPath    string `json:"skill_path,omitempty"`
+	TargetPath   string `json:"target_path,omitempty"`
+	DeepLink     string `json:"deep_link,omitempty"`
 }
 
 // GenerateIndex writes or updates the compact `_index.md` catalog at the root of vaultID
@@ -293,6 +334,17 @@ func (g *Governor) QueueGraduations(ctx context.Context, req GraduateRequest) (G
 
 	actor := nonEmptyStr(req.ActorID, defaultActorOperator)
 	reqID := logger.RequestIDFromContext(ctx)
+	pluginsDir := nonEmptyStr(req.PluginsDir, g.pluginsDir)
+	var skillsIdx *SkillsFTSIndex
+	if pluginsDir != "" {
+		var idxErr error
+		skillsIdx, idxErr = BuildSkillsFTSIndex(pluginsDir)
+		if idxErr != nil {
+			logger.Warn(ctx, "fail-open skills_fts build skipped during QueueGraduations",
+				zap.String("error", logger.RedactSecrets(idxErr.Error())),
+			)
+		}
+	}
 
 	for _, vault := range selectedVaults {
 		if g.syncer != nil {
@@ -349,16 +401,44 @@ func (g *Governor) QueueGraduations(ctx context.Context, req GraduateRequest) (G
 			sha := ComputeSHA256Hex(vf.Content)
 			packSlug := DeriveSkillPackSlug(n.RelPath, n.ID)
 
+			var skillOverlaps []SkillOverlapMatch
+			if skillsIdx != nil {
+				overlapQ := strings.TrimSpace(n.Title + " " + n.Summary + " " + truncateRunes(string(vf.Content), overlapBodySnippetRunes))
+				skillOverlaps = skillsIdx.Search(overlapQ, overlapTopK)
+			}
+			targetSkill, targetRefFile := resolveSkillTargetFromOverlaps(skillOverlaps, "", n.Title, n.RelPath)
+			suggestedAction := ArchiveModeKB
+			if len(skillOverlaps) > 0 && (skillOverlaps[0].Suggestion == skillOverlapSuggestUpdate || skillOverlaps[0].Suggestion == skillOverlapSuggestNewRef) {
+				suggestedAction = ArchiveModeSkillReference
+			}
+
+			kbDir := g.effectiveKBDir()
+			rbDir := g.effectiveRunbooksDir()
+			payloadMeta := map[string]string{
+				store.ApprovalMetaVaultID:     vault.ID(),
+				store.ApprovalMetaNoteID:      n.ID,
+				store.ApprovalMetaNoteRelPath: n.RelPath,
+				store.ApprovalMetaNoteSHA256:  sha,
+				store.ApprovalMetaPackSlug:    packSlug,
+				ApprovalMetaArchiveKBDir:      kbDir,
+				ApprovalMetaArchiveRunbookDir: rbDir,
+				ApprovalMetaTargetRefFile:     targetRefFile,
+			}
+			if targetSkill != "" {
+				payloadMeta[ApprovalMetaTargetSkill] = targetSkill
+			}
+			if len(skillOverlaps) > 0 {
+				if rawSkills, sErr := json.Marshal(skillOverlaps); sErr == nil {
+					payloadMeta[ApprovalMetaSkillOverlapJSON] = string(rawSkills)
+				}
+			}
+
 			payload := store.ApprovalPayload{
-				Repo:   vault.ID(),
-				Prompt: string(vf.Content),
-				Metadata: map[string]string{
-					store.ApprovalMetaVaultID:     vault.ID(),
-					store.ApprovalMetaNoteID:      n.ID,
-					store.ApprovalMetaNoteRelPath: n.RelPath,
-					store.ApprovalMetaNoteSHA256:  sha,
-					store.ApprovalMetaPackSlug:    packSlug,
-				},
+				Repo:     vault.ID(),
+				Prompt:   string(vf.Content),
+				Question: "Choose archival destination for this high-value knowledge note:",
+				Options:  Build3WayArchivalOptions(kbDir, rbDir, targetSkill, targetRefFile),
+				Metadata: payloadMeta,
 			}
 			fp := store.ComputeApprovalTargetFingerprint(store.ApprovalKindKBGraduate, vault.ID(), payload)
 			if existing, dup := pendingByFP[fp]; dup {
@@ -373,6 +453,10 @@ func (g *Governor) QueueGraduations(ctx context.Context, req GraduateRequest) (G
 					ApprovalID:        existing.ID,
 					TargetFingerprint: fp,
 					AlreadyPending:    true,
+					SuggestedAction:   suggestedAction,
+					TargetSkill:       targetSkill,
+					TargetRefFile:     targetRefFile,
+					SkillOverlap:      skillOverlaps,
 				})
 				continue
 			}
@@ -411,25 +495,52 @@ func (g *Governor) QueueGraduations(ctx context.Context, req GraduateRequest) (G
 				DistinctHits:      hitMap[n.ID],
 				ApprovalID:        apr.ID,
 				TargetFingerprint: fp,
+				SuggestedAction:   suggestedAction,
+				TargetSkill:       targetSkill,
+				TargetRefFile:     targetRefFile,
+				SkillOverlap:      skillOverlaps,
 			})
 		}
 	}
 	return plan, nil
 }
 
-// VerifyGraduation validates the source note's on-disk SHA-256 and target pluginsDir/packSlug confinement before approval transition.
+// VerifyGraduation validates the source note's on-disk SHA-256 and target confinement before approval transition.
 func (g *Governor) VerifyGraduation(ctx context.Context, req ExecuteGraduateRequest) error {
-	_, _, err := g.prepareGraduationContent(ctx, req)
+	mode, ok := ResolveArchiveOption(req.SelectedOption, req.ArchiveMode)
+	if !ok {
+		return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("unsupported graduation option %q", nonEmptyStr(req.SelectedOption, req.ArchiveMode)))
+	}
+	_, doc, err := g.prepareGraduationContent(ctx, req, mode)
 	if err != nil {
 		return err
 	}
-	_, err = ValidateConfinedSkillPackTarget(req.PluginsDir, req.PackSlug, req.AllowOverwrite, false)
-	return err
+	pluginsDir := nonEmptyStr(req.PluginsDir, g.pluginsDir)
+	switch mode {
+	case ArchiveModeKB:
+		kbDir := nonEmptyStr(req.KBDir, g.effectiveKBDir())
+		return g.verifyGraduationVaultTarget(ctx, req, doc, kbDir)
+	case ArchiveModeRunbook:
+		rbDir := nonEmptyStr(req.RunbooksDir, g.effectiveRunbooksDir())
+		return g.verifyGraduationVaultTarget(ctx, req, doc, rbDir)
+	case ArchiveModeSkillReference:
+		targetSkill := nonEmptyStr(req.TargetSkill, req.PackSlug)
+		refFile := normalizeSkillRefTopic(req.TargetRefFile, req.RelPath, doc.Frontmatter.Title, req.NoteID)
+		return ValidateExistingSkillReferenceTarget(pluginsDir, targetSkill, refFile)
+	default:
+		_, err = ValidateConfinedSkillPackTarget(pluginsDir, req.PackSlug, req.AllowOverwrite, false)
+		return err
+	}
 }
 
-// ExecuteGraduation verifies source integrity and writes a confined L1 declarative plugin pack (`plugin.yaml` + `SKILL.md`).
+// ExecuteGraduation verifies source integrity and executes either legacy L1 skill pack creation
+// or one of the 3-way archival options (KB, 5-section SRE Runbook, or existing L1 plugin references/<topic>.md).
 func (g *Governor) ExecuteGraduation(ctx context.Context, req ExecuteGraduateRequest) (ExecuteGraduateResult, error) {
-	rawContent, doc, err := g.prepareGraduationContent(ctx, req)
+	mode, ok := ResolveArchiveOption(req.SelectedOption, req.ArchiveMode)
+	if !ok {
+		return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("unsupported graduation option %q", nonEmptyStr(req.SelectedOption, req.ArchiveMode)))
+	}
+	rawContent, doc, err := g.prepareGraduationContent(ctx, req, mode)
 	if err != nil {
 		return ExecuteGraduateResult{}, err
 	}
@@ -438,7 +549,7 @@ func (g *Governor) ExecuteGraduation(ctx context.Context, req ExecuteGraduateReq
 		title = extractFirstMarkdownHeading(doc.Body)
 	}
 	if title == "" {
-		title = req.PackSlug
+		title = nonEmptyStr(filenameStem(req.RelPath), req.PackSlug)
 	}
 	summary := firstSentence(doc.Frontmatter.Summary, 160)
 	if summary == "" {
@@ -448,38 +559,208 @@ func (g *Governor) ExecuteGraduation(ctx context.Context, req ExecuteGraduateReq
 	if skillBody == "" {
 		skillBody = strings.TrimSpace(string(rawContent))
 	}
+	pluginsDir := nonEmptyStr(req.PluginsDir, g.pluginsDir)
 
-	packDir, manifestPath, skillPath, err := WriteConfinedSkillPack(
-		req.PluginsDir,
-		req.PackSlug,
-		title,
-		summary,
-		req.VaultID,
-		req.RelPath,
-		skillBody,
-		req.AllowOverwrite,
-	)
+	switch mode {
+	case ArchiveModeKB:
+		kbDir := nonEmptyStr(req.KBDir, g.effectiveKBDir())
+		return g.executeGraduationToVaultDir(ctx, req, doc, rawContent, title, summary, kbDir, ArchiveModeKB)
+	case ArchiveModeRunbook:
+		rbDir := nonEmptyStr(req.RunbooksDir, g.effectiveRunbooksDir())
+		return g.executeGraduationToVaultDir(ctx, req, doc, rawContent, title, summary, rbDir, ArchiveModeRunbook)
+	case ArchiveModeSkillReference:
+		targetSkill := nonEmptyStr(req.TargetSkill, req.PackSlug)
+		refFile := normalizeSkillRefTopic(req.TargetRefFile, req.RelPath, title, req.NoteID)
+		packDir, refPath, upErr := UpsertConfinedSkillReference(
+			pluginsDir,
+			targetSkill,
+			refFile,
+			title,
+			req.VaultID,
+			req.RelPath,
+			req.NoteID,
+			ComputeSHA256Hex(rawContent),
+			skillBody,
+		)
+		if upErr != nil {
+			return ExecuteGraduateResult{}, upErr
+		}
+		return ExecuteGraduateResult{
+			VaultID:     strings.TrimSpace(req.VaultID),
+			NoteID:      strings.TrimSpace(req.NoteID),
+			RelPath:     path.Join(targetSkill, "references", refFile),
+			ArchiveMode: ArchiveModeSkillReference,
+			PackSlug:    targetSkill,
+			PackDir:     packDir,
+			SkillPath:   refPath,
+			TargetPath:  refPath,
+		}, nil
+	default:
+		packDir, manifestPath, skillPath, err := WriteConfinedSkillPack(
+			pluginsDir,
+			req.PackSlug,
+			title,
+			summary,
+			req.VaultID,
+			req.RelPath,
+			skillBody,
+			req.AllowOverwrite,
+		)
+		if err != nil {
+			return ExecuteGraduateResult{}, err
+		}
+		return ExecuteGraduateResult{
+			VaultID:      strings.TrimSpace(req.VaultID),
+			NoteID:       strings.TrimSpace(req.NoteID),
+			RelPath:      strings.TrimSpace(req.RelPath),
+			ArchiveMode:  ArchiveModeSkillPack,
+			PackSlug:     strings.TrimSpace(req.PackSlug),
+			PackDir:      packDir,
+			ManifestPath: manifestPath,
+			SkillPath:    skillPath,
+		}, nil
+	}
+}
+
+func (g *Governor) verifyGraduationVaultTarget(ctx context.Context, req ExecuteGraduateRequest, doc Document, targetDir string) error {
+	vault, vCfg, err := g.resolveVault(req.VaultID)
 	if err != nil {
+		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+	draftsDir, _, err := resolveVaultDirs(vCfg)
+	if err != nil {
+		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+	fileName := deriveMarkdownFilename(req.RelPath, doc.Frontmatter.Title, req.NoteID)
+	targetRel, err := validateArchivalVaultTargetRelPath(path.Join(targetDir, fileName), draftsDir)
+	if err != nil {
+		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+	if !req.AllowOverwrite {
+		if _, statErr := vault.ReadFile(ctx, targetRel); statErr == nil {
+			return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("archival target %q already exists in vault", targetRel))
+		} else if !errors.Is(statErr, errcode.ErrTaskNotFound) {
+			return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("failed inspecting archival target %q", targetRel)).Wrap(statErr)
+		}
+	}
+	return nil
+}
+
+func (g *Governor) executeGraduationToVaultDir(
+	ctx context.Context,
+	req ExecuteGraduateRequest,
+	doc Document,
+	rawContent []byte,
+	title, summary, targetDir, mode string,
+) (ExecuteGraduateResult, error) {
+	vault, vCfg, err := g.resolveVault(req.VaultID)
+	if err != nil {
+		return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+	draftsDir, _, err := resolveVaultDirs(vCfg)
+	if err != nil {
+		return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+	fileName := deriveMarkdownFilename(req.RelPath, title, req.NoteID)
+	targetRel, err := validateArchivalVaultTargetRelPath(path.Join(targetDir, fileName), draftsDir)
+	if err != nil {
+		return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
+	}
+	if !req.AllowOverwrite {
+		if _, statErr := vault.ReadFile(ctx, targetRel); statErr == nil {
+			return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("archival target %q already exists in vault", targetRel))
+		} else if !errors.Is(statErr, errcode.ErrTaskNotFound) {
+			return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("failed inspecting archival target %q", targetRel)).Wrap(statErr)
+		}
+	}
+
+	outDoc := doc
+	outDoc.LineEnding = defaultLineEnding
+	updates := map[string]any{
+		FMKeyTitle:        title,
+		FMKeyStatus:       store.KBStatusPublished,
+		FMKeyCurationTier: store.KBTierPublished,
+	}
+	if summary != "" {
+		updates[FMKeySummary] = summary
+	}
+
+	if mode == ArchiveModeRunbook {
+		srcBody := strings.TrimSpace(doc.Body)
+		if srcBody == "" {
+			srcBody = strings.TrimSpace(string(rawContent))
+		}
+		distilled := DistillSRE5SectionRunbook(ctx, DistillRunbookRequest{
+			Title:         title,
+			ReportText:    srcBody,
+			IncludeBanner: false,
+		}, g.runbookLLM)
+		outDoc.Body = "\n" + strings.TrimSpace(distilled.MarkdownBody) + "\n"
+		if distilled.Summary != "" {
+			updates[FMKeySummary] = distilled.Summary
+		}
+		if len(distilled.CodeRefs) > 0 {
+			updates[FMKeyCodeRefs] = distilled.CodeRefs
+		}
+		tags := dedupeStrings(append(append([]string(nil), doc.Frontmatter.Tags...), "runbook"))
+		if len(tags) > 0 {
+			updates[FMKeyTags] = tags
+		}
+	} else {
+		cleanBody := strings.TrimSpace(sanitizeDraftText(doc.Body))
+		if cleanBody == "" {
+			cleanBody = strings.TrimSpace(sanitizeDraftText(string(rawContent)))
+		}
+		outDoc.Body = "\n" + cleanBody + "\n"
+	}
+
+	if req.RelPath != "" {
+		srcRefs := dedupeStrings(append(append([]string(nil), doc.Frontmatter.SourceRefs...), req.RelPath))
+		updates[FMKeySourceRefs] = srcRefs
+	}
+	if err := outDoc.SetFields(updates); err != nil {
+		return ExecuteGraduateResult{}, errcode.ErrInternal.Wrap(err)
+	}
+	rendered, err := outDoc.Render()
+	if err != nil {
+		return ExecuteGraduateResult{}, errcode.ErrInternal.Wrap(err)
+	}
+
+	actor := nonEmptyStr(req.ActorID, defaultActorOperator)
+	if _, err := vault.ApplyMutations(ctx, []VaultMutation{
+		{
+			Kind:        MutationWrite,
+			RelPath:     targetRel,
+			Content:     rendered,
+			Reason:      "kb.graduate." + mode,
+			Author:      actor,
+			NoOverwrite: !req.AllowOverwrite,
+		},
+	}); err != nil {
 		return ExecuteGraduateResult{}, err
 	}
+	if g.syncer != nil {
+		_, _ = g.syncer.SyncVault(ctx, vault, false)
+	}
 	return ExecuteGraduateResult{
-		VaultID:      strings.TrimSpace(req.VaultID),
-		NoteID:       strings.TrimSpace(req.NoteID),
-		RelPath:      strings.TrimSpace(req.RelPath),
-		PackSlug:     strings.TrimSpace(req.PackSlug),
-		PackDir:      packDir,
-		ManifestPath: manifestPath,
-		SkillPath:    skillPath,
+		VaultID:     vault.ID(),
+		NoteID:      strings.TrimSpace(req.NoteID),
+		RelPath:     targetRel,
+		ArchiveMode: mode,
+		TargetPath:  targetRel,
+		DeepLink:    vault.DeepLink(targetRel),
 	}, nil
 }
 
-func (g *Governor) prepareGraduationContent(ctx context.Context, req ExecuteGraduateRequest) ([]byte, Document, error) {
+func (g *Governor) prepareGraduationContent(ctx context.Context, req ExecuteGraduateRequest, mode string) ([]byte, Document, error) {
 	if g == nil {
 		return nil, Document{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor is not configured")
 	}
-	packSlug := strings.TrimSpace(req.PackSlug)
-	if !IsValidSkillPackSlug(packSlug) {
-		return nil, Document{}, errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("invalid skill pack slug %q", packSlug))
+	if mode == "" || mode == ArchiveModeSkillPack {
+		packSlug := strings.TrimSpace(req.PackSlug)
+		if !IsValidSkillPackSlug(packSlug) {
+			return nil, Document{}, errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("invalid skill pack slug %q", packSlug))
+		}
 	}
 
 	var rawContent []byte
@@ -753,4 +1034,329 @@ func stripMarkdownHeadings(body string) string {
 		}
 	}
 	return strings.Join(lines, " ")
+}
+
+// ResolveArchiveOption normalizes an owner-selected option label or explicit mode into a canonical archival mode.
+func ResolveArchiveOption(selectedOption, explicitMode string) (string, bool) {
+	raw := strings.TrimSpace(explicitMode)
+	if raw == "" {
+		raw = strings.TrimSpace(selectedOption)
+	}
+	if raw == "" {
+		return "", true
+	}
+	low := strings.ToLower(raw)
+	switch {
+	case low == ArchiveModeKB || strings.EqualFold(low, DefaultArchiveKBDir) ||
+		strings.HasPrefix(low, "write to kb") || strings.Contains(low, "01-project-knowledge"):
+		return ArchiveModeKB, true
+	case low == ArchiveModeRunbook || strings.EqualFold(low, DefaultArchiveRunbooksDir) ||
+		strings.Contains(low, "runbook") || strings.Contains(low, "02-runbooks"):
+		return ArchiveModeRunbook, true
+	case low == ArchiveModeSkillReference || low == "update_skill_reference" ||
+		strings.HasPrefix(low, "update l1 skill reference") || strings.Contains(low, "/references/") || strings.HasPrefix(low, "references/"):
+		return ArchiveModeSkillReference, true
+	case low == ArchiveModeSkillPack || low == "skill_pack":
+		return ArchiveModeSkillPack, true
+	default:
+		return "", false
+	}
+}
+
+// Build3WayArchivalOptions returns the 3 canonical owner DM archival card options.
+func Build3WayArchivalOptions(kbDir, runbooksDir, targetSkill, targetRefFile string) []string {
+	effKB := nonEmptyStr(kbDir, DefaultArchiveKBDir)
+	effRB := nonEmptyStr(runbooksDir, DefaultArchiveRunbooksDir)
+	opt1 := fmt.Sprintf("Write to KB (%s)", effKB)
+	opt2 := fmt.Sprintf("Write 5-Section Runbook (%s)", effRB)
+	opt3 := ArchiveOptionSkillReference
+	if skill := strings.TrimSpace(targetSkill); skill != "" {
+		topic := nonEmptyStr(targetRefFile, "topic.md")
+		opt3 = fmt.Sprintf("Update L1 Skill Reference (%s/references/%s)", skill, topic)
+	}
+	return []string{opt1, opt2, opt3}
+}
+
+// BuildGraduationApprovalCard constructs a channel-neutral owner DM ApprovalCard carrying
+// the 3-way archival options and detected skills_fts overlap summary.
+func BuildGraduationApprovalCard(apr store.Approval, payload store.ApprovalPayload, confirmURL string) sdk.ApprovalCard {
+	options := make([]string, 0, len(payload.Options))
+	for _, opt := range payload.Options {
+		if trimmed := strings.TrimSpace(opt); trimmed != "" {
+			options = append(options, trimmed)
+		}
+	}
+	if len(options) == 0 {
+		options = Build3WayArchivalOptions(
+			payload.Metadata[ApprovalMetaArchiveKBDir],
+			payload.Metadata[ApprovalMetaArchiveRunbookDir],
+			nonEmptyStr(payload.Metadata[ApprovalMetaTargetSkill], payload.Metadata[store.ApprovalMetaPackSlug]),
+			payload.Metadata[ApprovalMetaTargetRefFile],
+		)
+	}
+
+	var summaryParts []string
+	if src := nonEmptyStr(payload.Metadata[store.ApprovalMetaNoteRelPath], payload.Metadata[store.ApprovalMetaDraftRelPath]); src != "" {
+		summaryParts = append(summaryParts, "Source: `"+src+"`")
+	}
+	if rawOverlaps := strings.TrimSpace(payload.Metadata[ApprovalMetaSkillOverlapJSON]); rawOverlaps != "" {
+		var overlaps []SkillOverlapMatch
+		if json.Unmarshal([]byte(rawOverlaps), &overlaps) == nil && len(overlaps) > 0 {
+			top := overlaps[0]
+			summaryParts = append(summaryParts, fmt.Sprintf("Overlap (`skills_fts`): `%s` (BM25=%.2f, suggestion=%s)", top.RelPath, top.BM25Score, top.Suggestion))
+		}
+	}
+	if bodyPreview := firstSentence(stripMarkdownHeadings(payload.Prompt), 240); bodyPreview != "" {
+		summaryParts = append(summaryParts, sanitizeDraftText(bodyPreview))
+	}
+
+	meta := map[string]string{
+		store.ApprovalMetaVaultID:     payload.Metadata[store.ApprovalMetaVaultID],
+		ApprovalMetaArchiveKBDir:      nonEmptyStr(payload.Metadata[ApprovalMetaArchiveKBDir], DefaultArchiveKBDir),
+		ApprovalMetaArchiveRunbookDir: nonEmptyStr(payload.Metadata[ApprovalMetaArchiveRunbookDir], DefaultArchiveRunbooksDir),
+	}
+	if s := strings.TrimSpace(payload.Metadata[ApprovalMetaTargetSkill]); s != "" {
+		meta[ApprovalMetaTargetSkill] = s
+	}
+	if s := strings.TrimSpace(payload.Metadata[ApprovalMetaTargetRefFile]); s != "" {
+		meta[ApprovalMetaTargetRefFile] = s
+	}
+	if strings.TrimSpace(confirmURL) != "" {
+		meta[sdk.MetaKeyConfirmURL] = strings.TrimSpace(confirmURL)
+	}
+
+	question := nonEmptyStr(payload.Question, "Choose archival destination:")
+	return sdk.ApprovalCard{
+		ApprovalID: apr.ID,
+		Kind:       apr.Kind,
+		Title:      fmt.Sprintf("KB Graduation | %s", apr.ID),
+		Subject:    apr.Subject,
+		AgentName:  apr.TargetAgent,
+		Summary:    strings.Join(summaryParts, "\n"),
+		Question:   question,
+		Options:    options,
+		Metadata:   meta,
+	}
+}
+
+// ValidateExistingSkillReferenceTarget verifies pluginsDir, existing L1 plugin packDir, references/, and target topic file
+// with strict os.Lstat symlink rejection and traversal confinement.
+func ValidateExistingSkillReferenceTarget(pluginsDir, packSlug, refFile string) error {
+	slug := strings.TrimSpace(packSlug)
+	if !IsValidSkillPackSlug(slug) {
+		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("invalid target L1 plugin slug %q", slug))
+	}
+	cleanRef := strings.TrimSpace(refFile)
+	if !reSafeRefTopic.MatchString(cleanRef) {
+		return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid skill reference filename %q (must match ^[a-z0-9][a-z0-9._-]{0,63}\\.md$)", refFile))
+	}
+	rawPlugins := strings.TrimSpace(pluginsDir)
+	if rawPlugins == "" {
+		return errcode.ErrConfigInvalid.WithMsg("workspace.plugins_dir is required to update an L1 skill reference")
+	}
+	absPlugins, err := filepath.Abs(rawPlugins)
+	if err != nil {
+		return errcode.ErrConfigInvalid.Wrap(err)
+	}
+	pInfo, err := os.Lstat(absPlugins)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errcode.ErrEffectRejected.WithMsg("workspace plugins_dir does not exist")
+		}
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() {
+		return errcode.ErrPluginInvalid.WithMsg("workspace plugins_dir must be a real non-symlink directory")
+	}
+
+	packDir := filepath.Clean(filepath.Join(absPlugins, slug))
+	rel, err := filepath.Rel(absPlugins, packDir)
+	if err != nil || rel != slug || strings.Contains(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("pack_slug %q escapes plugins_dir", slug))
+	}
+	packInfo, err := os.Lstat(packDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("existing L1 plugin %q not found in plugins_dir", slug))
+		}
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if packInfo.Mode()&os.ModeSymlink != 0 || !packInfo.IsDir() {
+		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("target plugin %q must be a real non-symlink directory", slug))
+	}
+
+	hasManifestOrSkill := false
+	for _, marker := range []string{"plugin.yaml", "SKILL.md"} {
+		mfInfo, mfErr := os.Lstat(filepath.Join(packDir, marker))
+		if mfErr == nil && mfInfo.Mode()&os.ModeSymlink == 0 && mfInfo.Mode().IsRegular() {
+			hasManifestOrSkill = true
+			break
+		}
+	}
+	if !hasManifestOrSkill {
+		return errcode.ErrEffectRejected.WithMsg(fmt.Sprintf("target directory %q is not an existing L1 skill pack (missing plugin.yaml or SKILL.md)", slug))
+	}
+
+	refsDir := filepath.Join(packDir, "references")
+	if rInfo, rErr := os.Lstat(refsDir); rErr == nil {
+		if rInfo.Mode()&os.ModeSymlink != 0 || !rInfo.IsDir() {
+			return errcode.ErrPluginInvalid.WithMsg("plugin references/ path must be a real non-symlink directory")
+		}
+	} else if !errors.Is(rErr, os.ErrNotExist) {
+		return errcode.ErrInternal.Wrap(rErr)
+	}
+
+	destPath := filepath.Join(refsDir, cleanRef)
+	if dInfo, dErr := os.Lstat(destPath); dErr == nil {
+		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.Mode().IsRegular() {
+			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("reference file %q must be a regular non-symlink file", cleanRef))
+		}
+	} else if !errors.Is(dErr, os.ErrNotExist) {
+		return errcode.ErrInternal.Wrap(dErr)
+	}
+	return nil
+}
+
+// UpsertConfinedSkillReference atomically creates or incrementally appends a deduplicated section
+// into `<pluginsDir>/<packSlug>/references/<refFile>` under strict os.Lstat confinement.
+func UpsertConfinedSkillReference(
+	pluginsDir, packSlug, refFile, title, vaultID, sourceRelPath, sourceID, sourceSHA256, body string,
+) (packDir, refPath string, err error) {
+	if err := ValidateExistingSkillReferenceTarget(pluginsDir, packSlug, refFile); err != nil {
+		return "", "", err
+	}
+	absPlugins, _ := filepath.Abs(strings.TrimSpace(pluginsDir))
+	packDir = filepath.Clean(filepath.Join(absPlugins, strings.TrimSpace(packSlug)))
+	refsDir := filepath.Join(packDir, "references")
+	if _, statErr := os.Lstat(refsDir); errors.Is(statErr, os.ErrNotExist) {
+		if mkErr := os.Mkdir(refsDir, 0o750); mkErr != nil {
+			return "", "", errcode.ErrInternal.Wrap(mkErr)
+		}
+		chk, chkErr := os.Lstat(refsDir)
+		if chkErr != nil || chk.Mode()&os.ModeSymlink != 0 || !chk.IsDir() {
+			return "", "", errcode.ErrPluginInvalid.WithMsg("references/ failed post-create lstat confinement check")
+		}
+	}
+
+	cleanRef := strings.TrimSpace(refFile)
+	refPath = filepath.Join(refsDir, cleanRef)
+
+	cleanTitle := nonEmptyStr(strings.TrimSpace(sanitizeDraftText(title)), filenameStem(cleanRef))
+	cleanBody := strings.TrimSpace(sanitizeRunbookText(body))
+	markerID := nonEmptyStr(strings.TrimSpace(sourceSHA256), nonEmptyStr(strings.TrimSpace(sourceRelPath), strings.TrimSpace(sourceID)))
+	if len(markerID) > 16 {
+		markerID = markerID[:16]
+	}
+	marker := fmt.Sprintf("<!-- xtwin-source: %s -->", sanitizeDraftText(markerID))
+
+	var sec strings.Builder
+	fmt.Fprintf(&sec, "## %s\n\n", cleanTitle)
+	if strings.TrimSpace(sourceRelPath) != "" {
+		fmt.Fprintf(&sec, "> Graduated from `%s` (`%s`).\n\n", nonEmptyStr(strings.TrimSpace(vaultID), defaultVaultID), sanitizeDraftText(sourceRelPath))
+	}
+	sec.WriteString(cleanBody)
+	sec.WriteString("\n\n")
+	sec.WriteString(marker)
+	sec.WriteByte('\n')
+
+	var finalContent []byte
+	if existingBytes, readErr := os.ReadFile(refPath); readErr == nil { // #nosec G304 -- Lstat-verified regular file inside confined references/
+		existingStr := string(existingBytes)
+		if markerID != "" && strings.Contains(existingStr, marker) {
+			return packDir, refPath, nil
+		}
+		trimmed := strings.TrimRight(existingStr, "\r\n")
+		if trimmed == "" {
+			finalContent = []byte(sec.String())
+		} else {
+			finalContent = []byte(trimmed + "\n\n---\n\n" + sec.String())
+		}
+	} else if errors.Is(readErr, os.ErrNotExist) {
+		var full strings.Builder
+		fmt.Fprintf(&full, "# %s\n\n", cleanTitle)
+		full.WriteString(sec.String())
+		finalContent = []byte(full.String())
+	} else {
+		return "", "", errcode.ErrInternal.Wrap(readErr)
+	}
+
+	if writeErr := atomicWriteRegularFile(refsDir, refPath, finalContent); writeErr != nil {
+		return "", "", writeErr
+	}
+	return packDir, refPath, nil
+}
+
+func validateArchivalVaultTargetRelPath(rawTarget, draftsDir string) (string, error) {
+	norm, err := NormalizeRelPath(rawTarget)
+	if err != nil {
+		return "", err
+	}
+	if valErr := validateReadableRelPath(norm, true); valErr != nil {
+		return "", valErr
+	}
+	if !strings.EqualFold(path.Ext(norm), markdownExtension) {
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("archival path %q must use %s extension", norm, markdownExtension))
+	}
+	if draftsDir != "" && isPathInsideDir(norm, draftsDir) {
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("archival path %q cannot point inside drafts_dir %q", norm, draftsDir))
+	}
+	return norm, nil
+}
+
+func deriveMarkdownFilename(relPath, title, fallbackID string) string {
+	if base := strings.TrimSpace(path.Base(relPath)); base != "" && base != "." && base != "/" {
+		stem := slugifyFilename(strings.TrimSuffix(base, path.Ext(base)))
+		if stem != "" && stem != defaultDraftSlugStem {
+			return stem + markdownExtension
+		}
+	}
+	stem := slugifyFilename(title)
+	if stem != "" && stem != defaultDraftSlugStem {
+		return stem + markdownExtension
+	}
+	idSlug := slugifyFilename(fallbackID)
+	if idSlug == "" {
+		idSlug = "note"
+	}
+	return idSlug + markdownExtension
+}
+
+func normalizeSkillRefTopic(explicitRef, relPath, title, fallbackID string) string {
+	trimmed := strings.TrimSpace(explicitRef)
+	if trimmed != "" {
+		trimmed = strings.ReplaceAll(trimmed, `\`, "/")
+		if idx := strings.LastIndex(trimmed, "/references/"); idx >= 0 {
+			trimmed = trimmed[idx+len("/references/"):]
+		} else {
+			trimmed = strings.TrimPrefix(trimmed, "references/")
+		}
+		trimmed = path.Base(trimmed)
+		if !strings.HasSuffix(strings.ToLower(trimmed), markdownExtension) {
+			trimmed = slugifyFilename(trimmed) + markdownExtension
+		}
+		lower := strings.ToLower(trimmed)
+		if reSafeRefTopic.MatchString(lower) {
+			return lower
+		}
+	}
+	return deriveMarkdownFilename(relPath, title, fallbackID)
+}
+
+func resolveSkillTargetFromOverlaps(overlaps []SkillOverlapMatch, fallbackSkill, title, fallbackSeed string) (targetSkill, targetRefFile string) {
+	topic := deriveMarkdownFilename(fallbackSeed, title, fallbackSeed)
+	if len(overlaps) > 0 {
+		top := overlaps[0]
+		targetSkill = strings.TrimSpace(top.PackSlug)
+		if top.DocKind == skillDocKindReference {
+			prefix := top.PackSlug + "/references/"
+			if strings.HasPrefix(top.RelPath, prefix) {
+				cand := strings.TrimPrefix(top.RelPath, prefix)
+				if reSafeRefTopic.MatchString(strings.ToLower(cand)) {
+					topic = strings.ToLower(cand)
+				}
+			}
+		}
+		return targetSkill, topic
+	}
+	return strings.TrimSpace(fallbackSkill), topic
 }

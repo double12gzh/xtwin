@@ -711,10 +711,14 @@ func (s *Store) HandoffTask(ctx context.Context, req TaskHandoffRequest) (Task, 
 	if err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)
 	}
+	updatedTask := taskFromSQLC(updatedRow)
+	if err := upsertTaskFTSTx(ctx, tx, updatedTask); err != nil {
+		return Task{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Task{}, errcode.ErrInternal.Wrap(err)
 	}
-	return taskFromSQLC(updatedRow), nil
+	return updatedTask, nil
 }
 
 // ListTaskReviews returns immutable three-state review verdict records for taskID, newest first.

@@ -62,6 +62,11 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	t.Run("awaiting_clues_short_window_and_atomic_claim", func(t *testing.T) {
 		testAwaitingCluesConformance(ctx, t, repo)
 	})
+	if ftsRepo, ok := repo.(store.TaskAuditSearchStore); ok {
+		t.Run("tasks_and_audit_fts_search", func(t *testing.T) {
+			testTasksAndAuditFTSConformance(ctx, t, repo, ftsRepo)
+		})
+	}
 	if notifier, ok := repo.(store.ChangeNotifier); ok {
 		t.Run("realtime_listen_notify", func(t *testing.T) {
 			testRealtimeListenNotify(ctx, t, repo, notifier)
@@ -1339,5 +1344,64 @@ func testAwaitingCluesConformance(ctx context.Context, t *testing.T, repo store.
 	}
 	if _, claimedPruned, err := repo.ClaimAwaitingClue(ctx, third.ID, now); err != nil || claimedPruned {
 		t.Fatalf("expected pruned clue not claimable, got claimed=%v err=%v", claimedPruned, err)
+	}
+}
+
+func testTasksAndAuditFTSConformance(ctx context.Context, t *testing.T, repo store.Repository, fts store.TaskAuditSearchStore) {
+	t.Helper()
+	tHTTP, err := repo.CreateTask(ctx, "Fix HTTP-502 upstream gateway timeout", "sre-bot", store.TaskStatusOpen, "feishu", "ext-fts-1", "req-fts-1")
+	if err != nil {
+		t.Fatalf("CreateTask HTTP-502 failed: %v", err)
+	}
+	tCJK, err := repo.CreateTask(ctx, "排查数据库连接池耗尽告警", "dba-bot", store.TaskStatusOpen, "dingtalk", "ext-fts-2", "req-fts-2")
+	if err != nil {
+		t.Fatalf("CreateTask CJK failed: %v", err)
+	}
+	if err := repo.UpdateTaskStatus(ctx, tHTTP.ID, store.TaskStatusPROpen, "edge-proxy", 88, "https://forge.example/pr/88", ""); err != nil {
+		t.Fatalf("UpdateTaskStatus failed: %v", err)
+	}
+	if _, err := repo.UpdateTask(ctx, tCJK.ID, store.TaskPatch{Repo: "billing-db", Status: store.TaskStatusMerged}); err != nil {
+		t.Fatalf("UpdateTask failed: %v", err)
+	}
+
+	// Hyphenated error token + FTS operator injection safety.
+	taskHits, err := fts.SearchTasksFTS(ctx, `AND OR NOT NEAR (HTTP-502) title:gateway*`, store.TaskSearchFilter{Limit: 10})
+	if err != nil || len(taskHits) == 0 || taskHits[0].Task.ID != tHTTP.ID || taskHits[0].Score <= 0 {
+		t.Fatalf("expected SearchTasksFTS to match %s with positive score, got %+v err=%v", tHTTP.ID, taskHits, err)
+	}
+	// Updated repo metadata must be reflected in tasks_fts.
+	repoHits, err := fts.SearchTasksFTS(ctx, "edge-proxy", store.TaskSearchFilter{Status: store.TaskStatusPROpen, Repo: "edge-proxy", Limit: 5})
+	if err != nil || len(repoHits) != 1 || repoHits[0].Task.ID != tHTTP.ID {
+		t.Fatalf("expected repo filter match for %s after UpdateTaskStatus, got %+v err=%v", tHTTP.ID, repoHits, err)
+	}
+	// CJK phrase search.
+	cjkHits, err := fts.SearchTasksFTS(ctx, "数据库连接池", store.TaskSearchFilter{Limit: 5})
+	if err != nil || len(cjkHits) == 0 || cjkHits[0].Task.ID != tCJK.ID {
+		t.Fatalf("expected CJK task search match %s, got %+v err=%v", tCJK.ID, cjkHits, err)
+	}
+	// Punctuation-only query must return empty slice without error.
+	punctHits, err := fts.SearchTasksFTS(ctx, "--- : * () ???", store.TaskSearchFilter{Limit: 5})
+	if err != nil || len(punctHits) != 0 {
+		t.Fatalf("expected empty result on punctuation-only task search, got %+v err=%v", punctHits, err)
+	}
+
+	// Audit FTS search with error signature & filter.
+	if err := repo.RecordAudit(ctx, store.AuditEntry{
+		RequestID: "req-fts-audit-1",
+		Actor:     "sre-bot",
+		Action:    "executor.run",
+		Target:    tHTTP.ID,
+		Status:    "error",
+		Summary:   "upstream ERR_CONNECTION_RESET on HTTP-502 retry_budget exhausted",
+	}); err != nil {
+		t.Fatalf("RecordAudit failed: %v", err)
+	}
+	auditHits, err := fts.SearchAuditsFTS(ctx, "ERR_CONNECTION_RESET HTTP-502", store.AuditSearchFilter{Action: "executor.run", Limit: 10})
+	if err != nil || len(auditHits) == 0 || auditHits[0].Audit.Target != tHTTP.ID || auditHits[0].Score <= 0 {
+		t.Fatalf("expected SearchAuditsFTS match for %s, got %+v err=%v", tHTTP.ID, auditHits, err)
+	}
+	punctAudits, err := fts.SearchAuditsFTS(ctx, "/// *** ---", store.AuditSearchFilter{Limit: 5})
+	if err != nil || len(punctAudits) != 0 {
+		t.Fatalf("expected empty result on punctuation-only audit search, got %+v err=%v", punctAudits, err)
 	}
 }

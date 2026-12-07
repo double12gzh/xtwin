@@ -19,7 +19,6 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/store/sqlcgen"
 	"github.com/double12gzh/xtwin/pkg/errcode"
-	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
 // Store wraps an embedded SQLite database serving as XTwin's local source of truth.
@@ -421,6 +420,9 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 	if err := migrateScheduledActionExpiryTx(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateTasksAuditFTS5Tx(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
@@ -541,6 +543,12 @@ func (s *Store) SetRadarMode(ctx context.Context, radarMode, actor string) (Gate
 // so read-then-write invariants (slot ownership, cursor monotonicity, ID allocation)
 // stay atomic under concurrent writers.
 func (s *Store) withWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) error {
+	return s.withWriteTxHandle(ctx, func(_ *sql.Tx, q *sqlcgen.Queries) error {
+		return fn(q)
+	})
+}
+
+func (s *Store) withWriteTxHandle(ctx context.Context, fn func(tx *sql.Tx, q *sqlcgen.Queries) error) error {
 	db, q, err := s.openDBAndQueries()
 	if err != nil {
 		return err
@@ -549,7 +557,7 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) err
 	if err != nil {
 		return s.wrapSQLiteErr(err)
 	}
-	if fnErr := fn(q.WithTx(tx)); fnErr != nil {
+	if fnErr := fn(tx, q.WithTx(tx)); fnErr != nil {
 		_ = tx.Rollback()
 		return fnErr
 	}
@@ -588,7 +596,7 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
-	err := s.withWriteTx(ctx, func(q *sqlcgen.Queries) error {
+	err := s.withWriteTxHandle(ctx, func(tx *sql.Tx, q *sqlcgen.Queries) error {
 		nextID, idErr := s.nextTaskID(ctx, q)
 		if idErr != nil {
 			return idErr
@@ -607,7 +615,7 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 		}); err != nil {
 			return s.wrapSQLiteErr(err)
 		}
-		return nil
+		return upsertTaskFTSTx(ctx, tx, t)
 	})
 	if err != nil {
 		return Task{}, err
@@ -699,27 +707,9 @@ func (s *Store) ReleaseSlot(ctx context.Context, resource, holder string) error 
 	return s.q().DeleteSlot(ctx, resource)
 }
 
-// RecordAudit inserts a redacted immutable audit record.
+// RecordAudit inserts a redacted immutable audit record and indexes it in audit_logs_fts.
 func (s *Store) RecordAudit(ctx context.Context, entry AuditEntry) error {
-	if entry.CreatedAt == "" {
-		entry.CreatedAt = nowRFC3339()
-	}
-	if entry.RequestID == "" {
-		entry.RequestID = logger.RequestIDFromContext(ctx)
-	}
-	if err := s.q().InsertAuditLog(ctx, sqlcgen.InsertAuditLogParams{
-		RequestID:  entry.RequestID,
-		Actor:      entry.Actor,
-		Action:     entry.Action,
-		Target:     entry.Target,
-		Status:     entry.Status,
-		Summary:    logger.RedactSecrets(entry.Summary),
-		DurationMs: entry.DurationMS,
-		CreatedAt:  entry.CreatedAt,
-	}); err != nil {
-		return errcode.ErrInternal.Wrap(err)
-	}
-	return nil
+	return s.recordAuditWithFTSTx(ctx, entry)
 }
 
 // ListAudits returns the most recent limit audit entries.

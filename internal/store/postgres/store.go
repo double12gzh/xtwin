@@ -22,7 +22,6 @@ import (
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/store/postgres/sqlcgen"
 	"github.com/double12gzh/xtwin/pkg/errcode"
-	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
 //go:embed sql/migrations/*.sql
@@ -75,6 +74,7 @@ var (
 	_ store.DistributedDeferredClaimer = (*Store)(nil)
 	_ store.DistributedJobLocker       = (*Store)(nil)
 	_ store.TaskReviewStore            = (*Store)(nil)
+	_ store.TaskAuditSearchStore       = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL, configures the pool, applies embedded idempotent migrations,
@@ -250,6 +250,9 @@ func (s *Store) migrate(ctx context.Context, gateMode, executorType string) erro
 		UpdatedAt:    nowRFC3339(),
 	}); err != nil {
 		return errcode.ErrInternal.WithMsg(pgMigrationErrMsg).Wrap(err)
+	}
+	if err := backfillTasksAuditFTSTx(ctx, tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(pgMigrationErrMsg).Wrap(err)
@@ -442,6 +445,9 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 	}); err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
 	}
+	if err := upsertTaskFTSTx(ctx, tx, t); err != nil {
+		return store.Task{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
 	}
@@ -531,27 +537,9 @@ func (s *Store) ReleaseSlot(ctx context.Context, resource, holder string) error 
 	return tx.Commit()
 }
 
-// RecordAudit inserts a redacted immutable audit record.
+// RecordAudit inserts a redacted immutable audit record and indexes it in audit_logs_fts.
 func (s *Store) RecordAudit(ctx context.Context, entry store.AuditEntry) error {
-	if entry.CreatedAt == "" {
-		entry.CreatedAt = nowRFC3339()
-	}
-	if entry.RequestID == "" {
-		entry.RequestID = logger.RequestIDFromContext(ctx)
-	}
-	if err := s.queries.InsertAuditLog(ctx, sqlcgen.InsertAuditLogParams{
-		RequestID:  entry.RequestID,
-		Actor:      entry.Actor,
-		Action:     entry.Action,
-		Target:     entry.Target,
-		Status:     entry.Status,
-		Summary:    logger.RedactSecrets(entry.Summary),
-		DurationMs: entry.DurationMS,
-		CreatedAt:  entry.CreatedAt,
-	}); err != nil {
-		return errcode.ErrInternal.Wrap(err)
-	}
-	return nil
+	return s.recordAuditWithFTSTx(ctx, entry)
 }
 
 // ListAudits returns the most recent limit audit entries.
