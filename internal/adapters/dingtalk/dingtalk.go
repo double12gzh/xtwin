@@ -96,6 +96,9 @@ type Channel struct {
 	sentMu              sync.Mutex
 	sentMsgOrder        []string
 	sentMsgIDs          map[string]struct{}
+	ownerMu             sync.RWMutex
+	ownerSet            map[string]struct{}
+	localLocation       *time.Location
 	limiterMu           sync.RWMutex
 	subprocessLimiter   sdk.SubprocessAcquireFunc
 }
@@ -132,6 +135,46 @@ func (c *Channel) SetReplyPrefix(prefix string) {
 		return
 	}
 	c.replyPrefix = strings.TrimSpace(prefix)
+}
+
+// SetOwnerIDs configures workspace owner user/openDingTalk IDs so owner self-messages
+// can be distinguished from gateway self-echoes.
+func (c *Channel) SetOwnerIDs(ids []string) {
+	if c == nil {
+		return
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	c.ownerMu.Lock()
+	c.ownerSet = set
+	c.ownerMu.Unlock()
+}
+
+func (c *Channel) ownerIDSet() map[string]struct{} {
+	if c == nil {
+		return nil
+	}
+	c.ownerMu.RLock()
+	defer c.ownerMu.RUnlock()
+	if len(c.ownerSet) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(c.ownerSet))
+	for k := range c.ownerSet {
+		cp[k] = struct{}{}
+	}
+	return cp
+}
+
+func (c *Channel) localLoc() *time.Location {
+	if c != nil && c.localLocation != nil {
+		return c.localLocation
+	}
+	return nil
 }
 
 // SetAuditStore configures an AuditRecorder for rejected stale/skewed inbound control commands.
@@ -579,7 +622,7 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 		return sdk.Event{}, false
 	}
 	raw = unwrapDWSEnvelope(raw)
-	ev, ok, hasTimestamp := parseInboundEventMap(raw, now)
+	ev, ok, hasTimestamp := parseInboundEventMapInLocation(raw, now, c.localLoc())
 	if !ok {
 		return sdk.Event{}, false
 	}
@@ -701,11 +744,23 @@ func firstMapString(maps []map[string]any, keys ...string) string {
 }
 
 func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, bool) {
+	return parseInboundEventMapInLocation(raw, now, nil)
+}
+
+func parseInboundEventMapInLocation(raw map[string]any, now time.Time, loc *time.Location) (sdk.Event, bool, bool) {
 	raw = unwrapDWSEnvelope(raw)
-	if isBotOrSelfPayload(raw) {
+	if isBotPayload(raw) {
 		return sdk.Event{}, false, false
 	}
-	ts, hasTS := parseEventTimestamp(raw)
+	var (
+		ts    time.Time
+		hasTS bool
+	)
+	if loc == nil {
+		ts, hasTS = parseEventTimestamp(raw)
+	} else {
+		ts, hasTS = parseEventTimestampInLocation(raw, loc)
+	}
 	if !hasTS {
 		ts = now.UTC()
 	}
@@ -727,6 +782,7 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
 	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
 	senderOpenID := firstNonEmptyString(raw[metaKeySenderOpenID], raw["senderOpenDingtalkId"], raw["openDingTalkId"])
+	senderUserID := firstNonEmptyString(raw[metaKeySenderUserID], raw["senderUserId"], raw["senderStaffId"], raw["staffId"], raw["userId"])
 	rawText, attachments, richAt, richMentions := extractDingTalkMessageAndAttachments(raw)
 	text := cleanMentionText(rawText)
 	if text == "" && len(attachments) > 0 {
@@ -745,6 +801,9 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 		metaKeyMessageID:      msgID,
 		metaKeySenderOpenID:   senderOpenID,
 		metaKeyEventType:      evType,
+	}
+	if senderUserID != "" {
+		meta[metaKeySenderUserID] = senderUserID
 	}
 	if chatType != "" {
 		meta[sdk.MetaKeyChatType] = chatType
@@ -820,7 +879,7 @@ func parseInboundEventMap(raw map[string]any, now time.Time) (sdk.Event, bool, b
 	return sdk.Event{
 		ID:          eventID,
 		Channel:     channelName,
-		ActorID:     senderOpenID,
+		ActorID:     nonEmpty(senderOpenID, senderUserID),
 		ActorName:   senderName,
 		ThreadID:    convID,
 		Kind:        nonEmpty(evType, "message"),
@@ -1338,7 +1397,52 @@ func extractSentMessageID(res map[string]any) string {
 	return ""
 }
 
-func isBotOrSelfPayload(raw map[string]any) bool {
+var reReceiptUnconfirmed = regexp.MustCompile(`^(/\S+)\s+未确认完成，请核对：`)
+
+var commandReceiptEchoPrefixes = []string{
+	"已收到 /",
+	"上次命令执行中",
+	"⚠️ 命令未执行",
+	"ℹ️ 未识别的私聊命令",
+	"📊 系统状态",
+	"✅ 【决策已放行】",
+	"🙈 【决策已忽略】",
+	"ℹ️ 【决策待核对】",
+	"⚠️ 【决策待核对】",
+	"📌 【待拍板/决策提醒】",
+}
+
+func isBotPayload(raw map[string]any) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	containers := []map[string]any{raw}
+	if payload := asJSONMap(raw["payload"]); len(payload) > 0 {
+		containers = append(containers, payload)
+	}
+	if senderObj := asJSONMap(raw["sender"]); len(senderObj) > 0 {
+		containers = append(containers, senderObj)
+		if st := strings.ToLower(strings.TrimSpace(anyToString(senderObj["type"]))); st == sendAsBot || st == "app" {
+			return true
+		}
+	}
+	for _, m := range containers {
+		for _, key := range []string{"sender_type", "senderType"} {
+			st := strings.ToLower(strings.TrimSpace(anyToString(m[key])))
+			if st == sendAsBot || st == "app" {
+				return true
+			}
+		}
+		for _, key := range []string{"is_bot", "isBot", "sender_is_bot", "senderIsBot"} {
+			if isTruthyBool(m[key]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSelfPayload(raw map[string]any) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -1347,17 +1451,30 @@ func isBotOrSelfPayload(raw map[string]any) bool {
 		containers = append(containers, payload)
 	}
 	for _, m := range containers {
-		for _, key := range []string{"sender_type", "senderType"} {
-			st := strings.ToLower(strings.TrimSpace(anyToString(m[key])))
-			if st == "bot" || st == "app" {
-				return true
-			}
-		}
-		for _, key := range []string{"is_self", "isSelf", "is_bot", "isBot", "sender_is_bot", "senderIsBot"} {
+		for _, key := range []string{"is_self", "isSelf"} {
 			if isTruthyBool(m[key]) {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func isCommandReceiptEcho(text string, isSelf bool) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if reReceiptUnconfirmed.MatchString(trimmed) {
+		return true
+	}
+	for _, prefix := range commandReceiptEchoPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	if isSelf && strings.HasPrefix(trimmed, "已收到 ") {
+		return true
 	}
 	return false
 }
@@ -1382,6 +1499,67 @@ func isTruthyBool(v any) bool {
 	}
 }
 
+func (c *Channel) matchesRobotCode(raw map[string]any, actorID string) bool {
+	if c == nil {
+		return false
+	}
+	robotCode := strings.TrimSpace(c.cfg.RobotCode)
+	if robotCode == "" {
+		return false
+	}
+	if actorID == robotCode {
+		return true
+	}
+	for _, key := range []string{
+		"sender_id", "senderId",
+		metaKeySenderOpenID, "senderOpenDingtalkId",
+		"sender_chatbot_user_id", "senderChatbotUserId",
+	} {
+		if anyToString(raw[key]) == robotCode {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Channel) hasConfiguredOwners() bool {
+	if c == nil {
+		return false
+	}
+	if strings.TrimSpace(c.cfg.TargetUserID) != "" {
+		return true
+	}
+	return len(c.ownerIDSet()) > 0
+}
+
+func (c *Channel) isConfiguredOwnerEvent(raw map[string]any, ev sdk.Event) bool {
+	if c == nil {
+		return false
+	}
+	owners := c.ownerIDSet()
+	if targetUID := strings.TrimSpace(c.cfg.TargetUserID); targetUID != "" {
+		if owners == nil {
+			owners = make(map[string]struct{}, 1)
+		}
+		owners[targetUID] = struct{}{}
+	}
+	if len(owners) == 0 {
+		return false
+	}
+	for _, cand := range []string{
+		ev.ActorID,
+		ev.Metadata[metaKeySenderOpenID],
+		ev.Metadata[metaKeySenderUserID],
+	} {
+		if id := strings.TrimSpace(cand); id != "" {
+			if _, ok := owners[id]; ok {
+				return true
+			}
+		}
+	}
+	return matchingSenderActor(raw, owners) != ""
+}
+
 func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 	if c == nil {
 		return false
@@ -1389,24 +1567,19 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 	if msgID := ev.Metadata[metaKeyMessageID]; msgID != "" && c.hasSentMessageID(msgID) {
 		return true
 	}
-	if robotCode := strings.TrimSpace(c.cfg.RobotCode); robotCode != "" {
-		if ev.ActorID == robotCode {
+	if c.matchesRobotCode(raw, ev.ActorID) {
+		return true
+	}
+	if ev.Kind != eventKindAction {
+		if c.replyPrefix != "" && strings.HasPrefix(strings.TrimSpace(ev.Text), c.replyPrefix) {
 			return true
 		}
-		for _, key := range []string{
-			"sender_id", "senderId",
-			metaKeySenderOpenID, "senderOpenDingtalkId",
-			"sender_chatbot_user_id", "senderChatbotUserId",
-		} {
-			if anyToString(raw[key]) == robotCode {
-				return true
-			}
+		if isCommandReceiptEcho(ev.Text, isSelfPayload(raw)) {
+			return true
 		}
 	}
-	if c.replyPrefix != "" && ev.Kind != eventKindAction {
-		if strings.HasPrefix(strings.TrimSpace(ev.Text), c.replyPrefix) {
-			return true
-		}
+	if isSelfPayload(raw) && c.hasConfiguredOwners() && !c.isConfiguredOwnerEvent(raw, ev) {
+		return true
 	}
 	return false
 }
@@ -1486,6 +1659,10 @@ func (c *Channel) recordRejectedAudit(ctx context.Context, ev sdk.Event, action,
 }
 
 func parseEventTimestamp(raw map[string]any) (time.Time, bool) {
+	return parseEventTimestampInLocation(raw, time.Local)
+}
+
+func parseEventTimestampInLocation(raw map[string]any, loc *time.Location) (time.Time, bool) {
 	if len(raw) == 0 {
 		return time.Time{}, false
 	}
@@ -1500,13 +1677,22 @@ func parseEventTimestamp(raw map[string]any) (time.Time, bool) {
 		containers = append(containers, body)
 	}
 	tsKeys := []string{
-		"timestamp", "create_at", "created_at", "createAt",
-		"send_time", "sendTime", "event_time", "time",
+		"timestamp", "create_at", "created_at", "createAt", "createdAt",
+		"create_time", "createTime", "send_time", "sendTime", "event_time", "time",
 	}
 	for _, m := range containers {
 		for _, k := range tsKeys {
 			if val, exists := m[k]; exists && val != nil {
-				if ts, ok := parseTimestampValue(val); ok {
+				var (
+					ts time.Time
+					ok bool
+				)
+				if loc == nil {
+					ts, ok = parseTimestampValue(val)
+				} else {
+					ts, ok = parseTimestampValueInLocation(val, loc)
+				}
+				if ok {
 					return ts, true
 				}
 			}
@@ -1516,6 +1702,10 @@ func parseEventTimestamp(raw map[string]any) (time.Time, bool) {
 }
 
 func parseTimestampValue(v any) (time.Time, bool) {
+	return parseTimestampValueInLocation(v, time.Local)
+}
+
+func parseTimestampValueInLocation(v any, loc *time.Location) (time.Time, bool) {
 	switch val := v.(type) {
 	case json.Number:
 		if n, err := val.Int64(); err == nil {
@@ -1536,20 +1726,30 @@ func parseTimestampValue(v any) (time.Time, bool) {
 		if s == "" {
 			return time.Time{}, false
 		}
-		layouts := []string{
+		explicitLayouts := []string{
 			time.RFC3339Nano,
 			time.RFC3339,
 			"2006-01-02T15:04:05.999999999-0700",
 			"2006-01-02T15:04:05-0700",
 			"2006-01-02 15:04:05.999999999Z07:00",
 			"2006-01-02 15:04:05Z07:00",
+		}
+		for _, layout := range explicitLayouts {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t.UTC(), true
+			}
+		}
+		if loc == nil {
+			loc = time.Local
+		}
+		naiveLayouts := []string{
 			"2006-01-02T15:04:05.999999999",
 			"2006-01-02T15:04:05",
 			"2006-01-02 15:04:05.999999999",
 			"2006-01-02 15:04:05",
 		}
-		for _, layout := range layouts {
-			if t, err := time.Parse(layout, s); err == nil {
+		for _, layout := range naiveLayouts {
+			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
 				return t.UTC(), true
 			}
 		}
@@ -1643,9 +1843,6 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 	floor := afterTime.UTC().Truncate(time.Second)
 
 	for _, item := range items {
-		if isBotOrSelfPayload(item) {
-			continue
-		}
 		msgID := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
 		if msgID != "" && msgID == refMsgID {
 			if reactorID := findDingTalkReactionActor(item, actors); reactorID != "" {
@@ -1656,19 +1853,19 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		if msgID != "" && c.hasSentMessageID(msgID) {
 			continue
 		}
-		senderObj := asJSONMap(item["sender"])
-		senderID := firstNonEmptyString(
-			item[metaKeySenderOpenID],
-			item["senderOpenDingtalkId"],
-			item["openDingTalkId"],
-			item[metaKeySenderUserID],
-			item["senderId"],
-			item["userId"],
-			senderObj["openDingTalkId"],
-			senderObj["userId"],
-			senderObj["id"],
-		)
-		if _, match := actors[senderID]; !match {
+		if isBotPayload(item) {
+			continue
+		}
+		if itemText := cleanMentionText(extractHistoryItemText(item)); itemText != "" {
+			if c.replyPrefix != "" && strings.HasPrefix(itemText, c.replyPrefix) {
+				continue
+			}
+			if isCommandReceiptEcho(itemText, isSelfPayload(item)) {
+				continue
+			}
+		}
+		senderID := matchingSenderActor(item, actors)
+		if senderID == "" || c.matchesRobotCode(item, senderID) {
 			continue
 		}
 		if refMsgID != "" {
@@ -1684,7 +1881,7 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 			}
 		}
 		if !floor.IsZero() {
-			ts, ok := parseEventTimestamp(item)
+			ts, ok := parseEventTimestampInLocation(item, c.localLoc())
 			if !ok || ts.UTC().Truncate(time.Second).Before(floor) {
 				continue
 			}
@@ -1692,6 +1889,46 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 		return true, senderID, nil
 	}
 	return false, "", nil
+}
+
+func extractHistoryItemText(item map[string]any) string {
+	if len(item) == 0 {
+		return ""
+	}
+	if t, _, _, _ := extractDingTalkMessageAndAttachments(item); strings.TrimSpace(t) != "" {
+		return strings.TrimSpace(t)
+	}
+	return strings.TrimSpace(firstNonEmptyString(item["text"], item["msgText"]))
+}
+
+func matchingSenderActor(item map[string]any, actors map[string]struct{}) string {
+	if len(item) == 0 || len(actors) == 0 {
+		return ""
+	}
+	senderObj := asJSONMap(item["sender"])
+	candidates := []string{
+		anyToString(item[metaKeySenderOpenID]),
+		anyToString(item["senderOpenDingtalkId"]),
+		anyToString(item["openDingTalkId"]),
+		anyToString(item[metaKeySenderUserID]),
+		anyToString(item["senderUserId"]),
+		anyToString(item["senderStaffId"]),
+		anyToString(item["sender_id"]),
+		anyToString(item["senderId"]),
+		anyToString(item["userId"]),
+		anyToString(senderObj["openDingTalkId"]),
+		anyToString(senderObj["userId"]),
+		anyToString(senderObj["id"]),
+	}
+	for _, id := range candidates {
+		if id == "" {
+			continue
+		}
+		if _, match := actors[id]; match {
+			return id
+		}
+	}
+	return ""
 }
 
 func isDingTalkReactionPayload(raw map[string]any, evType string) bool {
@@ -1787,7 +2024,7 @@ func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) 
 		}
 		for _, elem := range rawSlice {
 			rxMap := asJSONMap(elem)
-			if len(rxMap) == 0 || isBotOrSelfPayload(rxMap) {
+			if len(rxMap) == 0 || isBotPayload(rxMap) {
 				continue
 			}
 			opMap := asJSONMap(rxMap["operator"])
@@ -1832,7 +2069,7 @@ func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) 
 						continue
 					}
 					uObj := asJSONMap(uElem)
-					if len(uObj) == 0 || isBotOrSelfPayload(uObj) {
+					if len(uObj) == 0 || isBotPayload(uObj) {
 						continue
 					}
 					uid := firstNonEmptyString(
@@ -1935,7 +2172,7 @@ func (c *Channel) EnrichEvent(ctx context.Context, ev sdk.Event) (sdk.Event, boo
 				"member",
 			)
 		}
-		ts, hasTS := parseEventTimestamp(item)
+		ts, hasTS := parseEventTimestampInLocation(item, c.localLoc())
 		entries = append(entries, windowLine{
 			ts:    ts,
 			hasTS: hasTS,

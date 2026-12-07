@@ -457,6 +457,7 @@ func TestDingTalkSelfEchoAndReplyPrefixFiltering(t *testing.T) {
 		t.Fatalf("Send failed: %v", err)
 	}
 	ch.SetReplyPrefix("[CustomTwin]")
+	ch.SetOwnerIDs([]string{"u_owner"})
 
 	ctx := context.Background()
 	rejected := []struct {
@@ -1964,5 +1965,245 @@ func TestDingTalkChannelSeams(t *testing.T) {
 	}
 	if got := ch.ResolveCallbackRef(" biz ", "cid_x"); got != "biz" {
 		t.Fatalf("expected identity callback ref, got %q", got)
+	}
+}
+
+func TestDingTalkNaiveLocalTimestampNoFutureSkew(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	nowUTC := time.Date(2026, 12, 7, 2, 0, 5, 0, time.UTC) // 10:00:05 CST
+
+	// 1. All 4 naive timestamp formats parse in local timezone and convert cleanly to UTC;
+	// explicit-offset formats remain anchored to their explicit offset via time.Parse.
+	formatCases := []struct {
+		name string
+		raw  any
+		want time.Time
+	}{
+		{
+			name: "naive_t_nanos",
+			raw:  "2026-12-07T10:00:00.123456789",
+			want: time.Date(2026, 12, 7, 2, 0, 0, 123456789, time.UTC),
+		},
+		{
+			name: "naive_t_secs",
+			raw:  "2026-12-07T10:00:00",
+			want: time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "naive_space_nanos",
+			raw:  "2026-12-07 10:00:00.123456789",
+			want: time.Date(2026, 12, 7, 2, 0, 0, 123456789, time.UTC),
+		},
+		{
+			name: "naive_space_secs",
+			raw:  "2026-12-07 10:00:00",
+			want: time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "explicit_utc_rfc3339",
+			raw:  "2026-12-07T02:00:00Z",
+			want: time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "explicit_offset_space",
+			raw:  "2026-12-07 10:00:00+08:00",
+			want: time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC),
+		},
+	}
+	for _, tc := range formatCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTimestampValueInLocation(tc.raw, cst)
+			if !ok {
+				t.Fatalf("expected %v to parse", tc.raw)
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("got %s, want %s", got.Format(time.RFC3339Nano), tc.want.Format(time.RFC3339Nano))
+			}
+		})
+	}
+
+	// 2. End-to-end AcceptInboundEvent under UTC+8 local timezone does not reject /menu with -8h command_skew.
+	audit := &mockAuditRecorder{}
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:       true,
+		MaxCommandAge: "90s",
+	})
+	ch.nowFn = func() time.Time { return nowUTC }
+	ch.localLocation = cst
+	ch.SetAuditStore(audit)
+
+	ctx, _ := logger.EnsureRequestID(context.Background(), "dt")
+	for _, rawTS := range []string{
+		"2026-12-07T10:00:00.500000000",
+		"2026-12-07T10:00:00",
+		"2026-12-07 10:00:00.500000000",
+		"2026-12-07 10:00:00",
+	} {
+		line := fmt.Sprintf(`{"type":"im_o2o_message","event_id":"ev_cst_%s","message_id":"msg_cst_%s","conversation_id":"cid_dm_1","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"/menu","timestamp":%q}`, rawTS, rawTS, rawTS)
+		ev, ok := ch.AcceptInboundEvent(ctx, line)
+		if !ok || ev.Text != "/menu" {
+			t.Fatalf("expected CST naive timestamp %q to be accepted without -8h skew, ok=%v ev=%#v", rawTS, ok, ev)
+		}
+	}
+	if entries := audit.list(); len(entries) != 0 {
+		t.Fatalf("expected zero skew rejections, got %#v", entries)
+	}
+
+	// 3. Genuinely future-skewed naive local timestamp (+5m ahead of local now) is still rejected as dingtalk.command_skew.
+	futureLine := `{"type":"im_o2o_message","event_id":"ev_cst_future","message_id":"msg_cst_future","conversation_id":"cid_dm_1","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"/menu","timestamp":"2026-12-07 10:05:00"}`
+	if _, ok := ch.AcceptInboundEvent(ctx, futureLine); ok {
+		t.Fatal("expected genuinely future naive local timestamp to be rejected as command_skew")
+	}
+	if entries := audit.list(); len(entries) != 1 || entries[0].Action != "dingtalk.command_skew" {
+		t.Fatalf("expected dingtalk.command_skew audit entry, got %#v", entries)
+	}
+}
+
+func TestDingTalkPreservesOwnerSelfDMAndDropsEchoes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. With SetOwnerIDs configured, owner self-DM /menu with is_self=true is preserved.
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:   true,
+		SendAs:    "user",
+		RobotCode: "bot_code_99",
+	})
+	ch.SetReplyPrefix("[XTwin]")
+	ch.SetOwnerIDs([]string{"DdOwner01"})
+	ch.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{"success":true,"data":{"messageId":"msg_sent_dm_1"}}`, "", nil
+	}
+	if err := ch.Send(ctx, "dm:DdOwner01", "ok", nil); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+
+	ownerMenu := `{"type":"im_o2o_message","event_id":"ev_menu_1","message_id":"msg_owner_menu_1","conversation_id":"cid_dm_owner","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"/menu"}`
+	ev, ok := ch.AcceptInboundEvent(ctx, ownerMenu)
+	if !ok || ev.Text != "/menu" || ev.ActorID != "DdOwner01" || ev.Metadata[sdk.MetaKeyChatType] != sdk.ChatTypeDirect {
+		t.Fatalf("expected owner self-DM /menu with is_self=true to be preserved, got ok=%v ev=%#v", ok, ev)
+	}
+
+	// 2. Without SetOwnerIDs (default Channel wiring), non-bot is_self=true owner DM /menu is also preserved.
+	chNoOwner := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+	chNoOwner.SetReplyPrefix("[XTwin]")
+	if evNoOwner, okNoOwner := chNoOwner.AcceptInboundEvent(ctx, ownerMenu); !okNoOwner || evNoOwner.Text != "/menu" {
+		t.Fatalf("expected owner self-DM /menu preserved when ownerSet is empty, got ok=%v ev=%#v", okNoOwner, evNoOwner)
+	}
+
+	// 3. TargetUserID-configured channel preserves matching owner is_self=true and drops non-owner is_self=true.
+	chTarget := NewChannel(config.DingTalkChannelConfig{Enabled: true, TargetUserID: "DdOwner01"})
+	if evTarget, okTarget := chTarget.AcceptInboundEvent(ctx, ownerMenu); !okTarget || evTarget.Text != "/menu" {
+		t.Fatalf("expected TargetUserID owner self-DM preserved, got ok=%v ev=%#v", okTarget, evTarget)
+	}
+
+	// 4. Gateway-sent echoes, ReplyPrefix echoes, command-receipt echoes, non-owner is_self, and bots are dropped.
+	droppedCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "sent_msg_id_echo",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e1","message_id":"msg_sent_dm_1","conversation_id":"cid_dm_owner","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"/menu"}`,
+		},
+		{
+			name: "reply_prefix_echo",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e2","message_id":"msg_e2","conversation_id":"cid_dm_owner","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"[XTwin] commands: /status, /help, /menu"}`,
+		},
+		{
+			name: "receipt_echo_received_slash",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e3","message_id":"msg_e3","conversation_id":"cid_dm_owner","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"已收到 /deploy 指令，正在执行"}`,
+		},
+		{
+			name: "receipt_echo_unconfirmed",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e4","message_id":"msg_e4","conversation_id":"cid_dm_owner","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"/deploy 未确认完成，请核对：timeout"}`,
+		},
+		{
+			name: "receipt_echo_command_running",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e5","message_id":"msg_e5","conversation_id":"cid_dm_owner","sender":"Owner","is_self":true,"sender_open_dingtalk_id":"DdOwner01","content":"上次命令执行中，请稍候"}`,
+		},
+		{
+			name: "non_owner_is_self_when_owners_configured",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e6","message_id":"msg_e6","conversation_id":"cid_dm_other","sender":"Other","is_self":true,"sender_open_dingtalk_id":"DdOther99","content":"/menu"}`,
+		},
+		{
+			name: "true_bot_sender_type",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e7","message_id":"msg_e7","conversation_id":"cid_dm_owner","sender":"Bot","sender_type":"bot","sender_open_dingtalk_id":"DdOwner01","content":"/menu"}`,
+		},
+		{
+			name: "true_bot_is_bot",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e8","message_id":"msg_e8","conversation_id":"cid_dm_owner","sender":"Bot","is_bot":true,"sender_open_dingtalk_id":"DdOwner01","content":"/menu"}`,
+		},
+		{
+			name: "true_bot_sender_is_bot",
+			raw:  `{"type":"im_o2o_message","event_id":"ev_e9","message_id":"msg_e9","conversation_id":"cid_dm_owner","sender":"Bot","sender_is_bot":true,"sender_open_dingtalk_id":"DdOwner01","content":"/menu"}`,
+		},
+	}
+	for _, tc := range droppedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if evDrop, okDrop := ch.AcceptInboundEvent(ctx, tc.raw); okDrop {
+				t.Fatalf("expected %s to be dropped, got ev=%#v", tc.name, evDrop)
+			}
+		})
+	}
+}
+
+func TestDingTalkHasActorActivitySincePreservesOwnerSelfReply(t *testing.T) {
+	ctx := context.Background()
+	cst := time.FixedZone("CST", 8*3600)
+	afterTime := time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC) // 10:00:00 CST
+
+	pollCh := NewChannel(config.DingTalkChannelConfig{
+		Enabled:          true,
+		RadarPollHistory: true,
+		RobotCode:        "bot_code_poll",
+	})
+	pollCh.localLocation = cst
+	pollCh.SetReplyPrefix("[XTwin]")
+	pollCh.SetOwnerIDs([]string{"DdOwner01", "staff_owner_1"})
+	pollCh.recordSentMessageID("msg_gw_sent_1")
+
+	// 1. Gateway-sent sentMsgIDs, ReplyPrefix, receipt echoes, bot items, and pre-floor naive CST items are ignored.
+	pollCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{
+			"items": [
+				{"message_id":"msg_q1","sender_open_dingtalk_id":"DdColleague1","created_at":"2026-12-07 10:00:00"},
+				{"message_id":"msg_gw_sent_1","is_self":true,"sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 10:01:00","content":"gateway sent body"},
+				{"message_id":"msg_gw_prefix","is_self":true,"sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 10:01:30","content":"[XTwin] 已通知值班同学"},
+				{"message_id":"msg_gw_receipt","is_self":true,"sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 10:02:00","content":"已收到 /reply 正在发送"},
+				{"message_id":"msg_bot_item","sender_type":"bot","sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 10:02:30","content":"bot alert"},
+				{"message_id":"msg_owner_old","is_self":true,"sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 09:50:00","content":"older message before ref"}
+			]
+		}`, "", nil
+	}
+	active, actor, err := pollCh.HasActorActivitySince(ctx, "cid_grp_self", "msg_q1", afterTime, []string{"DdOwner01", "staff_owner_1"})
+	if err != nil || active || actor != "" {
+		t.Fatalf("expected echoes, bots, and pre-floor CST item to be ignored, got active=%v actor=%q err=%v", active, actor, err)
+	}
+
+	// 2. Owner manual group reply with is_self=true (and naive local timestamp >= floor) resolves cleanly.
+	pollCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{
+			"items": [
+				{"message_id":"msg_gw_sent_1","is_self":true,"sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 10:01:00","content":"[XTwin] draft"},
+				{"message_id":"msg_owner_manual","is_self":true,"sender_open_dingtalk_id":"DdOwner01","created_at":"2026-12-07 10:03:00","content":"这个问题我已经手动处理好了"}
+			]
+		}`, "", nil
+	}
+	active, actor, err = pollCh.HasActorActivitySince(ctx, "cid_grp_self", "msg_q1", afterTime, []string{"DdOwner01", "staff_owner_1"})
+	if err != nil || !active || actor != "DdOwner01" {
+		t.Fatalf("expected owner manual group reply with is_self=true to resolve, got active=%v actor=%q err=%v", active, actor, err)
+	}
+
+	// 3. Owner manual group reply matched via sender_user_id with is_self=true also resolves cleanly.
+	pollCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{
+			"items": [
+				{"message_id":"msg_owner_uid","is_self":true,"sender_user_id":"staff_owner_1","reply_to_message_id":"msg_q1","text":"已恢复，请验证"}
+			]
+		}`, "", nil
+	}
+	active, actor, err = pollCh.HasActorActivitySince(ctx, "cid_grp_self", "msg_q1", afterTime, []string{"DdOwner01", "staff_owner_1"})
+	if err != nil || !active || actor != "staff_owner_1" {
+		t.Fatalf("expected owner manual reply matched via sender_user_id to resolve, got active=%v actor=%q err=%v", active, actor, err)
 	}
 }
