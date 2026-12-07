@@ -675,3 +675,90 @@ trackers:
 		t.Fatalf("expected YAML table_id preserved when env is unset, got %q", cfg.Trackers.FeishuBase.TableID)
 	}
 }
+
+func TestPolicyGuardConfigFieldsAndValidation(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: team
+gate:
+  mode: AUTO
+  allowed_ops_envs:
+    - dev
+    - staging
+    - prod
+    - production
+roles:
+  default: dev-bot
+agents:
+  dev-bot:
+    code_fix_allowlist:
+      - u_alice
+      - u_bob
+    auto_reply: false
+    allowed_ops_envs:
+      - dev
+      - uat
+      - prod
+  faq-bot:
+    auto_reply: true
+scheduler:
+  sla_reminder_intervals:
+    - 30m
+    - 8m
+    - 8m
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	devBot := cfg.Agents["dev-bot"]
+	if len(devBot.CodeFixAllowlist) != 2 || devBot.CodeFixAllowlist[0] != "u_alice" {
+		t.Fatalf("unexpected code_fix_allowlist: %+v", devBot.CodeFixAllowlist)
+	}
+	if devBot.IsAutoReplyEnabled() {
+		t.Fatal("expected dev-bot auto_reply=false")
+	}
+	if allowed, explicit := devBot.AutoReplyOverride(); !explicit || allowed {
+		t.Fatalf("expected explicit false auto_reply override, got allowed=%v explicit=%v", allowed, explicit)
+	}
+	if !cfg.Agents["faq-bot"].IsAutoReplyEnabled() {
+		t.Fatal("expected faq-bot auto_reply=true")
+	}
+
+	// Global allowed_ops_envs must strip prod/production even if configured.
+	globalEnvs := cfg.Gate.EffectiveAllowedOpsEnvs()
+	if len(globalEnvs) != 2 || globalEnvs[0] != "dev" || globalEnvs[1] != "staging" {
+		t.Fatalf("expected prod/production stripped from global allowed_ops_envs, got %+v", globalEnvs)
+	}
+	// Agent override must strip prod and fall back to default [dev test uat] when empty.
+	agentEnvs := devBot.EffectiveAllowedOpsEnvs(cfg.Gate)
+	if len(agentEnvs) != 2 || agentEnvs[0] != "dev" || agentEnvs[1] != "uat" {
+		t.Fatalf("expected agent allowed_ops_envs=[dev uat] with prod stripped, got %+v", agentEnvs)
+	}
+	defaultEnvs := (GateConfig{}).EffectiveAllowedOpsEnvs()
+	if len(defaultEnvs) != 3 || defaultEnvs[0] != "dev" || defaultEnvs[1] != "test" || defaultEnvs[2] != "uat" {
+		t.Fatalf("expected default allowed_ops_envs=[dev test uat], got %+v", defaultEnvs)
+	}
+
+	// SLA reminder intervals should be sorted and deduplicated.
+	sla := cfg.Scheduler.EffectiveSLAReminderIntervals()
+	if len(sla) != 2 || sla[0] != 8*time.Minute || sla[1] != 30*time.Minute {
+		t.Fatalf("expected sorted deduplicated SLA intervals [8m 30m], got %+v", sla)
+	}
+	defaultSLA := (SchedulerConfig{}).EffectiveSLAReminderIntervals()
+	if len(defaultSLA) != 2 || defaultSLA[0] != 8*time.Minute || defaultSLA[1] != 30*time.Minute {
+		t.Fatalf("expected default SLA intervals [8m 30m], got %+v", defaultSLA)
+	}
+
+	// Invalid SLA reminder duration must fail validation.
+	cfg.Scheduler.SLAReminderIntervals = []string{"-5m"}
+	if err := cfg.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative sla_reminder_intervals, got %v", err)
+	}
+}

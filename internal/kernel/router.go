@@ -64,6 +64,41 @@ type RouteResult struct {
 	Cleaned          string `json:"cleaned,omitempty"`
 	MatchedLayer     string `json:"matched_layer,omitempty"`
 	BlockedExclusive bool   `json:"blocked_exclusive,omitempty"`
+	Intent           string `json:"intent,omitempty"`
+	StopBoundary     string `json:"stop_boundary,omitempty"`
+	ReadOnly         bool   `json:"read_only,omitempty"`
+	PolicyDowngraded bool   `json:"policy_downgraded,omitempty"`
+	PolicyReason     string `json:"policy_reason,omitempty"`
+	AutoReply        *bool  `json:"auto_reply,omitempty"`
+}
+
+// DispatchMetadata materializes deterministic route policy fields into dispatch metadata.
+func (r RouteResult) DispatchMetadata() map[string]string {
+	out := make(map[string]string)
+	if r.Intent != "" {
+		out["intent"] = r.Intent
+	}
+	if r.StopBoundary != "" {
+		out[MetaKeyStopBoundary] = r.StopBoundary
+		out[MetaKeyAutoFixStopBoundary] = r.StopBoundary
+	}
+	if r.ReadOnly {
+		out[MetaKeyReadOnly] = metaFlagTrue
+	}
+	if r.PolicyDowngraded {
+		out[MetaKeyCodeFixDowngraded] = metaFlagTrue
+	}
+	if r.PolicyReason != "" {
+		out[MetaKeyCodeFixPolicyReason] = r.PolicyReason
+	}
+	if r.AutoReply != nil {
+		if *r.AutoReply {
+			out[MetaKeyAutoReply] = metaFlagTrue
+		} else {
+			out[MetaKeyAutoReply] = metaFlagFalse
+		}
+	}
+	return out
 }
 
 // RouteMatch aliases RouteResult for event-aware layered routing.
@@ -92,7 +127,9 @@ type routerTable struct {
 	routes                   map[string]prefixRoute
 	agents                   map[string]prefixRoute
 	agentsLower              map[string]prefixRoute
+	agentConfigs             map[string]config.AgentConfig
 	ownerSet                 map[string]struct{}
+	ownerIDs                 []string
 	matchers                 []compiledAgentMatcher
 }
 
@@ -105,6 +142,7 @@ type Router struct {
 	extraAgents map[string]config.AgentConfig
 	dirCache    atomic.Pointer[DirectoryCache]
 	table       atomic.Pointer[routerTable]
+	followups   *FollowupWatermarkTracker
 }
 
 var (
@@ -158,6 +196,7 @@ func NewRouter(cfg *config.Config) *Router {
 		baseCfg:     cfg,
 		dataDir:     strings.TrimSpace(cfg.Workspace.DataDir),
 		extraAgents: make(map[string]config.AgentConfig),
+		followups:   NewFollowupWatermarkTracker(),
 	}
 	r.dirCache.Store(NewDirectoryCache(cfg.Workspace.DataDir))
 	tbl, err := buildRouterTable(cfg, nil, false)
@@ -269,6 +308,7 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 	routes := make(map[string]prefixRoute, len(cfg.Agents)+len(extra))
 	agents := make(map[string]prefixRoute, len(cfg.Agents)+len(extra)+1)
 	agentsLower := make(map[string]prefixRoute, len(cfg.Agents)+len(extra)+1)
+	agentConfigs := make(map[string]config.AgentConfig, len(cfg.Agents)+len(extra)+1)
 	matchers := make([]compiledAgentMatcher, 0, len(cfg.Agents)+len(extra))
 
 	addAgent := func(name string, agent cfgAgentSource) error {
@@ -299,6 +339,7 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 		pr := prefixRoute{AgentName: trimmedName, Label: label}
 		agents[trimmedName] = pr
 		agentsLower[lowerName] = pr
+		agentConfigs[lowerName] = agent.cfg
 
 		if pfx := normalizePrefix(agent.cfg.RoutePrefix); pfx != "" {
 			if !agent.isExtra {
@@ -348,9 +389,13 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 		}
 	}
 	owners := make(map[string]struct{}, len(cfg.Gate.OwnerIDs))
+	ownerIDs := make([]string, 0, len(cfg.Gate.OwnerIDs))
 	for _, id := range cfg.Gate.OwnerIDs {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
-			owners[trimmed] = struct{}{}
+			if _, dup := owners[trimmed]; !dup {
+				owners[trimmed] = struct{}{}
+				ownerIDs = append(ownerIDs, trimmed)
+			}
 		}
 	}
 	coordPrefix := ""
@@ -367,7 +412,9 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 		routes:                   routes,
 		agents:                   agents,
 		agentsLower:              agentsLower,
+		agentConfigs:             agentConfigs,
 		ownerSet:                 owners,
+		ownerIDs:                 ownerIDs,
 		matchers:                 matchers,
 	}, nil
 }
@@ -506,6 +553,138 @@ func (r *Router) AgentLabel(name string) string {
 	return strings.TrimSpace(name)
 }
 
+// AgentConfig returns the compiled AgentConfig for agentName (case-insensitive).
+func (r *Router) AgentConfig(agentName string) (config.AgentConfig, bool) {
+	if r == nil {
+		return config.AgentConfig{}, false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(agentName))
+	if trimmed == "" {
+		return config.AgentConfig{}, false
+	}
+	tbl := r.currentTable()
+	cfg, ok := tbl.agentConfigs[trimmed]
+	return cfg, ok
+}
+
+// AgentAutoReplyPolicy returns the per-route auto_reply setting and whether it was explicitly configured.
+func (r *Router) AgentAutoReplyPolicy(agentName string) (allowed bool, explicit bool) {
+	agentCfg, ok := r.AgentConfig(agentName)
+	if !ok {
+		return true, false
+	}
+	return agentCfg.AutoReplyOverride()
+}
+
+// IsCodeFixAllowed reports whether ev's actor is authorized for automated code_fix on agentName.
+func (r *Router) IsCodeFixAllowed(ev sdk.Event, agentName string) bool {
+	if r == nil {
+		return false
+	}
+	tbl := r.currentTable()
+	agentCfg, _ := r.AgentConfig(agentName)
+	return isActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, tbl.ownerIDs)
+}
+
+// ApplyCodeFixPolicy evaluates code_fix_allowlist authorization for route/meta and applies
+// deterministic triage downgrade or stop_boundary="draft_mr" enforcement.
+func (r *Router) ApplyCodeFixPolicy(ev sdk.Event, route *RouteResult, meta map[string]string, intent string) CodeFixPolicyDecision {
+	agentName := ""
+	if route != nil {
+		agentName = route.AgentName
+	}
+	var (
+		agentCfg config.AgentConfig
+		ownerIDs []string
+	)
+	if r != nil {
+		tbl := r.currentTable()
+		ownerIDs = tbl.ownerIDs
+		agentCfg, _ = r.AgentConfig(agentName)
+	}
+	dec := EvaluateCodeFixPolicy(ev, agentName, agentCfg, ownerIDs, intent)
+	if route != nil {
+		if dec.EffectiveIntent != "" {
+			route.Intent = dec.EffectiveIntent
+		}
+		if dec.RequestedIntent == IntentCodeFix {
+			route.StopBoundary = dec.StopBoundary
+			route.ReadOnly = dec.ReadOnly
+			route.PolicyDowngraded = dec.Downgraded
+			route.PolicyReason = dec.ReasonCode
+			if dec.Downgraded && strings.TrimSpace(route.Action) == "" {
+				route.Action = IntentTriage
+			}
+		}
+	}
+	if meta != nil && dec.RequestedIntent == IntentCodeFix {
+		meta["intent"] = dec.EffectiveIntent
+		meta[MetaKeyCodeFixPolicyReason] = dec.ReasonCode
+		if dec.Downgraded {
+			meta[MetaKeyCodeFixDowngraded] = metaFlagTrue
+			meta[MetaKeyReadOnly] = metaFlagTrue
+			delete(meta, MetaKeyStopBoundary)
+			delete(meta, MetaKeyAutoFixStopBoundary)
+		} else if dec.StopBoundary != "" {
+			meta[MetaKeyStopBoundary] = dec.StopBoundary
+			meta[MetaKeyAutoFixStopBoundary] = dec.StopBoundary
+			delete(meta, MetaKeyReadOnly)
+			delete(meta, MetaKeyCodeFixDowngraded)
+		}
+	}
+	return dec
+}
+
+// CheckOpsEnv enforces allowed_ops_envs and rejects prod/production automated ops mutations.
+func (r *Router) CheckOpsEnv(ev sdk.Event, agentName, requestedEnv string) OpsGuardDecision {
+	var cfg *config.Config
+	if r != nil {
+		r.mu.Lock()
+		cfg = r.baseCfg
+		r.mu.Unlock()
+	}
+	return EvaluateOpsEnvGuard(cfg, agentName, ev, requestedEnv)
+}
+
+// RouteMandateFingerprint computes the live Mandate fingerprint for agentName.
+func (r *Router) RouteMandateFingerprint(agentName string, gate store.GateState) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	r.mu.Lock()
+	cfg := r.baseCfg
+	r.mu.Unlock()
+	mandate, ok := BuildRouteMandate(cfg, agentName, gate)
+	if !ok {
+		return "", false
+	}
+	return ComputeRouteMandateFingerprint(mandate), true
+}
+
+// VerifyPreSendMandate re-verifies live Mandate state and recorded fingerprint prior to outbound delivery.
+func (r *Router) VerifyPreSendMandate(agentName string, gate store.GateState, recordedFingerprint string, requireAutoReply bool) (MandateVerificationResult, error) {
+	var cfg *config.Config
+	if r != nil {
+		r.mu.Lock()
+		cfg = r.baseCfg
+		r.mu.Unlock()
+	}
+	return RevalidatePreSendMandate(cfg, agentName, gate, recordedFingerprint, requireAutoReply)
+}
+
+// FollowupWatermarks returns the Router's thread-safe unread_followup_ids watermark tracker.
+func (r *Router) FollowupWatermarks() *FollowupWatermarkTracker {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.followups == nil {
+		r.followups = NewFollowupWatermarkTracker()
+	}
+	return r.followups
+}
+
 // IsOwnerAllowed returns true when no owner whitelist is configured or actorID is explicitly allowed.
 func (r *Router) IsOwnerAllowed(actorID string) bool {
 	tbl := r.currentTable()
@@ -638,7 +817,7 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 			}
 		}
 		if route, ok := tbl.routes[pfx]; ok {
-			return RouteResult{
+			return r.finalizeAgentRoute(ev, utterance, RouteResult{
 				Mode:         RouteModeDirect,
 				Prefix:       pfx,
 				AgentName:    route.AgentName,
@@ -646,21 +825,21 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 				Body:         body,
 				Cleaned:      cleaned,
 				MatchedLayer: "prefix",
-			}
+			})
 		}
 	}
 
 	if ev.Kind == "trigger" && ev.Metadata != nil {
 		if whTarget := strings.TrimSpace(ev.Metadata["webhook_target_agent"]); whTarget != "" {
 			if resolvedName, resolvedLabel, ok := r.ResolveAgent(whTarget); ok {
-				return RouteResult{
+				return r.finalizeAgentRoute(ev, utterance, RouteResult{
 					Mode:         RouteModeDirect,
 					AgentName:    resolvedName,
 					Label:        resolvedLabel,
 					Body:         utterance,
 					Cleaned:      cleaned,
 					MatchedLayer: "webhook_target",
-				}
+				})
 			}
 		}
 	}
@@ -677,14 +856,14 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		}
 		for _, re := range matcher.MentionPatterns {
 			if re.MatchString(utterance) || (mentionedNames != "" && re.MatchString(mentionedNames)) {
-				return RouteResult{
+				return r.finalizeAgentRoute(ev, utterance, RouteResult{
 					Mode:         RouteModeDirect,
 					AgentName:    matcher.AgentName,
 					Label:        matcher.Label,
 					Body:         utterance,
 					Cleaned:      cleaned,
 					MatchedLayer: matchedLayerMentionAlias,
-				}
+				})
 			}
 		}
 	}
@@ -716,14 +895,14 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 				continue
 			}
 			if len(matcher.MatchKeywords) == 0 || matcher.matchesKeyword(utterance) {
-				return RouteResult{
+				return r.finalizeAgentRoute(ev, utterance, RouteResult{
 					Mode:         RouteModeDirect,
 					AgentName:    matcher.AgentName,
 					Label:        matcher.Label,
 					Body:         utterance,
 					Cleaned:      cleaned,
 					MatchedLayer: "thread_binding",
-				}
+				})
 			}
 			if matcher.ExclusiveThread && blockedExclusive == nil {
 				blockedExclusive = matcher
@@ -748,14 +927,14 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 			continue
 		}
 		if matcher.matchesKeyword(utterance) {
-			return RouteResult{
+			return r.finalizeAgentRoute(ev, utterance, RouteResult{
 				Mode:         RouteModeDirect,
 				AgentName:    matcher.AgentName,
 				Label:        matcher.Label,
 				Body:         utterance,
 				Cleaned:      cleaned,
 				MatchedLayer: "keyword",
-			}
+			})
 		}
 	}
 
@@ -768,14 +947,25 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 			MatchedLayer: ActionNoRouteMatch,
 		}
 	}
-	return RouteResult{
+	return r.finalizeAgentRoute(ev, utterance, RouteResult{
 		Mode:         RouteModeDefault,
 		AgentName:    tbl.defaultAgent,
 		Label:        tbl.defaultAgent,
 		Body:         utterance,
 		Cleaned:      cleaned,
 		MatchedLayer: RouteModeDefault,
+	})
+}
+
+func (r *Router) finalizeAgentRoute(ev sdk.Event, utterance string, res RouteResult) RouteResult {
+	if agentCfg, ok := r.AgentConfig(res.AgentName); ok && agentCfg.AutoReply != nil {
+		v := *agentCfg.AutoReply
+		res.AutoReply = &v
 	}
+	if DetectCodeFixRequest(utterance, ev.Metadata) {
+		r.ApplyCodeFixPolicy(ev, &res, nil, IntentCodeFix)
+	}
+	return res
 }
 
 func isGroupEvent(ev sdk.Event) bool {

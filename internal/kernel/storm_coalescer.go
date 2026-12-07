@@ -29,14 +29,26 @@ const (
 	metricStatusCoalesced = "coalesced"
 	minSharedStormTokens  = 2
 	minStormJaccard       = 0.5
+
+	// Three-state followup gate verdicts.
+	FollowupVerdictSameTopic        = "same_topic_followup"
+	FollowupVerdictNewTopic         = "new_topic"
+	FollowupVerdictResolvedOrIgnore = "resolved_or_ignore"
+
+	instanceFamilyJobID = "job_id"
+	instanceFamilyDLID  = "dlid"
 )
 
 var (
-	reInstanceKV = regexp.MustCompile(`(?i)\b(x-trace-id|trace[_-]?id|x-request-id|req(?:uest)?[_-]?id|job[_-]?id|task[_-]?id|order[_-]?id)\s*[:=]\s*["']?([A-Za-z0-9._:/-]{2,128})["']?`)
-	reHTTP5xx    = regexp.MustCompile(`(?i)\b(?:http[/\s_-]*)?(50\d)\b`)
-	reSvcHyphen  = regexp.MustCompile(`(?i)\b([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b`)
-	reErrIdent   = regexp.MustCompile(`\b([A-Za-z0-9_]*(?:Error|Exception|Panic|Fault|Failure|Timeout))\b`)
-	reSafeTaskID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,96}$`)
+	reInstanceKV          = regexp.MustCompile(`(?i)\b(x-trace-id|trace[_-]?id|x-request-id|req(?:uest)?[_-]?id|job[_-]?id|task[_-]?id|order[_-]?id|dlid|dag[_-]?id|live[_-]?id|seq(?:uence)?[_-]?id|span[_-]?id)\s*[:=：]\s*["']?([A-Za-z0-9._:/-]{2,128})["']?`)
+	rePrefixedInstanceID  = regexp.MustCompile(`(?i)\b(dlid|job|task|dag|trace|request|req|live|sentence|seq)[_-]([A-Za-z0-9_.-]{2,64})\b`)
+	reHTTP5xx             = regexp.MustCompile(`(?i)\b(?:http[/\s_-]*)?(50\d)\b`)
+	reSvcHyphen           = regexp.MustCompile(`(?i)\b([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b`)
+	reErrIdent            = regexp.MustCompile(`\b([A-Za-z0-9_]*(?:Error|Exception|Panic|Fault|Failure|Timeout))\b`)
+	reSafeTaskID          = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,96}$`)
+	reFollowupResolved    = regexp.MustCompile(`(?i)(?:已经好了|已好了|好了(?:不用|不需要|没事)|不用看了|不用看啦|不用查了|不用查啦|不用管了|已恢复|已经恢复|恢复了|恢复正常|已解决|已经解决|我自己搞定了|自己搞定了|搞定了|没事了|误报|虚惊一场|算了不用|先不用看|先不用查|不用排查了|\b(?:resolved|fixed\s+now|self[- ]resolved|false\s+alarm|never\s*mind|nevermind|ignore\s+this|no\s+longer\s+(?:an\s+issue|needed)|all\s+good\s+now)\b)`)
+	reFollowupStillBroken = regexp.MustCompile(`(?i)(?:没好|还没好|未好|未恢复|没恢复|还没恢复|没有(?:好|恢复|解决)|无法(?:恢复|解决)|不能(?:恢复|解决)|未能(?:恢复|解决)|尚未(?:恢复|解决)|仍未|还是没有|没解决|未解决|又报错|又挂|还是报|还是失败|依然报错|仍然报错|还是不行|还有问题|另一个|顺便问|顺便查|\b(?:still\s+(?:broken|failing|erroring|down)|not\s+(?:fixed|resolved)|another\s+(?:issue|error|bug))\b)`)
+	reFollowupInterrog    = regexp.MustCompile(`(?i)(?:[?？]|吗|么|呢|什么时候|啥时候|多久|能否|能不能|是否|有没有|是不是|怎么还没|\b(?:why|when|how|can\s+you|could\s+you)\b)`)
 )
 
 var cjkSymptomMap = []struct {
@@ -133,21 +145,38 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 			instances[fam] = val
 		}
 	}
+	scrubbed := reInstanceKV.ReplaceAllString(text, " ")
 	for rawKey, fam := range map[string]string{
 		"trace_id": "trace_id",
 		"req_id":   "request_id",
-		"job_id":   "job_id",
+		"job_id":   instanceFamilyJobID,
 		"task_id":  "task_id",
 		"order_id": "order_id",
+		"dlid":     instanceFamilyDLID,
+		"dag_id":   "dag_id",
+		"live_id":  "live_id",
+		"seq_id":   "seq_id",
+		"span_id":  "span_id",
 	} {
 		if v := strings.ToLower(strings.TrimSpace(meta[rawKey])); v != "" {
 			if _, exists := instances[fam]; !exists {
-				instances[fam] = v
+				instances[fam] = normalizeInstanceValue(fam, v)
 			}
 		}
 	}
-
-	scrubbed := reInstanceKV.ReplaceAllString(text, " ")
+	for _, m := range rePrefixedInstanceID.FindAllStringSubmatch(scrubbed, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		fam := canonicalInstanceFamily(m[1])
+		cleanSuffix := strings.Trim(strings.TrimSpace(m[2]), `.,;)]}"'_-`)
+		if fam == "" || cleanSuffix == "" || !isValidPrefixedInstanceSuffix(fam, cleanSuffix) {
+			continue
+		}
+		if _, exists := instances[fam]; !exists {
+			instances[fam] = normalizeInstanceValue(fam, strings.ToLower(cleanSuffix))
+		}
+	}
 	tokenSet := make(map[string]struct{})
 	hasErr := false
 	hasTarget := len(instances) > 0
@@ -290,32 +319,330 @@ func extractCJKBigrams(text string) []string {
 func canonicalInstanceFamily(raw string) string {
 	low := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "-", "_"))
 	switch low {
-	case "trace_id", "traceid", "x_trace_id":
+	case "trace", "trace_id", "traceid", "x_trace_id":
 		return "trace_id"
-	case "req_id", "reqid", "request_id", "requestid", "x_request_id":
+	case "req", "request", "req_id", "reqid", "request_id", "requestid", "x_request_id":
 		return "request_id"
-	case "job_id", "jobid":
-		return "job_id"
-	case "task_id", "taskid":
+	case "job", instanceFamilyJobID, "jobid":
+		return instanceFamilyJobID
+	case "task", "task_id", "taskid":
 		return "task_id"
-	case "order_id", "orderid":
+	case "order", "order_id", "orderid":
 		return "order_id"
+	case instanceFamilyDLID:
+		return instanceFamilyDLID
+	case "dag", "dag_id", "dagid":
+		return "dag_id"
+	case "live", "live_id", "liveid":
+		return "live_id"
+	case "seq", "sentence", "sequence", "seq_id", "sequence_id":
+		return "seq_id"
+	case "span", "span_id", "spanid":
+		return "span_id"
 	default:
 		return ""
 	}
 }
 
-// HasInstanceConflict returns true if a and b specify the same instance-ID family with different values.
-func HasInstanceConflict(a, b map[string]string) bool {
-	if len(a) == 0 || len(b) == 0 {
+func normalizeInstanceValue(family, rawVal string) string {
+	val := strings.ToLower(strings.Trim(strings.TrimSpace(rawVal), "._-"))
+	if family == instanceFamilyDLID {
+		for _, pfx := range []string{"dlid_", "dlid-"} {
+			if strings.HasPrefix(val, pfx) {
+				val = strings.Trim(strings.TrimPrefix(val, pfx), "._-")
+				break
+			}
+		}
+	}
+	return val
+}
+
+func isValidPrefixedInstanceSuffix(family, suffix string) bool {
+	low := strings.ToLower(strings.TrimSpace(suffix))
+	if low == "" || low == "id" || low == "ids" {
 		return false
 	}
-	for fam, valA := range a {
-		if valB, ok := b[fam]; ok && valA != "" && valB != "" && valA != valB {
+	if _, stop := asciiComponentStopwords[low]; stop {
+		return false
+	}
+	if family == instanceFamilyDLID {
+		return len(low) >= 2
+	}
+	for i := 0; i < len(low); i++ {
+		if low[i] >= '0' && low[i] <= '9' {
 			return true
 		}
 	}
 	return false
+}
+
+// ConflictingInstanceIDFamilies returns sorted instance-ID family names where a and b specify differing values.
+func ConflictingInstanceIDFamilies(a, b map[string]string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var conflicts []string
+	for fam, valA := range a {
+		if valB, ok := b[fam]; ok && valA != "" && valB != "" && valA != valB {
+			conflicts = append(conflicts, fam)
+		}
+	}
+	sort.Strings(conflicts)
+	return conflicts
+}
+
+// HasInstanceConflict returns true if a and b specify the same instance-ID family with different values.
+func HasInstanceConflict(a, b map[string]string) bool {
+	return len(ConflictingInstanceIDFamilies(a, b)) > 0
+}
+
+// FollowupCandidateTask represents an active in-progress candidate task/issue evaluated by the followup gate.
+type FollowupCandidateTask struct {
+	TaskID      string            `json:"task_id"`
+	ExternalID  string            `json:"external_id,omitempty"`
+	Title       string            `json:"title"`
+	Description string            `json:"description,omitempty"`
+	ActorID     string            `json:"actor_id,omitempty"`
+	ActorName   string            `json:"actor_name,omitempty"`
+	ThreadID    string            `json:"thread_id,omitempty"`
+	MessageIDs  []string          `json:"message_ids,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// FollowupGateDecision captures the three-state deterministic followup classification verdict
+// and any split or 0-token self-healing close side effect.
+type FollowupGateDecision struct {
+	Verdict           string            `json:"verdict"` // same_topic_followup | new_topic | resolved_or_ignore
+	Reason            string            `json:"reason"`
+	Source            string            `json:"source"`
+	ShouldSplit       bool              `json:"should_split,omitempty"`
+	ShouldCloseZero   bool              `json:"should_close_zero,omitempty"`
+	ConflictingIDs    []string          `json:"conflicting_ids,omitempty"`
+	SharedInstanceIDs map[string]string `json:"shared_instance_ids,omitempty"`
+	SplitTaskID       string            `json:"split_task_id,omitempty"`
+	ClosedTaskID      string            `json:"closed_task_id,omitempty"`
+}
+
+// EvaluateFollowupGate evaluates an inbound followup event against an active candidate task across
+// three deterministic states: same_topic_followup, new_topic, or resolved_or_ignore.
+func EvaluateFollowupGate(ev sdk.Event, candidate FollowupCandidateTask) FollowupGateDecision {
+	utterance, _ := SplitQuotedUtterance(ev)
+	msgText := strings.TrimSpace(utterance)
+	if msgText == "" {
+		msgText = strings.TrimSpace(ev.Text)
+	}
+	hasMedia := len(ev.Attachments) > 0
+	evSig := ExtractIncidentSignature(msgText, ev.Metadata)
+
+	if isDeterministicFollowupResolvedOrIgnore(msgText, evSig.InstanceIDs, hasMedia) {
+		return FollowupGateDecision{
+			Verdict:         FollowupVerdictResolvedOrIgnore,
+			Reason:          "message signals self-resolved, false alarm, or pure ack; closing with 0 tokens",
+			Source:          "deterministic",
+			ShouldCloseZero: true,
+		}
+	}
+
+	candBlob := strings.TrimSpace(strings.Join([]string{
+		candidate.TaskID,
+		candidate.ExternalID,
+		candidate.Title,
+		candidate.Description,
+	}, " "))
+	candSig := ExtractIncidentSignature(candBlob, candidate.Metadata)
+
+	if conflicts := ConflictingInstanceIDFamilies(evSig.InstanceIDs, candSig.InstanceIDs); len(conflicts) > 0 {
+		return FollowupGateDecision{
+			Verdict:        FollowupVerdictNewTopic,
+			Reason:         fmt.Sprintf("mutually exclusive instance/job ID conflict on %s; splitting into new ticket", strings.Join(conflicts, ", ")),
+			Source:         "deterministic",
+			ShouldSplit:    true,
+			ConflictingIDs: conflicts,
+		}
+	}
+
+	if isExplicitReplyToCandidate(ev, candidate) {
+		return FollowupGateDecision{
+			Verdict: FollowupVerdictSameTopic,
+			Reason:  "explicit reply to candidate task message",
+			Source:  "deterministic",
+		}
+	}
+
+	if shared := sharedInstanceIDMap(evSig.InstanceIDs, candSig.InstanceIDs); len(shared) > 0 {
+		return FollowupGateDecision{
+			Verdict:           FollowupVerdictSameTopic,
+			Reason:            "shared unique instance/job identifier without conflict",
+			Source:            "deterministic",
+			SharedInstanceIDs: shared,
+		}
+	}
+
+	if ShouldCoalesceSignatures(evSig, candSig) {
+		return FollowupGateDecision{
+			Verdict: FollowupVerdictSameTopic,
+			Reason:  "matching incident symptom tokens without instance conflict",
+			Source:  "deterministic",
+		}
+	}
+
+	if isSameFollowupSender(ev, candidate) {
+		return FollowupGateDecision{
+			Verdict: FollowupVerdictSameTopic,
+			Reason:  "same sender continuation inside active followup window",
+			Source:  "deterministic",
+		}
+	}
+
+	return FollowupGateDecision{
+		Verdict:     FollowupVerdictNewTopic,
+		Reason:      "distinct sender without reply reference or shared incident/instance clues",
+		Source:      "deterministic",
+		ShouldSplit: true,
+	}
+}
+
+// ApplyFollowupGate evaluates the three-state followup gate and applies deterministic store actions:
+// - new_topic (e.g. mutually exclusive job/instance ID conflict): idempotently splits a new task via handback.
+// - resolved_or_ignore: executes a 0-token self-healing close on the candidate task.
+func ApplyFollowupGate(
+	ctx context.Context,
+	tasks store.TaskStore,
+	audits store.AuditStore,
+	defaultAgent string,
+	ev sdk.Event,
+	candidate FollowupCandidateTask,
+) (FollowupGateDecision, error) {
+	dec := EvaluateFollowupGate(ev, candidate)
+	parentID := strings.TrimSpace(candidate.TaskID)
+	if store.IsNil(tasks) || parentID == "" {
+		return dec, nil
+	}
+
+	switch dec.Verdict {
+	case FollowupVerdictNewTopic:
+		if !dec.ShouldSplit {
+			return dec, nil
+		}
+		followupText := strings.TrimSpace(ev.Text)
+		if followupText == "" {
+			followupText, _ = SplitQuotedUtterance(ev)
+		}
+		if followupText == "" {
+			followupText = "Split followup"
+		}
+		res, _, err := splitHandbackFollowupTask(ctx, tasks, audits, defaultAgent, parentID, followupText, dec.Reason, nil)
+		if err != nil {
+			return dec, err
+		}
+		dec.SplitTaskID = res.ID
+		return dec, nil
+
+	case FollowupVerdictResolvedOrIgnore:
+		if !dec.ShouldCloseZero {
+			return dec, nil
+		}
+		if err := tasks.UpdateTaskStatus(ctx, parentID, store.TaskStatusClosed, "", 0, "", ""); err != nil {
+			return dec, err
+		}
+		dec.ClosedTaskID = parentID
+		if audits != nil && !store.IsNil(audits) {
+			_ = audits.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     nonEmpty(strings.TrimSpace(ev.ActorID), "system"),
+				Action:    "task.followup_self_heal_close",
+				Target:    parentID,
+				Status:    store.TaskStatusClosed,
+				Summary:   dec.Reason,
+			})
+		}
+		return dec, nil
+
+	default:
+		return dec, nil
+	}
+}
+
+func isDeterministicFollowupResolvedOrIgnore(text string, instances map[string]string, hasMedia bool) bool {
+	bare := strings.TrimSpace(reAnyAtMention.ReplaceAllString(text, " "))
+	if bare == "" {
+		return !hasMedia
+	}
+	if len(instances) == 0 && !hasMedia {
+		if _, isAck := pureAckSet[normalizeAckText(bare)]; isAck {
+			return true
+		}
+		if isDeferredProvideAck(bare) {
+			return true
+		}
+	}
+	if reFollowupResolved.MatchString(bare) &&
+		!reFollowupStillBroken.MatchString(bare) &&
+		!reFollowupInterrog.MatchString(bare) {
+		return true
+	}
+	return false
+}
+
+func isExplicitReplyToCandidate(ev sdk.Event, candidate FollowupCandidateTask) bool {
+	if ev.Metadata == nil {
+		return false
+	}
+	replyTo := strings.TrimSpace(nonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["reply_to_message_id"]))
+	if replyTo == "" {
+		return false
+	}
+	for _, mid := range candidate.MessageIDs {
+		if strings.TrimSpace(mid) == replyTo {
+			return true
+		}
+	}
+	if candidate.Metadata != nil {
+		for _, k := range []string{"message_id", "last_message_id"} {
+			if strings.TrimSpace(candidate.Metadata[k]) == replyTo {
+				return true
+			}
+		}
+		for _, tok := range strings.Split(candidate.Metadata["message_ids"], ",") {
+			if strings.TrimSpace(tok) == replyTo {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSameFollowupSender(ev sdk.Event, candidate FollowupCandidateTask) bool {
+	evActor := strings.TrimSpace(ev.ActorID)
+	candActor := strings.TrimSpace(candidate.ActorID)
+	if candActor == "" && candidate.Metadata != nil {
+		candActor = strings.TrimSpace(nonEmpty(candidate.Metadata["sender_user_id"], candidate.Metadata["requested_by_user_id"]))
+	}
+	if evActor != "" && candActor != "" {
+		return evActor == candActor
+	}
+	evName := strings.TrimSpace(ev.ActorName)
+	candName := strings.TrimSpace(candidate.ActorName)
+	if candName == "" && candidate.Metadata != nil {
+		candName = strings.TrimSpace(candidate.Metadata["sender"])
+	}
+	return evName != "" && candName != "" && evName == candName
+}
+
+func sharedInstanceIDMap(a, b map[string]string) map[string]string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var shared map[string]string
+	for fam, valA := range a {
+		if valB, ok := b[fam]; ok && valA != "" && valA == valB {
+			if shared == nil {
+				shared = make(map[string]string)
+			}
+			shared[fam] = valA
+		}
+	}
+	return shared
 }
 
 // ShouldCoalesceSignatures evaluates error signal presence, zero instance-ID conflict,
@@ -422,6 +749,11 @@ func NewStormCoalescer(window time.Duration) *StormCoalescer {
 // Enabled reports whether storm coalescing is active.
 func (c *StormCoalescer) Enabled() bool {
 	return c != nil && c.window > 0
+}
+
+// EvaluateFollowupGate exposes the three-state deterministic followup gate on StormCoalescer.
+func (c *StormCoalescer) EvaluateFollowupGate(ev sdk.Event, candidate FollowupCandidateTask) FollowupGateDecision {
+	return EvaluateFollowupGate(ev, candidate)
 }
 
 // ActiveFollowerCount returns the number of followers currently attached across in-flight leaders.
@@ -724,31 +1056,56 @@ func (p *TaskHandbackToolProvider) CallTool(ctx context.Context, qualifiedName, 
 	}
 	reason := strings.TrimSpace(args.Reason)
 
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	updated, deduplicated, err := splitHandbackFollowupTask(ctx, p.tasks, p.audits, p.defaultAgent, parentID, followup, reason, p.seen)
+	if err != nil {
+		return sdk.ToolCallResult{}, err
+	}
+	return marshalHandbackOutput(updated, parentID, reason, deduplicated)
+}
+
+func splitHandbackFollowupTask(
+	ctx context.Context,
+	tasks store.TaskStore,
+	audits store.AuditStore,
+	defaultAgent string,
+	parentID string,
+	followup string,
+	reason string,
+	seen map[string]string,
+) (store.Task, bool, error) {
+	if !reSafeTaskID.MatchString(parentID) {
+		return store.Task{}, false, errcode.ErrParamInvalid.WithMsg("parent_task_id is required and must match ^[A-Za-z0-9._:-]{1,96}$")
+	}
+
 	sum := sha256.Sum256([]byte(parentID + "\n" + followup))
 	externalKey := "handback:" + parentID + ":" + hex.EncodeToString(sum[:8])
 	sourceRef := "handback:" + parentID
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if cachedID, ok := p.seen[externalKey]; ok {
-		if existing, err := p.tasks.GetTask(ctx, cachedID); err == nil {
-			return marshalHandbackOutput(existing, parentID, reason, true)
-		}
-	}
-
-	if existingList, err := p.tasks.ListTasks(ctx, 200); err == nil {
-		for _, item := range existingList {
-			if item.SourceRef == sourceRef && item.ExternalID == externalKey {
-				p.seen[externalKey] = item.ID
-				return marshalHandbackOutput(item, parentID, reason, true)
+	if seen != nil {
+		if cachedID, ok := seen[externalKey]; ok {
+			if existing, err := tasks.GetTask(ctx, cachedID); err == nil {
+				return existing, true, nil
 			}
 		}
 	}
 
-	agentName := nonEmpty(p.defaultAgent, "assistant")
+	if existingList, err := tasks.ListTasks(ctx, 200); err == nil {
+		for _, item := range existingList {
+			if item.SourceRef == sourceRef && item.ExternalID == externalKey {
+				if seen != nil {
+					seen[externalKey] = item.ID
+				}
+				return item, true, nil
+			}
+		}
+	}
+
+	agentName := nonEmpty(defaultAgent, "assistant")
 	channel := "cli"
-	if parentTask, err := p.tasks.GetTask(ctx, parentID); err == nil {
+	if parentTask, err := tasks.GetTask(ctx, parentID); err == nil {
 		if strings.TrimSpace(parentTask.AgentName) != "" {
 			agentName = strings.TrimSpace(parentTask.AgentName)
 		}
@@ -759,21 +1116,23 @@ func (p *TaskHandbackToolProvider) CallTool(ctx context.Context, qualifiedName, 
 
 	title := truncateRunes(followup, 120)
 	reqID := logger.RequestIDFromContext(ctx)
-	created, err := p.tasks.CreateTask(ctx, title, agentName, "open", channel, externalKey, reqID)
+	created, err := tasks.CreateTask(ctx, title, agentName, "open", channel, externalKey, reqID)
 	if err != nil {
-		return sdk.ToolCallResult{}, err
+		return store.Task{}, false, err
 	}
-	updated, updErr := p.tasks.UpdateTask(ctx, created.ID, store.TaskPatch{
+	updated, updErr := tasks.UpdateTask(ctx, created.ID, store.TaskPatch{
 		SourceRef:  sourceRef,
 		ExternalID: externalKey,
 	})
 	if updErr != nil {
-		return sdk.ToolCallResult{}, updErr
+		return store.Task{}, false, updErr
 	}
-	p.seen[externalKey] = updated.ID
+	if seen != nil {
+		seen[externalKey] = updated.ID
+	}
 
-	if p.audits != nil && !store.IsNil(p.audits) {
-		_ = p.audits.RecordAudit(ctx, store.AuditEntry{
+	if audits != nil && !store.IsNil(audits) {
+		_ = audits.RecordAudit(ctx, store.AuditEntry{
 			RequestID: reqID,
 			Actor:     agentName,
 			Action:    "task.handback_followup",
@@ -782,7 +1141,7 @@ func (p *TaskHandbackToolProvider) CallTool(ctx context.Context, qualifiedName, 
 			Summary:   fmt.Sprintf("parent=%s reason=%s", parentID, nonEmpty(reason, "split_followup")),
 		})
 	}
-	return marshalHandbackOutput(updated, parentID, reason, false)
+	return updated, false, nil
 }
 
 func marshalHandbackOutput(task store.Task, parentID, reason string, deduplicated bool) (sdk.ToolCallResult, error) {

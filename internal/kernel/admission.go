@@ -205,6 +205,16 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 	}, nil
 }
 
+// EvaluateOpsEnv enforces the generic ops environment guard (allowed_ops_envs, hard-rejecting prod/production).
+func (f *AdmissionFilter) EvaluateOpsEnv(ev sdk.Event, requestedEnv string) OpsGuardDecision {
+	var route RouteResult
+	if f != nil && f.router != nil {
+		route = f.router.routeEvent(ev, false)
+		return f.router.CheckOpsEnv(ev, route.AgentName, requestedEnv)
+	}
+	return EvaluateOpsEnvGuard(nil, "", ev, requestedEnv)
+}
+
 // Evaluate applies Stage-1 deterministic filtering purely in-memory with zero side effects.
 func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 	return f.EvaluateEvent(sdk.Event{Text: rawText})
@@ -713,6 +723,23 @@ func EvaluateRouteDryRun(
 			preview.MatchedRule = "stage2_ignore"
 			preview.Reason = fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence)
 			preview.TargetAgent = ""
+		} else if !verdict.FellOpen && verdict.Intent == IntentCodeFix && router != nil {
+			router.ApplyCodeFixPolicy(ev, &preview.Route, nil, IntentCodeFix)
+		}
+	}
+
+	if allowed {
+		var opsDec OpsGuardDecision
+		if router != nil {
+			opsDec = router.CheckOpsEnv(ev, preview.TargetAgent, "")
+		} else {
+			opsDec = EvaluateOpsEnvGuard(&cfg, preview.TargetAgent, ev, "")
+		}
+		if opsDec.Rejected {
+			allowed = false
+			preview.Decision = AdmissionDecisionIgnored
+			preview.MatchedRule = opsDec.ReasonCode
+			preview.Reason = opsDec.Reason
 		}
 	}
 

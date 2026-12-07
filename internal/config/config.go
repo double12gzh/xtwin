@@ -96,6 +96,7 @@ type GateConfig struct {
 	OwnerIDs        []string `json:"owner_ids,omitempty" yaml:"owner_ids,omitempty"`
 	OwnerDMThreadID string   `json:"owner_dm_thread_id,omitempty" yaml:"owner_dm_thread_id,omitempty"`
 	MaxHandoffHops  int      `json:"max_handoff_hops,omitempty" yaml:"max_handoff_hops,omitempty"`
+	AllowedOpsEnvs  []string `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
 }
 
 // EffectiveMaxHandoffHops returns MaxHandoffHops with a safe default of 8 hops.
@@ -104,6 +105,52 @@ func (g GateConfig) EffectiveMaxHandoffHops() int {
 		return 8
 	}
 	return g.MaxHandoffHops
+}
+
+var defaultAllowedOpsEnvs = []string{"dev", "test", "uat"}
+
+var reProdEnvSegment = regexp.MustCompile(`(?i)(?:^|[-_.:/])(prod|production|prd)(?:$|[-_.:/])`)
+
+// IsProductionOpsEnv reports whether env designates a production environment that must be
+// protected against automated ops/deploy mutations.
+func IsProductionOpsEnv(env string) bool {
+	norm := strings.ToLower(strings.TrimSpace(env))
+	if norm == "" {
+		return false
+	}
+	switch norm {
+	case "prod", "production", "prd", "生产", "生产环境", "线上", "线上环境":
+		return true
+	}
+	return reProdEnvSegment.MatchString(norm)
+}
+
+// EffectiveAllowedOpsEnvs returns normalized non-production ops environments from g.AllowedOpsEnvs,
+// defaulting to ["dev", "test", "uat"] when unset and always stripping production aliases.
+func (g GateConfig) EffectiveAllowedOpsEnvs() []string {
+	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs)
+}
+
+func normalizeAllowedOpsEnvs(raw []string) []string {
+	if len(raw) == 0 {
+		out := make([]string, len(defaultAllowedOpsEnvs))
+		copy(out, defaultAllowedOpsEnvs)
+		return out
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm := strings.ToLower(strings.TrimSpace(item))
+		if norm == "" || IsProductionOpsEnv(norm) {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 // RolesConfig binds canonical framework roles to named agents in Agents.
@@ -133,7 +180,32 @@ type AgentConfig struct {
 	Model              string            `json:"model,omitempty" yaml:"model,omitempty"`
 	Tools              []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
 	MaxConcurrent      int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
+	CodeFixAllowlist   []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
+	AllowedOpsEnvs     []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
+	AutoReply          *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
 	Env                map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+// IsAutoReplyEnabled reports whether automatic reply is permitted for this route (defaults to true when unset).
+func (a AgentConfig) IsAutoReplyEnabled() bool {
+	return a.AutoReply == nil || *a.AutoReply
+}
+
+// AutoReplyOverride returns the per-route auto_reply setting and whether it was explicitly configured.
+func (a AgentConfig) AutoReplyOverride() (allowed bool, explicit bool) {
+	if a.AutoReply == nil {
+		return true, false
+	}
+	return *a.AutoReply, true
+}
+
+// EffectiveAllowedOpsEnvs returns the route's permitted non-production ops environments,
+// falling back to global GateConfig.EffectiveAllowedOpsEnvs when unset on the agent.
+func (a AgentConfig) EffectiveAllowedOpsEnvs(global GateConfig) []string {
+	if len(a.AllowedOpsEnvs) > 0 {
+		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs)
+	}
+	return global.EffectiveAllowedOpsEnvs()
 }
 
 // ExecutorConfig configures the active execution backend.
@@ -536,14 +608,51 @@ type TrackersConfig struct {
 
 // SchedulerConfig configures the unified 0-Token background job runner in `xtwin serve`.
 type SchedulerConfig struct {
-	Enabled                  bool   `json:"enabled" yaml:"enabled"`
-	PRReconcileInterval      string `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
-	TrackerWatchInterval     string `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
-	WatchdogInterval         string `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
-	RadarAutoResolveInterval string `json:"radar_auto_resolve_interval,omitempty" yaml:"radar_auto_resolve_interval,omitempty"`
-	RadarDigestEnabled       bool   `json:"radar_digest_enabled,omitempty" yaml:"radar_digest_enabled,omitempty"`
-	AlertCooldown            string `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
-	CleanupWorktree          bool   `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
+	Enabled                  bool     `json:"enabled" yaml:"enabled"`
+	PRReconcileInterval      string   `json:"pr_reconcile_interval,omitempty" yaml:"pr_reconcile_interval,omitempty"`
+	TrackerWatchInterval     string   `json:"tracker_watch_interval,omitempty" yaml:"tracker_watch_interval,omitempty"`
+	WatchdogInterval         string   `json:"watchdog_interval,omitempty" yaml:"watchdog_interval,omitempty"`
+	RadarAutoResolveInterval string   `json:"radar_auto_resolve_interval,omitempty" yaml:"radar_auto_resolve_interval,omitempty"`
+	RadarDigestEnabled       bool     `json:"radar_digest_enabled,omitempty" yaml:"radar_digest_enabled,omitempty"`
+	AlertCooldown            string   `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
+	CleanupWorktree          bool     `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
+	SLAReminderIntervals     []string `json:"sla_reminder_intervals,omitempty" yaml:"sla_reminder_intervals,omitempty"`
+}
+
+var defaultSLAReminderIntervals = []time.Duration{8 * time.Minute, 30 * time.Minute}
+
+// EffectiveSLAReminderIntervals returns sorted, deduplicated positive SLA reminder thresholds,
+// defaulting to [8m, 30m] when SLAReminderIntervals is unset.
+func (s SchedulerConfig) EffectiveSLAReminderIntervals() []time.Duration {
+	if len(s.SLAReminderIntervals) == 0 {
+		out := make([]time.Duration, len(defaultSLAReminderIntervals))
+		copy(out, defaultSLAReminderIntervals)
+		return out
+	}
+	seen := make(map[time.Duration]struct{}, len(s.SLAReminderIntervals))
+	out := make([]time.Duration, 0, len(s.SLAReminderIntervals))
+	for _, raw := range s.SLAReminderIntervals {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		d, err := time.ParseDuration(trimmed)
+		if err != nil || d <= 0 {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		out := make([]time.Duration, len(defaultSLAReminderIntervals))
+		copy(out, defaultSLAReminderIntervals)
+		return out
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 // ModelPricing defines USD pricing per 1,000,000 tokens for accurate cache-aware cost accounting.
@@ -1568,6 +1677,15 @@ func (c *Config) Validate() error {
 	}
 	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
 		return err
+	}
+	for i, raw := range c.Scheduler.SLAReminderIntervals {
+		field := fmt.Sprintf("scheduler.sla_reminder_intervals[%d]", i)
+		if strings.TrimSpace(raw) == "" {
+			return errcode.ErrConfigInvalid.WithMsg(field + " must not be empty")
+		}
+		if err := validatePositiveDuration(field, raw); err != nil {
+			return err
+		}
 	}
 	if pubURL := strings.TrimSpace(c.Web.PublicURL); pubURL != "" {
 		u, uErr := url.Parse(pubURL)

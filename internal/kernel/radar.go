@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -20,7 +21,15 @@ const (
 	// DefaultRadarDigestCooldown is the default 8-hour anti-spam cooldown for proactive digests.
 	DefaultRadarDigestCooldown = 8 * time.Hour
 
-	maxDigestPreviewItems = 15
+	// MetaKeyUnreadFollowupIDs stores comma-separated unconsumed followup message IDs on ApprovalPayload.Metadata.
+	MetaKeyUnreadFollowupIDs = "unread_followup_ids"
+	// MetaKeyReadFollowupIDs stores comma-separated consumed followup message IDs on ApprovalPayload.Metadata.
+	MetaKeyReadFollowupIDs = "read_followup_ids"
+	// MetaKeyLastFollowupAt stores the RFC3339 timestamp of the newest recorded followup message.
+	MetaKeyLastFollowupAt = "last_followup_at"
+
+	maxDigestPreviewItems   = 15
+	maxUnreadFollowupIDsCap = 20
 )
 
 // RadarDigestStore combines pending approval queries with alert cooldown persistence.
@@ -168,7 +177,7 @@ func (e *Engine) isBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
 	return false
 }
 
-func (e *Engine) shouldInterceptIntoDMDraft(ev sdk.Event, _ RouteResult, gate store.GateState, meta map[string]string) bool {
+func (e *Engine) shouldInterceptIntoDMDraft(ev sdk.Event, route RouteResult, gate store.GateState, meta map[string]string) bool {
 	if e == nil || !e.hasOwnerDMTarget() {
 		return false
 	}
@@ -181,6 +190,11 @@ func (e *Engine) shouldInterceptIntoDMDraft(ev sdk.Event, _ RouteResult, gate st
 	}
 	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["intent"]), IntentDecision) {
 		return true
+	}
+	if e.router != nil {
+		if allowed, explicit := e.router.AgentAutoReplyPolicy(route.AgentName); explicit {
+			return !allowed
+		}
 	}
 	radarMode := strings.ToUpper(strings.TrimSpace(nonEmpty(gate.RadarMode, store.RadarModeDMDraft)))
 	if radarMode != store.RadarModeDMDraft {
@@ -456,14 +470,28 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 
 	resolved := 0
 	for _, cand := range targets {
+		targetThread := nonEmpty(groupID, cand.payload.SourceChatID)
+		if blocked, unreadIDs := e.hasBlockingUnreadFollowups(cand.payload.Metadata, targetThread, replyRef, ev.Timestamp); blocked {
+			e.recordAudit(
+				ctx,
+				ev.ActorID,
+				"approval.auto_resolve_blocked_unread_followup",
+				cand.apr.ID,
+				store.ApprovalPending,
+				fmt.Sprintf("skipped auto-resolve due to unread_followup_ids=%s", strings.Join(unreadIDs, ",")),
+				0,
+			)
+			continue
+		}
 		updated, transitioned, trErr := e.store.TransitionApproval(ctx, cand.apr.ID, store.ApprovalResolvedByOwner, ev.ActorID)
 		if trErr != nil || !transitioned {
 			continue
 		}
 		resolved++
-		auditSummary := fmt.Sprintf("owner %s replied directly in group %s", ev.ActorID, nonEmpty(groupID, cand.payload.SourceChatID))
+		e.ConsumeRadarFollowup(targetThread, replyRef)
+		auditSummary := fmt.Sprintf("owner %s replied directly in group %s", ev.ActorID, targetThread)
 		if isReaction {
-			auditSummary = fmt.Sprintf("owner %s reacted on source message in %s", ev.ActorID, nonEmpty(groupID, cand.payload.SourceChatID))
+			auditSummary = fmt.Sprintf("owner %s reacted on source message in %s", ev.ActorID, targetThread)
 		}
 		e.recordAudit(
 			ctx,
@@ -481,6 +509,308 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 		e.InvalidateMenuCache()
 	}
 	return resolved, nil
+}
+
+// FollowupWatermarkTracker tracks per-thread unread followup message IDs and timestamps so
+// owner replies in a group do not prematurely auto-resolve pending items when new followups arrive.
+type FollowupWatermarkTracker struct {
+	mu      sync.Mutex
+	threads map[string]*threadFollowupWatermark
+}
+
+type threadFollowupWatermark struct {
+	unreadIDs    []string
+	lastFollowup time.Time
+}
+
+// NewFollowupWatermarkTracker constructs an empty FollowupWatermarkTracker.
+func NewFollowupWatermarkTracker() *FollowupWatermarkTracker {
+	return &FollowupWatermarkTracker{
+		threads: make(map[string]*threadFollowupWatermark),
+	}
+}
+
+// RecordFollowup appends followupMsgID to threadID's unread_followup_ids watermark.
+func (t *FollowupWatermarkTracker) RecordFollowup(threadID, followupMsgID string, at time.Time) {
+	if t == nil {
+		return
+	}
+	tid := strings.TrimSpace(threadID)
+	fid := strings.TrimSpace(followupMsgID)
+	if tid == "" || fid == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w := t.threads[tid]
+	if w == nil {
+		w = &threadFollowupWatermark{}
+		t.threads[tid] = w
+	}
+	w.unreadIDs = appendBoundedUniqueID(w.unreadIDs, fid, maxUnreadFollowupIDsCap)
+	if !at.IsZero() && (w.lastFollowup.IsZero() || at.After(w.lastFollowup)) {
+		w.lastFollowup = at.UTC()
+	}
+}
+
+// ConsumeFollowup marks unread followups up to targetMsgID as consumed (or all when targetMsgID is empty).
+func (t *FollowupWatermarkTracker) ConsumeFollowup(threadID, targetMsgID string) {
+	if t == nil {
+		return
+	}
+	tid := strings.TrimSpace(threadID)
+	if tid == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w := t.threads[tid]
+	if w == nil {
+		return
+	}
+	rem := consumeUnreadIDSlice(w.unreadIDs, targetMsgID)
+	if len(rem) == 0 {
+		delete(t.threads, tid)
+		return
+	}
+	w.unreadIDs = rem
+}
+
+// HasBlockingUnread reports whether threadID has unread followups not addressed by targetMsgID
+// or newer than replyTime.
+func (t *FollowupWatermarkTracker) HasBlockingUnread(threadID, targetMsgID string, replyTime time.Time) (bool, []string) {
+	if t == nil {
+		return false, nil
+	}
+	tid := strings.TrimSpace(threadID)
+	if tid == "" {
+		return false, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w := t.threads[tid]
+	if w == nil {
+		return false, nil
+	}
+	return evaluateUnreadWatermark(w.unreadIDs, w.lastFollowup, targetMsgID, replyTime)
+}
+
+// RecordRadarFollowup records a newly arrived followup message ID onto the Engine's watermark tracker.
+func (e *Engine) RecordRadarFollowup(threadID, followupMsgID string, at time.Time) {
+	if e == nil || e.router == nil {
+		return
+	}
+	e.router.FollowupWatermarks().RecordFollowup(threadID, followupMsgID, at)
+}
+
+// ConsumeRadarFollowup clears consumed followup IDs up to targetMsgID for threadID.
+func (e *Engine) ConsumeRadarFollowup(threadID, targetMsgID string) {
+	if e == nil || e.router == nil {
+		return
+	}
+	e.router.FollowupWatermarks().ConsumeFollowup(threadID, targetMsgID)
+}
+
+func (e *Engine) hasBlockingUnreadFollowups(meta map[string]string, threadID, targetMsgID string, ownerReplyTime time.Time) (bool, []string) {
+	if blocked, ids := HasBlockingUnreadFollowups(meta, targetMsgID, ownerReplyTime); blocked {
+		return true, ids
+	}
+	if e != nil && e.router != nil {
+		return e.router.FollowupWatermarks().HasBlockingUnread(threadID, targetMsgID, ownerReplyTime)
+	}
+	return false, nil
+}
+
+// AppendUnreadFollowupID appends followupID onto meta["unread_followup_ids"] (bounded to 20 entries)
+// and updates meta["last_followup_at"] when at is non-zero.
+func AppendUnreadFollowupID(meta map[string]string, followupID string, at time.Time) map[string]string {
+	out := cloneMap(meta)
+	if out == nil {
+		out = make(map[string]string)
+	}
+	fid := strings.TrimSpace(followupID)
+	if fid != "" {
+		existing := parseCSVList(out[MetaKeyUnreadFollowupIDs])
+		updated := appendBoundedUniqueID(existing, fid, maxUnreadFollowupIDsCap)
+		out[MetaKeyUnreadFollowupIDs] = strings.Join(updated, ",")
+	}
+	if !at.IsZero() {
+		out[MetaKeyLastFollowupAt] = at.UTC().Format(time.RFC3339Nano)
+	}
+	return out
+}
+
+// ConsumeUnreadFollowupIDs advances consumed followup IDs from unread_followup_ids into read_followup_ids.
+func ConsumeUnreadFollowupIDs(meta map[string]string, targetMsgID string) map[string]string {
+	out := cloneMap(meta)
+	if out == nil {
+		out = make(map[string]string)
+	}
+	unread := parseCSVList(out[MetaKeyUnreadFollowupIDs])
+	if len(unread) == 0 {
+		return out
+	}
+	rem := consumeUnreadIDSlice(unread, targetMsgID)
+	consumedCount := len(unread) - len(rem)
+	if consumedCount > 0 {
+		read := parseCSVList(out[MetaKeyReadFollowupIDs])
+		for _, id := range unread[:consumedCount] {
+			read = appendBoundedUniqueID(read, id, maxUnreadFollowupIDsCap)
+		}
+		out[MetaKeyReadFollowupIDs] = strings.Join(read, ",")
+	}
+	out[MetaKeyUnreadFollowupIDs] = strings.Join(rem, ",")
+	return out
+}
+
+// HasBlockingUnreadFollowups checks meta["unread_followup_ids"] and meta["last_followup_at"]
+// to determine whether unconsumed followups must block owner auto-resolution.
+func HasBlockingUnreadFollowups(meta map[string]string, targetMsgID string, ownerReplyTime time.Time) (bool, []string) {
+	if len(meta) == 0 {
+		return false, nil
+	}
+	unread := parseCSVList(meta[MetaKeyUnreadFollowupIDs])
+	var lastFollowup time.Time
+	if rawAt := strings.TrimSpace(meta[MetaKeyLastFollowupAt]); rawAt != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, rawAt); err == nil {
+			lastFollowup = parsed
+		} else if parsed, err := time.Parse(time.RFC3339, rawAt); err == nil {
+			lastFollowup = parsed
+		}
+	}
+	return evaluateUnreadWatermark(unread, lastFollowup, targetMsgID, ownerReplyTime)
+}
+
+func evaluateUnreadWatermark(unread []string, lastFollowup time.Time, targetMsgID string, ownerReplyTime time.Time) (bool, []string) {
+	if !ownerReplyTime.IsZero() && !lastFollowup.IsZero() && lastFollowup.After(ownerReplyTime) {
+		return true, append([]string(nil), unread...)
+	}
+	if len(unread) == 0 {
+		return false, nil
+	}
+	target := strings.TrimSpace(targetMsgID)
+	if target == "" {
+		return true, append([]string(nil), unread...)
+	}
+	for _, fid := range unread {
+		if fid != target {
+			return true, append([]string(nil), unread...)
+		}
+	}
+	return false, nil
+}
+
+func parseCSVList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func appendBoundedUniqueID(ids []string, id string, capLen int) []string {
+	out := make([]string, 0, len(ids)+1)
+	for _, existing := range ids {
+		if existing != id {
+			out = append(out, existing)
+		}
+	}
+	out = append(out, id)
+	if capLen > 0 && len(out) > capLen {
+		out = out[len(out)-capLen:]
+	}
+	return out
+}
+
+func consumeUnreadIDSlice(unread []string, targetMsgID string) []string {
+	target := strings.TrimSpace(targetMsgID)
+	if target == "" {
+		return nil
+	}
+	idx := -1
+	for i, id := range unread {
+		if id == target {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return append([]string(nil), unread...)
+	}
+	if idx == len(unread)-1 {
+		return nil
+	}
+	return append([]string(nil), unread[idx+1:]...)
+}
+
+// EvaluateTaskSLAAlerts evaluates open external tasks against configured SLA reminder thresholds
+// (defaulting to 8m and 30m) and delivers idempotent once-per-threshold owner DM alerts.
+func (e *Engine) EvaluateTaskSLAAlerts(
+	ctx context.Context,
+	now time.Time,
+	sendFn func(context.Context, SLAThresholdAlert) error,
+) (SLAEvalResult, error) {
+	if e == nil || e.store == nil {
+		return SLAEvalResult{}, nil
+	}
+	tasks, err := e.store.ListTasks(ctx, 200)
+	if err != nil {
+		return SLAEvalResult{}, err
+	}
+	var cooldowns store.AlertCooldownStore
+	if ac, ok := e.store.(store.AlertCooldownStore); ok {
+		cooldowns = ac
+	}
+	eval := NewSLAEvaluator(e.cfg, cooldowns)
+	deliver := sendFn
+	if deliver == nil {
+		deliver = func(sendCtx context.Context, alert SLAThresholdAlert) error {
+			dmThread := e.resolveOwnerDMThread(sendCtx, alert.Channel)
+			if dmThread == "" {
+				return nil
+			}
+			ch := e.resolveChannelWithContext(sendCtx, alert.Channel)
+			if ch == nil {
+				return nil
+			}
+			alert.DMThreadID = dmThread
+			if e.outbox != nil {
+				effPayload := map[string]string{
+					"task_id":   alert.TaskID,
+					"threshold": alert.ThresholdLabel,
+					"channel":   ch.Name(),
+					"thread_id": dmThread,
+				}
+				_, runErr := e.outbox.Run(sendCtx, "channel.send_sla_alert", alert.AlertKey, effPayload, func(outCtx context.Context) (string, error) {
+					if sendErr := ch.Send(outCtx, dmThread, alert.Message, nil); sendErr != nil {
+						return "", sendErr
+					}
+					return outboxSentOKJSON, nil
+				})
+				return runErr
+			}
+			return ch.Send(sendCtx, dmThread, alert.Message, nil)
+		}
+	}
+
+	res, evalErr := eval.EvaluateTasks(ctx, tasks, now, deliver)
+	for _, alert := range res.Alerts {
+		e.recordAudit(
+			ctx,
+			"scheduler",
+			"task.sla_owner_alert",
+			alert.TaskID,
+			string(alert.Severity),
+			fmt.Sprintf("threshold=%s elapsed=%s key=%s", alert.ThresholdLabel, alert.Elapsed.Truncate(time.Second), alert.AlertKey),
+			0,
+		)
+	}
+	return res, evalErr
 }
 
 // NotifyAutoResolvedCard updates an interactive DM draft card to resolved_by_owner ("Resolved in Group").
@@ -527,7 +857,7 @@ func evTimeBeforeCreatedAt(evTime time.Time, createdAtRFC3339 string) bool {
 func BuildApprovalDigest(ctx context.Context, replyPrefix string, st store.ApprovalStore) (string, int, error) {
 	pfx := strings.TrimSpace(replyPrefix)
 	if pfx == "" {
-		pfx = "[XTwin]"
+		pfx = defaultReplyPrefix
 	}
 	if st == nil {
 		return fmt.Sprintf("%s digest: 0 pending approvals (draft_reply=0, task_dispatch=0)", pfx), 0, nil
