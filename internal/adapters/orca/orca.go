@@ -4,9 +4,11 @@ package orca
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,12 +87,59 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			WithHint("verify orca CLI is installed and bot name exists in 'orca bot list'").
 			Wrap(err)
 	}
+	trimmedOut := strings.TrimSpace(stdout)
 	return sdk.DispatchResult{
-		Executor:   e.Name(),
-		AgentName:  req.AgentName,
-		Output:     strings.TrimSpace(stdout),
-		DurationMS: time.Since(start).Milliseconds(),
+		Executor:     e.Name(),
+		AgentName:    req.AgentName,
+		Output:       trimmedOut,
+		ExternalID:   extractOrcaExternalID(trimmedOut),
+		AsyncPending: true,
+		DurationMS:   time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func extractOrcaExternalID(raw string) string {
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return ""
+	}
+	for _, key := range []string{"external_id", "task_id", "message_id", "run_id", "id", "thread_id"} {
+		if id := scalarID(obj[key]); id != "" {
+			return id
+		}
+	}
+	for _, nestedKey := range []string{"data", "message", "result", "task"} {
+		if sub, ok := obj[nestedKey].(map[string]any); ok {
+			for _, key := range []string{"external_id", "task_id", "message_id", "run_id", "id", "thread_id"} {
+				if id := scalarID(sub[key]); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func scalarID(v any) string {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case float64:
+		if val == 0 {
+			return ""
+		}
+		return strconv.FormatInt(int64(val), 10)
+	case int64:
+		if val == 0 {
+			return ""
+		}
+		return strconv.FormatInt(val, 10)
+	default:
+		return ""
+	}
 }
 
 // Health checks whether the Orca CLI binary exists in PATH.

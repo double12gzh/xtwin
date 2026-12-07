@@ -2,81 +2,657 @@ package multica
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/scheduler"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-func TestMulticaExecutorAndTruncateTitle(t *testing.T) {
+const (
+	testTriageUUID = "11111111-1111-1111-1111-111111111111"
+	testCoderUUID  = "22222222-2222-2222-2222-222222222222"
+	testOpsUUID    = "33333333-3333-3333-3333-333333333333"
+)
+
+func testAgentListJSON() string {
+	return `{
+		"agents": [
+			{
+				"id": "` + testTriageUUID + `",
+				"name": "Triage Bot",
+				"role_key": "triage",
+				"previous_names": ["legacy-triage", "worker"]
+			},
+			{
+				"id": "` + testCoderUUID + `",
+				"name": "Coder Bot",
+				"role_key": "coder-bot",
+				"previous_names": ["dev-leader"]
+			},
+			{
+				"id": "` + testOpsUUID + `",
+				"name": "Archived Ops",
+				"role_key": "ops",
+				"archived_at": "2026-01-01T00:00:00Z"
+			}
+		]
+	}`
+}
+
+func TestMulticaExecuteMultiProjectAndDirectoryTTLCache(t *testing.T) {
 	var (
-		captured     []string
-		descFilePath string
-		descContent  string
+		mu             sync.Mutex
+		calls          [][]string
+		agentListCalls int
+		descFilePath   string
+		descContent    string
 	)
+
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	ex := New(config.MulticaExecutorConfig{
 		CLIBin:        "multica",
 		Profile:       "desktop-api.multica.ai",
 		WorkspaceID:   "ws-123",
 		WorkspaceSlug: "acme",
+		ProjectID:     "proj-default",
 	})
+	ex.SetDirectoryTTL(5 * time.Minute)
+	ex.ensureDirectory().nowFn = func() time.Time { return now }
+
 	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
-		captured = args
-		for i := 0; i < len(args)-1; i++ {
-			if args[i] == "--description-file" {
-				descFilePath = args[i+1]
-				if b, rErr := os.ReadFile(descFilePath); rErr == nil {
-					descContent = string(b)
+		mu.Lock()
+		calls = append(calls, append([]string(nil), args...))
+		mu.Unlock()
+		if len(args) >= 2 && args[0] == "agent" && args[1] == "list" {
+			mu.Lock()
+			agentListCalls++
+			mu.Unlock()
+			return testAgentListJSON(), "", nil
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "create" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--description-file" {
+					descFilePath = args[i+1]
+					if b, err := os.ReadFile(descFilePath); err == nil {
+						descContent = string(b)
+					}
 				}
 			}
+			return `{"id":"uuid-1","identifier":"ACME-9"}`, "", nil
 		}
-		return `{"id":"uuid-1","identifier":"ACME-9"}`, "", nil
+		return `{}`, "", nil
 	}
 
-	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+	// 1. Dispatch using previous_name ("worker") + orchestrator_target_project override.
+	res1, err := ex.Execute(context.Background(), sdk.DispatchRequest{
 		AgentName:        "worker",
 		UntrustedContent: "Investigate timeout in /api/feed when limit=-5",
 		RenderedPrompt:   "## Untrusted Input\nhello",
+		Metadata: map[string]string{
+			sdk.MetaKeyOrchestratorTargetPrefix + "project": "proj-alpha",
+		},
 	})
 	if err != nil {
-		t.Fatalf("Execute failed: %v", err)
+		t.Fatalf("Execute 1 failed: %v", err)
 	}
-	if res.ExternalID != "ACME-9" || res.Metadata["issue_url"] != "https://multica.ai/acme/issues/uuid-1" {
-		t.Fatalf("unexpected multica result: %#v", res)
+	if !res1.AsyncPending || res1.ExternalID != "ACME-9" || res1.Metadata["issue_url"] != "https://multica.ai/acme/issues/uuid-1" {
+		t.Fatalf("unexpected multica result: %#v", res1)
 	}
-	joined := strings.Join(captured, " ")
-	if !strings.Contains(joined, "--workspace-id ws-123") ||
-		!strings.Contains(joined, "--assignee worker") ||
-		!strings.Contains(joined, "--description-file ") ||
-		!strings.Contains(joined, "--allow-external-file") {
-		t.Fatalf("unexpected CLI args: %s", joined)
+	if res1.Metadata["project_id"] != "proj-alpha" || res1.Metadata["assignee_id"] != testTriageUUID {
+		t.Fatalf("expected project_id=proj-alpha and assignee_id=%s, got %#v", testTriageUUID, res1.Metadata)
 	}
 	if descContent != "## Untrusted Input\nhello" {
 		t.Fatalf("expected temp description file to contain rendered prompt, got %q", descContent)
 	}
-	if descFilePath == "" {
-		t.Fatalf("expected non-empty description file path")
-	}
 	if _, statErr := os.Stat(descFilePath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected temp description file %q to be cleaned up, statErr=%v", descFilePath, statErr)
 	}
-
-	tr := TruncateTitle("check /api/feed when limit=-5 or limit=999", 24)
-	if strings.Contains(tr, "lim…") {
-		t.Fatalf("expected word-aware truncation without splitting 'limit', got %q", tr)
+	createJoined := strings.Join(calls[1], " ")
+	for _, want := range []string{
+		"--workspace-id ws-123",
+		"--assignee-id " + testTriageUUID,
+		"--project proj-alpha",
+		"--allow-external-file",
+	} {
+		if !strings.Contains(createJoined, want) {
+			t.Fatalf("expected %q in CLI args %q", want, createJoined)
+		}
 	}
 
+	// 2. Dispatch another agent by role_key ("coder-bot") within TTL -> must hit cache (still 1 agent list call)
+	// and route project_id from JSON orchestrator_target.
+	res2, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "coder-bot",
+		RenderedPrompt: "## Untrusted Input\nsecond",
+		Metadata: map[string]string{
+			sdk.MetaKeyOrchestratorTarget: `{"project_id":"proj-beta","handoff_target":"reviewer"}`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute 2 failed: %v", err)
+	}
+	if agentListCalls != 1 {
+		t.Fatalf("expected TTL cache hit to avoid second agent list call, got %d", agentListCalls)
+	}
+	if res2.Metadata["project_id"] != "proj-beta" || res2.Metadata["assignee_id"] != testCoderUUID || res2.Metadata["handoff_target"] != "reviewer" {
+		t.Fatalf("unexpected second dispatch metadata: %#v", res2.Metadata)
+	}
+
+	// 3. Advance clock past TTL -> refreshes directory and falls back to cfg.ProjectID when no orchestrator_target project is set.
+	now = now.Add(6 * time.Minute)
 	var acquires, releases int
 	limCtx := sdk.WithSubprocessLimiter(context.Background(), func(_ context.Context, _ bool) (func(), error) {
 		acquires++
 		return func() { releases++ }, nil
 	})
-	if _, err := ex.Execute(limCtx, sdk.DispatchRequest{AgentName: "worker", RenderedPrompt: "body"}); err != nil {
-		t.Fatalf("Execute with limiter failed: %v", err)
+	res3, err := ex.Execute(limCtx, sdk.DispatchRequest{
+		AgentName:      "Triage Bot",
+		RenderedPrompt: "body",
+	})
+	if err != nil {
+		t.Fatalf("Execute 3 failed: %v", err)
 	}
-	if acquires != 1 || releases != 1 {
-		t.Fatalf("expected 1 subprocess acquire/release in MulticaExecutor, got acquires=%d releases=%d", acquires, releases)
+	if agentListCalls != 2 {
+		t.Fatalf("expected expired TTL to refresh agent list, got %d", agentListCalls)
+	}
+	if res3.Metadata["project_id"] != "proj-default" {
+		t.Fatalf("expected fallback project_id=proj-default, got %#v", res3.Metadata)
+	}
+	if acquires != 2 || releases != 2 {
+		t.Fatalf("expected 2 subprocess acquire/release (agent list + issue create), got acquires=%d releases=%d", acquires, releases)
+	}
+
+	// Verify word-aware truncation still works.
+	tr := TruncateTitle("check /api/feed when limit=-5 or limit=999", 24)
+	if strings.Contains(tr, "lim…") {
+		t.Fatalf("expected word-aware truncation without splitting 'limit', got %q", tr)
+	}
+}
+
+func TestMissingAgentUUIDPreWriteRejectedInOutbox(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "MC", config.GateAuto, "multica")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var remoteWrites int
+	ex := New(config.MulticaExecutorConfig{
+		CLIBin:      "multica",
+		WorkspaceID: "ws-1",
+		ProjectID:   "proj-1",
+	})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 2 && args[0] == "agent" && args[1] == "list" {
+			return testAgentListJSON(), "", nil
+		}
+		remoteWrites++
+		return `{"id":"should-never-happen"}`, "", nil
+	}
+
+	// Archived agent ("ops") or completely missing agent must both fail pre-write with 0 remote writes.
+	outbox := kernel.NewEffectRunner(st)
+	_, execErr := outbox.RunWithOptions(ctx, "approval.task_dispatch", "mc:missing-1", map[string]string{"agent": "ghost-agent"}, kernel.EffectRunOptions{
+		MaxAttempts:       3,
+		AllowRetryDropped: true,
+	}, func(runCtx context.Context) (string, error) {
+		_, err := ex.Execute(runCtx, sdk.DispatchRequest{
+			AgentName:      "ghost-agent",
+			RenderedPrompt: "## Untrusted Input\nhi",
+		})
+		return "", err
+	})
+	if !IsPreWriteRejection(execErr) || !errors.Is(execErr, errcode.ErrEffectRejected) {
+		t.Fatalf("expected deterministic pre-write ErrEffectRejected, got %v", execErr)
+	}
+	if errors.Is(execErr, errcode.ErrEffectUncertain) {
+		t.Fatalf("missing agent must NEVER return ErrEffectUncertain, got %v", execErr)
+	}
+	if remoteWrites != 0 {
+		t.Fatalf("expected 0 remote writes on pre-write rejection, got %d", remoteWrites)
+	}
+
+	effs, err := st.ListEffects(ctx, store.EffectFilterAll, 10)
+	if err != nil || len(effs) != 1 {
+		t.Fatalf("expected 1 outbox effect, got %#v err=%v", effs, err)
+	}
+	if effs[0].Status != store.EffectStatusDropped {
+		t.Fatalf("expected outbox effect status=dropped, got %q", effs[0].Status)
+	}
+
+	// Archived agent must also be rejected pre-write.
+	_, archErr := ex.Execute(ctx, sdk.DispatchRequest{
+		AgentName:      "ops",
+		RenderedPrompt: "body",
+	})
+	if !IsPreWriteRejection(archErr) || remoteWrites != 0 {
+		t.Fatalf("expected archived agent rejected with 0 remote writes, err=%v writes=%d", archErr, remoteWrites)
+	}
+}
+
+func TestMulticaAppendFollowupAndHandoffTask(t *testing.T) {
+	ctx := context.Background()
+	var (
+		recordedArgs   [][]string
+		commentBodies  []string
+		handoffAttempt int
+	)
+
+	ex := New(config.MulticaExecutorConfig{
+		CLIBin:      "multica",
+		WorkspaceID: "ws-1",
+		Profile:     "prof-1",
+	})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		recordedArgs = append(recordedArgs, append([]string(nil), args...))
+		if len(args) >= 2 && args[0] == "agent" && args[1] == "list" {
+			return testAgentListJSON(), "", nil
+		}
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "comment" && args[2] == "add" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--content-file" {
+					b, err := os.ReadFile(args[i+1])
+					if err != nil {
+						return "", "", err
+					}
+					commentBodies = append(commentBodies, string(b))
+				}
+			}
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] != "comment" {
+			handoffAttempt++
+		}
+		return `{"ok":true}`, "", nil
+	}
+
+	// 1. AppendFollowup with Wake=true.
+	fRes, err := ex.AppendFollowup(ctx, sdk.FollowupRequest{
+		ExternalID: "ACME-42",
+		Content:    "## Untrusted Input\nAlso reproduces in EU",
+		Wake:       true,
+	})
+	if err != nil {
+		t.Fatalf("AppendFollowup failed: %v", err)
+	}
+	if !fRes.Woke || fRes.Status != "todo" || fRes.ExternalID != "ACME-42" {
+		t.Fatalf("unexpected FollowupResult: %+v", fRes)
+	}
+	if len(recordedArgs) != 2 {
+		t.Fatalf("expected 2 CLI calls (comment add + status todo), got %d", len(recordedArgs))
+	}
+	if !strings.Contains(strings.Join(recordedArgs[0], " "), "issue comment add ACME-42") ||
+		!strings.Contains(strings.Join(recordedArgs[0], " "), "--allow-external-file") {
+		t.Fatalf("unexpected comment add args: %v", recordedArgs[0])
+	}
+	if !strings.Contains(strings.Join(recordedArgs[1], " "), "issue status ACME-42 todo") {
+		t.Fatalf("unexpected wake status args: %v", recordedArgs[1])
+	}
+	if len(commentBodies) != 1 || !strings.Contains(commentBodies[0], "Also reproduces in EU") {
+		t.Fatalf("unexpected comment file body: %v", commentBodies)
+	}
+
+	// 2. AppendFollowup with Wake=false must not issue status todo.
+	recordedArgs = nil
+	fNoWake, err := ex.AppendFollowup(ctx, sdk.FollowupRequest{
+		ExternalID: "ACME-42",
+		Content:    "note only",
+		Wake:       false,
+	})
+	if err != nil || fNoWake.Woke || fNoWake.Status != "commented" || len(recordedArgs) != 1 {
+		t.Fatalf("unexpected Wake=false followup outcome: res=%+v calls=%d err=%v", fNoWake, len(recordedArgs), err)
+	}
+
+	// 3. HandoffTask with missing target agent fails pre-write with 0 remote writes.
+	recordedArgs = nil
+	handoffAttempt = 0
+	_, badHandoffErr := ex.HandoffTask(ctx, sdk.HandoffRequest{
+		ExternalID: "ACME-42",
+		FromAgent:  "triage",
+		ToAgent:    "nonexistent-fixer",
+		Summary:    "fix please",
+		Wake:       true,
+	})
+	if !IsPreWriteRejection(badHandoffErr) || handoffAttempt != 0 {
+		t.Fatalf("expected pre-write rejection with 0 remote writes, err=%v writes=%d", badHandoffErr, handoffAttempt)
+	}
+
+	// 4. HandoffTask with valid target agent resolves UUID, assigns, updates flow_record, adds comment, and sets todo.
+	recordedArgs = nil
+	commentBodies = nil
+	hRes, err := ex.HandoffTask(ctx, sdk.HandoffRequest{
+		TaskID:     "T-42",
+		ExternalID: "ACME-42",
+		FromAgent:  "triage",
+		ToAgent:    "coder-bot",
+		Role:       "leader",
+		Summary:    "Root cause found in checkout-api",
+		Wake:       true,
+	})
+	if err != nil {
+		t.Fatalf("HandoffTask failed: %v", err)
+	}
+	if hRes.ToAgent != "coder-bot" || hRes.Status != "todo" || hRes.Metadata["assignee_id"] != testCoderUUID {
+		t.Fatalf("unexpected HandoffResult: %+v", hRes)
+	}
+	// Calls: assign, metadata set flow_record, comment add, status todo (agent list was cached!)
+	if len(recordedArgs) != 4 {
+		t.Fatalf("expected 4 remote write CLI calls (assign, metadata set, comment add, status todo), got %d: %v", len(recordedArgs), recordedArgs)
+	}
+	if !strings.Contains(strings.Join(recordedArgs[0], " "), "issue assign ACME-42 --assignee-id "+testCoderUUID) {
+		t.Fatalf("expected issue assign call first, got %v", recordedArgs[0])
+	}
+	metaJoined := strings.Join(recordedArgs[1], " ")
+	if !strings.Contains(metaJoined, "issue metadata set ACME-42 --key flow_record") || !strings.Contains(metaJoined, `"flow_handoff_target_id":"`+testCoderUUID+`"`) {
+		t.Fatalf("expected flow_record metadata set, got %s", metaJoined)
+	}
+	if !strings.Contains(strings.Join(recordedArgs[2], " "), "issue comment add ACME-42") || len(commentBodies) != 1 || !strings.Contains(commentBodies[0], "Root cause found") {
+		t.Fatalf("expected handoff comment add, got args=%v bodies=%v", recordedArgs[2], commentBodies)
+	}
+	if !strings.Contains(strings.Join(recordedArgs[3], " "), "issue status ACME-42 todo") {
+		t.Fatalf("expected status todo wake call, got %v", recordedArgs[3])
+	}
+}
+
+func TestMulticaPollRecordsCompletionAndAutopilotAlertsAndSyncNoWake(t *testing.T) {
+	ctx := context.Background()
+	var (
+		apRunsQueried []string
+		syncCalls     [][]string
+	)
+
+	ex := New(config.MulticaExecutorConfig{
+		CLIBin:        "multica",
+		WorkspaceID:   "ws-1",
+		WorkspaceSlug: "acme",
+	})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			return `{
+				"issues": [
+					{
+						"id": "uuid-42",
+						"identifier": "ACME-42",
+						"title": "Checkout 502",
+						"status": "in_review",
+						"assignee_name": "Triage Bot",
+						"metadata": {"handoff_target": "coder-bot"}
+					},
+					{
+						"id": "uuid-99",
+						"identifier": "ACME-99",
+						"title": "Cancelled item",
+						"status": "cancelled"
+					}
+				]
+			}`, "", nil
+		}
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "comment" && args[2] == "list" {
+			return `{
+				"comments": [
+					{
+						"id": "c-user",
+						"author_type": "member",
+						"author_name": "alice",
+						"content": "please investigate",
+						"created_at": "2026-12-07T09:00:00Z"
+					},
+					{
+						"id": "c-agent-old",
+						"author_type": "agent",
+						"author_name": "Triage Bot",
+						"content": "investigating...",
+						"created_at": "2026-12-07T09:05:00Z"
+					},
+					{
+						"id": "c-agent-latest",
+						"author_type": "agent",
+						"author_name": "Triage Bot",
+						"content": "Found pool exhaustion.\n## Draft Reply\nCheckout 502 was caused by connection pool exhaustion.",
+						"created_at": "2026-12-07T09:10:00Z"
+					}
+				]
+			}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "autopilot" && args[1] == "list" {
+			return `{
+				"autopilots": [
+					{"id": "ap-active", "title": "Nightly E2E", "status": "active"},
+					{"id": "ap-paused", "title": "Paused Job", "status": "paused", "paused": true}
+				]
+			}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "autopilot" && args[1] == "runs" {
+			apRunsQueried = append(apRunsQueried, args[2])
+			return `{
+				"runs": [
+					{"id": "run-2", "status": "failed", "error": "connection timeout", "issue_id": "ACME-77", "created_at": "2026-12-07T09:20:00Z"},
+					{"id": "run-1", "status": "failed", "error": "connection timeout", "issue_id": "ACME-76", "created_at": "2026-12-07T08:20:00Z"}
+				]
+			}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "status" {
+			syncCalls = append(syncCalls, append([]string(nil), args...))
+			return `{"ok":true}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+
+	recs, err := ex.PollRecords(ctx, 20)
+	if err != nil {
+		t.Fatalf("PollRecords failed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records (1 issue completion + 1 active autopilot alert), got %d: %+v", len(recs), recs)
+	}
+	if !slices.Equal(apRunsQueried, []string{"ap-active"}) {
+		t.Fatalf("expected paused autopilot skipped and only ap-active queried, got %v", apRunsQueried)
+	}
+
+	comp := recs[0]
+	if comp.ExternalID != "ACME-42" || comp.Report == nil {
+		t.Fatalf("expected completion report for ACME-42, got %+v", comp)
+	}
+	if comp.Report.DraftReply != "Checkout 502 was caused by connection pool exhaustion." ||
+		comp.Report.HandoffTarget != "coder-bot" ||
+		comp.Report.AgentName != "Triage Bot" ||
+		comp.Report.ArtifactURL != "https://multica.ai/acme/issues/uuid-42" {
+		t.Fatalf("unexpected completion report payload: %+v", comp.Report)
+	}
+
+	apAlert := recs[1]
+	if apAlert.Alert == nil || apAlert.Alert.Severity != sdk.HealthDanger || !strings.Contains(apAlert.Alert.Title, "Nightly E2E") || !strings.Contains(apAlert.Alert.Title, "2 consecutive") {
+		t.Fatalf("unexpected autopilot alert record: %+v", apAlert)
+	}
+
+	// Verify SyncTask silent close (--no-start) when no_wake=true.
+	if err := ex.SyncTask(ctx, "T-42", store.TaskStatusClosed, map[string]any{
+		"external_id":              "ACME-42",
+		sdk.TrackerSyncFieldNoWake: true,
+	}); err != nil {
+		t.Fatalf("SyncTask no_wake failed: %v", err)
+	}
+	if len(syncCalls) != 1 {
+		t.Fatalf("expected 1 SyncTask CLI call, got %d", len(syncCalls))
+	}
+	syncJoined := strings.Join(syncCalls[0], " ")
+	if !strings.Contains(syncJoined, "issue status ACME-42 done --no-start") {
+		t.Fatalf("expected silent close '--no-start', got %q", syncJoined)
+	}
+
+	// Verify Forge PR sync without external_id or no_wake is ignored cleanly without calling multica CLI.
+	if err := ex.SyncTask(ctx, "RD-001", store.TaskStatusMerged, map[string]any{"repo": "demo", "pr_number": 7}); err != nil {
+		t.Fatalf("unexpected error on non-multica PR sync: %v", err)
+	}
+	if len(syncCalls) != 1 {
+		t.Fatalf("expected non-multica PR sync not to call multica CLI, got %d calls", len(syncCalls))
+	}
+}
+
+type stubChannel struct {
+	mu    sync.Mutex
+	sends []string
+	cards []sdk.ApprovalCard
+}
+
+func (c *stubChannel) Name() string { return "dingtalk" }
+func (c *stubChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: "dingtalk", Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+func (c *stubChannel) Send(_ context.Context, _ string, text string, _ map[string]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sends = append(c.sends, text)
+	return nil
+}
+func (c *stubChannel) SendApprovalCard(_ context.Context, _ string, card sdk.ApprovalCard) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cards = append(c.cards, card)
+	return "card-1", nil
+}
+func (c *stubChannel) UpdateCallbackCard(_ context.Context, _ string, _ sdk.ActionOutcome, _ string) error {
+	return nil
+}
+func (c *stubChannel) OwnerDMThreadID(ownerID string) (string, bool) {
+	return "dm:" + ownerID, ownerID != ""
+}
+func (c *stubChannel) DefaultThreadID() string { return "" }
+
+type stubResolver struct {
+	ex sdk.Executor
+	ch sdk.Channel
+	tr sdk.Tracker
+}
+
+func (r *stubResolver) ResolveExecutor(name string) (sdk.Executor, bool) {
+	if name == "multica" {
+		return r.ex, true
+	}
+	return nil, false
+}
+func (r *stubResolver) EvaluateHooks(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+	return sdk.HookDecision{Allow: true}, nil
+}
+func (r *stubResolver) Channels() []sdk.Channel { return []sdk.Channel{r.ch} }
+func (r *stubResolver) Trackers() []sdk.Tracker { return []sdk.Tracker{r.tr} }
+
+func TestMulticaTrackerWatcherJobReflowWithFakeShellCLI(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	fakeBin := filepath.Join(tmpDir, "multica")
+	logFile := filepath.Join(tmpDir, "cli.log")
+
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + logFile + `"
+case "$1 $2" in
+  "agent list")
+    printf '{"agents":[{"id":"` + testTriageUUID + `","name":"triage","role_key":"triage"}]}'
+    ;;
+  "issue create")
+    printf '{"id":"uuid-77","identifier":"ACME-77"}'
+    ;;
+  "issue list")
+    printf '{"issues":[{"id":"uuid-77","identifier":"ACME-77","title":"API 502","status":"in_review","assignee_name":"triage"}]}'
+    ;;
+  "issue comment")
+    if [ "$3" = "list" ]; then
+      printf '{"comments":[{"id":"cm-1","author_type":"agent","author_name":"triage","content":"Root cause fixed in checkout.","created_at":"2026-12-07T09:30:00Z"}]}'
+    else
+      printf '{"ok":true}'
+    fi
+    ;;
+  "autopilot list")
+    printf '{"autopilots":[{"id":"ap-1","title":"Health Probe","status":"active"}]}'
+    ;;
+  "autopilot runs")
+    printf '{"runs":[{"id":"r-9","status":"failed","error":"probe timed out","created_at":"2026-12-07T09:35:00Z"}]}'
+    ;;
+  *)
+    printf '{"ok":true}'
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, tmpDir, "MC", config.GateAuto, "multica")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents: map[string]config.AgentConfig{
+			"triage": {
+				RoutePrefix: "/triage",
+				Executor:    "multica",
+				OrchestratorTarget: map[string]string{
+					"project": "proj-real",
+				},
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "multica", RenderMode: "markdown"},
+	}
+
+	ex := New(config.MulticaExecutorConfig{
+		Enabled:       true,
+		CLIBin:        fakeBin,
+		WorkspaceID:   "ws-shell",
+		WorkspaceSlug: "acme",
+	})
+	ch := &stubChannel{}
+	eng := kernel.NewEngine(cfg, st, &stubResolver{ex: ex, ch: ch, tr: ex})
+
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-shell-1",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_1",
+		Kind:     "message",
+		Text:     "/triage API 502",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if err != nil || dispRes.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("expected dispatched async status, got %+v err=%v", dispRes, err)
+	}
+
+	watchJob := scheduler.NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{ex}, func(sCtx context.Context, ev sdk.Event) error {
+		_, hErr := eng.HandleEvent(sdk.WithInteractiveExecution(sCtx, false), ev)
+		return hErr
+	})
+	runner := scheduler.NewRunner(st, []sdk.Channel{ch}, cfg.Gate.OwnerIDs, time.Hour)
+	runner.Register(watchJob)
+
+	jobRes, err := runner.RunOnce(ctx, watchJob.Name(), false)
+	if err != nil || jobRes.Changed != 2 || len(jobRes.Alerts) != 1 {
+		t.Fatalf("expected 2 changed records (1 completion + 1 alert), got %+v err=%v", jobRes, err)
+	}
+	if len(ch.cards) != 1 || ch.cards[0].Kind != sdk.ApprovalKindDraftReply {
+		t.Fatalf("expected 1 owner DM draft_reply card, got %+v", ch.cards)
+	}
+	if len(ch.sends) != 1 || !strings.Contains(ch.sends[0], "Health Probe") {
+		t.Fatalf("expected 1 autopilot alert sent to owner, got %+v", ch.sends)
+	}
+
+	// Second run must be cursor-deduplicated (0 changes).
+	jobRes2, err := runner.RunOnce(ctx, watchJob.Name(), false)
+	if err != nil || jobRes2.Changed != 0 {
+		t.Fatalf("expected deduplicated second poll with 0 changes, got %+v err=%v", jobRes2, err)
 	}
 }

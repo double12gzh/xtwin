@@ -335,7 +335,10 @@ func openWorkspaceStore(ctx context.Context, cfg *config.Config) (store.Reposito
 
 func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *pluginhost.Host) {
 	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica" || cfg.HasAgentUsingExecutor("multica")) {
-		host.MountExecutor(multica.New(*cfg.Executors.Multica), "adapter")
+		mc := multica.New(*cfg.Executors.Multica)
+		mc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
+		host.MountExecutor(mc, "adapter")
+		host.MountTracker(mc, "adapter")
 	}
 	if cfg.Executors.Orca != nil && (cfg.Executors.Orca.Enabled || cfg.Executor.Type == "orca" || cfg.HasAgentUsingExecutor("orca")) {
 		host.MountExecutor(orca.New(*cfg.Executors.Orca), "adapter")

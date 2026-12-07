@@ -1,0 +1,698 @@
+package multica
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+const (
+	defaultPollLimit       = 50
+	maxPollLimit           = 200
+	defaultAutopilotRunLim = "10"
+)
+
+// PollRecords incrementally polls active Multica issues for latest agent completion comments
+// and non-paused Autopilot execution failures, emitting normalized sdk.TrackerRecords.
+func (e *Executor) PollRecords(ctx context.Context, limit int) ([]sdk.TrackerRecord, error) {
+	if limit <= 0 || limit > maxPollLimit {
+		limit = defaultPollLimit
+	}
+
+	issueArgs := []string{cmdIssue, "list", "--limit", fmt.Sprintf("%d", limit)}
+	issueArgs = e.appendScopeFlags(issueArgs)
+	issueArgs = append(issueArgs, flagOutput, outputJSON)
+	stdout, stderr, err := e.runCLI(ctx, issueArgs)
+	if err != nil {
+		detail := cliErrorDetail(stdout, stderr, err)
+		return nil, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("multica issue list failed: %s", detail)).
+			Wrap(err)
+	}
+
+	issues, parseErr := parseIssueListJSON(stdout)
+	if parseErr != nil {
+		return nil, errcode.ErrExecutorFailed.WithMsg("failed parsing multica issue list JSON").Wrap(parseErr)
+	}
+
+	candidates := filterAndOrderPollIssues(issues, limit, e.isSilentlyClosed)
+	records := make([]sdk.TrackerRecord, 0, len(candidates))
+	for _, iss := range candidates {
+		rec, ok := e.pollIssueCompletion(ctx, iss)
+		if ok {
+			records = append(records, rec)
+		}
+	}
+
+	apRecords := e.pollAutopilotFailures(ctx, limit)
+	records = append(records, apRecords...)
+	return records, nil
+}
+
+// SyncTask synchronizes XTwin task state back to Multica. When fields["no_wake"] == true,
+// it runs `multica issue status <id> done --no-start` to close silently without waking agents.
+func (e *Executor) SyncTask(ctx context.Context, taskID, status string, fields map[string]any) error {
+	noWake := fieldBool(fields, sdk.TrackerSyncFieldNoWake)
+	issueRef := firstNonEmpty(
+		fieldString(fields, "external_id"),
+		fieldString(fields, "issue_id"),
+		strings.TrimSpace(taskID),
+	)
+	if issueRef == "" {
+		return nil
+	}
+	// Skip non-Multica local Forge PR reconciliations that have no external Multica reference.
+	if !noWake && fieldString(fields, "external_id") == "" && fieldString(fields, "issue_id") == "" &&
+		fields != nil && fields["pr_number"] != nil {
+		return nil
+	}
+
+	mcStatus := mapKernelToMulticaStatus(status)
+	args := []string{cmdIssue, cmdStatus, issueRef, mcStatus}
+	if noWake {
+		args = append(args, "--no-start")
+	}
+	args = e.appendScopeFlags(args)
+	args = append(args, flagOutput, outputJSON)
+
+	stdout, stderr, err := e.runCLI(ctx, args)
+	if err != nil {
+		detail := cliErrorDetail(stdout, stderr, err)
+		return errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("multica issue status failed: %s", detail)).
+			Wrap(err)
+	}
+	if noWake && mcStatus == statusDone {
+		e.markSilentlyClosed(issueRef, taskID)
+	}
+	return nil
+}
+
+func (e *Executor) markSilentlyClosed(refs ...string) {
+	e.closedMu.Lock()
+	defer e.closedMu.Unlock()
+	if e.closedIDs == nil {
+		e.closedIDs = make(map[string]struct{})
+	}
+	for _, ref := range refs {
+		if clean := strings.TrimSpace(ref); clean != "" {
+			e.closedIDs[clean] = struct{}{}
+		}
+	}
+}
+
+func (e *Executor) isSilentlyClosed(id, identifier string) bool {
+	e.closedMu.RLock()
+	defer e.closedMu.RUnlock()
+	if len(e.closedIDs) == 0 {
+		return false
+	}
+	if clean := strings.TrimSpace(id); clean != "" {
+		if _, ok := e.closedIDs[clean]; ok {
+			return true
+		}
+	}
+	if clean := strings.TrimSpace(identifier); clean != "" {
+		if _, ok := e.closedIDs[clean]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type multicaIssue struct {
+	ID           string
+	Identifier   string
+	Title        string
+	Status       string
+	URL          string
+	AssigneeID   string
+	AssigneeName string
+	Metadata     map[string]string
+}
+
+type multicaComment struct {
+	ID         string
+	AuthorType string
+	AuthorID   string
+	AuthorName string
+	Body       string
+	CreatedAt  string
+	UpdatedAt  string
+}
+
+type multicaAutopilot struct {
+	ID         string
+	Title      string
+	Status     string
+	Paused     bool
+	Archived   bool
+	AssigneeID string
+}
+
+type multicaAutopilotRun struct {
+	ID        string
+	Status    string
+	Error     string
+	IssueID   string
+	CreatedAt string
+}
+
+func (e *Executor) pollIssueCompletion(ctx context.Context, iss multicaIssue) (sdk.TrackerRecord, bool) {
+	issueRef := firstNonEmpty(iss.ID, iss.Identifier)
+	extID := firstNonEmpty(iss.Identifier, iss.ID)
+	if issueRef == "" {
+		return sdk.TrackerRecord{}, false
+	}
+	issueURL := firstNonEmpty(iss.URL, e.buildIssueURL(iss.ID))
+
+	cmtArgs := []string{cmdIssue, cmdComment, "list", issueRef}
+	cmtArgs = e.appendScopeFlags(cmtArgs)
+	cmtArgs = append(cmtArgs, flagOutput, outputJSON)
+	stdout, stderr, err := e.runCLI(ctx, cmtArgs)
+	if err != nil {
+		logger.Warn(ctx, "failed listing multica issue comments during poll",
+			zap.String("issue", extID),
+			zap.String("error", cliErrorDetail(stdout, stderr, err)),
+		)
+		return sdk.TrackerRecord{}, false
+	}
+
+	comments, parseErr := parseCommentListJSON(stdout)
+	if parseErr != nil {
+		logger.Warn(ctx, "failed parsing multica issue comments JSON",
+			zap.String("issue", extID),
+			zap.String("error", logger.RedactSecrets(parseErr.Error())),
+		)
+		return sdk.TrackerRecord{}, false
+	}
+
+	latest, found := pickLatestAgentCompletionComment(comments)
+	if !found {
+		if isMulticaFailureStatus(iss.Status) {
+			return sdk.TrackerRecord{
+				RecordID:   issueRef,
+				Title:      firstNonEmpty(iss.Title, extID),
+				Status:     "failed",
+				URL:        issueURL,
+				ExternalID: extID,
+				Alert: &sdk.AlertNotice{
+					Key:      "multica_issue:" + extID,
+					Severity: sdk.HealthDanger,
+					Title:    fmt.Sprintf("Multica issue %s failed", extID),
+					Body:     firstNonEmpty(iss.Title, issueURL, iss.Status),
+				},
+				Fields: map[string]any{
+					"issue_id":     iss.ID,
+					"identifier":   iss.Identifier,
+					"issue_status": iss.Status,
+				},
+				Hash: hashFields("issue_fail", issueRef, iss.Status, iss.Title),
+			}, true
+		}
+		return sdk.TrackerRecord{}, false
+	}
+
+	agentName := firstNonEmpty(
+		latest.AuthorName,
+		iss.AssigneeName,
+		e.ensureDirectory().lookupNameByID(latest.AuthorID),
+		e.ensureDirectory().lookupNameByID(iss.AssigneeID),
+		latest.AuthorID,
+	)
+	completedAt := firstNonEmpty(latest.UpdatedAt, latest.CreatedAt)
+	handoffTarget := firstNonEmpty(iss.Metadata["handoff_target"], iss.Metadata["next_agent"])
+	draftReply := extractDraftReplyFromComment(latest.Body)
+	summary := TruncateTitle(latest.Body, 360)
+
+	return sdk.TrackerRecord{
+		RecordID:   issueRef,
+		Title:      firstNonEmpty(iss.Title, extID),
+		Status:     "completed",
+		URL:        issueURL,
+		ExternalID: extID,
+		Report: &sdk.TrackerCompletionReport{
+			Summary:       summary,
+			DraftReply:    draftReply,
+			AgentName:     agentName,
+			HandoffTarget: handoffTarget,
+			ArtifactURL:   issueURL,
+			CompletedAt:   completedAt,
+		},
+		Fields: map[string]any{
+			"issue_id":     iss.ID,
+			"identifier":   iss.Identifier,
+			"comment_id":   latest.ID,
+			"issue_status": iss.Status,
+		},
+		Hash: hashFields("issue_comment", issueRef, latest.ID, completedAt, latest.Body),
+	}, true
+}
+
+func (e *Executor) pollAutopilotFailures(ctx context.Context, limit int) []sdk.TrackerRecord {
+	listArgs := e.appendScopeFlags([]string{"autopilot", "list"})
+	listArgs = append(listArgs, flagOutput, outputJSON)
+	stdout, stderr, err := e.runCLI(ctx, listArgs)
+	if err != nil {
+		logger.Warn(ctx, "failed listing multica autopilots during poll",
+			zap.String("error", cliErrorDetail(stdout, stderr, err)),
+		)
+		return nil
+	}
+
+	autopilots, parseErr := parseAutopilotListJSON(stdout)
+	if parseErr != nil {
+		logger.Warn(ctx, "failed parsing multica autopilot list JSON",
+			zap.String("error", logger.RedactSecrets(parseErr.Error())),
+		)
+		return nil
+	}
+
+	alerts := make([]sdk.TrackerRecord, 0, len(autopilots))
+	checked := 0
+	for _, ap := range autopilots {
+		if checked >= limit {
+			break
+		}
+		if !isAutopilotActive(ap) {
+			continue
+		}
+		checked++
+
+		runsArgs := []string{"autopilot", "runs", ap.ID, "--limit", defaultAutopilotRunLim}
+		runsArgs = e.appendScopeFlags(runsArgs)
+		runsArgs = append(runsArgs, flagOutput, outputJSON)
+		rOut, rErrOut, rErr := e.runCLI(ctx, runsArgs)
+		if rErr != nil {
+			logger.Warn(ctx, "failed listing multica autopilot runs",
+				zap.String("autopilot_id", ap.ID),
+				zap.String("error", cliErrorDetail(rOut, rErrOut, rErr)),
+			)
+			continue
+		}
+		runs, rParseErr := parseAutopilotRunsJSON(rOut)
+		if rParseErr != nil {
+			logger.Warn(ctx, "failed parsing multica autopilot runs JSON",
+				zap.String("autopilot_id", ap.ID),
+				zap.String("error", logger.RedactSecrets(rParseErr.Error())),
+			)
+			continue
+		}
+
+		latestFail, streak := computeFailureStreak(runs)
+		if streak == 0 {
+			continue
+		}
+
+		apTitle := firstNonEmpty(ap.Title, ap.ID)
+		reason := logger.RedactSecrets(firstNonEmpty(latestFail.Error, "autopilot execution failed"))
+		alerts = append(alerts, sdk.TrackerRecord{
+			RecordID:   "autopilot:" + ap.ID,
+			Title:      apTitle,
+			Status:     "failed",
+			ExternalID: firstNonEmpty(latestFail.IssueID, ap.ID),
+			Alert: &sdk.AlertNotice{
+				Key:        "multica_autopilot:" + ap.ID,
+				Severity:   sdk.HealthDanger,
+				Title:      fmt.Sprintf("Multica Autopilot %q failed (%d consecutive)", apTitle, streak),
+				Body:       reason,
+				ActionHint: "inspect autopilot run logs in Multica or pause the failing autopilot",
+			},
+			Fields: map[string]any{
+				"autopilot_id":   ap.ID,
+				"run_id":         latestFail.ID,
+				"failure_streak": streak,
+			},
+			Hash: hashFields("autopilot", ap.ID, latestFail.ID, latestFail.Status, reason),
+		})
+	}
+	return alerts
+}
+
+func (e *Executor) buildIssueURL(issueID string) string {
+	if strings.TrimSpace(e.cfg.WorkspaceSlug) == "" || strings.TrimSpace(issueID) == "" {
+		return ""
+	}
+	return fmt.Sprintf("https://multica.ai/%s/issues/%s", strings.TrimSpace(e.cfg.WorkspaceSlug), strings.TrimSpace(issueID))
+}
+
+func parseIssueListJSON(raw string) ([]multicaIssue, error) {
+	items, err := parseEnvelopeSlice(raw, "issues", "items", "data")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]multicaIssue, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		iss := multicaIssue{
+			ID:           mapString(item, "id", "issue_id"),
+			Identifier:   mapString(item, "identifier"),
+			Title:        mapString(item, "title"),
+			Status:       strings.ToLower(mapString(item, "status")),
+			URL:          mapString(item, "url", "issue_url"),
+			AssigneeID:   mapString(item, "assignee_id"),
+			AssigneeName: mapString(item, "assignee_name"),
+			Metadata:     make(map[string]string),
+		}
+		if iss.AssigneeName == "" {
+			if assignee, ok := item["assignee"].(map[string]any); ok {
+				iss.AssigneeName = mapString(assignee, "name", "display_name")
+				if iss.AssigneeID == "" {
+					iss.AssigneeID = mapString(assignee, "id")
+				}
+			}
+		}
+		if md, ok := item["metadata"].(map[string]any); ok {
+			for k, v := range md {
+				if s, ok := v.(string); ok {
+					iss.Metadata[k] = strings.TrimSpace(s)
+				}
+			}
+		}
+		if iss.ID == "" && iss.Identifier == "" {
+			continue
+		}
+		out = append(out, iss)
+	}
+	return out, nil
+}
+
+func filterAndOrderPollIssues(issues []multicaIssue, limit int, isSilentlyClosed func(id, identifier string) bool) []multicaIssue {
+	active := make([]multicaIssue, 0, len(issues))
+	done := make([]multicaIssue, 0, len(issues))
+	for _, iss := range issues {
+		st := strings.ToLower(strings.TrimSpace(iss.Status))
+		if st == statusCancelled || st == "canceled" {
+			continue
+		}
+		if st == statusDone {
+			if isSilentlyClosed != nil && isSilentlyClosed(iss.ID, iss.Identifier) {
+				continue
+			}
+			done = append(done, iss)
+			continue
+		}
+		active = append(active, iss)
+	}
+	combined := make([]multicaIssue, 0, len(active)+len(done))
+	combined = append(combined, active...)
+	combined = append(combined, done...)
+	if limit > 0 && len(combined) > limit {
+		return combined[:limit]
+	}
+	return combined
+}
+
+func parseCommentListJSON(raw string) ([]multicaComment, error) {
+	items, err := parseEnvelopeSlice(raw, "comments", "items", "data")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]multicaComment, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		authorType := strings.ToLower(mapString(item, "author_type", "sender_type"))
+		authorID := mapString(item, "author_id")
+		authorName := mapString(item, "author_name")
+		if author, ok := item["author"].(map[string]any); ok {
+			if authorType == "" {
+				authorType = strings.ToLower(mapString(author, "type"))
+			}
+			if authorID == "" {
+				authorID = mapString(author, "id")
+			}
+			if authorName == "" {
+				authorName = mapString(author, "name", "display_name")
+			}
+		}
+		out = append(out, multicaComment{
+			ID:         mapString(item, "id"),
+			AuthorType: authorType,
+			AuthorID:   authorID,
+			AuthorName: authorName,
+			Body:       mapString(item, "content", "body"),
+			CreatedAt:  mapString(item, "created_at"),
+			UpdatedAt:  mapString(item, "updated_at"),
+		})
+	}
+	return out, nil
+}
+
+func pickLatestAgentCompletionComment(comments []multicaComment) (multicaComment, bool) {
+	var (
+		best    multicaComment
+		bestTS  time.Time
+		hasBest bool
+	)
+	for i, c := range comments {
+		if c.AuthorType != cmdAgent {
+			continue
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" || isNoiseComment(body) {
+			continue
+		}
+		ts, hasTS := parseCommentTimestamp(firstNonEmpty(c.UpdatedAt, c.CreatedAt))
+		if !hasBest {
+			best = c
+			bestTS = ts
+			hasBest = true
+			continue
+		}
+		if hasTS && (!bestTS.IsZero() && ts.After(bestTS) || bestTS.IsZero()) {
+			best = c
+			bestTS = ts
+			continue
+		}
+		if !hasTS && bestTS.IsZero() && i > 0 {
+			best = c
+		}
+	}
+	return best, hasBest
+}
+
+func isNoiseComment(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	return strings.HasPrefix(trimmed, "## Handoff") ||
+		strings.HasPrefix(trimmed, "## 🤝") ||
+		strings.HasPrefix(trimmed, "## Untrusted Input")
+}
+
+func parseCommentTimestamp(raw string) (time.Time, bool) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, clean); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func extractDraftReplyFromComment(body string) string {
+	clean := strings.TrimSpace(body)
+	for _, marker := range []string{"## 草稿回复", "## Draft Reply", "草稿回复：", "Draft Reply:"} {
+		if idx := strings.Index(clean, marker); idx >= 0 {
+			after := strings.TrimSpace(clean[idx+len(marker):])
+			if after != "" {
+				return after
+			}
+		}
+	}
+	return clean
+}
+
+func parseAutopilotListJSON(raw string) ([]multicaAutopilot, error) {
+	items, err := parseEnvelopeSlice(raw, "autopilots", "items", "data")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]multicaAutopilot, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		id := mapString(item, "id")
+		if id == "" {
+			continue
+		}
+		paused, _ := item["paused"].(bool)
+		out = append(out, multicaAutopilot{
+			ID:         id,
+			Title:      mapString(item, "title", "name"),
+			Status:     strings.ToLower(mapString(item, "status")),
+			Paused:     paused,
+			Archived:   isArchivedEntry(item),
+			AssigneeID: mapString(item, "assignee_id"),
+		})
+	}
+	return out, nil
+}
+
+func isAutopilotActive(ap multicaAutopilot) bool {
+	if ap.Archived || ap.Paused {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(ap.Status)) {
+	case "", "active", "enabled", "running":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseAutopilotRunsJSON(raw string) ([]multicaAutopilotRun, error) {
+	items, err := parseEnvelopeSlice(raw, "runs", "items", "data")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]multicaAutopilotRun, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		out = append(out, multicaAutopilotRun{
+			ID:        mapString(item, "id", "run_id"),
+			Status:    strings.ToLower(mapString(item, "status")),
+			Error:     mapString(item, "error", "failure_reason", "message"),
+			IssueID:   mapString(item, "issue_id", "task_id"),
+			CreatedAt: mapString(item, "created_at", "finished_at"),
+		})
+	}
+	return out, nil
+}
+
+func computeFailureStreak(runs []multicaAutopilotRun) (multicaAutopilotRun, int) {
+	if len(runs) == 0 {
+		return multicaAutopilotRun{}, 0
+	}
+	ordered := make([]multicaAutopilotRun, len(runs))
+	copy(ordered, runs)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		ti, okI := parseCommentTimestamp(ordered[i].CreatedAt)
+		tj, okJ := parseCommentTimestamp(ordered[j].CreatedAt)
+		if okI && okJ {
+			return ti.After(tj)
+		}
+		return false
+	})
+
+	streak := 0
+	var latestFail multicaAutopilotRun
+	for _, run := range ordered {
+		st := strings.ToLower(strings.TrimSpace(run.Status))
+		if isMulticaFailureStatus(st) {
+			if streak == 0 {
+				latestFail = run
+			}
+			streak++
+			continue
+		}
+		if st == "completed" || st == "succeeded" || st == "success" || st == statusDone {
+			break
+		}
+	}
+	return latestFail, streak
+}
+
+func isMulticaFailureStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "fail", "error", "errored", "crashed", "timed_out", "timeout":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseEnvelopeSlice(raw string, keys ...string) ([]map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var items []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil {
+		return nil, err
+	}
+	return extractObjectSlice(envelope, keys...), nil
+}
+
+func mapKernelToMulticaStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "closed", "merged", statusDone, "completed", "resolved":
+		return statusDone
+	case statusCancelled, "canceled":
+		return statusCancelled
+	case statusTodo, "open", "pending":
+		return statusTodo
+	case "in_progress", "running":
+		return "in_progress"
+	case "in_review":
+		return "in_review"
+	case "blocked":
+		return "blocked"
+	default:
+		return strings.ToLower(strings.TrimSpace(status))
+	}
+}
+
+func fieldString(fields map[string]any, key string) string {
+	if fields == nil {
+		return ""
+	}
+	v, ok := fields[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func fieldBool(fields map[string]any, key string) bool {
+	if fields == nil {
+		return false
+	}
+	v, ok := fields[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		low := strings.ToLower(strings.TrimSpace(b))
+		return low == "true" || low == "1" || low == "yes"
+	default:
+		return false
+	}
+}
+
+func hashFields(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:16])
+}
