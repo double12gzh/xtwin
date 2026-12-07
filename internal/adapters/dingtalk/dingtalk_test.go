@@ -1764,8 +1764,8 @@ func TestDingTalkA2UIFixedActionSlotsAndExplicitButtonVariant(t *testing.T) {
 				t.Fatalf("expected styled clickable Row tile for %s, got %+v", id, comp)
 			}
 			bg, _ := comp["backgroundColorToken"].(string)
-			if bg != tileBGPrimaryColor && bg != tileBGDefaultColor {
-				t.Fatalf("expected explicit tile backgroundColorToken, got %q on %+v", bg, comp)
+			if bg != tileBGDefaultColor {
+				t.Fatalf("expected clean white tile backgroundColorToken %q, got %q on %+v", tileBGDefaultColor, bg, comp)
 			}
 		}
 	}
@@ -1773,7 +1773,7 @@ func TestDingTalkA2UIFixedActionSlotsAndExplicitButtonVariant(t *testing.T) {
 		t.Fatalf("expected %d action tile components, got %d", len(page1Buttons), buttonCount)
 	}
 	rootChildren, _ := byID["root"]["children"].([]string)
-	wantRoot := []string{"title", "body", "divider", "act-slot-1", "act-slot-2", "act-slot-3", "act-slot-4"}
+	wantRoot := []string{"title", "body", "act-slot-1", "act-slot-2", "act-slot-3", "act-slot-4", "footer"}
 	if !slices.Equal(rootChildren, wantRoot) {
 		t.Fatalf("expected root.children=%v, got %v", wantRoot, rootChildren)
 	}
@@ -1815,9 +1815,9 @@ func TestDingTalkA2UIFixedActionSlotsAndExplicitButtonVariant(t *testing.T) {
 		id, _ := comp["id"].(string)
 		deltaByID[id] = comp
 	}
-	// act-b3 was Primary on page 1, and is non-primary ("Prev (1/2)") on page 2 -> must explicitly overwrite tile style tokens!
-	if bg3, _ := deltaByID["act-b3"]["backgroundColorToken"].(string); bg3 != tileBGDefaultColor {
-		t.Fatalf("expected act-b3 backgroundColorToken explicitly reset to %q on page 2 delta, got %q (%+v)", tileBGDefaultColor, bg3, deltaByID["act-b3"])
+	// act-l3 was Primary (common_link_color + bold) on page 1, and is non-primary ("Prev (1/2)") on page 2 -> must explicitly overwrite text colorToken!
+	if c3, _ := deltaByID["act-l3"]["colorToken"].(string); c3 != tileTextDefaultColor {
+		t.Fatalf("expected act-l3 colorToken explicitly reset to %q on page 2 delta, got %q (%+v)", tileTextDefaultColor, c3, deltaByID["act-l3"])
 	}
 	for _, emptySlotID := range []string{"act-slot-3", "act-slot-4"} {
 		slot := deltaByID[emptySlotID]

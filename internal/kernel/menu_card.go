@@ -54,6 +54,8 @@ const (
 	MenuIntentSchedules = "schedules"
 	// MenuIntentControls opens the 3-state Gate/Radar and per-agent observe/active controls subpage.
 	MenuIntentControls = "controls"
+	// MenuIntentHelp opens the interactive help & command reference view.
+	MenuIntentHelp = "help"
 
 	menuTargetApproval        = "approval"
 	menuTargetApprovalApprove = "approval_approve"
@@ -92,10 +94,15 @@ type MenuInputField struct {
 
 // MenuButton describes one interactive button on a `/menu` card carrying ONLY an opaque IntentID.
 type MenuButton struct {
-	Label        string `json:"label"`
-	IntentID     string `json:"intent_id"`
-	Primary      bool   `json:"primary,omitempty"`
-	CollectInput bool   `json:"collect_input,omitempty"`
+	Label          string `json:"label"`
+	IntentID       string `json:"intent_id"`
+	Primary        bool   `json:"primary,omitempty"`
+	CollectInput   bool   `json:"collect_input,omitempty"`
+	Badge          string `json:"badge,omitempty"`
+	BadgeTheme     string `json:"badge_theme,omitempty"`
+	PrefixTag      string `json:"prefix_tag,omitempty"`
+	PrefixTagTheme string `json:"prefix_tag_theme,omitempty"`
+	Footer         bool   `json:"footer,omitempty"`
 }
 
 // MenuCardView holds the structured UI projection for `/menu`.
@@ -116,20 +123,30 @@ func (v *MenuCardView) ButtonsPayloadJSON() string {
 		return ""
 	}
 	type wireSpec struct {
-		Label        string            `json:"label"`
-		Action       string            `json:"action"`
-		Primary      bool              `json:"primary,omitempty"`
-		CollectInput bool              `json:"collect_input,omitempty"`
-		Context      map[string]string `json:"context"`
+		Label          string            `json:"label"`
+		Action         string            `json:"action"`
+		Primary        bool              `json:"primary,omitempty"`
+		CollectInput   bool              `json:"collect_input,omitempty"`
+		Badge          string            `json:"badge,omitempty"`
+		BadgeTheme     string            `json:"badge_theme,omitempty"`
+		PrefixTag      string            `json:"prefix_tag,omitempty"`
+		PrefixTagTheme string            `json:"prefix_tag_theme,omitempty"`
+		Footer         bool              `json:"footer,omitempty"`
+		Context        map[string]string `json:"context"`
 	}
 	out := make([]wireSpec, 0, len(v.Buttons))
 	for _, b := range v.Buttons {
 		out = append(out, wireSpec{
-			Label:        b.Label,
-			Action:       "menu_select",
-			Primary:      b.Primary,
-			CollectInput: b.CollectInput,
-			Context:      map[string]string{"menu_intent_id": b.IntentID},
+			Label:          b.Label,
+			Action:         "menu_select",
+			Primary:        b.Primary,
+			CollectInput:   b.CollectInput,
+			Badge:          b.Badge,
+			BadgeTheme:     b.BadgeTheme,
+			PrefixTag:      b.PrefixTag,
+			PrefixTagTheme: b.PrefixTagTheme,
+			Footer:         b.Footer,
+			Context:        map[string]string{"menu_intent_id": b.IntentID},
 		})
 	}
 	raw, err := json.Marshal(out)
@@ -610,37 +627,36 @@ func (e *Engine) handleHelpCard(ctx context.Context, ev sdk.Event, route RouteRe
 	sort.Strings(agentPrefixes)
 
 	mdLines := []string{
-		"**控制命令**",
-		"- /menu — 打开控制面板（审批队列、门禁/雷达切换）",
-		"- /status — 查看当前 Gate、Radar、Executor 状态",
-		"- /digest — 查看待审批汇总",
-		"- /gate AUTO | AUTO_LOW_RISK | ALL_MANUAL — 切换审批门禁",
-		"- /radar DM_DRAFT | AUTO_LOW_RISK | OFF — 切换群雷达模式",
-		"- /engine 名称 — 切换默认执行器",
-		"- /pause · /resume · /approve 编号 · /reject 编号",
+		"点击下方入口即可操作，私聊直接发 /智能体前缀 + 内容 即可派发任务。",
+		"控制命令：/menu 控制面板 · /status 运行状态 · /digest 待审批汇总",
+		"策略切换：/gate 门禁 · /radar 雷达 · /engine 执行器 · /pause · /resume",
+		"审批处理：/approve 编号 · /reject 编号 · /reply 编号 内容",
 	}
 	if len(agentPrefixes) > 0 {
 		mdLines = append(mdLines,
-			"",
-			"**可用智能体**（私聊直接发 `/前缀 任务内容`）",
-			strings.Join(agentPrefixes, " · "),
+			"可用智能体："+strings.Join(agentPrefixes, " · "),
 		)
 	}
 	md := strings.Join(mdLines, "\n")
-	title := fmt.Sprintf("%s Help & Commands", nonEmpty(e.cfg.Identity.DisplayName, "XTwin"))
+	title := fmt.Sprintf("%s 使用帮助", nonEmpty(e.cfg.Identity.DisplayName, "XTwin"))
 	buttons := []MenuButton{
 		{
-			Label:    "Open Control Menu",
+			Label:    "打开控制面板",
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: 1}),
 			Primary:  true,
 		},
 		{
-			Label:    "Controls & Agents",
+			Label:    "控制与智能体",
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentControls, Page: 1}),
 		},
 		{
-			Label:    "Schedules",
+			Label:    "定时与预约",
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentSchedules, Page: 1}),
+		},
+		{
+			Label:    "返回菜单",
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: 1}),
+			Footer:   true,
 		},
 	}
 	view := &MenuCardView{
@@ -692,6 +708,8 @@ func (e *Engine) handleMenu(ctx context.Context, ev sdk.Event, route RouteResult
 			page = intent.Page
 		}
 		switch intent.Kind {
+		case MenuIntentHelp:
+			return e.handleHelpCard(ctx, ev, route, start)
 		case MenuIntentPreview:
 			view, reply, pErr := e.buildMenuPreviewProjection(ctx, ev.Channel, intent)
 			if pErr != nil {
@@ -1322,8 +1340,10 @@ func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, re
 		aprIdx++
 		buttons = append(buttons,
 			MenuButton{
-				Label:    fmt.Sprintf("Preview #%d", aprIdx),
-				IntentID: reg.Register(MenuIntent{Kind: MenuIntentPreview, TargetKind: menuTargetApproval, Page: page, Value: item.approvalID}),
+				Label:          fmt.Sprintf("Preview #%d", aprIdx),
+				IntentID:       reg.Register(MenuIntent{Kind: MenuIntentPreview, TargetKind: menuTargetApproval, Page: page, Value: item.approvalID}),
+				PrefixTag:      item.approvalID,
+				PrefixTagTheme: "orange",
 			},
 			MenuButton{
 				Label:    "Approve " + item.approvalID,
@@ -1333,19 +1353,26 @@ func (e *Engine) buildMenuProjection(ctx context.Context, channelName string, re
 		)
 	}
 
-	// Pagination buttons
+	// Pagination & Help footer links
 	if page > 1 {
 		buttons = append(buttons, MenuButton{
 			Label:    fmt.Sprintf("Prev (%d/%d)", page-1, totalPages),
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: page - 1}),
+			Footer:   true,
 		})
 	}
 	if page < totalPages {
 		buttons = append(buttons, MenuButton{
 			Label:    fmt.Sprintf("Next (%d/%d)", page+1, totalPages),
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: page + 1}),
+			Footer:   true,
 		})
 	}
+	buttons = append(buttons, MenuButton{
+		Label:    "使用帮助",
+		IntentID: reg.Register(MenuIntent{Kind: MenuIntentHelp}),
+		Footer:   true,
+	})
 
 	title := fmt.Sprintf("%s Control Menu (%d/%d)", nonEmpty(e.cfg.Identity.DisplayName, "XTwin"), page, totalPages)
 	md := strings.Join(mdLines, "\n")
