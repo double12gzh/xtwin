@@ -1179,7 +1179,9 @@ func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
 	return out
 }
 
-// OwnerDMThreadID implements sdk.OwnerDMChannel: bare open IDs become dm:<id> threads.
+// OwnerDMThreadID implements sdk.OwnerDMChannel: bare openDingTalkIds become dm:<id> threads.
+// Purely numeric staff userIds (not valid openDingTalkIds for send-a2ui-card) are skipped when
+// another openDingTalkId is available in Gate.OwnerIDs.
 func (c *Channel) OwnerDMThreadID(ownerID string) (string, bool) {
 	id := strings.TrimSpace(ownerID)
 	if id == "" {
@@ -1188,7 +1190,22 @@ func (c *Channel) OwnerDMThreadID(ownerID string) (string, bool) {
 	if strings.HasPrefix(id, "dm:") || strings.HasPrefix(id, "cid") {
 		return id, true
 	}
+	if isAllASCIIUnsignedDigits(id) {
+		return "", false
+	}
 	return "dm:" + id, true
+}
+
+func isAllASCIIUnsignedDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultThreadID implements sdk.OwnerDMChannel.

@@ -1432,15 +1432,18 @@ func extractSentMessageID(res map[string]any) string {
 	if len(res) == 0 {
 		return ""
 	}
-	for _, key := range []string{"messageId", "message_id"} {
+	idKeys := []string{"messageId", "message_id", "openMessageId", "open_message_id"}
+	for _, key := range idKeys {
 		if id := anyToString(res[key]); id != "" {
 			return id
 		}
 	}
-	if data, ok := res["data"].(map[string]any); ok {
-		for _, key := range []string{"messageId", "message_id"} {
-			if id := anyToString(data[key]); id != "" {
-				return id
+	for _, containerKey := range []string{"data", "result"} {
+		if sub, ok := res[containerKey].(map[string]any); ok {
+			for _, key := range idKeys {
+				if id := anyToString(sub[key]); id != "" {
+					return id
+				}
 			}
 		}
 	}
@@ -1460,6 +1463,19 @@ var commandReceiptEchoPrefixes = []string{
 	"ℹ️ 【决策待核对】",
 	"⚠️ 【决策待核对】",
 	"📌 【待拍板/决策提醒】",
+	"Draft Reply Confirmation |",
+	`Draft Reply Confirmation \|`,
+	"Approval Required |",
+	`Approval Required \|`,
+	"XTwin Control Menu",
+	"Resolved |",
+	`Resolved \|`,
+	"Working |",
+	`Working \|`,
+	"Completed |",
+	`Completed \|`,
+	"Failed |",
+	`Failed \|`,
 }
 
 func isBotPayload(raw map[string]any) bool {

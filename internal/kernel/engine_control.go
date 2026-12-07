@@ -85,9 +85,22 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		radar := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
+		if authorized && ev.Channel != controlChannelCLI && ev.Channel != controlChannelWeb {
+			if _, isIC := e.resolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
+				return e.handleMenu(ctx, ev, route, start)
+			}
+		}
 		routes := e.formattedAgentRoutes()
-		reply = fmt.Sprintf("%s commands: /status, /help, /menu, /digest, /approve <APR-ID>, /reject <APR-ID>, /reply <APR-ID> <text>, /edit <APR-ID> <reply>, /gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>, /engine <name>, /radar <DM_DRAFT|AUTO_LOW_RISK|OFF>, /pause, /resume, /reset, /remember <note>%s",
-			e.cfg.Identity.ReplyPrefix, routes)
+		reply = fmt.Sprintf(
+			"%s commands:\n"+
+				"- `/menu` / `/help` — interactive control menu\n"+
+				"- `/status` | `/digest` | `/pause` | `/resume` | `/reset`\n"+
+				"- `/approve <APR-ID>` | `/reject <APR-ID>` | `/reply <APR-ID> <text>` | `/edit <APR-ID> <reply>`\n"+
+				"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/engine <name>`\n"+
+				"- `/remember <note>`%s",
+			e.cfg.Identity.ReplyPrefix,
+			strings.Replace(routes, " | agents: ", "\n- agents: ", 1),
+		)
 	case ActionMenu:
 		return e.handleMenu(ctx, ev, route, start)
 	case ActionDigest:

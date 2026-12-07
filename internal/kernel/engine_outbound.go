@@ -54,6 +54,16 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	confirmURL := e.MintActionConfirmURL(apr)
 
 	cardMeta := map[string]string{}
+	for _, srcMeta := range []map[string]string{payload.Metadata, ev.Metadata} {
+		if srcMeta == nil {
+			continue
+		}
+		for _, k := range []string{sdk.MetaKeyChatType, "event_type", "sender_open_dingtalk_id"} {
+			if v := strings.TrimSpace(srcMeta[k]); v != "" {
+				cardMeta[k] = v
+			}
+		}
+	}
 	if confirmURL != "" {
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
