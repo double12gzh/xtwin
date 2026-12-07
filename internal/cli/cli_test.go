@@ -260,8 +260,12 @@ func TestTaskUpdateAndForgePRCreateTaskBinding(t *testing.T) {
 	ws := t.TempDir()
 	var forgeCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		forgeCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		forgeCalls.Add(1)
 		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{

@@ -43,19 +43,101 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 		}
 	}
 
-	runner.Register(scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers))
+	prJob := scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers)
+	prJob.SetChannels(deps.host.Channels())
+	runner.Register(prJob)
 	runner.Register(scheduler.NewTrackerWatcherJob(deps.cfg, deps.store, watchables, sink))
 	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.tools))
 	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
 	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
 	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))
-	runner.Register(scheduler.NewRadarAutoResolveJob(deps.cfg, deps.store, deps.host.Channels()))
-	runner.Register(scheduler.NewScheduledActionsJob(deps.cfg, deps.store, deps.host.Channels(), sink))
+
+	radarJob := scheduler.NewRadarAutoResolveJob(deps.cfg, deps.store, deps.host.Channels())
+	radarJob.SetTrackers(trackers)
+	if eng != nil {
+		radarJob.SetFollowupWatermarks(eng.Router().FollowupWatermarks())
+	}
+	runner.Register(radarJob)
+
+	schedJob := scheduler.NewScheduledActionsJob(deps.cfg, deps.store, deps.host.Channels(), sink)
+	schedJob.SetHookEvaluator(deps.host)
+	postCheckTimeout := config.ParseDurationOr(deps.cfg.Scheduler.PostCheckTimeout, 30*time.Second)
+	if len(deps.cfg.Scheduler.PostCheckCommand) > 0 {
+		schedJob.SetPostCheckCommand(deps.cfg.Scheduler.PostCheckCommand, postCheckTimeout)
+	}
+	if len(deps.cfg.Scheduler.PostCheckCommands) > 0 {
+		schedJob.SetPostCheckCommands(deps.cfg.Scheduler.PostCheckCommands, postCheckTimeout)
+	}
+	runner.Register(schedJob)
+
+	var slaEval scheduler.SLAAlertEvaluator
+	if eng != nil {
+		slaEval = eng
+	}
+	runner.Register(scheduler.NewTaskSLAReminderJob(deps.cfg, slaEval))
+	registerConfiguredCronJobs(runner, deps.cfg, sink)
 
 	for _, customJob := range sdk.DefaultRegistry().Jobs() {
 		runner.Register(customJob)
 	}
 	return runner
+}
+
+func registerConfiguredCronJobs(runner *scheduler.Runner, cfg *config.Config, sink scheduler.TrackerEventSink) {
+	if runner == nil || cfg == nil || len(cfg.Scheduler.CronJobs) == 0 {
+		return
+	}
+	for _, cj := range cfg.Scheduler.CronJobs {
+		if !cj.IsEnabled() || strings.TrimSpace(cj.Name) == "" || strings.TrimSpace(cj.Schedule) == "" {
+			continue
+		}
+		specCopy := cj
+		targetAgent := strings.TrimSpace(specCopy.TargetAgent)
+		if targetAgent == "" {
+			targetAgent = strings.TrimSpace(cfg.Roles.Default)
+		}
+		_ = runner.RegisterCron(scheduler.CronJobSpec{
+			Name:     specCopy.Name,
+			Schedule: specCopy.Schedule,
+			Timezone: specCopy.Timezone,
+			Fn: func(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+				if dryRun {
+					return sdk.JobResult{
+						Checked: 1,
+						Summary: fmt.Sprintf("dry-run: would dispatch cron %q to %s", specCopy.Name, targetAgent),
+					}, nil
+				}
+				if sink == nil {
+					return sdk.JobResult{Checked: 1, Summary: "cron event sink not attached"}, nil
+				}
+				ev := sdk.Event{
+					ID:        fmt.Sprintf("cron:%s:%d", strings.TrimSpace(specCopy.Name), time.Now().UTC().Unix()),
+					RequestID: logger.RequestIDFromContext(ctx),
+					Channel:   strings.TrimSpace(specCopy.Channel),
+					ThreadID:  strings.TrimSpace(specCopy.ThreadID),
+					ActorID:   "cron:" + strings.TrimSpace(specCopy.Name),
+					Kind:      "trigger",
+					Text:      specCopy.Prompt,
+					Metadata: map[string]string{
+						"cron_job":     strings.TrimSpace(specCopy.Name),
+						"target_agent": targetAgent,
+					},
+					Timestamp: time.Now().UTC(),
+				}
+				if ev.Channel == "" {
+					ev.Channel = "cron"
+				}
+				if err := sink(ctx, ev); err != nil {
+					return sdk.JobResult{Checked: 1}, err
+				}
+				return sdk.JobResult{
+					Checked: 1,
+					Changed: 1,
+					Summary: fmt.Sprintf("dispatched cron %q to %s", specCopy.Name, targetAgent),
+				}, nil
+			},
+		})
+	}
 }
 
 func (a *app) newJobCmd() *cobra.Command {
@@ -111,6 +193,7 @@ func (a *app) newJobCmd() *cobra.Command {
 
 	var (
 		schedAt         string
+		schedExpiresAt  string
 		schedAgent      string
 		schedPrompt     string
 		schedKind       string
@@ -137,6 +220,17 @@ func (a *app) newJobCmd() *cobra.Command {
 			runAt, err := store.ParseScheduleTime(schedAt, time.Now().UTC())
 			if err != nil {
 				return err
+			}
+			expiresAtStr := ""
+			if rawExp := strings.TrimSpace(schedExpiresAt); rawExp != "" {
+				expTime, expErr := store.ParseScheduleTime(rawExp, time.Now().UTC())
+				if expErr != nil {
+					return expErr
+				}
+				if !expTime.After(runAt) {
+					return errcode.ErrParamInvalid.WithMsg("--expires-at must be strictly after --at")
+				}
+				expiresAtStr = expTime.Format(time.RFC3339)
 			}
 			agentName := strings.TrimSpace(schedAgent)
 			if agentName == "" {
@@ -166,6 +260,7 @@ func (a *app) newJobCmd() *cobra.Command {
 				ThreadID:          schedThreadID,
 				Prompt:            schedPrompt,
 				RunAt:             runAt.Format(time.RFC3339),
+				ExpiresAt:         expiresAtStr,
 				PostCheckDelaySec: postDelaySec,
 				CardRef:           schedCardRef,
 				CreatedBy:         schedActor,
@@ -185,6 +280,7 @@ func (a *app) newJobCmd() *cobra.Command {
 		},
 	}
 	scheduleCmd.Flags().StringVar(&schedAt, "at", "", "Execution time: +15m, +2h, HH:MM, or RFC3339")
+	scheduleCmd.Flags().StringVar(&schedExpiresAt, "expires-at", "", "Optional expiration fence (+1h, HH:MM, or RFC3339; must follow --at)")
 	scheduleCmd.Flags().StringVar(&schedAgent, "agent", "", "Target agent name (defaults to workspace default role)")
 	scheduleCmd.Flags().StringVar(&schedPrompt, "prompt", "", "Instruction prompt to dispatch at run_at")
 	scheduleCmd.Flags().StringVar(&schedKind, "kind", "agent_dispatch", "Scheduled action kind")

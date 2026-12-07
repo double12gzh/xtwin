@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/adapters/dingtalk"
 	"github.com/double12gzh/xtwin/internal/adapters/feishu"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -85,6 +86,75 @@ func (a *app) newChannelCmd() *cobra.Command {
 	syncCmd.Flags().StringVar(&channelName, "channel", "feishu", "Target channel name to sync slash commands to")
 	syncCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview slash commands without mutating remote app menu")
 
-	channelCmd.AddCommand(syncCmd)
+	var (
+		bcTargets []string
+		bcTitle   string
+		bcBody    string
+		bcDryRun  bool
+	)
+	broadcastCmd := &cobra.Command{
+		Use:   "broadcast",
+		Short: "Preview or send a signed DingTalk multi-group broadcast via channels.dingtalk_broadcast",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			if deps.cfg.Channels.DingTalkBroadcast == nil || !deps.cfg.Channels.DingTalkBroadcast.Enabled {
+				return errcode.ErrConfigInvalid.WithMsg("channels.dingtalk_broadcast is not enabled in workspace config")
+			}
+			items := make([]dingtalk.BroadcastTargetSpec, 0, len(bcTargets))
+			for _, t := range bcTargets {
+				tid := strings.TrimSpace(t)
+				if tid == "" {
+					continue
+				}
+				items = append(items, dingtalk.BroadcastTargetSpec{
+					TargetID:  tid,
+					GroupName: tid,
+				})
+			}
+			card, cardErr := dingtalk.NewBroadcastCard(dingtalk.BroadcastCardSpec{
+				Title:   bcTitle,
+				Summary: bcBody,
+				Targets: items,
+			})
+			if cardErr != nil {
+				return cardErr
+			}
+			if bcDryRun {
+				return response.OK(ctx, map[string]any{
+					"dry_run": true,
+					"card":    card,
+				})
+			}
+			sender := dingtalk.NewWebhookSender(*deps.cfg.Channels.DingTalkBroadcast)
+			results := make([]map[string]any, 0, len(items))
+			for _, it := range items {
+				sendErr := sender.SendMarkdown(ctx, it.TargetID, bcTitle, bcBody, nil)
+				rec := map[string]any{"target": it.TargetID, "ok": sendErr == nil}
+				if sendErr != nil {
+					rec["error"] = sendErr.Error()
+				}
+				results = append(results, rec)
+			}
+			return response.OK(ctx, map[string]any{
+				"dry_run": false,
+				"results": results,
+			})
+		},
+	}
+	broadcastCmd.Flags().StringSliceVar(&bcTargets, "target", nil, "Broadcast target ID(s) configured under channels.dingtalk_broadcast.targets")
+	broadcastCmd.Flags().StringVar(&bcTitle, "title", "", "Broadcast Markdown title")
+	broadcastCmd.Flags().StringVar(&bcBody, "body", "", "Broadcast Markdown body")
+	broadcastCmd.Flags().BoolVar(&bcDryRun, "dry-run", true, "Preview signed broadcast card without delivering webhooks")
+	_ = broadcastCmd.MarkFlagRequired("target")
+	_ = broadcastCmd.MarkFlagRequired("title")
+	_ = broadcastCmd.MarkFlagRequired("body")
+
+	channelCmd.AddCommand(syncCmd, broadcastCmd)
 	return channelCmd
 }

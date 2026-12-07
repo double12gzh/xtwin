@@ -44,9 +44,13 @@ func TestCLIJobScheduleListCancelAndForgeDistinctReviewerGate(t *testing.T) {
 		t.Fatalf("job cancel failed: err=%v out=%s", err, cancelOut)
 	}
 
-	// 2. Forge PR creation enforces require_distinct_reviewer: true until distinct reviewer approves matching SHA!
+	// 2. Forge PR creation enforces require_distinct_reviewer: true (including --draft) until distinct reviewer approves matching SHA!
 	mockForge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"number":77,"title":"Add breaker","state":"open","html_url":"https://forge.example/pr/77","head":{"ref":"feat/T-001"}}`))
 	}))
 	defer mockForge.Close()
@@ -101,10 +105,14 @@ executor:
 		t.Fatal(err)
 	}
 
-	// Unreviewed task rejected by forge pr create when require_distinct_reviewer: true!
+	// Unreviewed task rejected by forge pr create (both normal and --draft) when require_distinct_reviewer: true!
 	_, prBlockErr := runCLIForTest(t, "forge", "pr", "create", "--workspace", ws, "--repo", "order-api", "--head", "feat/T-001", "--title", "Add breaker", "--task-id", taskRes.Task.ID, "--head-sha", "sha-ok-1")
 	if !errors.Is(prBlockErr, errcode.ErrGateBlocked) {
 		t.Fatalf("expected ErrGateBlocked when require_distinct_reviewer=true and task unreviewed, got %v", prBlockErr)
+	}
+	_, draftBlockErr := runCLIForTest(t, "forge", "pr", "create", "--workspace", ws, "--repo", "order-api", "--head", "feat/T-001", "--title", "Add breaker", "--draft", "--task-id", taskRes.Task.ID, "--head-sha", "sha-ok-1")
+	if !errors.Is(draftBlockErr, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked even with --draft when require_distinct_reviewer=true and task unreviewed, got %v", draftBlockErr)
 	}
 
 	// Record distinct reviewer handoff on sha-ok-1, then forge pr create succeeds!
@@ -148,8 +156,8 @@ executor:
 	if err := os.WriteFile(filepath.Join(packDir, "plugin.yaml"), []byte(packManifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	schedPackOut, err := runCLIForTest(t, "job", "schedule", "--workspace", ws, "--at", "+15m", "--agent", "triage-bot", "--prompt", "Run triage sweep")
-	if err != nil || !strings.Contains(schedPackOut, `"target_agent": "triage-bot"`) {
-		t.Fatalf("expected job schedule to accept L1 declarative agent triage-bot, got err=%v out=%s", err, schedPackOut)
+	schedPackOut, err := runCLIForTest(t, "job", "schedule", "--workspace", ws, "--at", "+15m", "--expires-at", "+1h", "--agent", "triage-bot", "--prompt", "Run triage sweep")
+	if err != nil || !strings.Contains(schedPackOut, `"target_agent": "triage-bot"`) || !strings.Contains(schedPackOut, `"expires_at":`) {
+		t.Fatalf("expected job schedule to accept L1 declarative agent triage-bot and --expires-at, got err=%v out=%s", err, schedPackOut)
 	}
 }

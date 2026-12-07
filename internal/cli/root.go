@@ -299,7 +299,16 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbGraduator     kernel.KBGraduator
 	)
 	if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+		kernel.DefaultSubprocessBudget().SetCrossProcessLockDir(filepath.Join(cfg.Workspace.DataDir, "locks"))
 		toolProviders = append(toolProviders, kernel.NewResourceToolProvider(cfg.Workspace.DataDir))
+	}
+	if searchSt, ok := st.(store.TaskAuditSearchStore); ok {
+		if tsTools := kernel.NewTaskSearchToolProvider(searchSt); tsTools != nil {
+			toolProviders = append(toolProviders, tsTools)
+		}
+	}
+	if schTools := kernel.NewScheduleToolProvider(st, st, kernel.NewRouter(cfg), cfg); schTools != nil {
+		toolProviders = append(toolProviders, schTools)
 	}
 	if hbTools := kernel.NewTaskHandbackToolProvider(st, cfg.Roles.Default, st); hbTools != nil {
 		toolProviders = append(toolProviders, hbTools)
@@ -424,12 +433,18 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 	if cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled {
 		dc := dingtalk.NewChannel(*cfg.Channels.DingTalk)
 		dc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+		dc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+		dc.SetAgents(cfg.Agents)
+		if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" {
+			dc.SetOwnerDMConversationID(ownerDM)
+		}
 		dc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
 		if st != nil {
 			dc.SetAuditStore(st)
 		}
 		if dataDir := strings.TrimSpace(cfg.Workspace.DataDir); dataDir != "" {
 			dc.SetCardPoolPath(filepath.Join(dataDir, "dingtalk_cards.json"))
+			dc.SetPollStatePath(filepath.Join(dataDir, "dingtalk_poll_state.json"))
 		}
 		host.MountChannel(dc, "adapter")
 	}

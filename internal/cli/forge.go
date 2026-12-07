@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -74,8 +75,10 @@ func (a *app) newForgeCmd() *cobra.Command {
 		createRepo        string
 		createHead        string
 		createBase        string
+		createContext     string
 		createTitle       string
 		createBody        string
+		createLinkedIssue string
 		createDraft       bool
 		createTaskID      string
 		createHeadSHA     string
@@ -102,10 +105,10 @@ func (a *app) newForgeCmd() *cobra.Command {
 			if taskID == "" && (createSyncTracker || strings.TrimSpace(createWorktree) != "" || strings.TrimSpace(createSourceRef) != "") {
 				return errcode.ErrParamInvalid.WithMsg("--worktree, --source-ref, and --sync-tracker require --task-id")
 			}
-			if repoCfg.RequireDistinctReviewer && !createDraft && taskID == "" {
+			if repoCfg.RequireDistinctReviewer && taskID == "" {
 				return errcode.ErrGateBlocked.
-					WithMsg(fmt.Sprintf("repo %q sets require_distinct_reviewer=true; --task-id is required for non-draft PRs", name)).
-					WithHint("pass --task-id <id> with a distinct reviewer handoff or pass --draft")
+					WithMsg(fmt.Sprintf("repo %q sets require_distinct_reviewer=true; --task-id is required before creating PR/Draft MR", name)).
+					WithHint("pass --task-id <id> with a distinct reviewer APPROVE handoff")
 			}
 			if taskID != "" {
 				// Pre-validate task existence (and optional distinct-reviewer gate) before mutating remote Forge state.
@@ -113,7 +116,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 				if getErr != nil {
 					return getErr
 				}
-				if repoCfg.RequireDistinctReviewer && !createDraft {
+				if repoCfg.RequireDistinctReviewer {
 					headSHA := strings.TrimSpace(createHeadSHA)
 					if headSHA == "" {
 						for _, dir := range []string{strings.TrimSpace(createWorktree), strings.TrimSpace(existingTask.Worktree), strings.TrimSpace(repoCfg.Path)} {
@@ -133,33 +136,65 @@ func (a *app) newForgeCmd() *cobra.Command {
 					}
 				}
 			}
-			base := strings.TrimSpace(createBase)
-			if base == "" {
-				base = repoCfg.DefaultBranch
+			baseRes, baseErr := forge.ResolveBaseBranch(repoCfg, createBase, createContext, nil)
+			if baseErr != nil {
+				return baseErr
+			}
+			body := createBody
+			if rawIssue := strings.TrimSpace(createLinkedIssue); rawIssue != "" {
+				refs := forge.ParseLinkedIssueRefs(rawIssue, repoCfg.Owner, repoCfg.Repo)
+				for _, ref := range refs {
+					marker := ref.CrossRepoRef()
+					if !strings.Contains(body, marker) {
+						if strings.TrimSpace(body) != "" {
+							body += "\n\n"
+						}
+						body += marker
+					}
+				}
 			}
 			fg, err := forge.ForRepo(repoCfg)
 			if err != nil {
 				return err
 			}
-			pr, err := fg.CreatePR(ctx, sdk.CreatePRRequest{
+			prReq := sdk.CreatePRRequest{
 				Owner: repoCfg.Owner,
 				Repo:  repoCfg.Repo,
 				Head:  createHead,
-				Base:  base,
+				Base:  baseRes.Base,
 				Title: createTitle,
-				Body:  createBody,
+				Body:  body,
 				Draft: createDraft,
-			})
+			}
+			var createRes sdk.PRCreateResult
+			if reusable, ok := fg.(interface {
+				CreateOrReusePR(context.Context, sdk.CreatePRRequest) (sdk.PRCreateResult, error)
+			}); ok {
+				createRes, err = reusable.CreateOrReusePR(ctx, prReq)
+			} else {
+				var created sdk.PRSummary
+				created, err = fg.CreatePR(ctx, prReq)
+				createRes = sdk.PRCreateResult{PR: created, Status: "created"}
+			}
 			if err != nil {
 				return err
 			}
+			pr := createRes.PR
 
 			out := map[string]any{
-				"repo":  name,
-				"forge": fg.Name(),
-				"pr":    pr,
+				"repo":                name,
+				"forge":               fg.Name(),
+				"base":                baseRes.Base,
+				"base_reason":         baseRes.Reason,
+				"status":              createRes.Status,
+				"reused":              createRes.Reused,
+				"credentials_missing": createRes.CredentialsMissing,
+				"pr":                  pr,
 			}
-			if taskID != "" {
+			if createRes.PrefilledURL != "" {
+				out["prefilled_url"] = createRes.PrefilledURL
+			}
+			if taskID != "" && !createRes.CredentialsMissing {
 				updatedTask, updErr := deps.store.UpdateTask(ctx, taskID, store.TaskPatch{
 					Status:    store.TaskStatusPROpen,
 					Repo:      name,
@@ -202,9 +237,11 @@ func (a *app) newForgeCmd() *cobra.Command {
 	}
 	createCmd.Flags().StringVar(&createRepo, "repo", "", "Repository key or short alias")
 	createCmd.Flags().StringVar(&createHead, "head", "", "Source branch name")
-	createCmd.Flags().StringVar(&createBase, "base", "", "Target base branch (defaults to repo default_branch)")
+	createCmd.Flags().StringVar(&createBase, "base", "", "Target base branch (validated against repo allowed_bases)")
+	createCmd.Flags().StringVar(&createContext, "context", "", "Optional thread/env context used for repo context_rules base branch resolution")
 	createCmd.Flags().StringVar(&createTitle, "title", "", "Pull Request title")
 	createCmd.Flags().StringVar(&createBody, "body", "", "Pull Request body")
+	createCmd.Flags().StringVar(&createLinkedIssue, "linked-issue", "", "Optional linked Forge issue ref (e.g. group/proj#123 or URL) injected as 'Refs <proj>#<iid>'")
 	createCmd.Flags().BoolVar(&createDraft, "draft", false, "Open as draft PR")
 	createCmd.Flags().StringVar(&createTaskID, "task-id", "", "Optional local task ID to automatically bind as pr_open with repo/PR metadata")
 	createCmd.Flags().StringVar(&createHeadSHA, "head-sha", "", "Optional explicit HEAD commit SHA for require_distinct_reviewer verification")
@@ -249,7 +286,52 @@ func (a *app) newForgeCmd() *cobra.Command {
 	_ = checkCmd.MarkFlagRequired("repo")
 	_ = checkCmd.MarkFlagRequired("branch")
 
-	prCmd.AddCommand(listCmd, createCmd)
+	var (
+		inspPRRepo string
+		inspPRURL  string
+	)
+	inspectPRCmd := &cobra.Command{
+		Use:   "inspect",
+		Short: "Inspect an external PR/MR URL after enforcing same-origin credential validation",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			name, repoCfg, ok := deps.cfg.ResolveRepo(inspPRRepo)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", inspPRRepo))
+			}
+			fg, err := forge.ForRepo(repoCfg)
+			if err != nil {
+				return err
+			}
+			byURL, ok := fg.(interface {
+				GetPRByURL(context.Context, string) (sdk.PRSummary, error)
+			})
+			if !ok {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("forge %q does not support URL inspection", fg.Name()))
+			}
+			pr, err := byURL.GetPRByURL(ctx, inspPRURL)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"repo":  name,
+				"forge": fg.Name(),
+				"pr":    pr,
+			})
+		},
+	}
+	inspectPRCmd.Flags().StringVar(&inspPRRepo, "repo", "", "Repository key or short alias from config.yaml")
+	inspectPRCmd.Flags().StringVar(&inspPRURL, "url", "", "External PR/MR URL to validate same-origin and inspect")
+	_ = inspectPRCmd.MarkFlagRequired("repo")
+	_ = inspectPRCmd.MarkFlagRequired("url")
+
+	prCmd.AddCommand(listCmd, createCmd, inspectPRCmd)
 	forgeCmd.AddCommand(prCmd, checkCmd)
 	return forgeCmd
 }

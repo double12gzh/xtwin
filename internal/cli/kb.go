@@ -9,6 +9,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
+	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -170,6 +171,7 @@ func (a *app) newKBCmd() *cobra.Command {
 	var (
 		lintVaultID string
 		staleDays   int
+		remoteDrift bool
 	)
 	lintCmd := &cobra.Command{
 		Use:   "lint",
@@ -199,12 +201,20 @@ func (a *app) newKBCmd() *cobra.Command {
 				return err
 			}
 
-			linter := knowledge.NewLinter(
-				deps.store,
+			lintOpts := []knowledge.LintOption{
 				knowledge.WithLintVaults(selected...),
 				knowledge.WithLintStaleDays(staleDays),
 				knowledge.WithLintCodeRoots(deps.cfg.CodeRoots()...),
-			)
+			}
+			var remoteInvWarnings []string
+			if remoteDrift && len(deps.cfg.RemoteNodes) > 0 {
+				remoteFiles, warns := collectRemoteRepoInventories(ctx, deps)
+				remoteInvWarnings = warns
+				if len(remoteFiles) > 0 {
+					lintOpts = append(lintOpts, knowledge.WithLintRemoteFiles(remoteFiles))
+				}
+			}
+			linter := knowledge.NewLinter(deps.store, lintOpts...)
 			report, err := linter.Run(ctx, strings.TrimSpace(lintVaultID))
 			if err != nil {
 				return err
@@ -220,6 +230,9 @@ func (a *app) newKBCmd() *cobra.Command {
 				"stale_days":  staleDays,
 				"duration_ms": report.DurationMS,
 			}
+			if len(remoteInvWarnings) > 0 {
+				payload["remote_inventory_warnings"] = remoteInvWarnings
+			}
 			if report.VaultID != "" {
 				payload[jsonKeyVaultID] = report.VaultID
 			}
@@ -228,6 +241,7 @@ func (a *app) newKBCmd() *cobra.Command {
 	}
 	lintCmd.Flags().StringVar(&lintVaultID, flagVault, "", "Optional vault ID to lint (defaults to all configured vaults)")
 	lintCmd.Flags().IntVar(&staleDays, "stale-days", knowledge.DefaultLintStaleDays, "Age threshold in days with zero retrieval hits before flagging zombie notes")
+	lintCmd.Flags().BoolVar(&remoteDrift, "remote-drift", false, "Query configured remote_nodes via repo.inventory to check cross-machine code_drift")
 
 	var (
 		draftsVaultID string
@@ -781,4 +795,56 @@ func normalizeTagFlags(raw []string) []string {
 		}
 	}
 	return out
+}
+
+func collectRemoteRepoInventories(ctx context.Context, deps *runtimeDeps) (map[string][]string, []string) {
+	if deps == nil || deps.cfg == nil || len(deps.cfg.RemoteNodes) == 0 {
+		return nil, nil
+	}
+	filesByProject := make(map[string][]string)
+	var warnings []string
+	for nodeName, nodeCfg := range deps.cfg.RemoteNodes {
+		if strings.TrimSpace(nodeCfg.Host) == "" {
+			continue
+		}
+		var targets []node.RepoInventoryTarget
+		for repoName, repoCfg := range deps.cfg.Repos {
+			if p := strings.TrimSpace(repoCfg.Path); p != "" && strings.HasPrefix(p, "/") {
+				targets = append(targets, node.RepoInventoryTarget{
+					Project:  repoName,
+					RepoPath: p,
+				})
+			}
+		}
+		if len(targets) == 0 {
+			for _, root := range nodeCfg.EffectiveRepoRoots() {
+				if clean := strings.TrimSpace(root); clean != "" {
+					targets = append(targets, node.RepoInventoryTarget{
+						Project:  nodeName,
+						RepoPath: clean,
+					})
+				}
+			}
+		}
+		if len(targets) == 0 {
+			continue
+		}
+		cli, err := node.NewClient(nodeName, nodeCfg)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("node %s init failed: %v", nodeName, err))
+			continue
+		}
+		inv, invErr := cli.RepoInventory(ctx, node.RepoInventoryParams{Targets: targets})
+		_ = cli.Close()
+		if invErr != nil {
+			warnings = append(warnings, fmt.Sprintf("node %s repo.inventory failed: %v", nodeName, invErr))
+			continue
+		}
+		for proj, pInv := range inv.Projects {
+			if len(pInv.Files) > 0 {
+				filesByProject[proj] = append(filesByProject[proj], pInv.Files...)
+			}
+		}
+	}
+	return filesByProject, warnings
 }

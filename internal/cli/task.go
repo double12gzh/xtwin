@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -205,6 +206,7 @@ func (a *app) newTaskCmd() *cobra.Command {
 					syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
 					searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
 					gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, vaults...)
+					gov.SetPluginsDir(deps.cfg.Workspace.PluginsDir)
 					if curated, curErr := gov.CurateFromResolvedTask(ctx, task, strings.TrimSpace(updProgress)); curErr == nil {
 						out["curated_draft"] = curated
 					}
@@ -297,7 +299,104 @@ func (a *app) newTaskCmd() *cobra.Command {
 	_ = relCmd.MarkFlagRequired("resource")
 	_ = relCmd.MarkFlagRequired("holder")
 
-	taskCmd.AddCommand(listCmd, createCmd, updateCmd, acqCmd, relCmd)
+	var (
+		revTaskID    string
+		revToAgent   string
+		revReviewer  string
+		revCommitSHA string
+		revVerdict   string
+		revSummary   string
+		revIdemKey   string
+	)
+	reviewCmd := &cobra.Command{
+		Use:   "review",
+		Short: "Record a three-state independent review verdict (APPROVE | REQUEST_CHANGES | BLOCKED) via Outbox",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			idemKey := strings.TrimSpace(revIdemKey)
+			if idemKey == "" {
+				idemKey = fmt.Sprintf("review:%s:%s:%s:%s", strings.TrimSpace(revTaskID), strings.TrimSpace(revReviewer), strings.TrimSpace(revCommitSHA), strings.ToUpper(strings.TrimSpace(revVerdict)))
+			}
+			outbox := kernel.NewEffectRunner(deps.store)
+			outcome, effOut, err := kernel.RecordReviewVerdictWithOutbox(ctx, outbox, deps.store, idemKey, store.TaskHandoffRequest{
+				TaskID:     strings.TrimSpace(revTaskID),
+				ToAgent:    strings.TrimSpace(revToAgent),
+				ActorAgent: strings.TrimSpace(revReviewer),
+				CommitSHA:  strings.TrimSpace(revCommitSHA),
+				Verdict:    strings.TrimSpace(revVerdict),
+				Summary:    strings.TrimSpace(revSummary),
+				MaxHops:    deps.cfg.Gate.EffectiveMaxHandoffHops(),
+			})
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"outcome": outcome,
+				"effect":  effOut.Effect,
+				"cached":  effOut.Cached,
+			})
+		},
+	}
+	reviewCmd.Flags().StringVar(&revTaskID, "task-id", "", "Task ID under independent review")
+	reviewCmd.Flags().StringVar(&revToAgent, "to-agent", "", "Next agent to hand off to after review")
+	reviewCmd.Flags().StringVar(&revReviewer, "reviewer", "", "Distinct reviewer agent ID recording the verdict")
+	reviewCmd.Flags().StringVar(&revCommitSHA, "commit-sha", "", "Reviewed HEAD commit SHA")
+	reviewCmd.Flags().StringVar(&revVerdict, "verdict", "", "Three-state verdict: APPROVE | REQUEST_CHANGES | BLOCKED")
+	reviewCmd.Flags().StringVar(&revSummary, "summary", "", "Review summary notes")
+	reviewCmd.Flags().StringVar(&revIdemKey, "idempotency-key", "", "Optional explicit Outbox idempotency key")
+	_ = reviewCmd.MarkFlagRequired("task-id")
+	_ = reviewCmd.MarkFlagRequired("to-agent")
+	_ = reviewCmd.MarkFlagRequired("reviewer")
+	_ = reviewCmd.MarkFlagRequired("commit-sha")
+	_ = reviewCmd.MarkFlagRequired("verdict")
+
+	var (
+		inspRepo     string
+		inspPath     string
+		inspBase     string
+		inspHead     string
+		inspMaxBytes int
+	)
+	reviewInspectCmd := &cobra.Command{
+		Use:   "review-inspect",
+		Short: "Inspect a bare/normal Git diff range without checkout and classify review risk tier",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			targetPath := strings.TrimSpace(inspPath)
+			if targetPath == "" && strings.TrimSpace(inspRepo) != "" {
+				_, repoCfg, ok := deps.cfg.ResolveRepo(inspRepo)
+				if !ok {
+					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", inspRepo))
+				}
+				targetPath = strings.TrimSpace(repoCfg.Path)
+			}
+			review, err := kernel.InspectBareGitDiffReview(ctx, targetPath, inspBase, inspHead, inspMaxBytes)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{"review": review})
+		},
+	}
+	reviewInspectCmd.Flags().StringVar(&inspRepo, "repo", "", "Configured workspace repo key or short alias")
+	reviewInspectCmd.Flags().StringVar(&inspPath, "path", "", "Explicit local or bare repository path")
+	reviewInspectCmd.Flags().StringVar(&inspBase, "base", "", "Base Git ref or SHA")
+	reviewInspectCmd.Flags().StringVar(&inspHead, "head", "HEAD", "Head Git ref or SHA")
+	reviewInspectCmd.Flags().IntVar(&inspMaxBytes, "max-bytes", 0, "Optional maximum diff patch bytes")
+	_ = reviewInspectCmd.MarkFlagRequired("base")
+
+	taskCmd.AddCommand(listCmd, createCmd, updateCmd, reviewCmd, reviewInspectCmd, acqCmd, relCmd)
 	return taskCmd
 }
 
