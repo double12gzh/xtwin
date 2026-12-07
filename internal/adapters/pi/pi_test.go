@@ -611,3 +611,96 @@ func TestPiSurfacesAssistantErrorBeforeUnsettledStream(t *testing.T) {
 		t.Fatalf("expected secret token redacted from assistant error, got %v", err)
 	}
 }
+
+func TestPiIsolatesMCPToolsAndBindsTaskWithHMACToken(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Ambient caller token/agent in parent env must be stripped before child injection.
+	t.Setenv(envCallerToken, "spoofed-ambient-token")
+	t.Setenv(envCallerAgent, "reviewer")
+
+	runner := &stubRunner{
+		stream: strings.Join([]string{
+			`{"type":"session","version":3,"id":"sess-solo-1","cwd":"` + wsDir + `"}`,
+			`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"bound ok"}]}}`,
+			`{"type":"agent_settled","aborted":false}`,
+		}, "\n") + "\n",
+	}
+	ex := New(config.PiExecutorConfig{
+		Enabled:      true,
+		CLIBin:       "pi",
+		SessionDir:   filepath.Join(wsDir, "data", "pi-sessions"),
+		ExcludeTools: []string{"write", "node__*"},
+	}, wsDir, st)
+	ex.runner = runner
+
+	res, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:        "req-solo-bind-1",
+		AgentName:        "coder",
+		Channel:          "cli",
+		ThreadID:         "th-solo-1",
+		CWD:              wsDir,
+		ToolsAllowlist:   []string{"read", "bash", "resource__read_chunk", "kb__*", "task__handoff"},
+		UntrustedContent: "Investigate retry timeout in worker",
+		RenderedPrompt:   "Investigate retry timeout in worker",
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	taskID := res.Metadata["task_id"]
+	if taskID == "" {
+		t.Fatalf("expected solo dispatch to bind store.Task and set metadata task_id, got %+v", res.Metadata)
+	}
+	boundTask, err := st.GetTask(ctx, taskID)
+	if err != nil {
+		t.Fatalf("GetTask(%s) failed: %v", taskID, err)
+	}
+	if boundTask.AgentName != "coder" || boundTask.Status != store.TaskStatusInProgress {
+		t.Fatalf("unexpected bound task: %+v", boundTask)
+	}
+
+	call := runner.calls[0]
+	for i := 0; i < len(call.Args)-1; i++ {
+		if call.Args[i] == "--tools" && call.Args[i+1] != "read,bash" {
+			t.Fatalf("expected --tools to contain only native tools 'read,bash', got %q", call.Args[i+1])
+		}
+		if call.Args[i] == "--exclude-tools" && call.Args[i+1] != "write" {
+			t.Fatalf("expected --exclude-tools to filter out *__* MCP tools, got %q", call.Args[i+1])
+		}
+	}
+	for _, arg := range call.Args {
+		if strings.Contains(arg, "__") {
+			t.Fatalf("MCP *__* tool leaked into CLI args: %v", call.Args)
+		}
+	}
+
+	envMap := make(map[string]string, len(call.Env))
+	for _, kv := range call.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap[envTaskID] != taskID {
+		t.Fatalf("expected %s=%q in child env, got %q", envTaskID, taskID, envMap[envTaskID])
+	}
+	if envMap[envCallerAgent] != "coder" {
+		t.Fatalf("expected %s=coder in child env, got %q", envCallerAgent, envMap[envCallerAgent])
+	}
+	if envMap[envMCPTools] != "resource__read_chunk,kb__*,task__handoff" {
+		t.Fatalf("expected isolated %s in child env, got %q", envMCPTools, envMap[envMCPTools])
+	}
+	if envMap[envWorkspace] != wsDir {
+		t.Fatalf("expected %s=%q in child env, got %q", envWorkspace, wsDir, envMap[envWorkspace])
+	}
+	tok := envMap[envCallerToken]
+	if !strings.HasPrefix(tok, callerTokenPrefix) || tok == "spoofed-ambient-token" {
+		t.Fatalf("expected freshly minted %s starting with %q, got %q", envCallerToken, callerTokenPrefix, tok)
+	}
+}

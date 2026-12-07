@@ -79,11 +79,22 @@ type runtimeDeps struct {
 	host            *pluginhost.Host
 	mcp             *mcp.Manager
 	tools           sdk.ToolProvider
+	handoffs        *kernel.TaskHandoffToolProvider
 	kbVaults        []knowledge.VaultProvider
 	kbRetriever     kernel.KnowledgeRetriever
 	kbPromoter      kernel.KBPromoter
 	kbDraftProposer kernel.KBDraftProposer
 	kbGraduator     kernel.KBGraduator
+}
+
+func (r *runtimeDeps) toolProvider() sdk.ToolProvider {
+	if r == nil {
+		return nil
+	}
+	if r.tools != nil {
+		return r.tools
+	}
+	return r.mcp
 }
 
 func (r *runtimeDeps) newEngine() *kernel.Engine {
@@ -99,6 +110,42 @@ func (r *runtimeDeps) newEngine() *kernel.Engine {
 	}
 	if r.kbGraduator != nil {
 		eng.SetKBGraduator(r.kbGraduator)
+	}
+	if r.handoffs != nil {
+		cfgRef := r.cfg
+		r.handoffs.SetWakeupFunc(func(wakeCtx context.Context, receipt kernel.HandoffDispatchReceipt) error {
+			text := fmt.Sprintf("Task %s handed off from %s (role=%s): %s", receipt.TaskID, receipt.FromAgent, receipt.Role, receipt.Summary)
+			if cfgRef != nil {
+				if ag, ok := cfgRef.Agents[receipt.ToAgent]; ok && strings.TrimSpace(ag.RoutePrefix) != "" {
+					text = strings.TrimSpace(ag.RoutePrefix) + " " + text
+				}
+			}
+			ch := strings.TrimSpace(receipt.Channel)
+			if ch == "" {
+				ch = "handoff"
+			}
+			actor := strings.TrimSpace(receipt.FromAgent)
+			if actor == "" {
+				actor = "handoff"
+			}
+			_, hErr := eng.HandleEvent(wakeCtx, sdk.Event{
+				ID:        "handoff:" + receipt.ReceiptID,
+				RequestID: receipt.RequestID,
+				Channel:   ch,
+				ActorID:   actor,
+				Kind:      "trigger",
+				Text:      text,
+				Metadata: map[string]string{
+					"task_id":            receipt.TaskID,
+					"handoff_receipt_id": receipt.ReceiptID,
+					"from_agent":         receipt.FromAgent,
+					"to_agent":           receipt.ToAgent,
+					"handoff_role":       receipt.Role,
+				},
+				Timestamp: time.Now().UTC(),
+			})
+			return hErr
+		})
 	}
 	if r.cfg != nil && (r.cfg.Web.Enabled || strings.TrimSpace(r.cfg.Web.PublicURL) != "") {
 		cfgRef := r.cfg
@@ -244,6 +291,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 	var (
 		tools           sdk.ToolProvider = mcpMgr
 		toolProviders                    = []sdk.ToolProvider{mcpMgr}
+		handoffs        *kernel.TaskHandoffToolProvider
 		kbVaults        []knowledge.VaultProvider
 		kbRetriever     kernel.KnowledgeRetriever
 		kbPromoter      kernel.KBPromoter
@@ -257,6 +305,8 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		toolProviders = append(toolProviders, hbTools)
 	}
 	if hoTools := kernel.NewTaskHandoffToolProvider(st, st, cfg.Gate.EffectiveMaxHandoffHops()); hoTools != nil {
+		hoTools.SetDataDir(cfg.Workspace.DataDir)
+		handoffs = hoTools
 		toolProviders = append(toolProviders, hoTools)
 	}
 	if srTools := pluginhost.NewSkillReferenceToolProvider(cfg.Workspace.PluginsDir); srTools != nil {
@@ -305,6 +355,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		host:            host,
 		mcp:             mcpMgr,
 		tools:           tools,
+		handoffs:        handoffs,
 		kbVaults:        kbVaults,
 		kbRetriever:     kbRetriever,
 		kbPromoter:      kbPromoter,
@@ -353,7 +404,9 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 		host.MountExecutor(orca.New(*cfg.Executors.Orca), "adapter")
 	}
 	if piCfg, mountPi := resolvePiMountConfig(cfg); mountPi {
-		host.MountExecutor(piadapter.New(piCfg, cfg.WorkspaceRoot, st), "adapter")
+		piExec := piadapter.New(piCfg, cfg.WorkspaceRoot, st)
+		piExec.SetCallerTokenMinter(kernel.NewCallerTokenMinter(cfg.Workspace.DataDir))
+		host.MountExecutor(piExec, "adapter")
 	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
 		fc := feishu.NewChannel(*cfg.Channels.Feishu)

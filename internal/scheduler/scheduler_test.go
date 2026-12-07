@@ -22,6 +22,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -883,5 +884,167 @@ func TestDeferredReplayerJobOverlappingInFlightFailingAttemptDoesNotRetire(t *te
 	pendingAfterRecover, err := st.ListPendingDeferredEvents(ctx, 10)
 	if err != nil || len(pendingAfterRecover) != 0 {
 		t.Fatalf("expected 0 pending deferred events after recovery, got %+v err=%v", pendingAfterRecover, err)
+	}
+}
+
+func TestCronScheduleTimezoneMatchingAndNext(t *testing.T) {
+	// 1. Standard 5-field expression in Asia/Shanghai (UTC+8): 09:30 weekdays (mon-fri).
+	schedSH, err := ParseCronWithTimezone("30 9 * * mon-fri", "Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("ParseCronWithTimezone(Asia/Shanghai) failed: %v", err)
+	}
+	// Monday 2026-12-07 01:30 UTC == Monday 2026-12-07 09:30 CST (Asia/Shanghai) -> match!
+	matchUTC := time.Date(2026, 12, 7, 1, 30, 0, 0, time.UTC)
+	if !schedSH.Matches(matchUTC) {
+		t.Fatalf("expected %s to match 30 9 * * mon-fri in Asia/Shanghai", matchUTC)
+	}
+	// Saturday 2026-12-12 01:30 UTC == Saturday 09:30 CST -> no match!
+	satUTC := time.Date(2026, 12, 12, 1, 30, 0, 0, time.UTC)
+	if schedSH.Matches(satUTC) {
+		t.Fatalf("expected Saturday %s NOT to match mon-fri", satUTC)
+	}
+	// Next after Friday 2026-12-11 09:30 CST (01:30 UTC) jumps over weekend to Monday 2026-12-14 09:30 CST (01:30 UTC).
+	friMatchUTC := time.Date(2026, 12, 11, 1, 30, 0, 0, time.UTC)
+	nextMon := schedSH.Next(friMatchUTC)
+	wantMonUTC := time.Date(2026, 12, 14, 1, 30, 0, 0, time.UTC)
+	if !nextMon.Equal(wantMonUTC) {
+		t.Fatalf("expected Next after Friday to be %s, got %s", wantMonUTC, nextMon)
+	}
+
+	// 2. Half-hour offset timezone (Asia/Kolkata, UTC+5:30): Next must align to local wall-clock :00!
+	schedIST, err := ParseCronWithTimezone("0 */2 * * *", "Asia/Kolkata")
+	if err != nil {
+		t.Fatalf("ParseCronWithTimezone(Asia/Kolkata) failed: %v", err)
+	}
+	// 2026-12-07 03:45 UTC == 2026-12-07 09:15 IST -> next match is 10:00 IST == 04:30 UTC.
+	nextIST := schedIST.Next(time.Date(2026, 12, 7, 3, 45, 0, 0, time.UTC))
+	wantISTinUTC := time.Date(2026, 12, 7, 4, 30, 0, 0, time.UTC)
+	if !nextIST.Equal(wantISTinUTC) {
+		t.Fatalf("expected Next in Asia/Kolkata to be %s (10:00 IST), got %s", wantISTinUTC, nextIST.UTC())
+	}
+
+	// 3. Vixie DOM + DOW union semantics: "0 0 15 * 1" matches both 15th of month AND Mondays.
+	schedUnion, err := ParseCron("0 0 15 * 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !schedUnion.Matches(time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)) { // Monday Dec 7
+		t.Fatal("expected Monday Dec 7 to match 0 0 15 * 1")
+	}
+	if !schedUnion.Matches(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)) { // Tuesday Dec 15
+		t.Fatal("expected 15th Dec 15 to match 0 0 15 * 1")
+	}
+	if schedUnion.Matches(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)) { // Wednesday Dec 16
+		t.Fatal("expected Wednesday Dec 16 NOT to match 0 0 15 * 1")
+	}
+
+	// 4. Reject invalid cron expressions and invalid timezones.
+	invalidCases := []struct {
+		expr string
+		tz   string
+	}{
+		{"", "UTC"},
+		{"* * * *", "UTC"},
+		{"* * * * * *", "UTC"},
+		{"60 * * * *", "UTC"},
+		{"*/0 * * * *", "UTC"},
+		{"5-1 * * * *", "UTC"},
+		{"* * * * *", "Mars/Olympus"},
+	}
+	for _, tc := range invalidCases {
+		if _, badErr := ParseCronWithTimezone(tc.expr, tc.tz); !errors.Is(badErr, errcode.ErrParamInvalid) && !errors.Is(badErr, errcode.ErrParamMissing) {
+			t.Errorf("ParseCronWithTimezone(%q, %q) expected invalid/missing error, got %v", tc.expr, tc.tz, badErr)
+		}
+	}
+}
+
+func TestCronRunnerOverlapGuardAndAgentWakeup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct OverlapGuard verification.
+	var guard OverlapGuard
+	rel1, ok1 := guard.TryAcquire("daily_brief")
+	if !ok1 {
+		t.Fatal("expected first OverlapGuard acquire to succeed")
+	}
+	if _, ok2 := guard.TryAcquire("daily_brief"); ok2 {
+		t.Fatal("expected overlapping OverlapGuard acquire on same key to be skipped")
+	}
+	rel1()
+	rel3, ok3 := guard.TryAcquire("daily_brief")
+	if !ok3 {
+		t.Fatal("expected OverlapGuard acquire after release to succeed")
+	}
+	rel3()
+
+	// 2. Concurrent Runner.RunOnce + RunDueCron skips overlapping execution via OverlapGuard.
+	runner := NewRunner(nil, nil, nil, time.Hour)
+	started := make(chan struct{})
+	releaseRun := make(chan struct{})
+	var runs atomic.Int32
+	if err := runner.RegisterCron(CronJobSpec{
+		Name:     "slow_cron",
+		Schedule: "*/5 * * * *",
+		Timezone: "Asia/Shanghai",
+		Fn: func(_ context.Context, _ bool) (sdk.JobResult, error) {
+			if runs.Add(1) == 1 {
+				close(started)
+				<-releaseRun
+			}
+			return sdk.JobResult{Changed: 1, Summary: "ran"}, nil
+		},
+	}); err != nil {
+		t.Fatalf("RegisterCron failed: %v", err)
+	}
+
+	list := runner.List()
+	if len(list) != 1 || list[0].Cron != "*/5 * * * *" || list[0].Timezone != "Asia/Shanghai" {
+		t.Fatalf("unexpected cron job listing: %+v", list)
+	}
+
+	firstDone := make(chan sdk.JobResult, 1)
+	go func() {
+		res, _ := runner.RunOnce(ctx, "slow_cron", false)
+		firstDone <- res
+	}()
+	<-started
+
+	// Trigger overlapping tick via RunDueCron at a matching minute -> must be skipped by OverlapGuard!
+	tickTime := time.Date(2026, 12, 7, 1, 5, 0, 0, time.UTC) // 09:05 CST
+	overlapResults, err := runner.RunDueCron(ctx, tickTime, false)
+	if err != nil {
+		close(releaseRun)
+		t.Fatalf("RunDueCron failed: %v", err)
+	}
+	if len(overlapResults) != 1 || !strings.Contains(overlapResults[0].Summary, "skipped") || runs.Load() != 1 {
+		close(releaseRun)
+		t.Fatalf("expected overlapping cron run skipped by OverlapGuard, got results=%+v runs=%d", overlapResults, runs.Load())
+	}
+
+	// Same minute invoked again is also deduplicated by minute watermark.
+	dupResults, err := runner.RunDueCron(ctx, tickTime.Add(20*time.Second), false)
+	if err != nil || len(dupResults) != 0 {
+		close(releaseRun)
+		t.Fatalf("expected duplicate trigger in same minute to be skipped, got %+v err=%v", dupResults, err)
+	}
+
+	close(releaseRun)
+	<-firstDone
+
+	// 3. NewAgentWakeupCronSpec wakes local agent on matching minute.
+	var wokenEvents []sdk.Event
+	wakeSpec := NewAgentWakeupCronSpec("morning_brief", "3 9 * * *", "UTC", "assistant", "Summarize daily inbox", "cron", "th-cron", func(_ context.Context, ev sdk.Event) error {
+		wokenEvents = append(wokenEvents, ev)
+		return nil
+	})
+	if err := runner.RegisterCron(wakeSpec); err != nil {
+		t.Fatalf("RegisterCron(wakeSpec) failed: %v", err)
+	}
+	wakeResults, err := runner.RunDueCron(ctx, time.Date(2026, 12, 7, 9, 3, 0, 0, time.UTC), false)
+	if err != nil || len(wakeResults) != 1 || wakeResults[0].Changed != 1 {
+		t.Fatalf("expected morning_brief wakeup run, got %+v err=%v", wakeResults, err)
+	}
+	if len(wokenEvents) != 1 || wokenEvents[0].Metadata["target_agent"] != "assistant" || wokenEvents[0].Text != "Summarize daily inbox" {
+		t.Fatalf("unexpected woken agent event: %+v", wokenEvents)
 	}
 }

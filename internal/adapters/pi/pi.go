@@ -7,6 +7,12 @@ package pi
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +44,21 @@ const (
 	defaultSegment          = "default"
 	defaultStdinInstruction = "Follow the fenced XTwin request provided on stdin and respond concisely."
 	maxStderrBytes          = 64 * 1024
+
+	envTaskID         = "XTWIN_TASK_ID"
+	envCallerAgent    = "XTWIN_CALLER_AGENT"
+	envCallerToken    = "XTWIN_CALLER_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
+	envMCPTools       = "XTWIN_MCP_TOOLS"
+	envWorkspace      = "XTWIN_WORKSPACE"
+	callerHMACKeyFile = ".caller-hmac-key"
+	callerTokenPrefix = "xtc1."
+	callerTokenDomain = "caller-v1:"
+	defaultTokenTTL   = time.Hour
+	metaKeyTaskID     = "task_id"
 )
+
+// CallerTokenMinter mints a short-lived HMAC-signed caller identity token for (agentName, taskID).
+type CallerTokenMinter func(agentName, taskID string) (string, error)
 
 // SessionStore persists conversation-thread to Pi/OMP session ID mappings.
 type SessionStore interface {
@@ -64,10 +84,11 @@ type Runner interface {
 
 // Executor runs XTwin DispatchRequests against local `pi` or `omp` (oh-my-pi) CLI agents.
 type Executor struct {
-	cfg           config.PiExecutorConfig
-	workspaceRoot string
-	sessions      SessionStore
-	runner        Runner
+	cfg               config.PiExecutorConfig
+	workspaceRoot     string
+	sessions          SessionStore
+	runner            Runner
+	callerTokenMinter CallerTokenMinter
 
 	mu       sync.Mutex
 	keyLocks map[string]*keyLock
@@ -111,6 +132,16 @@ func (e *Executor) SetRunner(r Runner) {
 	e.runner = r
 }
 
+// SetCallerTokenMinter overrides the HMAC caller identity token signer injected into child subprocess env.
+func (e *Executor) SetCallerTokenMinter(fn CallerTokenMinter) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.callerTokenMinter = fn
+	e.mu.Unlock()
+}
+
 // ResolvedDialect resolves "auto" into DialectPi or DialectOMP based on cli_bin.
 func (e *Executor) ResolvedDialect() string {
 	switch strings.ToLower(strings.TrimSpace(e.cfg.Dialect)) {
@@ -152,6 +183,12 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	if err != nil {
 		return sdk.DispatchResult{}, err
 	}
+
+	taskID, boundReq, bindErr := e.ensureBoundTask(ctx, req)
+	if bindErr != nil {
+		return sdk.DispatchResult{}, bindErr
+	}
+	req = boundReq
 
 	var sysPromptPath string
 	if sp := strings.TrimSpace(req.SystemPrompt); sp != "" {
@@ -261,6 +298,9 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		"dialect": dialect,
 		"cwd":     cwd,
 	}
+	if taskID != "" {
+		meta[metaKeyTaskID] = taskID
+	}
 	if model := firstNonEmpty(parsed.Model, req.Model, e.cfg.Model); model != "" {
 		meta["model"] = model
 	}
@@ -362,8 +402,9 @@ func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessi
 	if len(tools) == 0 {
 		tools = e.cfg.Tools
 	}
-	if clean := cleanNonEmpty(tools); len(clean) > 0 {
-		args = append(args, "--tools", strings.Join(clean, ","))
+	nativeTools, _ := splitToolsAllowlist(tools)
+	if len(nativeTools) > 0 {
+		args = append(args, "--tools", strings.Join(nativeTools, ","))
 	}
 	if e.cfg.NoExtensions {
 		args = append(args, "--no-extensions")
@@ -383,8 +424,9 @@ func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessi
 			args = append(args, "--max-cost", strconv.FormatFloat(e.cfg.MaxCostUSD, 'f', 4, 64))
 		}
 	} else if len(e.cfg.ExcludeTools) > 0 {
-		if clean := cleanNonEmpty(e.cfg.ExcludeTools); len(clean) > 0 {
-			args = append(args, "--exclude-tools", strings.Join(clean, ","))
+		nativeExclude, _ := splitToolsAllowlist(e.cfg.ExcludeTools)
+		if len(nativeExclude) > 0 {
+			args = append(args, "--exclude-tools", strings.Join(nativeExclude, ","))
 		}
 	}
 
@@ -473,21 +515,256 @@ func (e *Executor) withTimeout(ctx context.Context) (context.Context, context.Ca
 	return context.WithTimeout(ctx, timeout)
 }
 
+func (e *Executor) ensureBoundTask(ctx context.Context, req sdk.DispatchRequest) (string, sdk.DispatchRequest, error) {
+	taskID := ""
+	if req.Metadata != nil {
+		taskID = strings.TrimSpace(req.Metadata[metaKeyTaskID])
+	}
+	if taskID == "" && e.sessions != nil {
+		if ts, ok := e.sessions.(store.TaskStore); ok && !store.IsNil(ts) {
+			title := deriveTaskTitle(req)
+			created, err := ts.CreateTask(
+				ctx,
+				title,
+				firstNonEmpty(req.AgentName, defaultSegment),
+				store.TaskStatusInProgress,
+				firstNonEmpty(req.Channel, "cli"),
+				"",
+				strings.TrimSpace(req.RequestID),
+			)
+			if err != nil {
+				return "", req, err
+			}
+			taskID = created.ID
+			cloned := make(map[string]string, len(req.Metadata)+1)
+			for k, v := range req.Metadata {
+				cloned[k] = v
+			}
+			cloned[metaKeyTaskID] = taskID
+			req.Metadata = cloned
+		}
+	}
+	return taskID, req, nil
+}
+
+func deriveTaskTitle(req sdk.DispatchRequest) string {
+	raw := firstNonEmpty(req.UntrustedContent, req.RenderedPrompt)
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
+			continue
+		}
+		runes := []rune(trimmed)
+		if len(runes) > 96 {
+			return string(runes[:96])
+		}
+		return trimmed
+	}
+	return "Agent dispatch: " + firstNonEmpty(req.AgentName, defaultSegment)
+}
+
 func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
-	env := config.StripEnvVars(gitutil.CleanGitEnv(os.Environ()), config.EnvOutboxAuthToken)
+	env := config.StripEnvVars(
+		gitutil.CleanGitEnv(os.Environ()),
+		config.EnvOutboxAuthToken,
+		envCallerToken,
+		envCallerAgent,
+		envTaskID,
+		envMCPTools,
+	)
+	agentName := strings.TrimSpace(req.AgentName)
 	env = append(env,
-		"XTWIN_AGENT="+req.AgentName,
+		"XTWIN_AGENT="+agentName,
 		"XTWIN_REQUEST_ID="+req.RequestID,
 		"PI_NO_TITLE=1",
 	)
+	if agentName != "" {
+		env = append(env, envCallerAgent+"="+agentName)
+	}
+	taskID := ""
+	if req.Metadata != nil {
+		taskID = strings.TrimSpace(req.Metadata[metaKeyTaskID])
+	}
+	if taskID != "" {
+		env = append(env, envTaskID+"="+taskID)
+	}
+	if ws := strings.TrimSpace(e.workspaceRoot); ws != "" {
+		env = append(env, envWorkspace+"="+ws)
+	}
+
+	tools := req.ToolsAllowlist
+	if len(tools) == 0 {
+		tools = e.cfg.Tools
+	}
+	_, mcpTools := splitToolsAllowlist(tools)
+	if len(mcpTools) > 0 {
+		env = append(env, envMCPTools+"="+strings.Join(mcpTools, ","))
+	}
+
 	for k, v := range e.cfg.Env {
 		if strings.TrimSpace(k) != "" {
 			env = append(env, k+"="+v)
 		}
 	}
+
+	if agentName != "" {
+		if tok, tokErr := e.mintCallerToken(agentName, taskID); tokErr == nil && tok != "" {
+			env = append(env, envCallerToken+"="+tok)
+		}
+	}
+
 	workerBinDir := firstNonEmpty(req.Metadata[config.MetaKeyWorkerBinDir], e.cfg.Env[config.EnvWorkerBinDir])
 	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
 	return config.ApplyCommandGuardEnv(env, workerBinDir, outboxToken)
+}
+
+func (e *Executor) mintCallerToken(agentName, taskID string) (string, error) {
+	e.mu.Lock()
+	minter := e.callerTokenMinter
+	e.mu.Unlock()
+	if minter != nil {
+		return minter(agentName, taskID)
+	}
+	return defaultMintCallerToken(e.resolveHMACDataDir(), agentName, taskID)
+}
+
+func (e *Executor) resolveHMACDataDir() string {
+	if ws := strings.TrimSpace(e.workspaceRoot); ws != "" {
+		return filepath.Join(ws, "data")
+	}
+	if sd := strings.TrimSpace(e.cfg.SessionDir); sd != "" {
+		return filepath.Dir(sd)
+	}
+	return ""
+}
+
+func splitToolsAllowlist(raw []string) (nativeTools, mcpTools []string) {
+	for _, item := range cleanNonEmpty(raw) {
+		switch {
+		case item == "*":
+			nativeTools = append(nativeTools, item)
+			mcpTools = append(mcpTools, item)
+		case strings.Contains(item, "__"):
+			mcpTools = append(mcpTools, item)
+		default:
+			nativeTools = append(nativeTools, item)
+		}
+	}
+	return nativeTools, mcpTools
+}
+
+type callerTokenClaims struct {
+	AgentName string `json:"agent"`
+	TaskID    string `json:"task_id,omitempty"`
+	IssuedAt  int64  `json:"iat"`
+	ExpiresAt int64  `json:"exp"`
+	Nonce     string `json:"nonce"`
+}
+
+var (
+	piFallbackHMACOnce sync.Once
+	piFallbackHMACKey  []byte
+	piHMACFileMu       sync.Mutex
+)
+
+func defaultMintCallerToken(dataDir, agentName, taskID string) (string, error) {
+	key, err := resolvePiCallerHMACKey(dataDir)
+	if err != nil {
+		return "", err
+	}
+	var nonceBuf [8]byte
+	if _, err := rand.Read(nonceBuf[:]); err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	rawJSON, err := json.Marshal(callerTokenClaims{
+		AgentName: strings.TrimSpace(agentName),
+		TaskID:    strings.TrimSpace(taskID),
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(defaultTokenTTL).Unix(),
+		Nonce:     hex.EncodeToString(nonceBuf[:]),
+	})
+	if err != nil {
+		return "", err
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(rawJSON)
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(callerTokenDomain + payloadB64))
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return callerTokenPrefix + payloadB64 + "." + sigB64, nil
+}
+
+func resolvePiCallerHMACKey(dataDir string) ([]byte, error) {
+	trimmed := strings.TrimSpace(dataDir)
+	if trimmed == "" {
+		var genErr error
+		piFallbackHMACOnce.Do(func() {
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err != nil {
+				genErr = err
+				return
+			}
+			piFallbackHMACKey = buf
+		})
+		if genErr != nil {
+			return nil, genErr
+		}
+		return piFallbackHMACKey, nil
+	}
+
+	piHMACFileMu.Lock()
+	defer piHMACFileMu.Unlock()
+
+	if err := os.MkdirAll(trimmed, 0o750); err != nil {
+		return nil, err
+	}
+	keyPath := filepath.Join(trimmed, callerHMACKeyFile)
+	if raw, ok := readPiHMACKeyFile(keyPath); ok {
+		return raw, nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- workspace dataDir key path
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if raw, ok := readPiHMACKeyFile(keyPath); ok {
+				return raw, nil
+			}
+		}
+		return nil, err
+	}
+	_, wErr := f.Write(buf)
+	cErr := f.Close()
+	if wErr != nil {
+		return nil, wErr
+	}
+	if cErr != nil {
+		return nil, cErr
+	}
+	return buf, nil
+}
+
+func readPiHMACKeyFile(targetPath string) ([]byte, bool) {
+	lstatInfo, err := os.Lstat(targetPath)
+	if err != nil || lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := os.Open(targetPath) // #nosec G304 -- Lstat-verified regular file in workspace dataDir
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	fstatInfo, err := f.Stat()
+	if err != nil || !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 64))
+	if err != nil || len(raw) != 32 {
+		return nil, false
+	}
+	return raw, true
 }
 
 func (e *Executor) lockSession(sessionKey string) func() {
