@@ -117,7 +117,7 @@ func (g *Governor) GenerateIndex(ctx context.Context, vaultID, actor string) (In
 	rows := make([]catalogRow, 0, len(files))
 
 	for _, f := range files {
-		if isCatalogIndexPath(f.RelPath) {
+		if IsCatalogIndexPath(f.RelPath) {
 			continue
 		}
 		if draftsDir != publishedDir && isPathInsideDir(f.RelPath, draftsDir) {
@@ -322,7 +322,7 @@ func (g *Governor) QueueGraduations(ctx context.Context, req GraduateRequest) (G
 				return GraduatePlan{}, listErr
 			}
 			for _, n := range allNotes {
-				if n.Status != store.KBStatusPublished || isCatalogIndexPath(n.RelPath) {
+				if n.Status != store.KBStatusPublished || IsCatalogIndexPath(n.RelPath) {
 					continue
 				}
 				if hitMap[n.ID] >= int64(minHits) {

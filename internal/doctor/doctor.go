@@ -719,13 +719,16 @@ func checkKBIndexFreshness(ctx context.Context, cfg *config.Config, st Store) sd
 			continue
 		}
 
-		totalFiles += len(files)
 		existingMap := make(map[string]store.KBNote, len(existingNotes))
 		for _, n := range existingNotes {
 			existingMap[n.RelPath] = n
 		}
 		seen := make(map[string]struct{}, len(files))
 		for _, vf := range files {
+			if knowledge.IsCatalogIndexPath(vf.RelPath) {
+				continue
+			}
+			totalFiles++
 			seen[vf.RelPath] = struct{}{}
 			prev, ok := existingMap[vf.RelPath]
 			if !ok || prev.FileModTimeNS != vf.ModTimeNS || (vf.ContentSHA256 != "" && prev.ContentSHA256 != vf.ContentSHA256) {

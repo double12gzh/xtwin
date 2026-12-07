@@ -730,7 +730,7 @@ func (g *Governor) SupersedeNote(ctx context.Context, vaultID, oldRelPath, newRe
 
 	rewrittenFiles := 0
 	for _, f := range files {
-		if f.RelPath == cleanOld || f.RelPath == cleanNew || isCatalogIndexPath(f.RelPath) {
+		if f.RelPath == cleanOld || f.RelPath == cleanNew || IsCatalogIndexPath(f.RelPath) {
 			continue
 		}
 		other, readErr := vault.ReadFile(ctx, f.RelPath)

@@ -507,3 +507,71 @@ func TestDoctorPromptCharacterBudgetWarning(t *testing.T) {
 		t.Fatalf("expected kb_health HealthWarning reporting code_drift=1, got %#v", kbChk)
 	}
 }
+
+func TestDoctorKBIndexFreshnessSkipsCatalogIndexOnlyVault(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	vaultDir := filepath.Join(ws, "vault")
+	if err := os.MkdirAll(vaultDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, knowledge.CatalogIndexRelPath), []byte("# Catalog\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Preset:     config.PresetSolo,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-kb-catalog-only",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Description: "demo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults: []config.VaultConfig{
+				{
+					ID:       "default",
+					Mode:     config.VaultModeLocal,
+					RootPath: vaultDir,
+				},
+			},
+		},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Verify SyncVault also ignores _index.md (kb_notes remains empty) and checkKBIndexFreshness reports healthy.
+	vaults, _, err := knowledge.BuildVaults(cfg.Knowledge, knowledge.WithGitStore(st), knowledge.WithGitDataDir(cfg.Workspace.DataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := knowledge.NewConfiguredSyncer(st, cfg.Knowledge)
+	if _, syncErr := syncer.SyncVault(ctx, vaults[0], false); syncErr != nil {
+		t.Fatal(syncErr)
+	}
+
+	notes, err := st.ListKBNotes(ctx, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 0 {
+		t.Fatalf("expected kb_notes to stay empty for _index.md-only vault, got %d", len(notes))
+	}
+
+	rep := checkKBIndexFreshness(ctx, cfg, st)
+	if rep.State != sdk.HealthHealthy {
+		t.Fatalf("expected kb_index_freshness healthy for _index.md-only vault, got %#v", rep)
+	}
+	if !strings.Contains(rep.Detail, "0 file(s), 0 indexed note(s)") {
+		t.Fatalf("expected 0 file(s) and 0 indexed note(s) in detail, got %q", rep.Detail)
+	}
+}

@@ -325,7 +325,7 @@ func (l *Linter) lintVault(ctx context.Context, vault VaultProvider, now time.Ti
 				summary.ExpiredNotes++
 			}
 			if len(l.codeRoots) > 0 &&
-				!isCatalogIndexPath(vf.RelPath) &&
+				!IsCatalogIndexPath(vf.RelPath) &&
 				doc.Frontmatter.Status != store.KBStatusArchived &&
 				doc.Frontmatter.Status != store.KBStatusSuperseded {
 				codeRefs := ExtractDocumentCodeRefs(doc)
