@@ -266,6 +266,14 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			prevAgent := route.AgentName
 			route.AgentName = resolvedName
 			route.Label = resolvedLabel
+			if e.router != nil {
+				if allowed, explicit := e.router.AgentAutoReplyPolicy(route.AgentName); explicit {
+					v := allowed
+					route.AutoReply = &v
+				} else {
+					route.AutoReply = nil
+				}
+			}
 			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, route.AgentName, "ok",
 				fmt.Sprintf("before_route hook overrode agent from %q to %q", prevAgent, route.AgentName),
 				time.Since(start).Milliseconds())
@@ -280,6 +288,14 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
+	if route.AutoReply != nil {
+		if *route.AutoReply {
+			meta[MetaKeyAutoReply] = metaFlagTrue
+		} else {
+			meta[MetaKeyAutoReply] = metaFlagFalse
+		}
+	}
+	p.meta = meta
 	p.route = route
 
 	// Stage 3b: route-level observe shadow mode (zero LLM execution, zero approvals, zero external reply).
@@ -329,44 +345,50 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 
 	if followupTaskID, followupExtID := strings.TrimSpace(meta["followup_task_id"]), strings.TrimSpace(meta["followup_external_id"]); followupTaskID != "" || followupExtID != "" {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
-			e.startDeferredProgress(ctx, p)
-			wake := !strings.EqualFold(strings.TrimSpace(meta["wake"]), "false")
-			fRes, fErr := e.AppendTaskFollowup(ctx, FollowupTaskInput{
-				TaskID:     followupTaskID,
-				ExternalID: followupExtID,
-				Executor:   execImpl.Name(),
-				AgentName:  route.AgentName,
-				Channel:    ev.Channel,
-				ThreadID:   ev.ThreadID,
-				ActorID:    ev.ActorID,
-				Content:    untrusted,
-				Wake:       wake,
-				Metadata:   meta,
-			})
-			if fErr != nil {
-				return HandleResult{}, fErr
+			splitHandled, exit := e.evaluateFollowupGateStage(ctx, p, followupTaskID, followupExtID)
+			if exit != nil {
+				return exit.result, exit.err
 			}
-			p.executed = true
-			durationMS := time.Since(start).Milliseconds()
-			disp := sdk.DispatchResult{
-				Executor:     execImpl.Name(),
-				AgentName:    route.AgentName,
-				Output:       fRes.Output,
-				ExternalID:   fRes.ExternalID,
-				AsyncPending: true,
-				Metadata:     fRes.Metadata,
-				DurationMS:   durationMS,
+			if !splitHandled {
+				e.startDeferredProgress(ctx, p)
+				wake := !strings.EqualFold(strings.TrimSpace(meta["wake"]), "false")
+				fRes, fErr := e.AppendTaskFollowup(ctx, FollowupTaskInput{
+					TaskID:     followupTaskID,
+					ExternalID: followupExtID,
+					Executor:   execImpl.Name(),
+					AgentName:  route.AgentName,
+					Channel:    ev.Channel,
+					ThreadID:   ev.ThreadID,
+					ActorID:    ev.ActorID,
+					Content:    untrusted,
+					Wake:       wake,
+					Metadata:   meta,
+				})
+				if fErr != nil {
+					return HandleResult{}, fErr
+				}
+				p.executed = true
+				durationMS := time.Since(start).Milliseconds()
+				disp := sdk.DispatchResult{
+					Executor:     execImpl.Name(),
+					AgentName:    route.AgentName,
+					Output:       fRes.Output,
+					ExternalID:   fRes.ExternalID,
+					AsyncPending: true,
+					Metadata:     fRes.Metadata,
+					DurationMS:   durationMS,
+				}
+				return HandleResult{
+					RequestID:           ev.RequestID,
+					Status:              TaskStatusDispatched,
+					Route:               route,
+					Reply:               "",
+					SuppressSourceReply: true,
+					Dispatch:            &disp,
+					GateState:           &gate,
+					DurationMS:          durationMS,
+				}, nil
 			}
-			return HandleResult{
-				RequestID:           ev.RequestID,
-				Status:              TaskStatusDispatched,
-				Route:               route,
-				Reply:               "",
-				SuppressSourceReply: true,
-				Dispatch:            &disp,
-				GateState:           &gate,
-				DurationMS:          durationMS,
-			}, nil
 		}
 	}
 
@@ -401,8 +423,19 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 
 	output := dispRes.Output
 
-	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
-		return e.interceptRadarDMDraft(ctx, ev, route, gate, dispRes, output, meta, start)
+	liveGate := gate
+	if e.store != nil {
+		if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+			liveGate = gs
+		}
+	}
+
+	if e.shouldInterceptIntoDMDraft(ev, route, liveGate, meta) {
+		return e.interceptRadarDMDraft(ctx, ev, route, liveGate, dispRes, output, meta, start)
+	}
+
+	if exit := e.verifyPreSendMandateStage(ctx, ev, route, liveGate, meta, e.isExternalAutoReply(ev), start); exit != nil {
+		return exit.result, exit.err
 	}
 
 	durationMS := time.Since(start).Milliseconds()
@@ -414,7 +447,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		Route:      route,
 		Reply:      output,
 		Dispatch:   &dispRes,
-		GateState:  &gate,
+		GateState:  &liveGate,
 		DurationMS: durationMS,
 	}, nil
 }
@@ -759,17 +792,22 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 	if gate.RadarMode != "" && meta["radar_mode"] == "" {
 		meta["radar_mode"] = gate.RadarMode
 	}
+	if e.router != nil && strings.TrimSpace(meta[MetaKeyMandateFingerprint]) == "" {
+		if fp, ok := e.router.RouteMandateFingerprint(route.AgentName, gate); ok {
+			meta[MetaKeyMandateFingerprint] = fp
+		}
+	}
+	p.meta = meta
+	p.route = route
 
 	if ex := e.classifyAmbiguousIntent(ctx, p); ex != nil {
 		return ex
 	}
-	if ex := e.queueAllManualApproval(ctx, p); ex != nil {
+	e.applyCodeFixPolicyStage(ctx, p)
+	if ex := e.checkOpsEnvStage(ctx, p, false, ""); ex != nil {
 		return ex
 	}
-
-	p.meta = meta
-	p.route = route
-	return nil
+	return e.queueAllManualApproval(ctx, p)
 }
 
 // classifyAmbiguousIntent implements Stage 4b: the optional Stage-2 lightweight intent gate for
@@ -896,6 +934,9 @@ func (e *Engine) handleHelpOrStatusShortCircuit(ctx context.Context, p *dispatch
 	replyText := e.buildHelpOrStatusReply(ctx, ev, route, p.gate)
 	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 		return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, replyText, meta, "help_or_status_dm_draft", start)
+	}
+	if exit := e.verifyPreSendMandateStage(ctx, ev, route, p.gate, meta, e.isExternalAutoReply(ev), start); exit != nil {
+		return exit
 	}
 	durationMS := time.Since(start).Milliseconds()
 	e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
@@ -1228,6 +1269,9 @@ func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline
 			if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 				return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, replyDraft, meta, "kb_qa_hit_dm_draft", start)
 			}
+			if exit := e.verifyPreSendMandateStage(ctx, ev, route, p.gate, meta, e.isExternalAutoReply(ev), start); exit != nil {
+				return exit
+			}
 			durationMS := time.Since(start).Milliseconds()
 			e.recordAudit(ctx, ev.ActorID, "event.kb_qa_hit", route.AgentName, "ok",
 				fmt.Sprintf("intent=kb_qa confidence=%.2f zero_executor=true", verdict.Confidence), durationMS)
@@ -1356,6 +1400,9 @@ func (e *Engine) handleMissingClueGate(
 	promptText := buildMissingCluePrompt(e.cfg.Identity.ReplyPrefix, verdict.MissingClues)
 	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 		return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, promptText, meta, "missing_clue_dm_draft", start)
+	}
+	if exit := e.verifyPreSendMandateStage(ctx, ev, route, p.gate, meta, e.isExternalAutoReply(ev), start); exit != nil {
+		return exit
 	}
 
 	durationMS := time.Since(start).Milliseconds()
@@ -1727,6 +1774,7 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 
 	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	var hookMutatedText, hookMutatedMeta bool
 	if e.plugins != nil {
 		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
 			Stage:     sdk.HookStageBeforeDispatch,
@@ -1747,6 +1795,10 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 		}
 		if dec.MutatedText != "" {
 			untrusted = dec.MutatedText
+			hookMutatedText = true
+		}
+		if len(dec.ExtraMeta) > 0 {
+			hookMutatedMeta = true
 		}
 		mergeMap(meta, dec.ExtraMeta)
 		if dec.ShortCircuit {
@@ -1767,6 +1819,11 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 	}
 	p.untrusted = untrusted
 	p.meta = meta
+	if hookMutatedText || hookMutatedMeta {
+		if ex := e.checkOpsEnvStage(ctx, p, hookMutatedText, untrusted); ex != nil {
+			return ex
+		}
+	}
 	return nil
 }
 
@@ -1961,4 +2018,218 @@ func (e *Engine) completeAsyncDispatch(
 		GateState:           &gate,
 		DurationMS:          durationMS,
 	}, nil
+}
+
+// applyCodeFixPolicyStage enforces code_fix allowlist policy after Stage-2 intent classification
+// and records an audit entry whenever a code_fix request is downgraded to read-only triage.
+func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipeline) {
+	if e == nil || e.router == nil || p == nil {
+		return
+	}
+	if p.meta == nil {
+		p.meta = make(map[string]string)
+	}
+	evForPolicy := p.ev
+	evForPolicy.Text = nonEmpty(p.text, p.ev.Text)
+	evForPolicy.Metadata = p.meta
+
+	reqIntent := strings.TrimSpace(p.meta["intent"])
+	if reqIntent == "" && p.route.PolicyDowngraded && p.overrideAgent != "" {
+		reqIntent = IntentCodeFix
+	}
+	wasDowngraded := p.route.PolicyDowngraded
+	dec := e.router.ApplyCodeFixPolicy(evForPolicy, &p.route, p.meta, reqIntent)
+	if !dec.Downgraded && wasDowngraded && p.overrideAgent == "" {
+		p.route.ReadOnly = true
+		p.route.PolicyDowngraded = true
+		if p.route.PolicyReason == "" {
+			p.route.PolicyReason = ReasonCodeFixUnauthorizedDowngraded
+		}
+		p.meta[MetaKeyCodeFixDowngraded] = metaFlagTrue
+		p.meta[MetaKeyReadOnly] = metaFlagTrue
+		p.meta[MetaKeyCodeFixPolicyReason] = p.route.PolicyReason
+		delete(p.meta, MetaKeyStopBoundary)
+		delete(p.meta, MetaKeyAutoFixStopBoundary)
+	} else if dec.RequestedIntent != IntentCodeFix {
+		for k, v := range p.route.DispatchMetadata() {
+			if k == "intent" && p.meta["intent"] != "" {
+				continue
+			}
+			if strings.TrimSpace(p.meta[k]) == "" {
+				p.meta[k] = v
+			}
+		}
+	}
+	if dec.Downgraded || p.route.PolicyDowngraded {
+		reason := nonEmpty(dec.AuditReason, nonEmpty(p.route.PolicyReason, ReasonCodeFixUnauthorizedDowngraded))
+		e.recordAudit(ctx, p.ev.ActorID, "event.code_fix_downgrade", p.route.AgentName, "downgraded", reason, time.Since(p.start).Milliseconds())
+	}
+}
+
+// checkOpsEnvStage enforces allowed_ops_envs and hard-blocks prod/production automated ops mutations.
+func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useOverrideText bool, overrideText string) *stageExit {
+	if e == nil || e.router == nil || p == nil {
+		return nil
+	}
+	evForOps := p.ev
+	if useOverrideText && strings.TrimSpace(overrideText) != "" {
+		evForOps.Text = overrideText
+	} else {
+		evForOps.Text = nonEmpty(p.text, p.ev.Text)
+	}
+	evForOps.Metadata = p.meta
+	if dec := e.router.CheckOpsEnv(evForOps, p.route.AgentName, ""); dec.Rejected {
+		durationMS := time.Since(p.start).Milliseconds()
+		e.recordAudit(ctx, p.ev.ActorID, "event.ops_env_blocked", p.route.AgentName, metricStatusGateBlocked, dec.Reason, durationMS)
+		reply := dec.Reason
+		if e.cfg != nil && strings.TrimSpace(e.cfg.Identity.ReplyPrefix) != "" {
+			reply = strings.TrimSpace(e.cfg.Identity.ReplyPrefix) + " " + reply
+		}
+		return &stageExit{
+			result: HandleResult{
+				RequestID:  p.ev.RequestID,
+				Status:     metricStatusGateBlocked,
+				Route:      p.route,
+				Reply:      reply,
+				GateState:  &p.gate,
+				DurationMS: durationMS,
+			},
+			err: dec.Err,
+		}
+	}
+	return nil
+}
+
+func (e *Engine) isExternalAutoReply(ev sdk.Event) bool {
+	if e != nil && e.isConfiguredOwner(ev.ActorID) {
+		return false
+	}
+	if isSource, _ := isRadarInterceptSource(ev); isSource {
+		return true
+	}
+	ch := strings.ToLower(strings.TrimSpace(ev.Channel))
+	return ch != "" && ch != controlChannelCLI && ch != controlChannelWeb
+}
+
+// verifyPreSendMandateStage re-verifies route Mandate state and recorded fingerprint prior to outbound auto-send.
+func (e *Engine) verifyPreSendMandateStage(
+	ctx context.Context,
+	ev sdk.Event,
+	route RouteResult,
+	gate store.GateState,
+	meta map[string]string,
+	requireAutoReply bool,
+	start time.Time,
+) *stageExit {
+	if e == nil || e.router == nil {
+		return nil
+	}
+	recordedFP := ""
+	if meta != nil {
+		recordedFP = strings.TrimSpace(meta[MetaKeyMandateFingerprint])
+	}
+	inCfg := false
+	if e.cfg != nil {
+		_, inCfg = lookupAgentConfigCaseInsensitive(e.cfg.Agents, route.AgentName)
+	}
+	if recordedFP == "" && !inCfg {
+		return nil
+	}
+	res, err := e.router.VerifyPreSendMandate(route.AgentName, gate, recordedFP, requireAutoReply)
+	if err != nil {
+		durationMS := time.Since(start).Milliseconds()
+		action := "event.mandate_blocked"
+		if errors.Is(err, errcode.ErrFingerprintMismatch) {
+			action = "event.fingerprint_mismatch"
+		}
+		reason := logger.RedactSecrets(nonEmpty(res.Reason, err.Error()))
+		e.recordAudit(ctx, ev.ActorID, action, route.AgentName, metricStatusGateBlocked, reason, durationMS)
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              metricStatusGateBlocked,
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &gate,
+				DurationMS:          durationMS,
+			},
+			err: err,
+		}
+	}
+	return nil
+}
+
+// evaluateFollowupGateStage applies the deterministic three-state followup gate before appending
+// to an active external orchestrator task. Returns splitHandled=true when a conflicting followup
+// was split into a new task and should proceed through fresh dispatch rather than AppendTaskFollowup.
+func (e *Engine) evaluateFollowupGateStage(
+	ctx context.Context,
+	p *dispatchPipeline,
+	followupTaskID string,
+	followupExtID string,
+) (splitHandled bool, exit *stageExit) {
+	if e == nil || p == nil || e.store == nil {
+		return false, nil
+	}
+	task, hasTask := e.lookupAsyncTask(ctx, followupTaskID, followupExtID)
+	if !hasTask || isTerminalStage2TaskStatus(task.Status) {
+		return false, nil
+	}
+	asyncCtx, _ := e.loadAsyncDispatchContext(ctx, task.ID)
+	cand := FollowupCandidateTask{
+		TaskID:      task.ID,
+		ExternalID:  nonEmpty(task.ExternalID, asyncCtx.ExternalID),
+		Title:       task.Title,
+		Description: asyncCtx.OriginalText,
+		ActorID:     asyncCtx.ActorID,
+		ThreadID:    nonEmpty(asyncCtx.SourceChatID, asyncCtx.ThreadID),
+		Metadata:    asyncCtx.Metadata,
+	}
+	if strings.TrimSpace(asyncCtx.SourceMessageID) != "" {
+		cand.MessageIDs = []string{strings.TrimSpace(asyncCtx.SourceMessageID)}
+	}
+	evForGate := p.ev
+	evForGate.Text = nonEmpty(p.text, p.ev.Text)
+	evForGate.Metadata = p.meta
+
+	dec := EvaluateFollowupGate(evForGate, cand)
+	switch dec.Verdict {
+	case FollowupVerdictResolvedOrIgnore:
+		if _, err := ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand); err != nil {
+			return false, &stageExit{err: err}
+		}
+		return false, &stageExit{
+			result: HandleResult{
+				RequestID:           p.ev.RequestID,
+				Status:              "ignored",
+				Route:               p.route,
+				Reply:               "",
+				SuppressSourceReply: true,
+				GateState:           &p.gate,
+				DurationMS:          time.Since(p.start).Milliseconds(),
+			},
+		}
+
+	case FollowupVerdictNewTopic:
+		if len(dec.ConflictingIDs) == 0 {
+			return false, nil
+		}
+		applied, err := ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand)
+		if err != nil {
+			return false, &stageExit{err: err}
+		}
+		if p.meta == nil {
+			p.meta = make(map[string]string, 4)
+		}
+		delete(p.meta, "followup_task_id")
+		delete(p.meta, "followup_external_id")
+		p.meta["split_from_task_id"] = task.ID
+		if applied.SplitTaskID != "" {
+			p.meta["task_id"] = applied.SplitTaskID
+		}
+		return true, nil
+
+	default:
+		return false, nil
+	}
 }

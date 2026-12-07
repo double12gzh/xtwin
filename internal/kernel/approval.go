@@ -362,8 +362,10 @@ func (e *Engine) resolveChannel(preferred string) sdk.Channel {
 }
 
 func (e *Engine) verifyApprovalExecutionAllowed(ctx context.Context, apr store.Approval, actorID string, start time.Time) error {
+	var gs store.GateState
 	if e.store != nil {
-		gs, gsErr := e.store.GetGateState(ctx)
+		var gsErr error
+		gs, gsErr = e.store.GetGateState(ctx)
 		if gsErr != nil {
 			return gsErr
 		}
@@ -375,6 +377,25 @@ func (e *Engine) verifyApprovalExecutionAllowed(ctx context.Context, apr store.A
 	if e.resolveAgentAdmissionMode(apr.TargetAgent) == config.AdmissionModeObserve {
 		e.recordAudit(ctx, actorID, "approval.gate_blocked", apr.ID, approvalAuditDenied, "agent admission_mode is observe", time.Since(start).Milliseconds())
 		return errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("agent %q is in observe mode; switch admission_mode to active before executing approvals", apr.TargetAgent))
+	}
+	if !strings.EqualFold(apr.Kind, ApprovalKindKBPromote) && !strings.EqualFold(apr.Kind, ApprovalKindKBGraduate) && e.router != nil {
+		var payload ApprovalPayload
+		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+		recordedFP := strings.TrimSpace(payload.Metadata[MetaKeyMandateFingerprint])
+		inCfg := false
+		if e.cfg != nil {
+			_, inCfg = lookupAgentConfigCaseInsensitive(e.cfg.Agents, apr.TargetAgent)
+		}
+		if recordedFP != "" || inCfg {
+			if mRes, mErr := e.router.VerifyPreSendMandate(apr.TargetAgent, gs, recordedFP, false); mErr != nil {
+				action := "approval.mandate_blocked"
+				if errors.Is(mErr, errcode.ErrFingerprintMismatch) {
+					action = "approval.fingerprint_mismatch"
+				}
+				e.recordAudit(ctx, actorID, action, apr.ID, approvalAuditDenied, logger.RedactSecrets(nonEmpty(mRes.Reason, mErr.Error())), time.Since(start).Milliseconds())
+				return mErr
+			}
+		}
 	}
 	return nil
 }
