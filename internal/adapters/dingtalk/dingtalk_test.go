@@ -2207,3 +2207,55 @@ func TestDingTalkHasActorActivitySincePreservesOwnerSelfReply(t *testing.T) {
 		t.Fatalf("expected owner manual reply matched via sender_user_id to resolve, got active=%v actor=%q err=%v", active, actor, err)
 	}
 }
+
+func TestDingTalkPersonalTwinDefaultAITagFalse(t *testing.T) {
+	trueVal := true
+	falseVal := false
+
+	cases := []struct {
+		name    string
+		cfg     config.DingTalkChannelConfig
+		meta    map[string]string
+		wantTag string
+	}{
+		{
+			name:    "default_empty_send_as_nil_ai_tag_send",
+			cfg:     config.DingTalkChannelConfig{DefaultChatID: "cid_1"},
+			wantTag: "--ai-tag=false",
+		},
+		{
+			name:    "explicit_user_nil_ai_tag_reply",
+			cfg:     config.DingTalkChannelConfig{SendAs: "user", DefaultChatID: "cid_1"},
+			meta:    map[string]string{sdk.MetaKeyReplyTo: "msg_1"},
+			wantTag: "--ai-tag=false",
+		},
+		{
+			name:    "explicit_user_true_override",
+			cfg:     config.DingTalkChannelConfig{SendAs: "user", AITag: &trueVal, DefaultChatID: "cid_1"},
+			wantTag: "--ai-tag=true",
+		},
+		{
+			name:    "bot_nil_ai_tag_defaults_true",
+			cfg:     config.DingTalkChannelConfig{SendAs: "bot", RobotCode: "bot_1", DefaultChatID: "cid_1"},
+			wantTag: "--ai-tag=true",
+		},
+		{
+			name:    "bot_explicit_false_override",
+			cfg:     config.DingTalkChannelConfig{SendAs: "bot", RobotCode: "bot_1", AITag: &falseVal, DefaultChatID: "cid_1"},
+			meta:    map[string]string{sdk.MetaKeyReplyTo: "msg_2"},
+			wantTag: "--ai-tag=false",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildSendArgs(tc.cfg, "cid_1", "hello", tc.meta)
+			if err != nil {
+				t.Fatalf("BuildSendArgs failed: %v", err)
+			}
+			if !slices.Contains(args, tc.wantTag) {
+				t.Fatalf("expected %s in args %v", tc.wantTag, args)
+			}
+		})
+	}
+}

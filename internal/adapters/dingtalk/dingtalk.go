@@ -45,7 +45,9 @@ type AuditRecorder interface {
 const (
 	channelName            = "dingtalk"
 	eventKindAction        = "action"
+	eventKindCard          = "card"
 	eventKindReaction      = "reaction"
+	menuCommandPrefix      = "/menu"
 	eventTypeCardAction    = "user_card_action_triggered"
 	metaKeyConversationID  = "conversation_id"
 	metaKeyMessageID       = "message_id"
@@ -85,9 +87,14 @@ type Channel struct {
 	execFn              ExecFunc
 	replyPrefix         string
 	auditStore          AuditRecorder
+	cursorStore         store.CursorStore
 	nowFn               func() time.Time
 	cardPool            *CardPool
 	cardPoolPath        string
+	pollStatePath       string
+	pollMu              sync.Mutex
+	pollPersistMu       sync.Mutex
+	pollState           *pollPersistentState
 	activeChildPID      atomic.Int64
 	leaseIdleOverride   time.Duration
 	leaseMaxAgeOverride time.Duration
@@ -98,6 +105,12 @@ type Channel struct {
 	sentMsgIDs          map[string]struct{}
 	ownerMu             sync.RWMutex
 	ownerSet            map[string]struct{}
+	ownerUserID         string
+	ownerOpenID         string
+	aliasMu             sync.RWMutex
+	aliasGroups         map[string][]string
+	lastMenuActiveNano  atomic.Int64
+	droppedCache        *droppedMessageCache
 	localLocation       *time.Location
 	limiterMu           sync.RWMutex
 	subprocessLimiter   sdk.SubprocessAcquireFunc
@@ -115,11 +128,12 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 		cfg.ReplyMode = replyModeQuote
 	}
 	return &Channel{
-		cfg:        cfg,
-		bin:        ResolveDWSBinary(cfg.CLIBin),
-		nowFn:      func() time.Time { return time.Now().UTC() },
-		cardPool:   NewCardPool(maxActiveCards),
-		sentMsgIDs: make(map[string]struct{}),
+		cfg:          cfg,
+		bin:          ResolveDWSBinary(cfg.CLIBin),
+		nowFn:        func() time.Time { return time.Now().UTC() },
+		cardPool:     NewCardPool(maxActiveCards),
+		sentMsgIDs:   make(map[string]struct{}),
+		droppedCache: newDroppedMessageCache(defaultDroppedMessageTTL, defaultDroppedMessageMax),
 	}
 }
 
@@ -177,12 +191,16 @@ func (c *Channel) localLoc() *time.Location {
 	return nil
 }
 
-// SetAuditStore configures an AuditRecorder for rejected stale/skewed inbound control commands.
+// SetAuditStore configures an AuditRecorder for rejected stale/skewed inbound control commands
+// and automatically wires store.CursorStore if supported.
 func (c *Channel) SetAuditStore(st AuditRecorder) {
 	if c == nil {
 		return
 	}
 	c.auditStore = st
+	if cs, ok := st.(store.CursorStore); ok {
+		c.cursorStore = cs
+	}
 }
 
 // SetSubprocessLimiter configures a fallback OS subprocess slot limiter used when ctx carries none.
@@ -303,7 +321,7 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 	if replyMode == "" {
 		replyMode = replyModeQuote
 	}
-	aiTag := true
+	aiTag := sendAs == sendAsBot
 	if cfg.AITag != nil {
 		aiTag = *cfg.AITag
 	}
@@ -472,6 +490,13 @@ func (c *Channel) Listen(ctx context.Context, onEvent func(context.Context, sdk.
 		return err
 	}
 
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	bgWG := c.startPollingLoops(bgCtx, onEvent)
+	defer func() {
+		bgCancel()
+		bgWG.Wait()
+	}()
+
 	attempt := 0
 	for {
 		if ctx.Err() != nil {
@@ -635,6 +660,9 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	}
 	if !c.checkCommandFreshness(ctx, ev, hasTimestamp, now) {
 		return sdk.Event{}, false
+	}
+	if isMenuInteractionEvent(ev) {
+		c.RecordMenuInteractionAt(now)
 	}
 	if strings.EqualFold(strings.TrimSpace(c.cfg.ListenKind), kindAtMe) &&
 		ev.Kind != eventKindReaction &&
@@ -995,8 +1023,8 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 				ActorID:   actorID,
 				ActorName: actorName,
 				ThreadID:  cid,
-				Kind:      "card",
-				Text:      "/menu " + menuIntentID,
+				Kind:      eventKindCard,
+				Text:      menuCommandPrefix + " " + menuIntentID,
 				Metadata:  meta,
 				Timestamp: ts,
 			}, true
@@ -1015,7 +1043,7 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 			ActorID:   actorID,
 			ActorName: actorName,
 			ThreadID:  cid,
-			Kind:      "card",
+			Kind:      eventKindCard,
 			Text:      outcome,
 			Metadata:  meta,
 			Timestamp: ts,
@@ -2104,8 +2132,9 @@ func (c *Channel) EnrichEvent(ctx context.Context, ev sdk.Event) (sdk.Event, boo
 	}
 	limit := c.cfg.EffectiveContextWindowMessages()
 	if limit <= 0 ||
+		strings.TrimSpace(ev.Metadata[sdk.MetaKeyContextWindow]) != "" ||
 		ev.Kind == eventKindAction ||
-		ev.Kind == "card" ||
+		ev.Kind == eventKindCard ||
 		ev.Kind == eventKindReaction ||
 		strings.HasPrefix(strings.TrimSpace(ev.Text), "/") ||
 		!strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {

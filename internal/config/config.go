@@ -222,25 +222,38 @@ type TelegramChannelConfig struct {
 
 // DingTalkChannelConfig configures the optional built-in DingTalk Channel backed strictly by `dws` CLI.
 type DingTalkChannelConfig struct {
-	Enabled               bool     `json:"enabled" yaml:"enabled"`
-	CLIBin                string   `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
-	Profile               string   `json:"profile,omitempty" yaml:"profile,omitempty"`
-	ListenKind            string   `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
-	Events                []string `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
-	TargetChatID          string   `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
-	TargetUserID          string   `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
-	DefaultChatID         string   `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
-	SendAs                string   `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
-	RobotCode             string   `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
-	ReplyMode             string   `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
-	AITag                 *bool    `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
-	MaxCommandAge         string   `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
-	StreamIdleTimeout     string   `json:"stream_idle_timeout,omitempty" yaml:"stream_idle_timeout,omitempty"`
-	StreamMaxAge          string   `json:"stream_max_age,omitempty" yaml:"stream_max_age,omitempty"`
-	CheckEventBus         bool     `json:"check_event_bus,omitempty" yaml:"check_event_bus,omitempty"`
-	RadarPollHistory      bool     `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
-	DisableAutoRadarPoll  *bool    `json:"disable_auto_radar_poll,omitempty" yaml:"disable_auto_radar_poll,omitempty"`
-	ContextWindowMessages int      `json:"context_window_messages,omitempty" yaml:"context_window_messages,omitempty"`
+	Enabled                bool                `json:"enabled" yaml:"enabled"`
+	CLIBin                 string              `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Profile                string              `json:"profile,omitempty" yaml:"profile,omitempty"`
+	ListenKind             string              `json:"listen_kind,omitempty" yaml:"listen_kind,omitempty"` // at-me | sender | group | all-direct | all-group
+	Events                 []string            `json:"events,omitempty" yaml:"events,omitempty"`           // explicit dws event consume keys
+	TargetChatID           string              `json:"target_chat_id,omitempty" yaml:"target_chat_id,omitempty"`
+	TargetUserID           string              `json:"target_user_id,omitempty" yaml:"target_user_id,omitempty"`
+	DefaultChatID          string              `json:"default_chat_id,omitempty" yaml:"default_chat_id,omitempty"`
+	SendAs                 string              `json:"send_as,omitempty" yaml:"send_as,omitempty"`       // user | bot
+	RobotCode              string              `json:"robot_code,omitempty" yaml:"robot_code,omitempty"` // required when send_as=bot
+	ReplyMode              string              `json:"reply_mode,omitempty" yaml:"reply_mode,omitempty"` // quote | send
+	AITag                  *bool               `json:"ai_tag,omitempty" yaml:"ai_tag,omitempty"`
+	MaxCommandAge          string              `json:"max_command_age,omitempty" yaml:"max_command_age,omitempty"`
+	StreamIdleTimeout      string              `json:"stream_idle_timeout,omitempty" yaml:"stream_idle_timeout,omitempty"`
+	StreamMaxAge           string              `json:"stream_max_age,omitempty" yaml:"stream_max_age,omitempty"`
+	CheckEventBus          bool                `json:"check_event_bus,omitempty" yaml:"check_event_bus,omitempty"`
+	RadarPollHistory       bool                `json:"radar_poll_history,omitempty" yaml:"radar_poll_history,omitempty"`
+	DisableAutoRadarPoll   *bool               `json:"disable_auto_radar_poll,omitempty" yaml:"disable_auto_radar_poll,omitempty"`
+	ContextWindowMessages  int                 `json:"context_window_messages,omitempty" yaml:"context_window_messages,omitempty"`
+	AliasGroups            map[string][]string `json:"alias_groups,omitempty" yaml:"alias_groups,omitempty"`
+	GlobalMentionAliases   []string            `json:"global_mention_aliases,omitempty" yaml:"global_mention_aliases,omitempty"`
+	PollAliasInterval      string              `json:"poll_alias_interval,omitempty" yaml:"poll_alias_interval,omitempty"`
+	PollAliasWindow        string              `json:"poll_alias_window,omitempty" yaml:"poll_alias_window,omitempty"`
+	PollAliasLimit         int                 `json:"poll_alias_limit,omitempty" yaml:"poll_alias_limit,omitempty"`
+	MenuCooldown           string              `json:"menu_cooldown,omitempty" yaml:"menu_cooldown,omitempty"`
+	PollOwnerDM            *bool               `json:"poll_owner_dm,omitempty" yaml:"poll_owner_dm,omitempty"`
+	OwnerDMConversationID  string              `json:"owner_dm_conversation_id,omitempty" yaml:"owner_dm_conversation_id,omitempty"`
+	PollOwnerDMMinInterval string              `json:"poll_owner_dm_min_interval,omitempty" yaml:"poll_owner_dm_min_interval,omitempty"`
+	PollOwnerDMMaxInterval string              `json:"poll_owner_dm_max_interval,omitempty" yaml:"poll_owner_dm_max_interval,omitempty"`
+	PollOwnerDMWindow      string              `json:"poll_owner_dm_window,omitempty" yaml:"poll_owner_dm_window,omitempty"`
+	PollOwnerDMLimit       int                 `json:"poll_owner_dm_limit,omitempty" yaml:"poll_owner_dm_limit,omitempty"`
+	BotAlertSenderPattern  string              `json:"bot_alert_sender_pattern,omitempty" yaml:"bot_alert_sender_pattern,omitempty"`
 }
 
 // ShouldPollRadarHistory reports whether DingTalk history polling is active for pending draft_reply approvals.
@@ -252,9 +265,9 @@ func (d DingTalkChannelConfig) ShouldPollRadarHistory() bool {
 	}
 	kind := strings.ToLower(strings.TrimSpace(d.ListenKind))
 	if kind == "" {
-		kind = "at-me"
+		kind = dingTalkListenKindAtMe
 	}
-	if kind == "at-me" {
+	if kind == dingTalkListenKindAtMe {
 		return d.DisableAutoRadarPoll == nil || !*d.DisableAutoRadarPoll
 	}
 	return false
@@ -272,10 +285,19 @@ func (d DingTalkChannelConfig) EffectiveContextWindowMessages() int {
 }
 
 const (
+	dingTalkListenKindAtMe           = "at-me"
 	defaultDingTalkMaxCommandAge     = 90 * time.Second
 	defaultDingTalkStreamIdleTimeout = 30 * time.Minute
 	defaultDingTalkStreamMaxAge      = 2 * time.Hour
 	minDingTalkStreamRotation        = 5 * time.Minute
+	defaultDingTalkPollAliasInterval = 15 * time.Second
+	defaultDingTalkPollAliasWindow   = 60 * time.Minute
+	defaultDingTalkPollAliasLimit    = 20
+	defaultDingTalkMenuCooldown      = 25 * time.Second
+	defaultDingTalkOwnerDMMinDelay   = 1 * time.Second
+	defaultDingTalkOwnerDMMaxDelay   = 3 * time.Second
+	defaultDingTalkPollOwnerDMWindow = 90 * time.Second
+	defaultDingTalkPollOwnerDMLimit  = 50
 )
 
 // MaxCommandAgeDuration parses DingTalkChannelConfig.MaxCommandAge with a safe 90s fallback.
@@ -291,6 +313,78 @@ func (d DingTalkChannelConfig) StreamIdleTimeoutDuration() time.Duration {
 // StreamMaxAgeDuration parses DingTalkChannelConfig.StreamMaxAge (default 2h, floor 5m, 0 when off).
 func (d DingTalkChannelConfig) StreamMaxAgeDuration() time.Duration {
 	return parseClampedStreamDuration(d.StreamMaxAge, defaultDingTalkStreamMaxAge)
+}
+
+// PollAliasIntervalDuration parses PollAliasInterval with a 15s default.
+func (d DingTalkChannelConfig) PollAliasIntervalDuration() time.Duration {
+	return ParseDurationOr(d.PollAliasInterval, defaultDingTalkPollAliasInterval)
+}
+
+// PollAliasWindowDuration parses PollAliasWindow with a 60m default.
+func (d DingTalkChannelConfig) PollAliasWindowDuration() time.Duration {
+	return ParseDurationOr(d.PollAliasWindow, defaultDingTalkPollAliasWindow)
+}
+
+// EffectivePollAliasLimit returns PollAliasLimit with a default of 20.
+func (d DingTalkChannelConfig) EffectivePollAliasLimit() int {
+	if d.PollAliasLimit <= 0 {
+		return defaultDingTalkPollAliasLimit
+	}
+	return d.PollAliasLimit
+}
+
+// MenuCooldownDuration parses MenuCooldown (default 25s; 0 when explicitly disabled).
+func (d DingTalkChannelConfig) MenuCooldownDuration() time.Duration {
+	s := strings.ToLower(strings.TrimSpace(d.MenuCooldown))
+	if s == "" {
+		return defaultDingTalkMenuCooldown
+	}
+	if isDisabledDurationToken(s) {
+		return 0
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return defaultDingTalkMenuCooldown
+	}
+	if parsed <= 0 {
+		return 0
+	}
+	return parsed
+}
+
+// ShouldPollOwnerDM reports whether fallback owner self-DM polling is enabled (default true for at-me).
+func (d DingTalkChannelConfig) ShouldPollOwnerDM() bool {
+	if d.PollOwnerDM != nil {
+		return *d.PollOwnerDM
+	}
+	kind := strings.ToLower(strings.TrimSpace(d.ListenKind))
+	return kind == "" || kind == dingTalkListenKindAtMe
+}
+
+// PollOwnerDMBackoffBounds returns the adaptive backoff bounds for owner-DM polling (default 1s..3s).
+func (d DingTalkChannelConfig) PollOwnerDMBackoffBounds() (minDelay, maxDelay time.Duration) {
+	minDelay = ParseDurationOr(d.PollOwnerDMMinInterval, defaultDingTalkOwnerDMMinDelay)
+	if minDelay < time.Second {
+		minDelay = time.Second
+	}
+	maxDelay = ParseDurationOr(d.PollOwnerDMMaxInterval, defaultDingTalkOwnerDMMaxDelay)
+	if maxDelay < minDelay {
+		maxDelay = minDelay
+	}
+	return minDelay, maxDelay
+}
+
+// PollOwnerDMWindowDuration parses PollOwnerDMWindow with a 90s default.
+func (d DingTalkChannelConfig) PollOwnerDMWindowDuration() time.Duration {
+	return ParseDurationOr(d.PollOwnerDMWindow, defaultDingTalkPollOwnerDMWindow)
+}
+
+// EffectivePollOwnerDMLimit returns PollOwnerDMLimit with a default of 50.
+func (d DingTalkChannelConfig) EffectivePollOwnerDMLimit() int {
+	if d.PollOwnerDMLimit <= 0 {
+		return defaultDingTalkPollOwnerDMLimit
+	}
+	return d.PollOwnerDMLimit
 }
 
 func isDisabledDurationToken(s string) bool {
