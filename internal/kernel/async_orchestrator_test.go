@@ -3,6 +3,8 @@ package kernel_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -99,6 +101,7 @@ type asyncOrchestratorBackend struct {
 	name         string
 	dispatchReqs []sdk.DispatchRequest
 	followups    []sdk.FollowupRequest
+	followupErr  error
 	handoffs     []sdk.HandoffRequest
 	pollRecords  []sdk.TrackerRecord
 	syncs        []recordedSync
@@ -114,11 +117,12 @@ func (b *asyncOrchestratorBackend) Execute(_ context.Context, req sdk.DispatchRe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.dispatchReqs = append(b.dispatchReqs, req)
+	extID := fmt.Sprintf("ISS-%d", 41+len(b.dispatchReqs))
 	return sdk.DispatchResult{
 		Executor:     b.name,
 		AgentName:    req.AgentName,
-		Output:       "dispatched ticket ISS-42 (receipt)",
-		ExternalID:   "ISS-42",
+		Output:       fmt.Sprintf("dispatched ticket %s (receipt)", extID),
+		ExternalID:   extID,
 		AsyncPending: true,
 		Metadata: map[string]string{
 			"handoff_target": "coder-bot",
@@ -130,6 +134,9 @@ func (b *asyncOrchestratorBackend) Execute(_ context.Context, req sdk.DispatchRe
 func (b *asyncOrchestratorBackend) AppendFollowup(_ context.Context, req sdk.FollowupRequest) (sdk.FollowupResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.followupErr != nil {
+		return sdk.FollowupResult{}, b.followupErr
+	}
 	b.followups = append(b.followups, req)
 	return sdk.FollowupResult{
 		ExternalID: req.ExternalID,
@@ -582,5 +589,88 @@ func TestAutoAttachInboundThreadFollowupAndTrackASilentClose(t *testing.T) {
 	}
 	if len(backend.syncs) != 1 || backend.syncs[0].fields[sdk.TrackerSyncFieldNoWake] != true {
 		t.Fatalf("expected silent no_wake=true tracker sync on Track A resolve, got %+v", backend.syncs)
+	}
+}
+
+func TestDirectDMSkipsAutoFollowupAndStaleGroupFollowupRecovers(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct DM thread must NOT auto-attach subsequent prompts to an earlier active task.
+	engDM, _, _, backendDM, _ := newAsyncTestSetup(t)
+	res1, err := engDM.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-dm-1",
+		Channel:  "dingtalk",
+		ActorID:  "owner-1",
+		ThreadID: "cid_owner_dm",
+		Kind:     "message",
+		Text:     "/triage check status",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeDirect,
+		},
+	})
+	if err != nil || res1.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("first direct DM dispatch failed: %+v err=%v", res1, err)
+	}
+	res2, err := engDM.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-dm-2",
+		Channel:  "dingtalk",
+		ActorID:  "owner-1",
+		ThreadID: "cid_owner_dm",
+		Kind:     "message",
+		Text:     "/triage who am I?",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeDirect,
+		},
+	})
+	if err != nil || res2.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("second direct DM dispatch failed: %+v err=%v", res2, err)
+	}
+	if len(backendDM.followups) != 0 || len(backendDM.dispatchReqs) != 2 {
+		t.Fatalf("expected 0 followups and 2 independent dispatches in direct DM, got followups=%d dispatches=%d",
+			len(backendDM.followups), len(backendDM.dispatchReqs))
+	}
+
+	// 2. Group thread auto-attached followup recovers if remote issue was deleted ("not found").
+	engGrp, stGrp, _, backendGrp, _ := newAsyncTestSetup(t)
+	grpRes1, err := engGrp.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-grp-1",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_grp_recov",
+		Kind:     "message",
+		Text:     "/triage payment worker 502 trace_id=abc999",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+		},
+	})
+	if err != nil || grpRes1.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("initial group dispatch failed: %+v err=%v", grpRes1, err)
+	}
+	staleTaskID := grpRes1.Dispatch.Metadata["task_id"]
+
+	backendGrp.mu.Lock()
+	backendGrp.followupErr = errors.New("multica issue comment add failed: The requested resource was not found")
+	backendGrp.mu.Unlock()
+
+	grpRes2, err := engGrp.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-grp-2",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_grp_recov",
+		Kind:     "message",
+		Text:     "/triage also seeing payment worker 502 errors on trace_id=abc999",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+		},
+	})
+	if err != nil || grpRes2.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("expected recovery dispatch when remote issue is not found, got %+v err=%v", grpRes2, err)
+	}
+	if len(backendGrp.dispatchReqs) != 2 {
+		t.Fatalf("expected fallback Execute creating a fresh issue (2 dispatches), got %d", len(backendGrp.dispatchReqs))
+	}
+	closedTask, err := stGrp.GetTask(ctx, staleTaskID)
+	if err != nil || closedTask.Status != store.TaskStatusClosed {
+		t.Fatalf("expected stale local task %s closed after not-found recovery, got %+v err=%v", staleTaskID, closedTask, err)
 	}
 }

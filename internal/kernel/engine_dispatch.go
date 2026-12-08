@@ -343,12 +343,17 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
 	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
 
-	if strings.TrimSpace(meta["followup_task_id"]) == "" && strings.TrimSpace(meta["followup_external_id"]) == "" &&
+	autoAttachedFollowup := false
+	isDirectDM := strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect)
+	if !isDirectDM &&
+		strings.TrimSpace(meta["followup_task_id"]) == "" &&
+		strings.TrimSpace(meta["followup_external_id"]) == "" &&
 		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), metaFlagTrue) {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
 			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, ev.Channel, ev.ThreadID, route.AgentName); found {
 				meta["followup_task_id"] = activeTask.ID
 				meta["followup_external_id"] = activeTask.ExternalID
+				autoAttachedFollowup = true
 			}
 		}
 	}
@@ -375,29 +380,43 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 					Metadata:   meta,
 				})
 				if fErr != nil {
-					return HandleResult{}, fErr
+					if autoAttachedFollowup && isExternalTaskNotFoundErr(fErr) {
+						logger.Warn(ctx, "stale external task not found during auto-attached followup; closing local task and dispatching fresh task",
+							zap.String("task_id", followupTaskID),
+							zap.String("external_id", followupExtID),
+							zap.Error(fErr),
+						)
+						if e.store != nil && followupTaskID != "" {
+							_ = e.store.UpdateTaskStatus(ctx, followupTaskID, store.TaskStatusClosed, "", 0, "", "")
+						}
+						delete(meta, "followup_task_id")
+						delete(meta, "followup_external_id")
+					} else {
+						return HandleResult{}, fErr
+					}
+				} else {
+					p.executed = true
+					durationMS := time.Since(start).Milliseconds()
+					disp := sdk.DispatchResult{
+						Executor:     execImpl.Name(),
+						AgentName:    route.AgentName,
+						Output:       fRes.Output,
+						ExternalID:   fRes.ExternalID,
+						AsyncPending: true,
+						Metadata:     fRes.Metadata,
+						DurationMS:   durationMS,
+					}
+					return HandleResult{
+						RequestID:           ev.RequestID,
+						Status:              TaskStatusDispatched,
+						Route:               route,
+						Reply:               "",
+						SuppressSourceReply: true,
+						Dispatch:            &disp,
+						GateState:           &gate,
+						DurationMS:          durationMS,
+					}, nil
 				}
-				p.executed = true
-				durationMS := time.Since(start).Milliseconds()
-				disp := sdk.DispatchResult{
-					Executor:     execImpl.Name(),
-					AgentName:    route.AgentName,
-					Output:       fRes.Output,
-					ExternalID:   fRes.ExternalID,
-					AsyncPending: true,
-					Metadata:     fRes.Metadata,
-					DurationMS:   durationMS,
-				}
-				return HandleResult{
-					RequestID:           ev.RequestID,
-					Status:              TaskStatusDispatched,
-					Route:               route,
-					Reply:               "",
-					SuppressSourceReply: true,
-					Dispatch:            &disp,
-					GateState:           &gate,
-					DurationMS:          durationMS,
-				}, nil
 			}
 		}
 	}
@@ -678,6 +697,14 @@ func (e *Engine) startDeferredProgress(ctx context.Context, p *dispatchPipeline)
 		}
 		p.ev.Metadata["progress_card_message_id"] = cardRef
 	}
+}
+
+func isExternalTaskNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "not found") || strings.Contains(lower, "404")
 }
 
 // stageExit carries a terminal pipeline outcome that short-circuits HandleEvent.
