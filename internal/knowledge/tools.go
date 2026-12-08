@@ -828,6 +828,22 @@ func normalizeVaultConfig(vc config.VaultConfig) config.VaultConfig {
 	if strings.TrimSpace(vc.PublishedDir) == "" {
 		vc.PublishedDir = defaultPublishedDir
 	}
+	if len(vc.PublishedDirs) > 0 {
+		seen := make(map[string]struct{}, len(vc.PublishedDirs))
+		cleaned := make([]string, 0, len(vc.PublishedDirs))
+		for _, dir := range vc.PublishedDirs {
+			trimmed := strings.TrimSpace(dir)
+			if trimmed == "" {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			cleaned = append(cleaned, trimmed)
+		}
+		vc.PublishedDirs = cleaned
+	}
 	if strings.TrimSpace(vc.GitDefaultBranch) == "" {
 		vc.GitDefaultBranch = gitDefaultBranchName
 	}

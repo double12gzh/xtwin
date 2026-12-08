@@ -234,6 +234,7 @@ func NewGitVault(cfg config.VaultConfig, opts ...GitVaultOption) (*GitVault, err
 		ObsidianVaultName: cfg.ObsidianVaultName,
 		DraftsDir:         draftsDir,
 		PublishedDir:      cfg.PublishedDir,
+		PublishedDirs:     append([]string(nil), cfg.PublishedDirs...),
 	}
 	local, err := NewLocalVault(localCfg)
 	if err != nil {

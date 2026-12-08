@@ -883,3 +883,46 @@ executor:
 		t.Fatalf("expected expanded env ~/custom-vault -> %q, got %q", wantCustom, got)
 	}
 }
+
+func TestKnowledgeVaultPublishedDirsDedupAndTrim(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: ./vault
+      drafts_dir: 00-Knowledge-Drafts
+      published_dir: 01-Project-Knowledge
+      published_dirs:
+        - " 01-Project-Knowledge "
+        - "02-Runbooks"
+        - ""
+        - "02-Runbooks"
+        - "03-Architecture"
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	got := cfg.Knowledge.Vaults[0].PublishedDirs
+	want := []string{"01-Project-Knowledge", "02-Runbooks", "03-Architecture"}
+	if len(got) != len(want) {
+		t.Fatalf("expected published_dirs %v, got %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("expected published_dirs[%d]=%q, got %q (all=%v)", i, want[i], got[i], got)
+		}
+	}
+}

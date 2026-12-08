@@ -132,7 +132,7 @@ func (g *Governor) GenerateIndex(ctx context.Context, vaultID, actor string) (In
 	if err != nil {
 		return IndexResult{}, err
 	}
-	draftsDir, publishedDir, err := resolveVaultDirs(vCfg)
+	draftsDir, publishedDir, _, err := resolveVaultDirs(vCfg)
 	if err != nil {
 		return IndexResult{}, err
 	}
@@ -627,7 +627,7 @@ func (g *Governor) verifyGraduationVaultTarget(ctx context.Context, req ExecuteG
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
-	draftsDir, _, err := resolveVaultDirs(vCfg)
+	draftsDir, _, _, err := resolveVaultDirs(vCfg)
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
@@ -657,7 +657,7 @@ func (g *Governor) executeGraduationToVaultDir(
 	if err != nil {
 		return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
-	draftsDir, _, err := resolveVaultDirs(vCfg)
+	draftsDir, _, _, err := resolveVaultDirs(vCfg)
 	if err != nil {
 		return ExecuteGraduateResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}

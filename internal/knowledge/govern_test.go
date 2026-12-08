@@ -709,3 +709,139 @@ func TestGovernor_ModeBGit_PromoteOverwriteGuardAgainstStaleLocalClone(t *testin
 		})
 	}
 }
+
+func TestGovernor_PublishedDirsAllowsMultipleTargetDirsAndRejectsInvalid(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	vaultDir := filepath.Join(ws, "vault")
+	for _, dir := range []string{"00-Knowledge-Drafts", "01-Project-Knowledge", "02-Runbooks", "03-Architecture"} {
+		if err := os.MkdirAll(filepath.Join(vaultDir, dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "KB", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	kbCfg := config.KnowledgeConfig{
+		Enabled: true,
+		Vaults: []config.VaultConfig{{
+			ID:                "default",
+			Mode:              config.VaultModeLocal,
+			RootPath:          vaultDir,
+			ObsidianVaultName: "knowledge-hub",
+			DraftsDir:         "00-Knowledge-Drafts",
+			PublishedDir:      "01-Project-Knowledge",
+			PublishedDirs:     []string{"01-Project-Knowledge", "02-Runbooks", "03-Architecture"},
+		}},
+	}
+	vaults, _, err := BuildLocalVaults(kbCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := NewConfiguredSyncer(st, kbCfg)
+	searcher := NewConfiguredSearcher(st, kbCfg, vaults...)
+	gov := NewGovernor(kbCfg, st, searcher, syncer, vaults...)
+
+	// 1. Omitted target defaults to PublishedDir (01-Project-Knowledge).
+	propDefault, err := gov.ProposeDraft(ctx, DraftProposeRequest{
+		Title:        "Default Dir Note",
+		MarkdownBody: "Goes to default published_dir.",
+	})
+	if err != nil {
+		t.Fatalf("ProposeDraft (omitted target) failed: %v", err)
+	}
+	if !strings.HasPrefix(propDefault.TargetRelPath, "01-Project-Knowledge/") {
+		t.Fatalf("expected omitted target under 01-Project-Knowledge/, got %q", propDefault.TargetRelPath)
+	}
+
+	// 2. Explicit targets in 02-Runbooks/ and 03-Architecture/ succeed end-to-end (Propose -> Verify -> Promote).
+	for _, tc := range []struct {
+		title  string
+		target string
+	}{
+		{title: "Incident Runbook", target: "02-Runbooks/incident.md"},
+		{title: "Architecture Design", target: "03-Architecture/design.md"},
+	} {
+		prop, propErr := gov.ProposeDraft(ctx, DraftProposeRequest{
+			Title:         tc.title,
+			MarkdownBody:  "Verified operational procedure.",
+			TargetRelPath: tc.target,
+			CreatedBy:     "agent-ops",
+		})
+		if propErr != nil {
+			t.Fatalf("ProposeDraft(%q) failed: %v", tc.target, propErr)
+		}
+		if prop.TargetRelPath != tc.target {
+			t.Fatalf("expected TargetRelPath %q, got %q", tc.target, prop.TargetRelPath)
+		}
+		apr, aprErr := st.GetApproval(ctx, prop.ApprovalID)
+		if aprErr != nil {
+			t.Fatalf("GetApproval failed: %v", aprErr)
+		}
+		var aprPayload store.ApprovalPayload
+		if decErr := json.Unmarshal([]byte(apr.PayloadJSON), &aprPayload); decErr != nil {
+			t.Fatalf("unmarshal payload: %v", decErr)
+		}
+		verifyReq := PromoteRequest{
+			DraftID:     prop.DraftID,
+			ApprovalID:  prop.ApprovalID,
+			DraftSHA256: aprPayload.Metadata["draft_sha256"],
+			Prompt:      aprPayload.Prompt,
+			ActorID:     "owner-1",
+		}
+		if verErr := gov.VerifyDraft(ctx, verifyReq); verErr != nil {
+			t.Fatalf("VerifyDraft(%q) failed: %v", tc.target, verErr)
+		}
+		prom, promErr := gov.PromoteDraft(ctx, verifyReq)
+		if promErr != nil {
+			t.Fatalf("PromoteDraft(%q) failed: %v", tc.target, promErr)
+		}
+		if prom.TargetRelPath != tc.target || prom.Status != store.KBDraftStatusPromoted {
+			t.Fatalf("unexpected PromoteResult for %q: %+v", tc.target, prom)
+		}
+		if _, statErr := os.Stat(filepath.Join(vaultDir, filepath.FromSlash(tc.target))); statErr != nil {
+			t.Fatalf("expected promoted file %q on disk: %v", tc.target, statErr)
+		}
+	}
+
+	// 3. Reject targets outside allowedPublishedDirs or inside drafts_dir.
+	for _, badTarget := range []string{"90-Archive/bad.md", "00-Knowledge-Drafts/bad.md"} {
+		if _, badErr := gov.ProposeDraft(ctx, DraftProposeRequest{
+			Title:         "Bad MultiDir Target",
+			MarkdownBody:  "Should fail.",
+			TargetRelPath: badTarget,
+		}); !errors.Is(badErr, errcode.ErrParamInvalid) {
+			t.Fatalf("expected ErrParamInvalid for %q, got %v", badTarget, badErr)
+		}
+	}
+
+	// 4. Reject invalid published_dirs entries (.hidden or .) with ErrConfigInvalid.
+	for _, badDirs := range [][]string{{".hidden"}, {"."}} {
+		badCfg := config.KnowledgeConfig{
+			Enabled: true,
+			Vaults: []config.VaultConfig{{
+				ID:            "default",
+				Mode:          config.VaultModeLocal,
+				RootPath:      vaultDir,
+				DraftsDir:     "00-Knowledge-Drafts",
+				PublishedDir:  "01-Project-Knowledge",
+				PublishedDirs: badDirs,
+			}},
+		}
+		badVaults, _, vErr := BuildLocalVaults(badCfg)
+		if vErr != nil {
+			t.Fatal(vErr)
+		}
+		badGov := NewGovernor(badCfg, st, NewConfiguredSearcher(st, badCfg, badVaults...), NewConfiguredSyncer(st, badCfg), badVaults...)
+		if _, badErr := badGov.ProposeDraft(ctx, DraftProposeRequest{
+			Title:        "Invalid Config Dir",
+			MarkdownBody: "Should fail.",
+		}); !errors.Is(badErr, errcode.ErrConfigInvalid) {
+			t.Fatalf("expected ErrConfigInvalid for published_dirs=%v, got %v", badDirs, badErr)
+		}
+	}
+}

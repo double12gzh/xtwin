@@ -258,7 +258,7 @@ func (g *Governor) proposeDraftWithOptions(ctx context.Context, req DraftPropose
 	}
 	createdBy := nonEmptyStr(req.CreatedBy, toolNameKBProposeDraft)
 
-	draftsDir, publishedDir, err := resolveVaultDirs(vCfg)
+	draftsDir, publishedDir, allowedPublishedDirs, err := resolveVaultDirs(vCfg)
 	if err != nil {
 		return DraftProposeResult{}, err
 	}
@@ -286,7 +286,7 @@ func (g *Governor) proposeDraftWithOptions(ctx context.Context, req DraftPropose
 		return DraftProposeResult{}, valErr
 	}
 
-	targetRelPath, err := resolveDraftTargetRelPath(req.TargetRelPath, draftRelPath, draftsDir, publishedDir)
+	targetRelPath, err := resolveDraftTargetRelPath(req.TargetRelPath, draftRelPath, draftsDir, publishedDir, allowedPublishedDirs)
 	if err != nil {
 		return DraftProposeResult{}, err
 	}
@@ -454,7 +454,7 @@ func (g *Governor) VerifyDraft(ctx context.Context, req PromoteRequest) error {
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
-	draftsDir, publishedDir, err := resolveVaultDirs(vCfg)
+	draftsDir, publishedDir, allowedPublishedDirs, err := resolveVaultDirs(vCfg)
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
@@ -502,7 +502,7 @@ func (g *Governor) VerifyDraft(ctx context.Context, req PromoteRequest) error {
 		resolvedTarget, err = validateArchivalVaultTargetRelPath(path.Join(rbDir, fileName), draftsDir)
 	default:
 		effectiveTarget := nonEmptyStr(targetRelPath, path.Join(publishedDir, path.Base(cleanDraft)))
-		resolvedTarget, err = validatePromoteTargetRelPath(effectiveTarget, draftsDir, publishedDir)
+		resolvedTarget, err = validatePromoteTargetRelPath(effectiveTarget, draftsDir, allowedPublishedDirs)
 	}
 	if err != nil {
 		return errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
@@ -553,7 +553,7 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 	if err != nil {
 		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
-	draftsDir, publishedDir, err := resolveVaultDirs(vCfg)
+	draftsDir, publishedDir, allowedPublishedDirs, err := resolveVaultDirs(vCfg)
 	if err != nil {
 		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
 	}
@@ -576,7 +576,7 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 		if targetRaw == "" {
 			targetRaw = path.Join(publishedDir, path.Base(draftRelPath))
 		}
-		if _, valErr := validatePromoteTargetRelPath(targetRaw, draftsDir, publishedDir); valErr != nil {
+		if _, valErr := validatePromoteTargetRelPath(targetRaw, draftsDir, allowedPublishedDirs); valErr != nil {
 			return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(valErr.Error()).Wrap(valErr)
 		}
 	}
@@ -611,7 +611,7 @@ func (g *Governor) PromoteDraft(ctx context.Context, req PromoteRequest) (Promot
 		if targetRaw == "" {
 			targetRaw = path.Join(publishedDir, path.Base(draftRelPath))
 		}
-		targetRelPath, err = validatePromoteTargetRelPath(targetRaw, draftsDir, publishedDir)
+		targetRelPath, err = validatePromoteTargetRelPath(targetRaw, draftsDir, allowedPublishedDirs)
 	}
 	if err != nil {
 		return PromoteResult{}, errcode.ErrEffectRejected.WithMsg(err.Error()).Wrap(err)
@@ -1226,19 +1226,35 @@ func (g *Governor) detectOverlaps(ctx context.Context, vaultID, title, summary, 
 	return candidates, string(raw)
 }
 
-func resolveVaultDirs(vCfg config.VaultConfig) (draftsDir, publishedDir string, err error) {
+func resolveVaultDirs(vCfg config.VaultConfig) (draftsDir, publishedDir string, allowedPublishedDirs []string, err error) {
 	draftsDir, err = NormalizeRelPath(nonEmptyStr(vCfg.DraftsDir, defaultDraftsDir))
 	if err != nil || hasHiddenDotSegment(draftsDir, true) {
-		return "", "", errcode.ErrConfigInvalid.WithMsg("invalid vault drafts_dir")
+		return "", "", nil, errcode.ErrConfigInvalid.WithMsg("invalid vault drafts_dir")
 	}
 	publishedDir, err = NormalizeRelPath(nonEmptyStr(vCfg.PublishedDir, defaultPublishedDir))
 	if err != nil || hasHiddenDotSegment(publishedDir, true) {
-		return "", "", errcode.ErrConfigInvalid.WithMsg("invalid vault published_dir")
+		return "", "", nil, errcode.ErrConfigInvalid.WithMsg("invalid vault published_dir")
 	}
-	return draftsDir, publishedDir, nil
+	allowedPublishedDirs = []string{publishedDir}
+	seen := map[string]struct{}{publishedDir: {}}
+	for _, rawDir := range vCfg.PublishedDirs {
+		if strings.TrimSpace(rawDir) == "" {
+			continue
+		}
+		normDir, normErr := NormalizeRelPath(rawDir)
+		if normErr != nil || hasHiddenDotSegment(normDir, true) {
+			return "", "", nil, errcode.ErrConfigInvalid.WithMsg("invalid vault published_dirs")
+		}
+		if _, dup := seen[normDir]; dup {
+			continue
+		}
+		seen[normDir] = struct{}{}
+		allowedPublishedDirs = append(allowedPublishedDirs, normDir)
+	}
+	return draftsDir, publishedDir, allowedPublishedDirs, nil
 }
 
-func resolveDraftTargetRelPath(rawTarget, draftRelPath, draftsDir, publishedDir string) (string, error) {
+func resolveDraftTargetRelPath(rawTarget, draftRelPath, draftsDir, publishedDir string, allowedPublishedDirs []string) (string, error) {
 	trimmed := strings.TrimSpace(rawTarget)
 	if trimmed == "" {
 		return path.Join(publishedDir, path.Base(draftRelPath)), nil
@@ -1250,10 +1266,10 @@ func resolveDraftTargetRelPath(rawTarget, draftRelPath, draftsDir, publishedDir 
 	if !strings.Contains(norm, "/") {
 		norm = path.Join(publishedDir, norm)
 	}
-	return validatePromoteTargetRelPath(norm, draftsDir, publishedDir)
+	return validatePromoteTargetRelPath(norm, draftsDir, allowedPublishedDirs)
 }
 
-func validatePromoteTargetRelPath(rawTarget, draftsDir, publishedDir string) (string, error) {
+func validatePromoteTargetRelPath(rawTarget, draftsDir string, allowedPublishedDirs []string) (string, error) {
 	norm, err := NormalizeRelPath(rawTarget)
 	if err != nil {
 		return "", err
@@ -1264,13 +1280,25 @@ func validatePromoteTargetRelPath(rawTarget, draftsDir, publishedDir string) (st
 	if !strings.EqualFold(path.Ext(norm), markdownExtension) {
 		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("target path %q must use %s extension", norm, markdownExtension))
 	}
-	if !isPathInsideDir(norm, publishedDir) {
-		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("target path %q must be inside published_dir %q", norm, publishedDir))
+	if !isPathInsideAnyDir(norm, allowedPublishedDirs) {
+		if len(allowedPublishedDirs) == 1 {
+			return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("target path %q must be inside published_dir %q", norm, allowedPublishedDirs[0]))
+		}
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("target path %q must be inside one of published_dirs %v", norm, allowedPublishedDirs))
 	}
-	if draftsDir != publishedDir && isPathInsideDir(norm, draftsDir) {
+	if draftsDir != allowedPublishedDirs[0] && isPathInsideDir(norm, draftsDir) {
 		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("target path %q cannot point inside drafts_dir %q", norm, draftsDir))
 	}
 	return norm, nil
+}
+
+func isPathInsideAnyDir(cleanRel string, dirs []string) bool {
+	for _, dir := range dirs {
+		if isPathInsideDir(cleanRel, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPathInsideDir(cleanRel, cleanDir string) bool {

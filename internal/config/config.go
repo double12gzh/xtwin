@@ -1207,15 +1207,16 @@ func (o OutboxConfig) DeferredTTLDuration() time.Duration {
 
 // VaultConfig configures one Markdown/Obsidian or Git-backed knowledge vault.
 type VaultConfig struct {
-	ID                string `json:"id" yaml:"id"`
-	Mode              string `json:"mode" yaml:"mode"` // local | git
-	RootPath          string `json:"root_path,omitempty" yaml:"root_path,omitempty"`
-	ObsidianVaultName string `json:"obsidian_vault_name,omitempty" yaml:"obsidian_vault_name,omitempty"`
-	DraftsDir         string `json:"drafts_dir,omitempty" yaml:"drafts_dir,omitempty"`
-	PublishedDir      string `json:"published_dir,omitempty" yaml:"published_dir,omitempty"`
-	GitRemoteURL      string `json:"git_remote_url,omitempty" yaml:"git_remote_url,omitempty"`
-	GitDefaultBranch  string `json:"git_default_branch,omitempty" yaml:"git_default_branch,omitempty"`
-	GitWriteStrategy  string `json:"git_write_strategy,omitempty" yaml:"git_write_strategy,omitempty"` // pr_branch | direct_push | readonly
+	ID                string   `json:"id" yaml:"id"`
+	Mode              string   `json:"mode" yaml:"mode"` // local | git
+	RootPath          string   `json:"root_path,omitempty" yaml:"root_path,omitempty"`
+	ObsidianVaultName string   `json:"obsidian_vault_name,omitempty" yaml:"obsidian_vault_name,omitempty"`
+	DraftsDir         string   `json:"drafts_dir,omitempty" yaml:"drafts_dir,omitempty"`
+	PublishedDir      string   `json:"published_dir,omitempty" yaml:"published_dir,omitempty"`
+	PublishedDirs     []string `json:"published_dirs,omitempty" yaml:"published_dirs,omitempty"`
+	GitRemoteURL      string   `json:"git_remote_url,omitempty" yaml:"git_remote_url,omitempty"`
+	GitDefaultBranch  string   `json:"git_default_branch,omitempty" yaml:"git_default_branch,omitempty"`
+	GitWriteStrategy  string   `json:"git_write_strategy,omitempty" yaml:"git_write_strategy,omitempty"` // pr_branch | direct_push | readonly
 }
 
 // KnowledgeInjectConfig controls Pre-Dispatch knowledge context injection.
@@ -1578,6 +1579,7 @@ func applyReliabilityAndKnowledgeDefaults(cfg *Config) {
 		if strings.TrimSpace(v.PublishedDir) == "" {
 			v.PublishedDir = "01-Notes"
 		}
+		v.PublishedDirs = dedupTrimmedStrings(v.PublishedDirs)
 		if strings.TrimSpace(v.GitDefaultBranch) == "" {
 			v.GitDefaultBranch = defaultMainBranch
 		}
