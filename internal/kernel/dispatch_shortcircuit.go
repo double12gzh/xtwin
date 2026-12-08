@@ -1,0 +1,652 @@
+package kernel
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
+)
+
+// classifyAmbiguousIntent implements Stage 4b: the optional Stage-2 lightweight intent gate for
+// ambiguous non-command group messages (Fail-Open). Off-topic chatter (`ignore`) and incomplete
+// reports (`missing_clue`) short-circuit before spamming operators with manual approvals.
+func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
+
+	if meta["awaiting_clue_resumed"] == metaFlagTrue {
+		return nil
+	}
+
+	cls := e.intentClassifier()
+	if cls == nil || !cls.Enabled() ||
+		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
+		route.Prefix != "" {
+		return nil
+	}
+	evForRoute := ev
+	evForRoute.Text = text
+	evForRoute.Metadata = meta
+	utteranceOnly, quoted := SplitQuotedUtterance(evForRoute)
+	if quoted == "" {
+		quoted = strings.TrimSpace(meta[sdk.MetaKeyQuotedText])
+	}
+	contextWindow := strings.TrimSpace(meta[sdk.MetaKeyContextWindow])
+	ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText])
+
+	bodySignals := extractClassifierFaultSignals(utteranceOnly, meta, false)
+	if payload := strings.TrimSpace(ev.UntrustedPayload); payload != "" {
+		bodySignals = appendUniqueStrings(bodySignals, extractClassifierFaultSignals(payload, nil, false)...)
+	}
+	quotedSignals := extractClassifierFaultSignals(quoted, nil, true)
+	ocrSignals := extractClassifierFaultSignals(ocrSnippet, nil, true)
+	allSignals := appendUniqueStrings(appendUniqueStrings(bodySignals, quotedSignals...), ocrSignals...)
+
+	hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" ||
+		len(ev.Attachments) > 0 ||
+		ocrSnippet != "" ||
+		len(bodySignals) > 0 ||
+		len(quotedSignals) > 0
+
+	targetRepoHint, configuredRepos := e.boundTargetRepoHints(route, meta)
+	activeTasks := e.activeOpenTaskSummaries(ctx, ev, route)
+
+	clsInput := IntentClassifyInput{
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		AgentName:        route.AgentName,
+		Utterance:        utteranceOnly,
+		QuotedText:       quoted,
+		ContextWindow:    contextWindow,
+		VisionOCRText:    ocrSnippet,
+		UntrustedPayload: ev.UntrustedPayload,
+		FaultSignals:     allSignals,
+		ActiveTasks:      activeTasks,
+		TargetRepoHint:   targetRepoHint,
+		ConfiguredRepos:  configuredRepos,
+		HasClue:          hasClue,
+	}
+
+	var verdict IntentClassification
+	if sc, ok := cls.(StructuredIntentClassifier); ok {
+		verdict = sc.ClassifyWithInput(ctx, clsInput)
+	} else {
+		verdict = cls.Classify(ctx, formatClassifierPromptPayload(clsInput), hasClue)
+	}
+	if verdict.FellOpen {
+		return nil
+	}
+	if verdict.Intent == IntentIgnore {
+		durationMS := time.Since(start).Milliseconds()
+		e.recordAdmissionDropMetric("stage2_ignore")
+		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
+			fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence), durationMS)
+		route.Action = "admission_stage2_ignore"
+		p.route = route
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              "ignored",
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &p.gate,
+				DurationMS:          durationMS,
+			},
+		}
+	}
+
+	isMissingClue := verdict.Intent == IntentMissingClue ||
+		(verdict.EvidenceStatus == EvidenceMissingKeyClue &&
+			verdict.Intent != IntentHelpOrStatus &&
+			verdict.Intent != IntentDecision)
+	if isMissingClue {
+		return e.handleMissingClueGate(ctx, p, verdict, utteranceOnly, quoted)
+	}
+
+	meta["intent"] = verdict.Intent
+	if verdict.EvidenceStatus != "" {
+		meta["evidence_status"] = verdict.EvidenceStatus
+	}
+	if verdict.TargetRepoHint != "" {
+		meta["target_repo_hint"] = verdict.TargetRepoHint
+	}
+	if len(verdict.MissingClues) > 0 {
+		meta["missing_clues"] = strings.Join(verdict.MissingClues, ", ")
+	}
+	p.meta = meta
+
+	switch verdict.Intent {
+	case IntentHelpOrStatus:
+		return e.handleHelpOrStatusShortCircuit(ctx, p, verdict)
+	case IntentDecision:
+		return e.handleDecisionShortCircuit(ctx, p, verdict)
+	case IntentKBQA:
+		return e.handleKBQAShortCircuit(ctx, p, verdict, quoted)
+	default:
+		return nil
+	}
+}
+
+func (e *Engine) handleHelpOrStatusShortCircuit(ctx context.Context, p *dispatchPipeline, verdict IntentClassification) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	replyText := e.buildHelpOrStatusReply(ctx, ev, route, p.gate)
+	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
+		return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, replyText, meta, "help_or_status_dm_draft", start)
+	}
+	if exit := e.verifyPreSendMandateStage(ctx, ev, route, p.gate, meta, e.isExternalAutoReply(ev), start); exit != nil {
+		return exit
+	}
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, defaultShortCircuitStatus,
+		fmt.Sprintf("intent=help_or_status confidence=%.2f", verdict.Confidence), durationMS)
+	return &stageExit{
+		result: HandleResult{
+			RequestID:  ev.RequestID,
+			Status:     defaultShortCircuitStatus,
+			Route:      route,
+			Reply:      replyText,
+			GateState:  &p.gate,
+			DurationMS: durationMS,
+		},
+	}
+}
+
+func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route RouteResult, gate store.GateState) string {
+	prefix := ""
+	display := nonEmpty(route.Label, route.AgentName)
+	if e != nil && e.cfg != nil {
+		prefix = strings.TrimSpace(e.cfg.Identity.ReplyPrefix)
+		if display == "" {
+			display = nonEmpty(e.cfg.Identity.DisplayName, "XTwin")
+		}
+	}
+	var lines []string
+	header := fmt.Sprintf("Assistant: %s (route=%s)", nonEmpty(display, "assistant"), nonEmpty(route.AgentName, "-"))
+	if prefix != "" {
+		header = prefix + " " + header
+	}
+	lines = append(lines, header)
+
+	activeExec := strings.TrimSpace(gate.ExecutorType)
+	if activeExec == "" && e != nil && e.cfg != nil {
+		activeExec = strings.TrimSpace(e.cfg.Executor.Type)
+	}
+	radarMode := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
+	lines = append(lines, fmt.Sprintf("- Service Status: gate=%s paused=%v radar=%s executor=%s",
+		nonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, nonEmpty(activeExec, "echo")))
+
+	if e != nil && e.cfg != nil {
+		_, agentCfg := e.lookupAgentConfig(route.AgentName)
+		var bindings []string
+		if tid := strings.TrimSpace(ev.ThreadID); tid != "" {
+			if title := strings.TrimSpace(metaOrCachedThreadTitle(e, ev)); title != "" {
+				bindings = append(bindings, fmt.Sprintf("current=%s (%s)", tid, title))
+			} else {
+				bindings = append(bindings, fmt.Sprintf("current=%s", tid))
+			}
+		}
+		if len(agentCfg.MatchThreads) > 0 {
+			bindings = append(bindings, "match_threads="+strings.Join(agentCfg.MatchThreads, ","))
+		}
+		if len(agentCfg.MatchThreadNames) > 0 {
+			bindings = append(bindings, "match_thread_names="+strings.Join(agentCfg.MatchThreadNames, ","))
+		}
+		if route.MatchedLayer != "" {
+			bindings = append(bindings, "matched_layer="+route.MatchedLayer)
+		}
+		if len(bindings) > 0 {
+			lines = append(lines, "- Thread Bindings: "+strings.Join(bindings, " | "))
+		}
+
+		var caps []string
+		if len(e.cfg.Agents) > 0 {
+			agentKeys := make([]string, 0, len(e.cfg.Agents))
+			for k := range e.cfg.Agents {
+				agentKeys = append(agentKeys, k)
+			}
+			sort.Strings(agentKeys)
+			for _, k := range agentKeys {
+				ag := e.cfg.Agents[k]
+				entry := k
+				if pfx := strings.TrimSpace(ag.RoutePrefix); pfx != "" {
+					entry += "(" + pfx + ")"
+				}
+				caps = append(caps, entry)
+			}
+		}
+		if len(caps) > 0 {
+			lines = append(lines, "- Active Capabilities: "+strings.Join(caps, ", "))
+		}
+		if len(e.cfg.Repos) > 0 {
+			repoKeys := make([]string, 0, len(e.cfg.Repos))
+			for k := range e.cfg.Repos {
+				repoKeys = append(repoKeys, k)
+			}
+			sort.Strings(repoKeys)
+			var repoDescs []string
+			for _, rk := range repoKeys {
+				rc := e.cfg.Repos[rk]
+				desc := rk
+				if strings.TrimSpace(rc.DefaultBranch) != "" {
+					desc += "@" + strings.TrimSpace(rc.DefaultBranch)
+				}
+				repoDescs = append(repoDescs, desc)
+			}
+			lines = append(lines, "- Bound Repositories: "+strings.Join(repoDescs, ", "))
+		}
+		lines = append(lines, fmt.Sprintf("- Knowledge Base: enabled=%v", e.cfg.Knowledge.Enabled))
+	}
+
+	if activeTasks := e.activeOpenTaskSummaries(ctx, ev, route); len(activeTasks) > 0 {
+		lines = append(lines, fmt.Sprintf("- Active Tasks (%d): %s", len(activeTasks), strings.Join(activeTasks, "; ")))
+	}
+	lines = append(lines, "- Commands: /status, /help, /menu, /digest")
+	return strings.Join(lines, "\n")
+}
+
+func metaOrCachedThreadTitle(e *Engine, ev sdk.Event) string {
+	if ev.Metadata != nil {
+		if t := strings.TrimSpace(ev.Metadata[sdk.MetaKeyThreadName]); t != "" {
+			return t
+		}
+	}
+	if e != nil && e.router != nil {
+		if dc := e.router.DirectoryCache(); dc != nil {
+			return dc.LookupTitle(ev.Channel, ev.ThreadID)
+		}
+	}
+	return ""
+}
+
+func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipeline, verdict IntentClassification) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	if e.store == nil {
+		durationMS := time.Since(start).Milliseconds()
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              metricStatusGateBlocked,
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &p.gate,
+				DurationMS:          durationMS,
+			},
+		}
+	}
+
+	_, sourceKind := isRadarInterceptSource(ev)
+	dmThread := e.resolveOwnerDMThread(ctx, ev.Channel)
+	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	if subject == "" {
+		subject = fmt.Sprintf("Decision required for %s", nonEmpty(ev.ThreadID, ev.Channel))
+	}
+	question := nonEmpty(strings.TrimSpace(verdict.Reason), "Owner decision required before dispatching downstream triage.")
+	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+
+	decisionMeta := cloneMap(meta)
+	decisionMeta["intent"] = IntentDecision
+	decisionMeta[metaKeyDecisionGate] = metaFlagTrue
+	decisionMeta[metaKeyDecisionDownstream] = IntentTriage
+	if sourceKind != "" {
+		decisionMeta["source_kind"] = sourceKind
+	}
+	if strings.TrimSpace(ev.ThreadID) != "" {
+		decisionMeta["source_chat_id"] = ev.ThreadID
+	}
+	if msgID := strings.TrimSpace(meta[sdk.MetaKeyMessageID]); msgID != "" {
+		decisionMeta["source_message_id"] = msgID
+	}
+	if strings.TrimSpace(verdict.Reason) != "" {
+		decisionMeta["llm_reason"] = strings.TrimSpace(verdict.Reason)
+	}
+
+	payload := ApprovalPayload{
+		SourceKind:      sourceKind,
+		SourceChatID:    ev.ThreadID,
+		SourceMessageID: meta[sdk.MetaKeyMessageID],
+		FileToken:       meta["file_token"],
+		FileType:        meta["file_type"],
+		CommentID:       meta["comment_id"],
+		SourceURL:       meta[sdk.MetaKeySourceURL],
+		OriginalText:    ev.Text,
+		Prompt:          prompt,
+		Question:        question,
+		Options:         []string{approvalOptionDecisionDispatch, approvalOptionDecisionIgnore},
+		Metadata:        decisionMeta,
+	}
+
+	apr, err := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, payload, ev.Channel, dmThread)
+	if err != nil {
+		return &stageExit{err: err}
+	}
+
+	summaryLines := []string{
+		fmt.Sprintf("Source: `%s` (actor `%s`, agent `%s`)", nonEmpty(ev.ThreadID, nonEmpty(sourceKind, ev.Channel)), nonEmpty(ev.ActorID, "-"), nonEmpty(route.AgentName, "-")),
+		"Policy: 0-token gate (no external ticket created or agent woken without owner approval).",
+		"",
+		"**Request**:",
+		truncateRunes(nonEmpty(route.Body, ev.Text), 600),
+		"",
+		fmt.Sprintf("Reply `/approve %s <note>` (or quote-reply) to inject `owner_decision_note` into downstream dispatch.", apr.ID),
+	}
+	e.deliverDecisionDMCard(ctx, &apr, payload, strings.Join(summaryLines, "\n"), dmThread)
+
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(ctx, ev.ActorID, "event.decision_gate", apr.ID, metricStatusPendingApproval,
+		fmt.Sprintf("decision card %s pushed to owner dm=%s (0 executor calls)", apr.ID, nonEmpty(dmThread, "-")), durationMS)
+
+	return &stageExit{
+		result: HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              metricStatusPendingApproval,
+			Route:               route,
+			Reply:               "",
+			SuppressSourceReply: true,
+			GateState:           &p.gate,
+			Approval:            &apr,
+			DurationMS:          durationMS,
+		},
+	}
+}
+
+func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval, payload ApprovalPayload, summary, dmThread string) {
+	if e == nil || apr == nil || strings.TrimSpace(dmThread) == "" {
+		return
+	}
+	ch := e.resolveChannelWithContext(ctx, apr.Channel)
+	if ch == nil {
+		return
+	}
+	confirmURL := e.MintActionConfirmURL(*apr)
+	cardMeta := map[string]string{
+		metaKeyDecisionGate: metaFlagTrue,
+		"source_kind":       payload.SourceKind,
+		"source_chat_id":    payload.SourceChatID,
+		"original_text":     payload.OriginalText,
+		"question":          payload.Question,
+	}
+	if payload.SourceURL != "" {
+		cardMeta[sdk.MetaKeySourceURL] = payload.SourceURL
+	}
+	if confirmURL != "" {
+		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
+	}
+
+	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+		ref, err := e.sendApprovalCardWithOutbox(ctx, ic, dmThread, sdk.ApprovalCard{
+			ApprovalID: apr.ID,
+			Kind:       apr.Kind,
+			Title:      fmt.Sprintf("Decision Gate | %s", apr.ID),
+			Subject:    apr.Subject,
+			AgentName:  apr.TargetAgent,
+			Summary:    truncateRunes(summary, 1000),
+			Question:   payload.Question,
+			Options:    payload.Options,
+			Metadata:   cardMeta,
+		})
+		if err != nil {
+			logger.Warn(ctx, "failed sending owner decision approval card",
+				zap.String("approval_id", apr.ID),
+				zap.String("channel", ic.Name()),
+				zap.String("error", logger.RedactSecrets(err.Error())),
+			)
+			return
+		}
+		if ref != "" {
+			_ = e.store.SetApprovalExternalRef(ctx, apr.ID, ref)
+			apr.ExternalRef = ref
+		}
+		return
+	}
+
+	lines := []string{
+		fmt.Sprintf("%s Decision Gate | %s", e.cfg.Identity.ReplyPrefix, apr.ID),
+		summary,
+	}
+	if confirmURL != "" {
+		lines = append(lines, "", "Confirm in Browser: "+confirmURL)
+	}
+	lines = append(lines, "", fmt.Sprintf("Actions: /approve %s [owner_decision_note] | /reject %s", apr.ID, apr.ID))
+	body := strings.Join(lines, "\n")
+
+	if e.outbox != nil {
+		idemKey := "decision_card:" + apr.ID
+		effPayload := map[string]string{
+			sdk.MetaKeyApprovalID: apr.ID,
+			"channel":             ch.Name(),
+			"thread_id":           dmThread,
+		}
+		_, sendErr := e.outbox.Run(ctx, "channel.send_decision_notice", idemKey, effPayload, func(runCtx context.Context) (string, error) {
+			if err := ch.Send(runCtx, dmThread, body, nil); err != nil {
+				return "", err
+			}
+			return outboxSentOKJSON, nil
+		})
+		if sendErr != nil {
+			logger.Warn(ctx, "failed sending plain owner decision notice",
+				zap.String("approval_id", apr.ID),
+				zap.String("channel", ch.Name()),
+				zap.String("error", logger.RedactSecrets(sendErr.Error())),
+			)
+		}
+		return
+	}
+	if sendErr := ch.Send(ctx, dmThread, body, nil); sendErr != nil {
+		logger.Warn(ctx, "failed sending plain owner decision notice",
+			zap.String("approval_id", apr.ID),
+			zap.String("channel", ch.Name()),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
+	}
+}
+
+var reKBHitStart = regexp.MustCompile(`^(?:\[⚠️|\[\d+\])`)
+
+func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline, verdict IntentClassification, quoted string) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	kr := e.knowledgeRetriever()
+	if kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled {
+		topK := e.cfg.Knowledge.Inject.TopK
+		if topK <= 0 {
+			topK = 3
+		}
+		maxChars := e.cfg.Knowledge.Inject.MaxChars
+		if maxChars <= 0 {
+			maxChars = 2400
+		}
+		fallbackUntrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, quoted, meta[sdk.MetaKeyContextWindow])
+		kbQuery := buildKBRetrievalQuery(route.Body, quoted, meta[metaVisionOCRText], fallbackUntrusted)
+		rawHits, kbErr := kr.RetrieveForDispatch(ctx, kbQuery, topK, maxChars, false)
+		if kbErr != nil {
+			logger.Warn(ctx, "kb_qa knowledge lookup failed; escalating to triage",
+				zap.String("error", logger.RedactSecrets(kbErr.Error())),
+			)
+		} else if cleanHits := filterCleanPublishedKBHits(rawHits); cleanHits != "" {
+			meta["kb_published_hit"] = metaFlagTrue
+			replyDraft := buildKBQAReply(e.cfg.Identity.ReplyPrefix, cleanHits)
+			if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
+				return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, replyDraft, meta, "kb_qa_hit_dm_draft", start)
+			}
+			if exit := e.verifyPreSendMandateStage(ctx, ev, route, p.gate, meta, e.isExternalAutoReply(ev), start); exit != nil {
+				return exit
+			}
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, ev.ActorID, "event.kb_qa_hit", route.AgentName, "ok",
+				fmt.Sprintf("intent=kb_qa confidence=%.2f zero_executor=true", verdict.Confidence), durationMS)
+			return &stageExit{
+				result: HandleResult{
+					RequestID:  ev.RequestID,
+					Status:     "ok",
+					Route:      route,
+					Reply:      replyDraft,
+					GateState:  &p.gate,
+					DurationMS: durationMS,
+				},
+			}
+		}
+	}
+
+	// KB miss (or only code_drift / draft notes found): automatically escalate to triage dispatch.
+	meta["intent"] = IntentTriage
+	meta["kb_qa_escalated"] = metaFlagTrue
+	p.meta = meta
+	e.recordAudit(ctx, ev.ActorID, "event.kb_qa_escalated", route.AgentName, "escalated",
+		"kb_qa miss or code_drift; escalating to triage", time.Since(start).Milliseconds())
+	return nil
+}
+
+func filterCleanPublishedKBHits(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	paragraphs := strings.Split(trimmed, "\n\n")
+	var (
+		blocks []string
+		cur    []string
+	)
+	for _, para := range paragraphs {
+		p := strings.TrimSpace(para)
+		if p == "" {
+			continue
+		}
+		if reKBHitStart.MatchString(p) && len(cur) > 0 {
+			blocks = append(blocks, strings.Join(cur, "\n\n"))
+			cur = []string{p}
+		} else {
+			cur = append(cur, p)
+		}
+	}
+	if len(cur) > 0 {
+		blocks = append(blocks, strings.Join(cur, "\n\n"))
+	}
+
+	kept := make([]string, 0, len(blocks))
+	for _, blk := range blocks {
+		low := strings.ToLower(blk)
+		if strings.Contains(blk, "[⚠️ Referenced code paths changed") ||
+			strings.Contains(low, "code_drift") ||
+			strings.Contains(blk, "[Draft - 待人工核验]") ||
+			strings.Contains(low, "status: draft") ||
+			strings.Contains(low, "status: archived") ||
+			strings.Contains(low, "status: superseded") {
+			continue
+		}
+		kept = append(kept, blk)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n\n"))
+}
+
+func buildKBQAReply(replyPrefix, cleanHits string) string {
+	pfx := strings.TrimSpace(replyPrefix)
+	body := "根据已发布知识库：\n\n" + strings.TrimSpace(cleanHits)
+	if pfx == "" {
+		return body
+	}
+	return pfx + " " + body
+}
+
+func (e *Engine) shouldGateShortCircuitReply(ev sdk.Event, route RouteResult, gate store.GateState, meta map[string]string) bool {
+	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["auto_reply"]), "false") {
+		return true
+	}
+	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		return true
+	}
+	if gate.Mode == config.GateAllManual && !e.isConfiguredOwner(ev.ActorID) {
+		return true
+	}
+	return false
+}
+
+func (e *Engine) deliverShortCircuitDMDraft(
+	ctx context.Context,
+	ev sdk.Event,
+	route RouteResult,
+	gate store.GateState,
+	draftReply string,
+	meta map[string]string,
+	auditReason string,
+	start time.Time,
+) *stageExit {
+	if e.store == nil {
+		durationMS := time.Since(start).Milliseconds()
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              metricStatusGateBlocked,
+				Route:               route,
+				SuppressSourceReply: true,
+				GateState:           &gate,
+				DurationMS:          durationMS,
+			},
+		}
+	}
+	res, err := e.interceptRadarDMDraft(ctx, ev, route, gate, sdk.DispatchResult{
+		Executor:  "kernel_gate",
+		AgentName: route.AgentName,
+		Output:    draftReply,
+		Metadata:  meta,
+	}, draftReply, meta, start)
+	if err != nil {
+		return &stageExit{err: err}
+	}
+	e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", route.AgentName, metricStatusPendingApproval, auditReason, time.Since(start).Milliseconds())
+	return &stageExit{result: res}
+}
+
+// queueAllManualApproval implements the ALL_MANUAL gate: non-owner channel actors get their
+// dispatch queued as a pending human approval instead of executing.
+func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline) *stageExit {
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	gate := p.gate
+
+	if gate.Mode != config.GateAllManual || e.isConfiguredOwner(ev.ActorID) {
+		return nil
+	}
+	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
+		Prompt:   prompt,
+		Metadata: meta,
+	}, ev.Channel, ev.ThreadID)
+	if aprErr != nil {
+		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
+		return &stageExit{
+			result: HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              metricStatusGateBlocked,
+				Route:               route,
+				Reply:               fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				SuppressSourceReply: true,
+				GateState:           &gate,
+				DurationMS:          time.Since(start).Milliseconds(),
+			},
+			err: errcode.ErrGateBlocked.WithMsg("manual approval required by ALL_MANUAL gate"),
+		}
+	}
+	e.deliverApprovalCard(ctx, apr, ev, prompt)
+	e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, metricStatusPendingApproval, fmt.Sprintf("queued approval %s (%s)", apr.ID, apr.Subject), time.Since(start).Milliseconds())
+	return &stageExit{
+		result: HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              metricStatusPendingApproval,
+			Route:               route,
+			Reply:               fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
+			SuppressSourceReply: true,
+			GateState:           &gate,
+			Approval:            &apr,
+			DurationMS:          time.Since(start).Milliseconds(),
+		},
+		err: errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("manual approval required (%s queued)", apr.ID)),
+	}
+}
