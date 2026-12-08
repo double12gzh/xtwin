@@ -17,12 +17,10 @@ type knowledgeDeps struct {
 	graduator KBGraduator
 }
 
-// actionDeps groups operator-interaction helpers: act-confirm URL minting and the
-// interactive /menu intent registry.
+// actionDeps groups operator-interaction helpers: act-confirm URL minting.
 type actionDeps struct {
 	mu     sync.RWMutex
 	minter ActionConfirmURLMinter
-	menu   *MenuIntentRegistry
 }
 
 // toolDeps groups the built-in ToolProviders injected into executor contexts.

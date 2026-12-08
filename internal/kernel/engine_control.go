@@ -87,7 +87,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 	case ActionHelp:
 		if authorized && ev.Channel != controlChannelCLI && ev.Channel != controlChannelWeb {
 			if _, isIC := e.resolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
-				return e.handleHelpCard(ctx, ev, route, start)
+				return e.Menu().HandleHelpCard(ctx, ev, route, start)
 			}
 		}
 		routes := e.formattedAgentRoutes()
@@ -102,7 +102,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			strings.Replace(routes, " | agents: ", "\n- agents: ", 1),
 		)
 	case ActionMenu:
-		return e.handleMenu(ctx, ev, route, start)
+		return e.Menu().HandleMenu(ctx, ev, route, start)
 	case ActionDigest:
 		if e.store != nil {
 			gate, _ = e.store.GetGateState(ctx)

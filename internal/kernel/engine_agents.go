@@ -59,7 +59,7 @@ func (e *Engine) resolveAgentAdmissionMode(agentName string) string {
 		if !ok {
 			canonical = strings.TrimSpace(agentName)
 		}
-		if reg := e.menuRegistryIfInitialized(); reg != nil {
+		if reg := e.Menu().RegistryIfInitialized(); reg != nil {
 			if override := reg.AgentAdmissionMode(canonical); override != "" {
 				return override
 			}

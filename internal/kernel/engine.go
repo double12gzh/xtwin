@@ -4,12 +4,14 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -92,6 +94,8 @@ type Engine struct {
 	procBudget     *SubprocessBudget
 	knowledge      knowledgeDeps
 	actions        actionDeps
+	menuMu         sync.RWMutex
+	menu           *MenuService
 	tools          toolDeps
 	metrics        metricsState
 }
@@ -150,7 +154,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	}
 	taskTools := NewTaskHandbackToolProvider(st, defaultAgent, st)
 	handoffTools := NewTaskHandoffToolProvider(st, st, maxHops)
-	return &Engine{
+	eng := &Engine{
 		cfg:            cfg,
 		store:          st,
 		router:         r,
@@ -161,7 +165,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		dedup:          NewIdempotencyCache(2000),
 		outbox:         outbox,
 		stormCoalescer: stormCoalescer,
-		actions:        actionDeps{menu: NewMenuIntentRegistry()},
+		actions:        actionDeps{},
 		tools: toolDeps{
 			resource:  resTools,
 			tasks:     taskTools,
@@ -173,6 +177,100 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 			admissionDrops: make(map[string]int64),
 		},
 	}
+	eng.menu = eng.newMenuService()
+	return eng
+}
+
+func (e *Engine) newMenuService() *MenuService {
+	if e == nil {
+		return nil
+	}
+	return NewMenuService(MenuServiceDeps{
+		Cfg:     e.cfg,
+		Store:   e.store,
+		Plugins: e.plugins,
+		HandleAction: func(ctx context.Context, act sdk.ActionEvent) (sdk.ActionOutcome, error) {
+			if e == nil {
+				return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("engine is nil")
+			}
+			return e.HandleAction(ctx, act)
+		},
+		RecordAudit: func(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {
+			if e == nil {
+				return
+			}
+			e.recordAudit(ctx, actor, action, target, status, summary, durationMS)
+		},
+		ResolveAgentAdmissionMode: func(agentName string) string {
+			if e == nil {
+				return ""
+			}
+			return e.resolveAgentAdmissionMode(agentName)
+		},
+		ResolveKnownAgent: func(name string) (string, string, bool) {
+			if e == nil {
+				return "", "", false
+			}
+			return e.resolveKnownAgent(name)
+		},
+		UpdateExternalApprovalCard: func(ctx context.Context, apr store.Approval, fallbackChannel string, outcome sdk.ActionOutcome, actorID string) {
+			if e == nil {
+				return
+			}
+			e.updateExternalApprovalCard(ctx, apr, fallbackChannel, outcome, actorID)
+		},
+	})
+}
+
+// Menu returns the Engine's MenuService, lazily initializing one for struct-literal test Engines.
+func (e *Engine) Menu() *MenuService {
+	if e == nil {
+		return nil
+	}
+	e.menuMu.RLock()
+	svc := e.menu
+	e.menuMu.RUnlock()
+	if svc != nil {
+		return svc
+	}
+	e.menuMu.Lock()
+	defer e.menuMu.Unlock()
+	if e.menu == nil {
+		e.menu = e.newMenuService()
+	}
+	return e.menu
+}
+
+// RefreshMenuHealth probes each channel's Health(ctx) under menuHealthProbeTimeout and updates
+// MenuService's in-memory SWR health snapshot cache.
+func (e *Engine) RefreshMenuHealth(ctx context.Context, channels ...sdk.Channel) {
+	if e != nil {
+		e.Menu().RefreshMenuHealth(ctx, channels...)
+	}
+}
+
+// StartMenuHealthRefresher runs an immediate background channel health refresh and continues
+// refreshing every interval until ctx is canceled.
+func (e *Engine) StartMenuHealthRefresher(ctx context.Context, channels []sdk.Channel, interval time.Duration) {
+	if e != nil {
+		e.Menu().StartMenuHealthRefresher(ctx, channels, interval)
+	}
+}
+
+// MenuRevision returns the Engine's current monotonic `/menu` projection revision.
+func (e *Engine) MenuRevision() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.Menu().MenuRevision()
+}
+
+// InvalidateMenuCache increments Engine's `/menu` revision and drops any cached snapshot immediately.
+func (e *Engine) InvalidateMenuCache() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.Menu().InvalidateMenuCache()
 }
 
 // VisionEnricher returns the Engine's optional VisionEnricher (may be nil when disabled).

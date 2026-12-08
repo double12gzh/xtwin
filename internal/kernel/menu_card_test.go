@@ -340,7 +340,7 @@ func TestMenuSnapshotCacheMonotonicRevisionAndImmediateInvalidation(t *testing.T
 	eng := NewEngine(cfg, counted, host)
 
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
-	eng.ensureMenuRegistry().nowFn = func() time.Time { return now }
+	eng.Menu().Registry().nowFn = func() time.Time { return now }
 
 	var firstAprID string
 	for i := 1; i <= 6; i++ {
@@ -675,7 +675,7 @@ func TestMenuExpiredAndPostRestartRecoveryAndRedactedCallbackError(t *testing.T)
 	}
 
 	// 2. Callback execution error surfaces redacted reason onto the returned MenuCard status area.
-	badTok := eng.ensureMenuRegistry().Register(MenuIntent{
+	badTok := eng.Menu().Registry().Register(MenuIntent{
 		Kind:  MenuIntentApprove,
 		Page:  1,
 		Value: "T-APR-MISSING-sk-secret-999999",
