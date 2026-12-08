@@ -765,3 +765,61 @@ agents:
 		t.Fatalf("expected EvaluateAdmissionPreview ignored/no_route_match, got %+v err=%v", preview, err)
 	}
 }
+
+func TestMatchThreadNameRegexAndGroupEnvResolution(t *testing.T) {
+	cfg := &config.Config{
+		Gate: config.GateConfig{Mode: config.GateAuto},
+		Roles: config.RolesConfig{
+			Default: "assistant",
+		},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {RoutePrefix: "/ask"},
+			"sre": {
+				RoutePrefix:      "/sre",
+				MatchThreadNames: []string{"re:(?i)(worker|cache).*alert"},
+				GroupEnvMap: map[string]string{
+					"Staging Cache": "test/dev",
+					"Prod Cache":    "prod",
+				},
+			},
+		},
+	}
+	r := NewRouter(cfg)
+	if err := r.Reload(cfg, nil); err != nil {
+		t.Fatalf("expected valid re: thread pattern to compile, got %v", err)
+	}
+
+	ev := sdk.Event{
+		ID:       "ev-re-thread-1",
+		Channel:  "dingtalk",
+		ActorID:  "u-1",
+		ThreadID: "cid_re_1",
+		Text:     "timeout on node-2",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,
+			sdk.MetaKeyThreadName: "Prod Cache Alert Room",
+		},
+	}
+	res := r.RouteEvent(ev)
+	if res.Mode != RouteModeDirect || res.AgentName != "sre" || res.MatchedLayer != "thread_binding" {
+		t.Fatalf("expected thread_binding match via re: pattern, got %+v", res)
+	}
+	if res.ResolvedEnv != "prod" {
+		t.Fatalf("expected ResolvedEnv='prod', got %q", res.ResolvedEnv)
+	}
+	if meta := res.DispatchMetadata(); meta["resolved_env"] != "prod" {
+		t.Fatalf("expected DispatchMetadata resolved_env='prod', got %+v", meta)
+	}
+
+	// Invalid re: pattern must be rejected by strict Reload validation.
+	badCfg := &config.Config{
+		Agents: map[string]config.AgentConfig{
+			"sre": {
+				MatchThreadNames: []string{"re:(?i)[unclosed"},
+			},
+		},
+	}
+	if err := r.Reload(badCfg, nil); err == nil {
+		t.Fatal("expected invalid re: match_thread_names pattern to return error")
+	}
+}

@@ -41,6 +41,7 @@ const (
 	approvalAuditError             = "error"
 	controlChannelWeb              = "web"
 	controlChannelCLI              = "cli"
+	defaultFallbackAgent           = "assistant"
 	actionSendDraftReply           = "send_draft_reply"
 	actionConvertDraftToTask       = "convert_draft_to_task"
 	actionHandoffTask              = "handoff_task"
@@ -1243,9 +1244,37 @@ func (e *Engine) ingestTrackerReport(
 	if targetChannel == "" {
 		targetChannel = strings.TrimSpace(ev.Channel)
 	}
-	agentName := strings.TrimSpace(nonEmpty(report.AgentName, nonEmpty(ev.Metadata["agent_name"], nonEmpty(asyncCtx.AgentName, task.AgentName))))
-	if agentName == "" && e.cfg != nil {
-		agentName = nonEmpty(e.cfg.Roles.Default, "assistant")
+	// Prefer canonical local XTwin agent keys over external tracker display names / UUIDs.
+	agentName := ""
+	agentCandidates := []string{
+		asyncCtx.AgentName,
+		task.AgentName,
+		ev.Metadata["agent_name"],
+		report.AgentName,
+	}
+	for _, cand := range agentCandidates {
+		trimmed := strings.TrimSpace(cand)
+		if trimmed == "" {
+			continue
+		}
+		if e.router != nil {
+			if canonical, _, ok := e.router.ResolveAgentAlias(trimmed); ok {
+				agentName = canonical
+				break
+			}
+		} else if e.cfg != nil {
+			if canonical, _, ok := lookupAgentConfigNamedCaseInsensitive(e.cfg.Agents, trimmed); ok {
+				agentName = canonical
+				break
+			}
+		}
+	}
+	if agentName == "" {
+		defaultAgent := defaultFallbackAgent
+		if e.cfg != nil {
+			defaultAgent = nonEmpty(e.cfg.Roles.Default, defaultFallbackAgent)
+		}
+		agentName = strings.TrimSpace(nonEmpty(asyncCtx.AgentName, nonEmpty(task.AgentName, nonEmpty(ev.Metadata["agent_name"], nonEmpty(report.AgentName, defaultAgent)))))
 	}
 
 	dmThread := e.resolveOwnerDMThread(ctx, targetChannel)
@@ -1278,6 +1307,9 @@ func (e *Engine) ingestTrackerReport(
 	}
 	if ht := strings.TrimSpace(nonEmpty(report.HandoffTarget, asyncCtx.HandoffTarget)); ht != "" {
 		payloadMeta["handoff_target"] = ht
+	}
+	if trackerAgent := strings.TrimSpace(report.AgentName); trackerAgent != "" && !strings.EqualFold(trackerAgent, agentName) {
+		payloadMeta["tracker_agent_name"] = trackerAgent
 	}
 	if targetChannel != "" {
 		payloadMeta["source_channel"] = targetChannel

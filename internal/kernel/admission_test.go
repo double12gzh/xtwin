@@ -796,3 +796,124 @@ func TestStage1BroadcastMentionFiltering(t *testing.T) {
 			resKeep, exec.calls, err)
 	}
 }
+
+func TestAdmissionMaxOtherMentionsAndMissingClueHint(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "AD", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "sre"},
+		Agents: map[string]config.AgentConfig{
+			"sre": {
+				RoutePrefix:       "/sre",
+				MissingCluePrompt: "request_id、堆栈报错或目标服务名",
+			},
+		},
+		Admission: config.AdmissionConfig{
+			Enabled:          true,
+			MaxOtherMentions: 2,
+			Classifier: config.IntentClassifierConfig{
+				Enabled: true,
+			},
+		},
+	}
+
+	// Negative max_other_mentions is rejected.
+	badAdm := cfg.Admission
+	badAdm.MaxOtherMentions = -1
+	if _, err := NewAdmissionFilter(badAdm, nil); err == nil {
+		t.Fatal("expected negative admission.max_other_mentions to fail validation")
+	}
+
+	r := NewRouter(cfg)
+	af, err := NewAdmissionFilter(cfg.Admission, r)
+	if err != nil {
+		t.Fatalf("NewAdmissionFilter failed: %v", err)
+	}
+
+	// 1. Group message mentioning 3 others (>2) is ignored deterministically.
+	dropRes := af.EvaluateEvent(sdk.Event{
+		Channel: "dingtalk",
+		Text:    "@alice @bob @carol please sync on release",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+		},
+	})
+	if dropRes.Decision != AdmissionDecisionIgnore || dropRes.MatchedRule != "max_other_mentions" {
+		t.Fatalf("expected max_other_mentions drop, got %+v", dropRes)
+	}
+
+	// 2. @me mention event (event_type contains _at) subtracts self from distinct mentions (3 total -> 2 others <= 2 => allow).
+	allowAtRes := af.EvaluateEvent(sdk.Event{
+		Channel: "dingtalk",
+		Kind:    "mention",
+		Text:    "@sre-helper @alice @bob check release status",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"event_type":        "user_im_message_receive_at",
+		},
+	})
+	if allowAtRes.Decision != AdmissionDecisionAllow {
+		t.Fatalf("expected 2 other mentions + self to pass cap=2, got %+v", allowAtRes)
+	}
+
+	// 3. Explicit /prefix command or Direct DM bypasses max_other_mentions.
+	allowPrefix := af.EvaluateEvent(sdk.Event{
+		Channel: "dingtalk",
+		Text:    "/sre @alice @bob @carol @dave check incident",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+		},
+	})
+	if allowPrefix.Decision != AdmissionDecisionAllow {
+		t.Fatalf("expected explicit /prefix command to bypass max_other_mentions, got %+v", allowPrefix)
+	}
+	allowDM := af.EvaluateEvent(sdk.Event{
+		Channel: "dingtalk",
+		Text:    "@alice @bob @carol @dave notes",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeDirect,
+		},
+	})
+	if allowDM.Decision != AdmissionDecisionAllow {
+		t.Fatalf("expected direct DM to bypass max_other_mentions, got %+v", allowDM)
+	}
+
+	// 4. Per-agent MissingCluePrompt is used when Stage-2 returns missing_clue with empty MissingClues.
+	_, _ = st.SetRadarMode(ctx, store.RadarModeOff, "test")
+	exec := &countingExec{}
+	eng := NewEngine(cfg, st, &fakeResolver{executors: map[string]sdk.Executor{"echo": exec}})
+	eng.SetIntentClassifier(missingClueStubClassifier{})
+	clueRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-clue-hint-1",
+		Channel:  "dingtalk",
+		ActorID:  "colleague-1",
+		ThreadID: "cid_grp",
+		Text:     "服务挂了，帮忙看看",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+		},
+	})
+	if err != nil || clueRes.Status != "fast_reply" || !strings.Contains(clueRes.Reply, "request_id、堆栈报错或目标服务名") || exec.calls != 0 {
+		t.Fatalf("expected agent missing_clue_prompt in fast_reply, got %+v exec=%d err=%v", clueRes, exec.calls, err)
+	}
+}
+
+type missingClueStubClassifier struct{}
+
+func (missingClueStubClassifier) Enabled() bool      { return true }
+func (missingClueStubClassifier) Threshold() float64 { return 0.7 }
+func (missingClueStubClassifier) Classify(_ context.Context, _ string, _ bool) IntentClassification {
+	return IntentClassification{
+		Intent:         IntentTriage,
+		Confidence:     0.9,
+		EvidenceStatus: EvidenceMissingKeyClue,
+	}
+}

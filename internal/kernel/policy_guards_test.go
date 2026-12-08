@@ -1004,3 +1004,57 @@ func (o *policyTestOrchExec) AppendFollowup(_ context.Context, req sdk.FollowupR
 func (o *policyTestOrchExec) HandoffTask(_ context.Context, req sdk.HandoffRequest) (sdk.HandoffResult, error) {
 	return sdk.HandoffResult{ExternalID: req.ExternalID, ToAgent: req.ToAgent, Status: "ok"}, nil
 }
+
+func TestEvaluateOpsEnvGuardGroupEnvMapAndCompoundEnvs(t *testing.T) {
+	cfg := &config.Config{
+		Gate: config.GateConfig{
+			Mode:           config.GateAuto,
+			AllowedOpsEnvs: []string{"dev", "test", "uat"},
+		},
+		Agents: map[string]config.AgentConfig{
+			"ops-bot": {
+				RoutePrefix: "/ops",
+				GroupEnvMap: map[string]string{
+					"Staging Alert Group": "test/dev",
+					"Prod Alert Group":    "prod",
+				},
+			},
+		},
+	}
+
+	// 1. Ops mutation inside group mapped to "prod" without --env must be deterministically rejected.
+	prodOps := EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
+		Text: "please restart worker pod",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,
+			sdk.MetaKeyThreadName: "Prod Alert Group",
+		},
+	}, "")
+	if !prodOps.Rejected || !prodOps.IsProd || prodOps.ReasonCode != ReasonOpsProdForbidden {
+		t.Fatalf("expected prod group_env_map to block ops mutation, got %+v", prodOps)
+	}
+
+	// 2. Non-ops read-only troubleshooting message in "prod" group must NOT be blocked by EvaluateOpsEnvGuard.
+	prodReadOnly := EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
+		Text: "worker returned 502 error on trace_id=abc",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,
+			sdk.MetaKeyThreadName: "Prod Alert Group",
+		},
+	}, "")
+	if prodReadOnly.Rejected || !prodReadOnly.Allowed {
+		t.Fatalf("expected read-only triage in prod group to be allowed, got %+v", prodReadOnly)
+	}
+
+	// 3. Compound allowed label "test/dev" satisfies allowed_ops_envs=["dev","test","uat"].
+	stagingOps := EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
+		Text: "deploy gateway fix",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,
+			sdk.MetaKeyThreadName: "Staging Alert Group",
+		},
+	}, "")
+	if stagingOps.Rejected || !stagingOps.Allowed || stagingOps.TargetEnv != "test/dev" {
+		t.Fatalf("expected compound 'test/dev' group_env_map to be allowed, got %+v", stagingOps)
+	}
+}

@@ -1446,7 +1446,13 @@ func (e *Engine) handleMissingClueGate(
 		meta["target_repo_hint"] = verdict.TargetRepoHint
 	}
 
-	promptText := buildMissingCluePrompt(e.cfg.Identity.ReplyPrefix, verdict.MissingClues)
+	agentHint := ""
+	if e.router != nil {
+		if agCfg, ok := e.router.AgentConfig(route.AgentName); ok {
+			agentHint = strings.TrimSpace(agCfg.MissingCluePrompt)
+		}
+	}
+	promptText := buildMissingCluePrompt(e.cfg.Identity.ReplyPrefix, verdict.MissingClues, agentHint)
 	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 		return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, promptText, meta, "missing_clue_dm_draft", start)
 	}
@@ -1469,7 +1475,7 @@ func (e *Engine) handleMissingClueGate(
 	}
 }
 
-func buildMissingCluePrompt(replyPrefix string, missingClues []string) string {
+func buildMissingCluePrompt(replyPrefix string, missingClues []string, agentHint string) string {
 	pfx := strings.TrimSpace(replyPrefix)
 	clean := make([]string, 0, 3)
 	for _, c := range missingClues {
@@ -1483,6 +1489,8 @@ func buildMissingCluePrompt(replyPrefix string, missingClues []string) string {
 	var msg string
 	if len(clean) > 0 {
 		msg = fmt.Sprintf("收到，为了准确定位问题，请补充以下关键线索：%s（10分钟内在本群补发报错日志、截图或请求ID将自动续接排查）。", strings.Join(clean, "、"))
+	} else if hint := strings.TrimSpace(agentHint); hint != "" {
+		msg = fmt.Sprintf("收到，为了准确定位问题，请补充%s（10分钟内在本群补发将自动续接排查）。", hint)
 	} else {
 		msg = "收到，为了准确定位问题，请补充具体报错日志、截图或请求/任务ID（10分钟内在本群补发将自动续接排查）。"
 	}
@@ -1958,8 +1966,14 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 		e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
 		return nil, false, nil
 	}
+	var stormHints []string
+	if e.router != nil {
+		if agCfg, ok := e.router.AgentConfig(route.AgentName); ok {
+			stormHints = agCfg.StormKeywords
+		}
+	}
 	var coalesced bool
-	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesce(ev, route.AgentName, untrusted, meta)
+	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesceWithHints(ev, route.AgentName, untrusted, meta, stormHints)
 	if coalesced && flight != nil {
 		if waitErr := flight.Wait(ctx); waitErr != nil {
 			return nil, false, &stageExit{err: waitErr}

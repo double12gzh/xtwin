@@ -41,6 +41,7 @@ const (
 
 	StopBoundaryDraftMR  = "draft_mr"
 	StopBoundaryReadOnly = "read_only"
+	opsEnvProd           = "prod"
 
 	MetaKeyStopBoundary        = "stop_boundary"
 	MetaKeyAutoFixStopBoundary = "auto_fix_stop_boundary"
@@ -283,7 +284,7 @@ func ExtractOpsEnvFromEvent(ev sdk.Event, requestedEnv string) string {
 		return strings.ToLower(strings.TrimSpace(m[1]))
 	}
 	if reOpsDirectProd.MatchString(utterance) {
-		return "prod"
+		return opsEnvProd
 	}
 	return ""
 }
@@ -303,8 +304,11 @@ func EvaluateOpsEnvGuard(cfg *config.Config, agentName string, ev sdk.Event, req
 	utterance, _ := SplitQuotedUtterance(ev)
 	isOps := IsOpsMutationRequest(utterance, ev.Metadata) || strings.TrimSpace(requestedEnv) != ""
 	targetEnv := ExtractOpsEnvFromEvent(ev, requestedEnv)
+	if isOps && targetEnv == "" {
+		targetEnv = strings.ToLower(strings.TrimSpace(agentCfg.ResolveThreadEnv(ev.ThreadID, extractEventThreadTitle(ev))))
+	}
 
-	if config.IsProductionOpsEnv(targetEnv) {
+	if isProdTargetEnv(targetEnv) {
 		msg := fmt.Sprintf("automated ops mutation rejected for production environment %q (allowed_ops_envs: %s)", targetEnv, strings.Join(allowedEnvs, ", "))
 		return OpsGuardDecision{
 			Allowed:     false,
@@ -328,14 +332,12 @@ func EvaluateOpsEnvGuard(cfg *config.Config, agentName string, ev sdk.Event, req
 		}
 	}
 
-	for _, env := range allowedEnvs {
-		if strings.EqualFold(env, targetEnv) {
-			return OpsGuardDecision{
-				Allowed:     true,
-				IsOpsAction: true,
-				TargetEnv:   targetEnv,
-				AllowedEnvs: allowedEnvs,
-			}
+	if matchesAllowedOpsEnv(targetEnv, allowedEnvs) {
+		return OpsGuardDecision{
+			Allowed:     true,
+			IsOpsAction: true,
+			TargetEnv:   targetEnv,
+			AllowedEnvs: allowedEnvs,
 		}
 	}
 
@@ -350,6 +352,51 @@ func EvaluateOpsEnvGuard(cfg *config.Config, agentName string, ev sdk.Event, req
 		Reason:      msg,
 		Err:         errcode.ErrGateBlocked.WithMsg(msg),
 	}
+}
+
+func isProdTargetEnv(targetEnv string) bool {
+	if config.IsProductionOpsEnv(targetEnv) {
+		return true
+	}
+	for _, seg := range strings.Split(targetEnv, "/") {
+		if config.IsProductionOpsEnv(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAllowedOpsEnv(targetEnv string, allowedEnvs []string) bool {
+	if targetEnv == "" || len(allowedEnvs) == 0 {
+		return false
+	}
+	for _, env := range allowedEnvs {
+		if strings.EqualFold(env, targetEnv) {
+			return true
+		}
+	}
+	if !strings.Contains(targetEnv, "/") {
+		return false
+	}
+	var segments int
+	for _, rawSeg := range strings.Split(targetEnv, "/") {
+		seg := strings.TrimSpace(rawSeg)
+		if seg == "" {
+			continue
+		}
+		segments++
+		matched := false
+		for _, env := range allowedEnvs {
+			if strings.EqualFold(env, seg) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return segments > 0
 }
 
 // AutoReplyPolicyDecision summarizes whether automatic outbound reply is allowed for a route.
@@ -614,6 +661,13 @@ func lookupAgentConfigNamedCaseInsensitive(agents map[string]config.AgentConfig,
 	for _, k := range keys {
 		if strings.EqualFold(strings.TrimSpace(k), trimmed) {
 			return k, agents[k], true
+		}
+	}
+	for _, k := range keys {
+		ag := agents[k]
+		if strings.EqualFold(strings.TrimSpace(ag.OrchestratorTarget["agent"]), trimmed) ||
+			strings.EqualFold(strings.TrimSpace(ag.OrchestratorTarget["role_key"]), trimmed) {
+			return k, ag, true
 		}
 	}
 	return "", config.AgentConfig{}, false

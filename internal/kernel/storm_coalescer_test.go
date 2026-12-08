@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -504,5 +505,17 @@ func TestIngressDispatcherSameGroupBurstCoalescesInFlight(t *testing.T) {
 	mu.Unlock()
 	if r2.Status != "coalesced" {
 		t.Fatalf("expected follower status=coalesced via IngressDispatcher, got %+v", r2)
+	}
+}
+
+func TestStormKeywordsHintCoalescing(t *testing.T) {
+	hints := []string{"workerPool", "scheduler"}
+	sigA := ExtractIncidentSignatureWithHints("workerPool 报错 502", nil, hints)
+	sigB := ExtractIncidentSignatureWithHints("workerPool 超时 502", nil, hints)
+	if !ShouldCoalesceSignatures(sigA, sigB) {
+		t.Fatalf("expected shared hint token + err:502 to coalesce, sigA=%+v sigB=%+v", sigA, sigB)
+	}
+	if !slices.Contains(sigA.Tokens, "hint:workerpool") {
+		t.Fatalf("expected normalized hint token 'hint:workerpool', got %+v", sigA.Tokens)
 	}
 }

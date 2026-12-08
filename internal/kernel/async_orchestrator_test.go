@@ -674,3 +674,149 @@ func TestDirectDMSkipsAutoFollowupAndStaleGroupFollowupRecovers(t *testing.T) {
 		t.Fatalf("expected stale local task %s closed after not-found recovery, got %+v err=%v", staleTaskID, closedTask, err)
 	}
 }
+
+func TestIngestTrackerRecordResolvesCanonicalAgentKey(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "AS", config.GateAllManual, "mock-async")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate: config.GateConfig{
+			Mode:     config.GateAllManual,
+			OwnerIDs: []string{"owner-1"},
+		},
+		Roles: config.RolesConfig{
+			Default:     "triage",
+			Coordinator: "triage",
+		},
+		Agents: map[string]config.AgentConfig{
+			"triage": {
+				RoutePrefix: "/triage",
+				RouteLabel:  "Triage Desk",
+				Executor:    "mock-async",
+				OrchestratorTarget: map[string]string{
+					"project":  "demo-project",
+					"role_key": "triage",
+					"agent":    "Squad Triage Bot",
+				},
+			},
+		},
+		Executor: config.ExecutorConfig{
+			Type:       "mock-async",
+			RenderMode: "markdown",
+		},
+	}
+
+	backend := &asyncOrchestratorBackend{name: "mock-async"}
+	ch := &asyncInteractiveChannel{name: "dingtalk"}
+	resolver := &asyncPluginResolver{
+		executors: map[string]sdk.Executor{"mock-async": backend},
+		channels:  []sdk.Channel{ch},
+		trackers:  []sdk.Tracker{backend},
+	}
+	eng := kernel.NewEngine(cfg, st, resolver)
+
+	// Test A: Dispatched local task receives completion where report.AgentName is an external UUID/display name.
+	dispRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "evt-alias-1",
+		Channel:  "dingtalk",
+		ActorID:  "owner-1",
+		ThreadID: "cid_group_alias",
+		Kind:     "message",
+		Text:     "/triage redis timeout on staging",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-alias-1",
+		},
+	})
+	if err != nil || dispRes.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("HandleEvent dispatch failed: %+v err=%v", dispRes, err)
+	}
+	taskID := dispRes.Dispatch.Metadata["task_id"]
+
+	ingA, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-alias-a",
+		TaskID:     taskID,
+		ExternalID: "ISS-42",
+		Title:      "Redis timeout on staging",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Staging Redis hit maxmemory.",
+			AgentName:  "79f22f90-acbf-446f-9353-20bdd7790730",
+		},
+		Hash: "h-alias-a",
+	})
+	if err != nil || ingA.Approval == nil {
+		t.Fatalf("IngestTrackerRecord A failed: %+v err=%v", ingA, err)
+	}
+	if ingA.Approval.TargetAgent != "triage" {
+		t.Fatalf("expected canonical TargetAgent='triage', got %q", ingA.Approval.TargetAgent)
+	}
+	var payloadA kernel.ApprovalPayload
+	if uErr := json.Unmarshal([]byte(ingA.Approval.PayloadJSON), &payloadA); uErr != nil {
+		t.Fatalf("unmarshal payloadA failed: %v", uErr)
+	}
+	if payloadA.Metadata["tracker_agent_name"] != "79f22f90-acbf-446f-9353-20bdd7790730" {
+		t.Fatalf("expected tracker_agent_name preserved, got %+v", payloadA.Metadata)
+	}
+	outA, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     ingA.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "owner-1",
+		Channel:        "dingtalk",
+		SelectedOption: sdk.ApprovalOptionSendReply,
+	})
+	if err != nil || outA.Status != "sent" {
+		t.Fatalf("HandleAction A failed past VerifyPreSendMandate: %+v err=%v", outA, err)
+	}
+
+	// Test B: Unsolicited completion without prior local task resolves orchestrator_target.agent display name back to "triage".
+	unsolicitedRec, _ := json.Marshal(sdk.TrackerRecord{
+		RecordID:   "rec-alias-b",
+		ExternalID: "ISS-999",
+		Title:      "Unsolicited tracker completion",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Checked and mitigated.",
+			AgentName:  "Squad Triage Bot",
+		},
+		Hash: "h-alias-b",
+	})
+	ingB, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:               "evt-alias-b",
+		Channel:          "dingtalk",
+		ActorID:          "owner-1",
+		ThreadID:         "cid_owner_dm",
+		Kind:             sdk.EventKindTrackerReport,
+		Text:             "Unsolicited tracker completion",
+		UntrustedPayload: string(unsolicitedRec),
+		Metadata: map[string]string{
+			"tracker_name":   backend.Name(),
+			"record_id":      "rec-alias-b",
+			"external_id":    "ISS-999",
+			"source_channel": "dingtalk",
+			"source_chat_id": "cid_owner_dm",
+			"agent_name":     "Squad Triage Bot",
+		},
+	})
+	if err != nil || ingB.Approval == nil {
+		t.Fatalf("IngestTrackerRecord B failed: %+v err=%v", ingB, err)
+	}
+	if ingB.Approval.TargetAgent != "triage" {
+		t.Fatalf("expected unsolicited TargetAgent='triage' via orchestrator_target.agent alias, got %q", ingB.Approval.TargetAgent)
+	}
+	outB, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     ingB.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "owner-1",
+		Channel:        "dingtalk",
+		SelectedOption: sdk.ApprovalOptionSendReply,
+	})
+	if err != nil || outB.Status != "sent" {
+		t.Fatalf("HandleAction B failed past VerifyPreSendMandate: %+v err=%v", outB, err)
+	}
+}

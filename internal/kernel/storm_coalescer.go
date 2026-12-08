@@ -134,6 +134,12 @@ type StormParticipant struct {
 
 // ExtractIncidentSignature extracts normalized error/service tokens and per-family instance IDs.
 func ExtractIncidentSignature(text string, meta map[string]string) IncidentSignature {
+	return ExtractIncidentSignatureWithHints(text, meta, nil)
+}
+
+// ExtractIncidentSignatureWithHints extracts normalized error/service tokens, per-family instance IDs,
+// and optional per-route domain keyword hints into the incident signature.
+func ExtractIncidentSignatureWithHints(text string, meta map[string]string, hints []string) IncidentSignature {
 	instances := make(map[string]string)
 	for _, m := range reInstanceKV.FindAllStringSubmatch(text, -1) {
 		if len(m) < 3 {
@@ -265,6 +271,15 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 	}
 	for _, bg := range extractCJKBigrams(cjkWork) {
 		addTok("cjk:"+bg, false)
+	}
+	if len(hints) > 0 {
+		lowRaw := strings.ToLower(text)
+		for _, hint := range hints {
+			norm := strings.ToLower(strings.TrimSpace(hint))
+			if norm != "" && strings.Contains(lowRaw, norm) {
+				addTok("hint:"+norm, false)
+			}
+		}
 	}
 
 	tokens := make([]string, 0, len(tokenSet))
@@ -778,10 +793,15 @@ func (c *StormCoalescer) ActiveFollowerCount() int {
 
 // MatchesActiveFlight reports whether ev would coalesce onto a currently active leader flight without mutating state.
 func (c *StormCoalescer) MatchesActiveFlight(ev sdk.Event, agentName, symptomText string, rawMeta map[string]string) bool {
+	return c.MatchesActiveFlightWithHints(ev, agentName, symptomText, rawMeta, nil)
+}
+
+// MatchesActiveFlightWithHints reports whether ev matches an active leader flight using optional route keyword hints.
+func (c *StormCoalescer) MatchesActiveFlightWithHints(ev sdk.Event, agentName, symptomText string, rawMeta map[string]string, hints []string) bool {
 	if !c.Enabled() {
 		return false
 	}
-	sig := ExtractIncidentSignature(symptomText, rawMeta)
+	sig := ExtractIncidentSignatureWithHints(symptomText, rawMeta, hints)
 	if !sig.HasErrorSignal || len(sig.Tokens) < minSharedStormTokens {
 		return false
 	}
@@ -805,10 +825,16 @@ func (c *StormCoalescer) MatchesActiveFlight(ev sdk.Event, agentName, symptomTex
 // Returns (flight, true, false) when ev becomes an active leader, (flight, false, true) when coalesced
 // into an existing leader, or (nil, false, false) when ev is not an eligible incident signal.
 func (c *StormCoalescer) AcquireOrCoalesce(ev sdk.Event, agentName, symptomText string, rawMeta map[string]string) (flight *StormFlight, isLeader, coalesced bool) {
+	return c.AcquireOrCoalesceWithHints(ev, agentName, symptomText, rawMeta, nil)
+}
+
+// AcquireOrCoalesceWithHints behaves like AcquireOrCoalesce and incorporates optional route keyword hints
+// when extracting the incident signature.
+func (c *StormCoalescer) AcquireOrCoalesceWithHints(ev sdk.Event, agentName, symptomText string, rawMeta map[string]string, hints []string) (flight *StormFlight, isLeader, coalesced bool) {
 	if !c.Enabled() {
 		return nil, false, false
 	}
-	sig := ExtractIncidentSignature(symptomText, rawMeta)
+	sig := ExtractIncidentSignatureWithHints(symptomText, rawMeta, hints)
 	if !sig.HasErrorSignal || len(sig.Tokens) < minSharedStormTokens {
 		return nil, false, false
 	}

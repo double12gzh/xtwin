@@ -166,6 +166,7 @@ type AdmissionFilter struct {
 	filterDeferredProvide bool
 	minLength             int
 	maxInlineChars        int
+	maxOtherMentions      int
 	ignorePatterns        []*regexp.Regexp
 	router                *Router
 }
@@ -178,6 +179,9 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 	}
 	if cfg.MaxInlineChars < 0 {
 		return nil, errcode.ErrConfigInvalid.WithMsg("admission.max_inline_chars must be >= 0")
+	}
+	if cfg.MaxOtherMentions < 0 {
+		return nil, errcode.ErrConfigInvalid.WithMsg("admission.max_other_mentions must be >= 0")
 	}
 	maxInline := cfg.MaxInlineChars
 	if maxInline <= 0 {
@@ -200,6 +204,7 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 		filterDeferredProvide: cfg.FilterDeferredProvide,
 		minLength:             minLen,
 		maxInlineChars:        maxInline,
+		maxOtherMentions:      cfg.MaxOtherMentions,
 		ignorePatterns:        compiled,
 		router:                router,
 	}, nil
@@ -349,6 +354,21 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
+	if isGroupEvent(ev) && !hasAttachments && f.maxOtherMentions > 0 && !isPrefixCommand && !explicitAddressed {
+		if countOtherMentions(ev, trimmed) > f.maxOtherMentions {
+			return AdmissionResult{
+				Decision:          AdmissionDecisionIgnore,
+				Reason:            "too_many_mentions",
+				MatchedRule:       "max_other_mentions",
+				Text:              rawText,
+				OriginalChars:     origRunes,
+				InlineChars:       origRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+	}
+
 	if !hasAttachments && f.minLength > 0 && !explicitAddressed {
 		if utf8.RuneCountInString(trimmed) < f.minLength {
 			return AdmissionResult{
@@ -430,6 +450,41 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		ExplicitAddressed: explicitAddressed,
 		Route:             route,
 	}
+}
+
+func countOtherMentions(ev sdk.Event, utterance string) int {
+	distinct := make(map[string]struct{})
+	addTarget := func(raw string) {
+		clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "@")))
+		if clean == "" || clean == "all" || clean == "所有人" || clean == "所有人(所有人)" {
+			return
+		}
+		distinct[clean] = struct{}{}
+	}
+	for _, m := range reAnyAtMention.FindAllStringSubmatch(utterance, -1) {
+		if len(m) >= 2 {
+			addTarget(m[1])
+		}
+	}
+	if ev.Metadata != nil {
+		if rawNames := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMentionedNames]); rawNames != "" {
+			for _, part := range strings.FieldsFunc(rawNames, func(r rune) bool {
+				return r == ',' || r == ';' || r == '，' || r == '；'
+			}) {
+				addTarget(part)
+			}
+		}
+	}
+	count := len(distinct)
+	isAtMe := strings.EqualFold(strings.TrimSpace(ev.Kind), "mention")
+	if !isAtMe && ev.Metadata != nil {
+		evType := strings.ToLower(strings.TrimSpace(ev.Metadata["event_type"]))
+		isAtMe = strings.Contains(evType, "_at")
+	}
+	if isAtMe && count > 0 {
+		count--
+	}
+	return count
 }
 
 func isPureCCNoise(ev sdk.Event, utterance string) bool {

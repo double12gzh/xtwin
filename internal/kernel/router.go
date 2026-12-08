@@ -69,6 +69,7 @@ type RouteResult struct {
 	ReadOnly         bool   `json:"read_only,omitempty"`
 	PolicyDowngraded bool   `json:"policy_downgraded,omitempty"`
 	PolicyReason     string `json:"policy_reason,omitempty"`
+	ResolvedEnv      string `json:"resolved_env,omitempty"`
 	AutoReply        *bool  `json:"auto_reply,omitempty"`
 }
 
@@ -91,6 +92,9 @@ func (r RouteResult) DispatchMetadata() map[string]string {
 	if r.PolicyReason != "" {
 		out[MetaKeyCodeFixPolicyReason] = r.PolicyReason
 	}
+	if r.ResolvedEnv != "" {
+		out["resolved_env"] = r.ResolvedEnv
+	}
 	if r.AutoReply != nil {
 		if *r.AutoReply {
 			out[MetaKeyAutoReply] = metaFlagTrue
@@ -110,14 +114,15 @@ type prefixRoute struct {
 }
 
 type compiledAgentMatcher struct {
-	AgentName        string
-	Label            string
-	MentionPatterns  []*regexp.Regexp
-	MatchChannels    map[string]struct{}
-	MatchThreads     map[string]struct{}
-	MatchThreadNames []string
-	MatchKeywords    []*regexp.Regexp
-	ExclusiveThread  bool
+	AgentName              string
+	Label                  string
+	MentionPatterns        []*regexp.Regexp
+	MatchChannels          map[string]struct{}
+	MatchThreads           map[string]struct{}
+	MatchThreadNames       []string
+	MatchThreadNameRegexes []*regexp.Regexp
+	MatchKeywords          []*regexp.Regexp
+	ExclusiveThread        bool
 }
 
 type routerTable struct {
@@ -439,6 +444,7 @@ func (m compiledAgentMatcher) hasRules() bool {
 	return len(m.MentionPatterns) > 0 ||
 		len(m.MatchThreads) > 0 ||
 		len(m.MatchThreadNames) > 0 ||
+		len(m.MatchThreadNameRegexes) > 0 ||
 		len(m.MatchKeywords) > 0
 }
 
@@ -451,7 +457,24 @@ func (m compiledAgentMatcher) allowsChannel(channel string) bool {
 }
 
 func (m compiledAgentMatcher) hasThreadConstraint() bool {
-	return len(m.MatchThreads) > 0 || len(m.MatchThreadNames) > 0
+	return len(m.MatchThreads) > 0 || len(m.MatchThreadNames) > 0 || len(m.MatchThreadNameRegexes) > 0
+}
+
+func (m compiledAgentMatcher) matchesThreadTitle(title string) bool {
+	if strings.TrimSpace(title) == "" {
+		return false
+	}
+	for _, pat := range m.MatchThreadNames {
+		if MatchesThreadName(title, pat) {
+			return true
+		}
+	}
+	for _, re := range m.MatchThreadNameRegexes {
+		if re.MatchString(title) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m compiledAgentMatcher) matchesKeyword(utterance string) bool {
@@ -485,10 +508,26 @@ func compileAgentMatcher(agentName, label string, cfg config.AgentConfig, strict
 			}
 		}
 	}
-	for _, tn := range cfg.MatchThreadNames {
-		if t := strings.TrimSpace(tn); t != "" {
-			out.MatchThreadNames = append(out.MatchThreadNames, t)
+	for i, tn := range cfg.MatchThreadNames {
+		t := strings.TrimSpace(tn)
+		if t == "" {
+			continue
 		}
+		if strings.HasPrefix(t, "re:") {
+			pat := strings.TrimSpace(strings.TrimPrefix(t, "re:"))
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				if strictRegex {
+					return compiledAgentMatcher{}, errcode.ErrConfigInvalid.
+						WithMsg(fmt.Sprintf("agents.%s.match_thread_names[%d] invalid RE2 regex %q: %v", agentName, i, pat, err)).
+						Wrap(err)
+				}
+				continue
+			}
+			out.MatchThreadNameRegexes = append(out.MatchThreadNameRegexes, re)
+			continue
+		}
+		out.MatchThreadNames = append(out.MatchThreadNames, t)
 	}
 	for _, alias := range cfg.MentionAliases {
 		cleanAlias := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(alias), "@"))
@@ -535,6 +574,43 @@ func (r *Router) ResolveAgent(name string) (agentName, label string, ok bool) {
 	}
 	if pr, exists := tbl.agentsLower[strings.ToLower(trimmed)]; exists {
 		return pr.AgentName, pr.Label, true
+	}
+	return "", "", false
+}
+
+// ResolveAgentAlias resolves either a canonical XTwin agent name or an external tracker alias
+// (orchestrator_target.agent, orchestrator_target.role_key, or route_label) to the canonical
+// XTwin agent key and display label.
+func (r *Router) ResolveAgentAlias(name string) (canonicalName, label string, ok bool) {
+	if r == nil {
+		return "", "", false
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if canonical, lbl, found := r.ResolveAgent(trimmed); found {
+		return canonical, lbl, true
+	}
+	tbl := r.currentTable()
+	if len(tbl.agentConfigs) == 0 {
+		return "", "", false
+	}
+	keys := make([]string, 0, len(tbl.agentConfigs))
+	for k := range tbl.agentConfigs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		cfg := tbl.agentConfigs[k]
+		if strings.EqualFold(strings.TrimSpace(cfg.OrchestratorTarget["agent"]), trimmed) ||
+			strings.EqualFold(strings.TrimSpace(cfg.OrchestratorTarget["role_key"]), trimmed) ||
+			strings.EqualFold(strings.TrimSpace(cfg.RouteLabel), trimmed) {
+			if canonical, lbl, found := r.ResolveAgent(k); found {
+				return canonical, lbl, true
+			}
+			return k, strings.TrimSpace(nonEmpty(cfg.RouteLabel, k)), true
+		}
 	}
 	return "", "", false
 }
@@ -883,13 +959,8 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 				if tid := strings.TrimSpace(ev.ThreadID); tid != "" && len(matcher.MatchThreads) > 0 {
 					_, matched = matcher.MatchThreads[tid]
 				}
-			} else if threadTitle != "" && len(matcher.MatchThreadNames) > 0 {
-				for _, pat := range matcher.MatchThreadNames {
-					if MatchesThreadName(threadTitle, pat) {
-						matched = true
-						break
-					}
-				}
+			} else if threadTitle != "" && (len(matcher.MatchThreadNames) > 0 || len(matcher.MatchThreadNameRegexes) > 0) {
+				matched = matcher.matchesThreadTitle(threadTitle)
 			}
 			if !matched {
 				continue
@@ -957,10 +1028,24 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 	})
 }
 
+func (r *Router) resolveThreadTitle(ev sdk.Event) string {
+	if r != nil {
+		if dc := r.DirectoryCache(); dc != nil {
+			return dc.ResolveEventTitle(ev)
+		}
+	}
+	return extractEventThreadTitle(ev)
+}
+
 func (r *Router) finalizeAgentRoute(ev sdk.Event, utterance string, res RouteResult) RouteResult {
-	if agentCfg, ok := r.AgentConfig(res.AgentName); ok && agentCfg.AutoReply != nil {
-		v := *agentCfg.AutoReply
-		res.AutoReply = &v
+	if agentCfg, ok := r.AgentConfig(res.AgentName); ok {
+		if agentCfg.AutoReply != nil {
+			v := *agentCfg.AutoReply
+			res.AutoReply = &v
+		}
+		if resolvedEnv := agentCfg.ResolveThreadEnv(ev.ThreadID, r.resolveThreadTitle(ev)); resolvedEnv != "" {
+			res.ResolvedEnv = resolvedEnv
+		}
 	}
 	if DetectCodeFixRequest(utterance, ev.Metadata) {
 		r.ApplyCodeFixPolicy(ev, &res, nil, IntentCodeFix)
