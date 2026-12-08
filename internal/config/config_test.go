@@ -829,3 +829,57 @@ func TestAgentConfigResolveThreadEnvDeterminism(t *testing.T) {
 		t.Fatalf("expected empty env for unmatched room, got %q", got)
 	}
 }
+
+func TestResolveRelPathTildeAndUnsetPlaceholderFallback(t *testing.T) {
+	ws := t.TempDir()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+knowledge:
+  enabled: true
+  vaults:
+    - id: default
+      mode: local
+      root_path: "${XTWIN_TEST_VAULT_PATH}"
+    - id: home-kb
+      mode: local
+      root_path: "~/Documents/example-kb"
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unset ${XTWIN_TEST_VAULT_PATH} falls back to <ws>/vault; ~/Documents/example-kb expands home.
+	t.Setenv("XTWIN_TEST_VAULT_PATH", "")
+	cfgFallback, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load fallback failed: %v", err)
+	}
+	wantFallback := filepath.Join(ws, "vault")
+	if got := cfgFallback.Knowledge.Vaults[0].RootPath; got != wantFallback {
+		t.Fatalf("expected unset placeholder to fall back to %q, got %q", wantFallback, got)
+	}
+	wantHome := filepath.Join(home, "Documents", "example-kb")
+	if got := cfgFallback.Knowledge.Vaults[1].RootPath; got != wantHome {
+		t.Fatalf("expected ~/Documents/example-kb -> %q, got %q", wantHome, got)
+	}
+
+	// 2. Set env var with tilde expands cleanly as well.
+	t.Setenv("XTWIN_TEST_VAULT_PATH", "~/custom-vault")
+	cfgSet, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load with env failed: %v", err)
+	}
+	wantCustom := filepath.Join(home, "custom-vault")
+	if got := cfgSet.Knowledge.Vaults[0].RootPath; got != wantCustom {
+		t.Fatalf("expected expanded env ~/custom-vault -> %q, got %q", wantCustom, got)
+	}
+}

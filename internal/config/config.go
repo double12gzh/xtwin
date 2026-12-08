@@ -2237,11 +2237,19 @@ func ParseCSV(raw string) []string {
 
 func resolveRelPath(root, configured, fallbackRel string) string {
 	val := strings.TrimSpace(configured)
-	if val == "" {
+	if val == "" || (strings.HasPrefix(val, "${") && strings.HasSuffix(val, "}")) {
 		if fallbackRel == "" {
 			return ""
 		}
 		val = fallbackRel
+	}
+	if val == "~" || strings.HasPrefix(val, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			if val == "~" {
+				return filepath.Clean(home)
+			}
+			return filepath.Clean(filepath.Join(home, strings.TrimPrefix(val, "~/")))
+		}
 	}
 	if filepath.IsAbs(val) {
 		return filepath.Clean(val)
