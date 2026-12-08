@@ -1080,7 +1080,7 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 				summary.BlockedByEcho++
 				continue
 			}
-			if isCommandReceiptEcho(trimmedRaw, true) {
+			if isCommandReceiptEcho(trimmedRaw, true) || c.matchesSentCardTitle(trimmedRaw) {
 				summary.BlockedByEcho++
 				continue
 			}

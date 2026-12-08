@@ -134,6 +134,17 @@ func (c *Channel) SetCardPoolPath(path string) {
 	c.sentMu.Unlock()
 
 	pool.setPersistPath(cleaned)
+	pool.mu.Lock()
+	var loadedTitles []string
+	for _, st := range pool.byBizID {
+		if st != nil && strings.TrimSpace(st.Title) != "" {
+			loadedTitles = append(loadedTitles, st.Title)
+		}
+	}
+	pool.mu.Unlock()
+	for _, t := range loadedTitles {
+		c.recordSentCardTitle(t)
+	}
 }
 
 // ActiveCount returns the current number of active PROCESSING cards in the pool.
@@ -1042,6 +1053,7 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 		surfaceID = "xtwin-apr-" + sanitizeSurfaceID(nonEmpty(outcome.ApprovalID, bizID))
 	}
 	title := nonEmpty(outcome.Title, fmt.Sprintf("Resolved | %s", outcome.ApprovalID))
+	c.recordSentCardTitle(title)
 	contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(surfaceID, title, nonEmpty(outcome.Body, outcome.Status), nil))
 	if err != nil {
 		return err
@@ -1085,6 +1097,7 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 	if body == "" {
 		body = "Done."
 	}
+	c.recordSentCardTitle(title)
 
 	state, found := c.ensureCardPool().markFinished(bizID, flowStatus)
 	surfaceID := state.SurfaceID
@@ -1177,6 +1190,7 @@ func (c *Channel) sendMenuCardWithOptions(ctx context.Context, threadID, existin
 		if _, err := c.runJSON(ctx, args); err != nil {
 			return "", err
 		}
+		c.recordSentCardTitle(title)
 		c.recordMenuRevision(biz, revision)
 		c.trackNewProcessingCard(ctx, activeCardState{
 			BizID:     biz,
@@ -1221,6 +1235,7 @@ func buildInitialAckDeltaMessages(surfaceID, title string) []map[string]any {
 }
 
 func (c *Channel) sendAndTrackA2UICardWithField(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec, field *a2uiFieldSpec, activateInputting, captionBody bool) (string, error) {
+	c.recordSentCardTitle(title)
 	contentJSON, err := EncodeA2UIMessages(buildNewA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, field, captionBody))
 	if err != nil {
 		return "", err

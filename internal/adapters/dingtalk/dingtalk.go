@@ -104,6 +104,8 @@ type Channel struct {
 	sentMu              sync.Mutex
 	sentMsgOrder        []string
 	sentMsgIDs          map[string]struct{}
+	sentCardTitleOrder  []string
+	sentCardTitles      map[string]struct{}
 	streamSeenOrder     []string
 	streamSeenIDs       map[string]struct{}
 	pollClaimedOrder    []string
@@ -1596,6 +1598,9 @@ var commandReceiptEchoPrefixes = []string{
 	"XTwin Help",
 	"XTwin Controls",
 	"XTwin Scheduled",
+	"XTwin 使用帮助",
+	"XTwin 操作菜单",
+	"XTwin ",
 	"Resolved |",
 	`Resolved \|`,
 	"Working |",
@@ -1678,6 +1683,83 @@ func isA2UICardEchoPayload(raw map[string]any) bool {
 	return false
 }
 
+var dingtalkEchoUnescaper = strings.NewReplacer(
+	`\|`, "|",
+	`\-`, "-",
+	`\(`, "(",
+	`\)`, ")",
+	`\+`, "+",
+	`\_`, "_",
+	`\#`, "#",
+)
+
+func normalizeCardEchoText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	unescaped := dingtalkEchoUnescaper.Replace(trimmed)
+	return strings.TrimSpace(strings.TrimLeft(unescaped, "*_# >`"))
+}
+
+func normalizeCardEchoFirstLine(text string) string {
+	norm := normalizeCardEchoText(text)
+	if norm == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(norm, '\n'); idx >= 0 {
+		norm = norm[:idx]
+	}
+	return strings.TrimSpace(strings.TrimRight(norm, "*_` "))
+}
+
+func (c *Channel) recordSentCardTitle(title string) {
+	norm := normalizeCardEchoFirstLine(title)
+	if c == nil || norm == "" {
+		return
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	if c.sentCardTitles == nil {
+		c.sentCardTitles = make(map[string]struct{}, 32)
+	}
+	if _, exists := c.sentCardTitles[norm]; exists {
+		return
+	}
+	c.sentCardTitles[norm] = struct{}{}
+	c.sentCardTitleOrder = append(c.sentCardTitleOrder, norm)
+	if len(c.sentCardTitleOrder) > maxTrackedSentMessages {
+		drop := c.sentCardTitleOrder[0]
+		c.sentCardTitleOrder = c.sentCardTitleOrder[1:]
+		delete(c.sentCardTitles, drop)
+	}
+}
+
+func (c *Channel) matchesSentCardTitle(text string) bool {
+	if c == nil {
+		return false
+	}
+	firstLine := normalizeCardEchoFirstLine(text)
+	fullNorm := normalizeCardEchoText(text)
+	if firstLine == "" {
+		return false
+	}
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	if len(c.sentCardTitles) == 0 {
+		return false
+	}
+	if _, ok := c.sentCardTitles[firstLine]; ok {
+		return true
+	}
+	for title := range c.sentCardTitles {
+		if len(title) >= 4 && strings.HasPrefix(fullNorm, title) {
+			return true
+		}
+	}
+	return false
+}
+
 func isCommandReceiptEcho(text string, isSelf bool) bool {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -1686,7 +1768,7 @@ func isCommandReceiptEcho(text string, isSelf bool) bool {
 	if strings.Contains(trimmed, "（按钮文案；不代表已提交或已执行）") {
 		return true
 	}
-	normalized := strings.TrimSpace(strings.TrimLeft(trimmed, "*_# >`"))
+	normalized := normalizeCardEchoText(trimmed)
 	if reReceiptUnconfirmed.MatchString(trimmed) || reReceiptUnconfirmed.MatchString(normalized) {
 		return true
 	}
@@ -1793,7 +1875,7 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 		return true
 	}
 	if ev.Kind != eventKindAction && ev.Kind != eventKindCard {
-		if isA2UICardEchoPayload(raw) {
+		if isA2UICardEchoPayload(raw) || c.matchesSentCardTitle(ev.Text) {
 			return true
 		}
 		if c.replyPrefix != "" && strings.HasPrefix(strings.TrimSpace(ev.Text), c.replyPrefix) {

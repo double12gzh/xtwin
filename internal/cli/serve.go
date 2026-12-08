@@ -243,6 +243,10 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	startedCardRef := cardRef
 	progressMu.Unlock()
 	if startedCardRef != "" && progressCh != nil {
+		agentName := route.AgentName
+		if res.Route.AgentName != "" {
+			agentName = res.Route.AgentName
+		}
 		var disp sdk.DispatchResult
 		switch {
 		case res.Status == "coalesced":
@@ -250,6 +254,12 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 				disp.Output = res.Reply
 			} else {
 				disp.Output = "Coalesced into active incident response."
+			}
+		case res.Status == kernel.TaskStatusDispatched:
+			if res.Dispatch != nil && strings.TrimSpace(res.Dispatch.Output) != "" {
+				disp = *res.Dispatch
+			} else {
+				disp.Output = "Dispatched to " + agentName + "."
 			}
 		case res.SuppressSourceReply:
 			if res.Approval != nil {
@@ -261,10 +271,6 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 			disp = *res.Dispatch
 		default:
 			disp.Output = res.Reply
-		}
-		agentName := route.AgentName
-		if res.Route.AgentName != "" {
-			agentName = res.Route.AgentName
 		}
 		if finishErr := progressCh.FinishProgress(hCtx, ev, startedCardRef, agentName, disp, handleErr); finishErr == nil {
 			return

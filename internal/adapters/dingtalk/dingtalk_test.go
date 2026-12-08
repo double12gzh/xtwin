@@ -2612,4 +2612,11 @@ func TestDingTalkDropsRobotSendTypeAndExternalO2ODirectMessages(t *testing.T) {
 	if ev, ok := ch.AcceptInboundEvent(ctx, flowCardEcho); ok {
 		t.Fatalf("expected flowStatus A2UI card payload dropped as self-echo, got ev=%+v", ev)
 	}
+
+	// 7. Dynamically recorded sent A2UI card titles (any language/display name) suppress stream echoes without flowStatus.
+	ch.recordSentCardTitle("CustomTwin 使用帮助")
+	dynamicCardEcho := `{"event_id":"uuid-card-echo-3","type":"user_im_message_receive_o2o_all","message_id":"msg_card_echo_3","conversation_id":"cidOwnerSelfDM","sender_open_dingtalk_id":"DdOwner01","content":"**CustomTwin 使用帮助**\n点击下方入口即可操作"}`
+	if ev, ok := ch.AcceptInboundEvent(ctx, dynamicCardEcho); ok {
+		t.Fatalf("expected dynamic sent A2UI card title echo dropped, got ev=%+v", ev)
+	}
 }
