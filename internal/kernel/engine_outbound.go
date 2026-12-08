@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -117,7 +118,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			Kind:       apr.Kind,
 			Subject:    apr.Subject,
 			AgentName:  apr.TargetAgent,
-			Summary:    truncateRunes(summary, 400),
+			Summary:    guard.TruncateRunes(summary, 400),
 			Question:   payload.Question,
 			Options:    payload.Options,
 			Metadata:   metaArg,
@@ -152,7 +153,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 		lines = append(lines, "Question: "+strings.TrimSpace(payload.Question))
 	}
 	if strings.TrimSpace(summary) != "" {
-		lines = append(lines, "", truncateRunes(summary, 400))
+		lines = append(lines, "", guard.TruncateRunes(summary, 400))
 	}
 	if confirmURL != "" {
 		lines = append(lines, "", "Confirm in Browser: "+confirmURL)
@@ -194,7 +195,7 @@ func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Appro
 	if e == nil || strings.TrimSpace(apr.ExternalRef) == "" {
 		return
 	}
-	ch := e.Radar().ResolveChannelWithContext(ctx, nonEmpty(apr.Channel, fallbackChannel))
+	ch := e.Radar().ResolveChannelWithContext(ctx, guard.NonEmpty(apr.Channel, fallbackChannel))
 	if ch == nil {
 		return
 	}
@@ -224,8 +225,8 @@ func (e *Engine) SendChannelReply(ctx context.Context, ch sdk.Channel, ev sdk.Ev
 	if e.outbox == nil {
 		return ch.Send(ctx, ev.ThreadID, text, meta)
 	}
-	chName := nonEmpty(strings.TrimSpace(ev.Channel), ch.Name())
-	msgID := nonEmpty(strings.TrimSpace(ev.ID), nonEmpty(strings.TrimSpace(ev.RequestID), logger.RequestIDFromContext(ctx)))
+	chName := guard.NonEmpty(strings.TrimSpace(ev.Channel), ch.Name())
+	msgID := guard.NonEmpty(strings.TrimSpace(ev.ID), guard.NonEmpty(strings.TrimSpace(ev.RequestID), logger.RequestIDFromContext(ctx)))
 	if msgID == "" {
 		return ch.Send(ctx, ev.ThreadID, text, meta)
 	}

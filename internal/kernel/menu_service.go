@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -122,7 +124,7 @@ func (m *MenuService) InvalidateMenuCache() uint64 {
 
 func (m *MenuService) displayName() string {
 	if m != nil && m.deps.Cfg != nil {
-		return nonEmpty(m.deps.Cfg.Identity.DisplayName, "XTwin")
+		return guard.NonEmpty(m.deps.Cfg.Identity.DisplayName, "XTwin")
 	}
 	return "XTwin"
 }
@@ -156,12 +158,12 @@ func (m *MenuService) resolveAgentAdmissionMode(agentName string) string {
 			return override
 		}
 	}
-	var dp DeclarativeProvider
+	var dp intake.DeclarativeProvider
 	if m != nil {
-		if d, ok := m.deps.Plugins.(DeclarativeProvider); ok {
+		if d, ok := m.deps.Plugins.(intake.DeclarativeProvider); ok {
 			dp = d
 		}
-		return resolveAgentAdmissionMode(m.deps.Cfg, dp, agentName)
+		return intake.ResolveAgentAdmissionMode(m.deps.Cfg, dp, agentName)
 	}
 	return config.AdmissionModeAuto
 }
@@ -173,7 +175,7 @@ func (m *MenuService) updateExternalApprovalCard(ctx context.Context, apr store.
 }
 
 // HandleHelpCard renders the interactive `/help` MenuCardView with quick-navigation buttons.
-func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
+func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route intake.RouteResult, start time.Time) (HandleResult, error) {
 	if m == nil {
 		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("menu service is required for /help")
 	}
@@ -231,7 +233,7 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route Rout
 	}
 	return HandleResult{
 		RequestID:  ev.RequestID,
-		Status:     RouteModeControl,
+		Status:     intake.RouteModeControl,
 		Route:      route,
 		Reply:      fmt.Sprintf("%s Help\n%s", m.replyPrefix(), md),
 		MenuCard:   view,
@@ -240,14 +242,14 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route Rout
 }
 
 // HandleMenu processes `/menu` page projections and opaque `mnu_*` interactive card callbacks.
-func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
+func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time) (HandleResult, error) {
 	if m == nil || m.deps.Store == nil {
 		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /menu")
 	}
 
 	arg := strings.TrimSpace(route.Arg)
 	if ev.Metadata != nil {
-		if metaTok := nonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); metaTok != "" {
+		if metaTok := guard.NonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); metaTok != "" {
 			arg = metaTok
 		}
 	}
@@ -260,7 +262,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 			recoveryView, recoveryReply := m.buildExpiredMenuRecoveryView(ctx, ev.Channel)
 			return HandleResult{
 				RequestID:  ev.RequestID,
-				Status:     RouteModeControl,
+				Status:     intake.RouteModeControl,
 				Route:      route,
 				Reply:      recoveryReply,
 				MenuCard:   recoveryView,
@@ -280,7 +282,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 			}
 			return HandleResult{
 				RequestID:  ev.RequestID,
-				Status:     RouteModeControl,
+				Status:     intake.RouteModeControl,
 				Route:      route,
 				Reply:      reply,
 				MenuCard:   view,
@@ -293,7 +295,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 			}
 			return HandleResult{
 				RequestID:  ev.RequestID,
-				Status:     RouteModeControl,
+				Status:     intake.RouteModeControl,
 				Route:      route,
 				Reply:      reply,
 				MenuCard:   view,
@@ -306,7 +308,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 			}
 			return HandleResult{
 				RequestID:  ev.RequestID,
-				Status:     RouteModeControl,
+				Status:     intake.RouteModeControl,
 				Route:      route,
 				Reply:      reply,
 				MenuCard:   view,
@@ -325,7 +327,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 					if sErr == nil {
 						return HandleResult{
 							RequestID:  ev.RequestID,
-							Status:     RouteModeControl,
+							Status:     intake.RouteModeControl,
 							Route:      route,
 							Reply:      reply,
 							MenuCard:   view,
@@ -338,7 +340,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 						if cErr == nil {
 							return HandleResult{
 								RequestID:  ev.RequestID,
-								Status:     RouteModeControl,
+								Status:     intake.RouteModeControl,
 								Route:      route,
 								Reply:      reply,
 								MenuCard:   view,
@@ -363,7 +365,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 	}
 	return HandleResult{
 		RequestID:  ev.RequestID,
-		Status:     RouteModeControl,
+		Status:     intake.RouteModeControl,
 		Route:      route,
 		Reply:      reply,
 		GateState:  &gate,
@@ -372,7 +374,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route RouteR
 	}, nil
 }
 
-func (m *MenuService) buildMenuErrorResult(ctx context.Context, ev sdk.Event, route RouteResult, page int, execErr error, start time.Time) (HandleResult, error) {
+func (m *MenuService) buildMenuErrorResult(ctx context.Context, ev sdk.Event, route intake.RouteResult, page int, execErr error, start time.Time) (HandleResult, error) {
 	detail := strings.TrimSpace(logger.RedactSecrets(execErr.Error()))
 	if detail == "" {
 		detail = "callback execution failed"
@@ -384,7 +386,7 @@ func (m *MenuService) buildMenuErrorResult(ctx context.Context, ev sdk.Event, ro
 	}
 	return HandleResult{
 		RequestID:  ev.RequestID,
-		Status:     RouteModeControl,
+		Status:     intake.RouteModeControl,
 		Route:      route,
 		Reply:      reply,
 		GateState:  &gate,
@@ -445,7 +447,7 @@ func extractEditedDraftFromEvent(ev sdk.Event) string {
 	if ev.Metadata == nil {
 		return ""
 	}
-	return strings.TrimSpace(nonEmpty(ev.Metadata["edited_draft_reply"], ev.Metadata["context_value"]))
+	return strings.TrimSpace(guard.NonEmpty(ev.Metadata["edited_draft_reply"], ev.Metadata["context_value"]))
 }
 
 func (m *MenuService) executeMenuIntent(ctx context.Context, ev sdk.Event, intent MenuIntent, start time.Time) (string, error) {

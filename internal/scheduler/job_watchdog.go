@@ -13,7 +13,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/doctor"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -196,7 +196,7 @@ func (j *DeferredReplayerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 			_ = j.store.IncrementDeferredAttempt(ctx, def.ID, "deferred replay sink not configured")
 			return res, errcode.ErrInternal.WithMsg("deferred replay sink not configured")
 		}
-		replayCtx := kernel.WithDeferredReplay(ctx)
+		replayCtx := guard.WithDeferredReplay(ctx)
 		if sinkErr := j.sink(replayCtx, ev); sinkErr != nil {
 			_ = j.store.IncrementDeferredAttempt(ctx, def.ID, sinkErr.Error())
 			continue

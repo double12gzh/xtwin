@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -92,9 +93,9 @@ func (e *Engine) persistAsyncDispatchTask(
 		return store.Task{}, nil
 	}
 	extID := strings.TrimSpace(dispRes.ExternalID)
-	taskID := strings.TrimSpace(nonEmpty(meta["task_id"], dispRes.Metadata["task_id"]))
-	sourceRef := strings.TrimSpace(nonEmpty(meta["source_ref"], meta["record_id"]))
-	effAgent := strings.TrimSpace(nonEmpty(agentName, dispRes.AgentName))
+	taskID := strings.TrimSpace(guard.NonEmpty(meta["task_id"], dispRes.Metadata["task_id"]))
+	sourceRef := strings.TrimSpace(guard.NonEmpty(meta["source_ref"], meta["record_id"]))
+	effAgent := strings.TrimSpace(guard.NonEmpty(agentName, dispRes.AgentName))
 
 	var (
 		task store.Task
@@ -128,9 +129,9 @@ func (e *Engine) persistAsyncDispatchTask(
 		}
 	}
 	if task.ID == "" {
-		title := truncateRunes(nonEmpty(meta["title"], nonEmpty(ev.Text, extID)), 120)
+		title := guard.TruncateRunes(guard.NonEmpty(meta["title"], guard.NonEmpty(ev.Text, extID)), 120)
 		if title == "" {
-			title = fmt.Sprintf("Async task (%s)", nonEmpty(effAgent, "agent"))
+			title = fmt.Sprintf("Async task (%s)", guard.NonEmpty(effAgent, "agent"))
 		}
 		task, err = e.store.CreateTask(ctx, title, effAgent, TaskStatusDispatched, ev.Channel, extID, ev.RequestID)
 		if err != nil {
@@ -148,9 +149,9 @@ func (e *Engine) persistAsyncDispatchTask(
 		sourceKind = strings.TrimSpace(meta["source_kind"])
 	}
 	mergedMeta := cloneMap(meta)
-	delete(mergedMeta, MetaTrustedControlPlane)
+	delete(mergedMeta, guard.MetaTrustedControlPlane)
 	for k, v := range dispRes.Metadata {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(k) != MetaTrustedControlPlane {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(k) != guard.MetaTrustedControlPlane {
 			mergedMeta[k] = v
 		}
 	}
@@ -161,18 +162,18 @@ func (e *Engine) persistAsyncDispatchTask(
 
 	asyncCtx := asyncDispatchContext{
 		TaskID:          task.ID,
-		ExternalID:      nonEmpty(extID, task.ExternalID),
-		Executor:        strings.TrimSpace(nonEmpty(dispRes.Executor, meta["executor"])),
+		ExternalID:      guard.NonEmpty(extID, task.ExternalID),
+		Executor:        strings.TrimSpace(guard.NonEmpty(dispRes.Executor, meta["executor"])),
 		AgentName:       effAgent,
-		Channel:         strings.TrimSpace(nonEmpty(ev.Channel, task.Channel)),
-		ThreadID:        strings.TrimSpace(nonEmpty(meta["source_chat_id"], ev.ThreadID)),
+		Channel:         strings.TrimSpace(guard.NonEmpty(ev.Channel, task.Channel)),
+		ThreadID:        strings.TrimSpace(guard.NonEmpty(meta["source_chat_id"], ev.ThreadID)),
 		ActorID:         strings.TrimSpace(ev.ActorID),
 		SourceKind:      sourceKind,
-		SourceChatID:    strings.TrimSpace(nonEmpty(meta["source_chat_id"], ev.ThreadID)),
-		SourceMessageID: strings.TrimSpace(nonEmpty(meta[sdk.MetaKeyMessageID], meta[sdk.MetaKeyReplyTo])),
+		SourceChatID:    strings.TrimSpace(guard.NonEmpty(meta["source_chat_id"], ev.ThreadID)),
+		SourceMessageID: strings.TrimSpace(guard.NonEmpty(meta[sdk.MetaKeyMessageID], meta[sdk.MetaKeyReplyTo])),
 		SourceURL:       strings.TrimSpace(meta[sdk.MetaKeySourceURL]),
 		OriginalText:    ev.Text,
-		HandoffTarget:   strings.TrimSpace(nonEmpty(dispRes.Metadata["handoff_target"], meta["handoff_target"])),
+		HandoffTarget:   strings.TrimSpace(guard.NonEmpty(dispRes.Metadata["handoff_target"], meta["handoff_target"])),
 		RequestID:       ev.RequestID,
 		Metadata:        mergedMeta,
 	}
@@ -302,8 +303,8 @@ func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, thre
 		if !ok {
 			continue
 		}
-		taskCh := strings.TrimSpace(nonEmpty(ac.Channel, t.Channel))
-		taskThread := strings.TrimSpace(nonEmpty(ac.ThreadID, ac.SourceChatID))
+		taskCh := strings.TrimSpace(guard.NonEmpty(ac.Channel, t.Channel))
+		taskThread := strings.TrimSpace(guard.NonEmpty(ac.ThreadID, ac.SourceChatID))
 		if strings.EqualFold(taskCh, ch) && taskThread == tid {
 			return t, ac, true
 		}
@@ -318,7 +319,7 @@ func (e *Engine) IngestTrackerRecord(ctx context.Context, trackerName string, re
 	ctx, reqID := logger.EnsureRequestID(ctx, "trp")
 	raw, _ := json.Marshal(rec)
 	ev := sdk.Event{
-		ID:               fmt.Sprintf("tracker_report:%s:%s:%s", trackerName, nonEmpty(rec.RecordID, nonEmpty(rec.ExternalID, rec.TaskID)), rec.Hash),
+		ID:               fmt.Sprintf("tracker_report:%s:%s:%s", trackerName, guard.NonEmpty(rec.RecordID, guard.NonEmpty(rec.ExternalID, rec.TaskID)), rec.Hash),
 		RequestID:        reqID,
 		Channel:          trackerName,
 		ActorID:          "tracker_watcher",
@@ -368,7 +369,7 @@ func (e *Engine) handleTrackerReportEvent(ctx context.Context, ev sdk.Event, sta
 	}
 	trackerName := ev.Channel
 	if ev.Metadata != nil {
-		trackerName = nonEmpty(ev.Metadata["tracker_name"], ev.Channel)
+		trackerName = guard.NonEmpty(ev.Metadata["tracker_name"], ev.Channel)
 	}
 	return e.ingestTrackerReport(ctx, trackerName, rec, ev, start)
 }
@@ -386,23 +387,23 @@ func (e *Engine) ingestTrackerReport(
 	report := rec.Report
 	if report == nil {
 		report = &sdk.TrackerCompletionReport{
-			Summary:     nonEmpty(ev.Text, rec.Title),
-			DraftReply:  nonEmpty(ev.Text, rec.Title),
+			Summary:     guard.NonEmpty(ev.Text, rec.Title),
+			DraftReply:  guard.NonEmpty(ev.Text, rec.Title),
 			ArtifactURL: rec.URL,
 		}
 	}
 
-	taskID := strings.TrimSpace(nonEmpty(rec.TaskID, ev.Metadata["task_id"]))
-	externalID := strings.TrimSpace(nonEmpty(rec.ExternalID, ev.Metadata["external_id"]))
+	taskID := strings.TrimSpace(guard.NonEmpty(rec.TaskID, ev.Metadata["task_id"]))
+	externalID := strings.TrimSpace(guard.NonEmpty(rec.ExternalID, ev.Metadata["external_id"]))
 	task, hasTask := e.lookupAsyncTask(ctx, taskID, externalID)
 	var asyncCtx asyncDispatchContext
 	if hasTask {
 		taskID = task.ID
-		externalID = nonEmpty(externalID, task.ExternalID)
+		externalID = guard.NonEmpty(externalID, task.ExternalID)
 		asyncCtx, _ = e.loadAsyncDispatchContext(ctx, task.ID)
 	}
 
-	targetChannel := strings.TrimSpace(nonEmpty(asyncCtx.Channel, nonEmpty(task.Channel, ev.Metadata["source_channel"])))
+	targetChannel := strings.TrimSpace(guard.NonEmpty(asyncCtx.Channel, guard.NonEmpty(task.Channel, ev.Metadata["source_channel"])))
 	if targetChannel == "" {
 		targetChannel = strings.TrimSpace(ev.Channel)
 	}
@@ -425,7 +426,7 @@ func (e *Engine) ingestTrackerReport(
 				break
 			}
 		} else if e.cfg != nil {
-			if canonical, _, ok := lookupAgentConfigNamedCaseInsensitive(e.cfg.Agents, trimmed); ok {
+			if canonical, _, ok := guard.LookupAgentConfigNamedCaseInsensitive(e.cfg.Agents, trimmed); ok {
 				agentName = canonical
 				break
 			}
@@ -434,14 +435,14 @@ func (e *Engine) ingestTrackerReport(
 	if agentName == "" {
 		defaultAgent := defaultFallbackAgent
 		if e.cfg != nil {
-			defaultAgent = nonEmpty(e.cfg.Roles.Default, defaultFallbackAgent)
+			defaultAgent = guard.NonEmpty(e.cfg.Roles.Default, defaultFallbackAgent)
 		}
-		agentName = strings.TrimSpace(nonEmpty(asyncCtx.AgentName, nonEmpty(task.AgentName, nonEmpty(ev.Metadata["agent_name"], nonEmpty(report.AgentName, defaultAgent)))))
+		agentName = strings.TrimSpace(guard.NonEmpty(asyncCtx.AgentName, guard.NonEmpty(task.AgentName, guard.NonEmpty(ev.Metadata["agent_name"], guard.NonEmpty(report.AgentName, defaultAgent)))))
 	}
 
 	dmThread := e.Radar().ResolveOwnerDMThread(ctx, targetChannel)
-	draftReply := strings.TrimSpace(nonEmpty(report.DraftReply, nonEmpty(report.Summary, nonEmpty(ev.Text, rec.Title))))
-	subject := truncateRunes(nonEmpty(rec.Title, nonEmpty(task.Title, nonEmpty(asyncCtx.OriginalText, fmt.Sprintf("Task %s completed", nonEmpty(taskID, externalID))))), 120)
+	draftReply := strings.TrimSpace(guard.NonEmpty(report.DraftReply, guard.NonEmpty(report.Summary, guard.NonEmpty(ev.Text, rec.Title))))
+	subject := guard.TruncateRunes(guard.NonEmpty(rec.Title, guard.NonEmpty(task.Title, guard.NonEmpty(asyncCtx.OriginalText, fmt.Sprintf("Task %s completed", guard.NonEmpty(taskID, externalID))))), 120)
 
 	options := make([]string, 0, len(report.Options))
 	for _, opt := range report.Options {
@@ -454,7 +455,7 @@ func (e *Engine) ingestTrackerReport(
 	}
 
 	payloadMeta := cloneMap(asyncCtx.Metadata)
-	delete(payloadMeta, MetaTrustedControlPlane)
+	delete(payloadMeta, guard.MetaTrustedControlPlane)
 	if taskID != "" {
 		payloadMeta["task_id"] = taskID
 	}
@@ -467,7 +468,7 @@ func (e *Engine) ingestTrackerReport(
 	if strings.TrimSpace(trackerName) != "" {
 		payloadMeta["tracker_name"] = strings.TrimSpace(trackerName)
 	}
-	if ht := strings.TrimSpace(nonEmpty(report.HandoffTarget, asyncCtx.HandoffTarget)); ht != "" {
+	if ht := strings.TrimSpace(guard.NonEmpty(report.HandoffTarget, asyncCtx.HandoffTarget)); ht != "" {
 		payloadMeta["handoff_target"] = ht
 	}
 	if trackerAgent := strings.TrimSpace(report.AgentName); trackerAgent != "" && !strings.EqualFold(trackerAgent, agentName) {
@@ -476,18 +477,18 @@ func (e *Engine) ingestTrackerReport(
 	if targetChannel != "" {
 		payloadMeta["source_channel"] = targetChannel
 	}
-	sourceChatID := strings.TrimSpace(nonEmpty(asyncCtx.SourceChatID, nonEmpty(asyncCtx.ThreadID, ev.Metadata["source_chat_id"])))
+	sourceChatID := strings.TrimSpace(guard.NonEmpty(asyncCtx.SourceChatID, guard.NonEmpty(asyncCtx.ThreadID, ev.Metadata["source_chat_id"])))
 	if sourceChatID != "" {
 		payloadMeta["source_chat_id"] = sourceChatID
 	}
 
 	payload := ApprovalPayload{
 		TaskID:          taskID,
-		SourceKind:      nonEmpty(asyncCtx.SourceKind, sdk.SourceKindIMGroup),
+		SourceKind:      guard.NonEmpty(asyncCtx.SourceKind, sdk.SourceKindIMGroup),
 		SourceChatID:    sourceChatID,
-		SourceMessageID: strings.TrimSpace(nonEmpty(asyncCtx.SourceMessageID, ev.Metadata["source_message_id"])),
-		SourceURL:       strings.TrimSpace(nonEmpty(report.ArtifactURL, nonEmpty(rec.URL, nonEmpty(asyncCtx.SourceURL, ev.Metadata[sdk.MetaKeySourceURL])))),
-		OriginalText:    nonEmpty(asyncCtx.OriginalText, rec.Title),
+		SourceMessageID: strings.TrimSpace(guard.NonEmpty(asyncCtx.SourceMessageID, ev.Metadata["source_message_id"])),
+		SourceURL:       strings.TrimSpace(guard.NonEmpty(report.ArtifactURL, guard.NonEmpty(rec.URL, guard.NonEmpty(asyncCtx.SourceURL, ev.Metadata[sdk.MetaKeySourceURL])))),
+		OriginalText:    guard.NonEmpty(asyncCtx.OriginalText, rec.Title),
 		DraftReply:      draftReply,
 		Options:         options,
 		Metadata:        payloadMeta,
@@ -511,11 +512,11 @@ func (e *Engine) ingestTrackerReport(
 	durationMS := time.Since(start).Milliseconds()
 	e.recordAudit(
 		ctx,
-		nonEmpty(ev.ActorID, "tracker_watcher"),
+		guard.NonEmpty(ev.ActorID, "tracker_watcher"),
 		"tracker.completion_report",
 		apr.ID,
 		metricStatusPendingApproval,
-		fmt.Sprintf("ingested completion report external_id=%s task_id=%s -> dm=%s", nonEmpty(externalID, "-"), nonEmpty(taskID, "-"), nonEmpty(dmThread, "-")),
+		fmt.Sprintf("ingested completion report external_id=%s task_id=%s -> dm=%s", guard.NonEmpty(externalID, "-"), guard.NonEmpty(taskID, "-"), guard.NonEmpty(dmThread, "-")),
 		durationMS,
 	)
 	return HandleResult{
@@ -541,19 +542,19 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 	if hasTask {
 		asyncCtx, _ = e.loadAsyncDispatchContext(ctx, task.ID)
 	}
-	taskID := strings.TrimSpace(nonEmpty(in.TaskID, task.ID))
-	externalID := strings.TrimSpace(nonEmpty(in.ExternalID, nonEmpty(task.ExternalID, asyncCtx.ExternalID)))
+	taskID := strings.TrimSpace(guard.NonEmpty(in.TaskID, task.ID))
+	externalID := strings.TrimSpace(guard.NonEmpty(in.ExternalID, guard.NonEmpty(task.ExternalID, asyncCtx.ExternalID)))
 	if externalID == "" {
 		return sdk.FollowupResult{}, errcode.ErrParamMissing.WithMsg("external_id is required to append follow-up to external session")
 	}
-	agentName := strings.TrimSpace(nonEmpty(in.AgentName, nonEmpty(asyncCtx.AgentName, task.AgentName)))
+	agentName := strings.TrimSpace(guard.NonEmpty(in.AgentName, guard.NonEmpty(asyncCtx.AgentName, task.AgentName)))
 	if agentName == "" && e.cfg != nil {
 		agentName = e.cfg.Roles.Default
 	}
-	channel := strings.TrimSpace(nonEmpty(in.Channel, nonEmpty(asyncCtx.Channel, task.Channel)))
-	threadID := strings.TrimSpace(nonEmpty(in.ThreadID, asyncCtx.ThreadID))
+	channel := strings.TrimSpace(guard.NonEmpty(in.Channel, guard.NonEmpty(asyncCtx.Channel, task.Channel)))
+	threadID := strings.TrimSpace(guard.NonEmpty(in.ThreadID, asyncCtx.ThreadID))
 
-	orch, _, err := e.resolveOrchestrator(ctx, nonEmpty(in.Executor, asyncCtx.Executor), agentName)
+	orch, _, err := e.resolveOrchestrator(ctx, guard.NonEmpty(in.Executor, asyncCtx.Executor), agentName)
 	if err != nil {
 		return sdk.FollowupResult{}, err
 	}
@@ -563,16 +564,16 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 		renderMode = e.cfg.Executor.RenderMode
 	}
 	meta := cloneMap(in.Metadata)
-	delete(meta, MetaTrustedControlPlane)
+	delete(meta, guard.MetaTrustedControlPlane)
 	meta["request_id"] = reqID
 	if taskID != "" {
 		meta["task_id"] = taskID
 	}
 	meta["external_id"] = externalID
-	fenced := PromptPayload{
-		SourceLabel:      nonEmpty(channel, "followup"),
+	fenced := guard.PromptPayload{
+		SourceLabel:      guard.NonEmpty(channel, "followup"),
 		UntrustedContent: in.Content,
-		Instruction:      fmt.Sprintf("Follow-up context for active external task %s.", nonEmpty(taskID, externalID)),
+		Instruction:      fmt.Sprintf("Follow-up context for active external task %s.", guard.NonEmpty(taskID, externalID)),
 		Meta:             meta,
 	}.Render(renderMode)
 
@@ -588,13 +589,13 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 		Metadata:   meta,
 	})
 	if err != nil {
-		e.recordAudit(ctx, nonEmpty(in.ActorID, "system"), "task.followup", nonEmpty(taskID, externalID), "error", logger.RedactSecrets(err.Error()), 0)
+		e.recordAudit(ctx, guard.NonEmpty(in.ActorID, "system"), "task.followup", guard.NonEmpty(taskID, externalID), "error", logger.RedactSecrets(err.Error()), 0)
 		return sdk.FollowupResult{}, err
 	}
 	if in.Wake && hasTask && task.ID != "" && e.store != nil {
 		_ = e.store.UpdateTaskStatus(ctx, task.ID, TaskStatusDispatched, "", 0, "", "")
 	}
-	e.recordAudit(ctx, nonEmpty(in.ActorID, "system"), "task.followup", nonEmpty(taskID, externalID), "ok", fmt.Sprintf("external_id=%s wake=%v", externalID, in.Wake), res.DurationMS)
+	e.recordAudit(ctx, guard.NonEmpty(in.ActorID, "system"), "task.followup", guard.NonEmpty(taskID, externalID), "ok", fmt.Sprintf("external_id=%s wake=%v", externalID, in.Wake), res.DurationMS)
 	return res, nil
 }
 
@@ -611,27 +612,27 @@ func (e *Engine) HandoffExternalTask(ctx context.Context, in ExternalHandoffInpu
 	if hasTask {
 		asyncCtx, _ = e.loadAsyncDispatchContext(ctx, task.ID)
 	}
-	taskID := strings.TrimSpace(nonEmpty(in.TaskID, task.ID))
-	externalID := strings.TrimSpace(nonEmpty(in.ExternalID, nonEmpty(task.ExternalID, asyncCtx.ExternalID)))
+	taskID := strings.TrimSpace(guard.NonEmpty(in.TaskID, task.ID))
+	externalID := strings.TrimSpace(guard.NonEmpty(in.ExternalID, guard.NonEmpty(task.ExternalID, asyncCtx.ExternalID)))
 	if externalID == "" {
 		return sdk.HandoffResult{}, errcode.ErrParamMissing.WithMsg("external_id is required to hand off external task")
 	}
-	fromAgent := strings.TrimSpace(nonEmpty(in.FromAgent, nonEmpty(asyncCtx.AgentName, task.AgentName)))
-	toAgent := strings.TrimSpace(nonEmpty(in.ToAgent, nonEmpty(in.Metadata["handoff_target"], asyncCtx.HandoffTarget)))
+	fromAgent := strings.TrimSpace(guard.NonEmpty(in.FromAgent, guard.NonEmpty(asyncCtx.AgentName, task.AgentName)))
+	toAgent := strings.TrimSpace(guard.NonEmpty(in.ToAgent, guard.NonEmpty(in.Metadata["handoff_target"], asyncCtx.HandoffTarget)))
 	if toAgent == "" && e.cfg != nil {
-		toAgent = nonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default)
+		toAgent = guard.NonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default)
 	}
 	if toAgent == "" {
 		return sdk.HandoffResult{}, errcode.ErrParamMissing.WithMsg("to_agent is required to hand off external task")
 	}
 
-	orch, execName, err := e.resolveOrchestrator(ctx, nonEmpty(in.Executor, asyncCtx.Executor), fromAgent)
+	orch, execName, err := e.resolveOrchestrator(ctx, guard.NonEmpty(in.Executor, asyncCtx.Executor), fromAgent)
 	if err != nil {
 		return sdk.HandoffResult{}, err
 	}
 
 	meta := cloneMap(in.Metadata)
-	delete(meta, MetaTrustedControlPlane)
+	delete(meta, guard.MetaTrustedControlPlane)
 	meta["request_id"] = reqID
 	if taskID != "" {
 		meta["task_id"] = taskID
@@ -650,16 +651,16 @@ func (e *Engine) HandoffExternalTask(ctx context.Context, in ExternalHandoffInpu
 		Metadata:   meta,
 	})
 	if err != nil {
-		e.recordAudit(ctx, nonEmpty(in.ActorID, "system"), "task.external_handoff", nonEmpty(taskID, externalID), "error", logger.RedactSecrets(err.Error()), 0)
+		e.recordAudit(ctx, guard.NonEmpty(in.ActorID, "system"), "task.external_handoff", guard.NonEmpty(taskID, externalID), "error", logger.RedactSecrets(err.Error()), 0)
 		return sdk.HandoffResult{}, err
 	}
 
-	finalToAgent := nonEmpty(strings.TrimSpace(res.ToAgent), toAgent)
+	finalToAgent := guard.NonEmpty(strings.TrimSpace(res.ToAgent), toAgent)
 	if hasTask && task.ID != "" && e.store != nil {
 		if _, updErr := e.store.UpdateTask(ctx, task.ID, store.TaskPatch{
 			AgentName:  finalToAgent,
 			Status:     TaskStatusDispatched,
-			ExternalID: nonEmpty(strings.TrimSpace(res.ExternalID), externalID),
+			ExternalID: guard.NonEmpty(strings.TrimSpace(res.ExternalID), externalID),
 		}); updErr != nil {
 			logger.Warn(ctx, "failed updating local task after external handoff",
 				zap.String("task_id", task.ID),
@@ -670,18 +671,18 @@ func (e *Engine) HandoffExternalTask(ctx context.Context, in ExternalHandoffInpu
 			asyncCtx.TaskID = task.ID
 		}
 		asyncCtx.AgentName = finalToAgent
-		asyncCtx.Executor = nonEmpty(asyncCtx.Executor, execName)
-		asyncCtx.ExternalID = nonEmpty(strings.TrimSpace(res.ExternalID), externalID)
+		asyncCtx.Executor = guard.NonEmpty(asyncCtx.Executor, execName)
+		asyncCtx.ExternalID = guard.NonEmpty(strings.TrimSpace(res.ExternalID), externalID)
 		e.saveAsyncDispatchContext(ctx, asyncCtx)
 	}
 
 	e.recordAudit(
 		ctx,
-		nonEmpty(in.ActorID, "system"),
+		guard.NonEmpty(in.ActorID, "system"),
 		"task.external_handoff",
-		nonEmpty(taskID, externalID),
+		guard.NonEmpty(taskID, externalID),
 		"ok",
-		fmt.Sprintf("from=%s to=%s external_id=%s", nonEmpty(fromAgent, "-"), finalToAgent, externalID),
+		fmt.Sprintf("from=%s to=%s external_id=%s", guard.NonEmpty(fromAgent, "-"), finalToAgent, externalID),
 		res.DurationMS,
 	)
 	return res, nil
@@ -702,7 +703,7 @@ func (e *Engine) ResolveTaskByOwner(ctx context.Context, taskID, actorID, reason
 	if err != nil {
 		return err
 	}
-	effReason := nonEmpty(strings.TrimSpace(reason), store.ApprovalResolvedByOwner)
+	effReason := guard.NonEmpty(strings.TrimSpace(reason), store.ApprovalResolvedByOwner)
 	if updErr := e.store.UpdateTaskStatus(ctx, task.ID, store.TaskStatusClosed, "", 0, "", ""); updErr != nil {
 		return updErr
 	}
@@ -719,7 +720,7 @@ func (e *Engine) ResolveTaskByOwner(ctx context.Context, taskID, actorID, reason
 		}
 	}
 	e.syncTrackersSilentClose(ctx, task.ID, task.ExternalID, effReason, actorID)
-	e.recordAudit(ctx, nonEmpty(actorID, "owner"), "task.resolved_by_owner", task.ID, store.ApprovalResolvedByOwner, fmt.Sprintf("external_id=%s reason=%s", nonEmpty(task.ExternalID, "-"), effReason), 0)
+	e.recordAudit(ctx, guard.NonEmpty(actorID, "owner"), "task.resolved_by_owner", task.ID, store.ApprovalResolvedByOwner, fmt.Sprintf("external_id=%s reason=%s", guard.NonEmpty(task.ExternalID, "-"), effReason), 0)
 	return nil
 }
 
@@ -780,8 +781,8 @@ func (e *Engine) syncTrackersSilentClose(ctx context.Context, taskID, externalID
 	var sourceRef string
 	if e.store != nil && (tid != "" || extID != "") {
 		if t, ok := e.lookupAsyncTask(ctx, tid, extID); ok {
-			tid = nonEmpty(tid, t.ID)
-			extID = nonEmpty(extID, t.ExternalID)
+			tid = guard.NonEmpty(tid, t.ID)
+			extID = guard.NonEmpty(extID, t.ExternalID)
 			sourceRef = strings.TrimSpace(t.SourceRef)
 		}
 	}
@@ -808,7 +809,7 @@ func (e *Engine) syncTrackersSilentClose(ctx context.Context, taskID, externalID
 	if strings.TrimSpace(actorID) != "" {
 		fields["actor_id"] = strings.TrimSpace(actorID)
 	}
-	syncTargetID := nonEmpty(tid, extID)
+	syncTargetID := guard.NonEmpty(tid, extID)
 	for _, tr := range trackers {
 		if tr == nil {
 			continue
@@ -820,7 +821,7 @@ func (e *Engine) syncTrackersSilentClose(ctx context.Context, taskID, externalID
 				zap.String("error", logger.RedactSecrets(syncErr.Error())),
 			)
 		} else {
-			e.recordAudit(ctx, nonEmpty(actorID, "system"), "tracker.sync_silent_close", syncTargetID, store.TaskStatusClosed, fmt.Sprintf("tracker=%s external_id=%s no_wake=true", tr.Name(), nonEmpty(extID, "-")), 0)
+			e.recordAudit(ctx, guard.NonEmpty(actorID, "system"), "tracker.sync_silent_close", syncTargetID, store.TaskStatusClosed, fmt.Sprintf("tracker=%s external_id=%s no_wake=true", tr.Name(), guard.NonEmpty(extID, "-")), 0)
 		}
 	}
 }

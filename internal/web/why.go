@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -73,11 +73,11 @@ func (s *Server) handleRouteDryRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfgCopy := *s.opts.Config
-	var classifier kernel.IntentClassifier
+	var classifier intake.IntentClassifier
 	if req.LiveClassifier && cfgCopy.Admission.Classifier.Enabled {
-		classifier = kernel.NewHTTPIntentClassifier(cfgCopy.Admission.Classifier)
+		classifier = intake.NewHTTPIntentClassifier(cfgCopy.Admission.Classifier)
 	}
-	res, err := kernel.EvaluateRouteDryRun(ctx, cfgCopy, s.opts.Engine.Router(), s.opts.Host, classifier, ev)
+	res, err := intake.EvaluateRouteDryRun(ctx, cfgCopy, s.opts.Engine.Router(), s.opts.Host, classifier, ev)
 	if err != nil {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return

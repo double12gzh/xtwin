@@ -3,11 +3,13 @@ package kernel
 import (
 	"fmt"
 	"testing"
+
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 )
 
 func TestSanitizeMetricChannelUsesBoundedPattern(t *testing.T) {
 	allowed := map[string]string{
-		"":          RouteModeDefault,
+		"":          intake.RouteModeDefault,
 		"feishu":    "feishu",
 		"slack":     "slack",
 		"dingtalk":  "dingtalk",

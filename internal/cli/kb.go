@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -343,7 +344,7 @@ func (a *app) newKBCmd() *cobra.Command {
 					if meta == nil {
 						meta = make(map[string]string, 1)
 					}
-					meta[kernel.MetaTrustedControlPlane] = metaValueTrue
+					meta[guard.MetaTrustedControlPlane] = metaValueTrue
 					ctx = kernel.WithTrustedControlPlane(ctx)
 				}
 				eng := deps.newEngine()

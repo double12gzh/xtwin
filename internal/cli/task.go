@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -323,8 +323,8 @@ func (a *app) newTaskCmd() *cobra.Command {
 			if idemKey == "" {
 				idemKey = fmt.Sprintf("review:%s:%s:%s:%s", strings.TrimSpace(revTaskID), strings.TrimSpace(revReviewer), strings.TrimSpace(revCommitSHA), strings.ToUpper(strings.TrimSpace(revVerdict)))
 			}
-			outbox := kernel.NewEffectRunner(deps.store)
-			outcome, effOut, err := kernel.RecordReviewVerdictWithOutbox(ctx, outbox, deps.store, idemKey, store.TaskHandoffRequest{
+			outbox := execrt.NewEffectRunner(deps.store)
+			outcome, effOut, err := execrt.RecordReviewVerdictWithOutbox(ctx, outbox, deps.store, idemKey, store.TaskHandoffRequest{
 				TaskID:     strings.TrimSpace(revTaskID),
 				ToAgent:    strings.TrimSpace(revToAgent),
 				ActorAgent: strings.TrimSpace(revReviewer),
@@ -382,7 +382,7 @@ func (a *app) newTaskCmd() *cobra.Command {
 				}
 				targetPath = strings.TrimSpace(repoCfg.Path)
 			}
-			review, err := kernel.InspectBareGitDiffReview(ctx, targetPath, inspBase, inspHead, inspMaxBytes)
+			review, err := execrt.InspectBareGitDiffReview(ctx, targetPath, inspBase, inspHead, inspMaxBytes)
 			if err != nil {
 				return err
 			}

@@ -11,6 +11,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -75,11 +78,11 @@ func TestAdmissionConformance(t *testing.T) {
 			"pm":        {RoutePrefix: "/pm", RouteLabel: "PM"},
 		},
 	}
-	router := NewRouter(routerCfg)
+	router := intake.NewRouter(routerCfg)
 
 	for _, tc := range suite.FilterCases {
 		t.Run("filter/"+tc.Name, func(t *testing.T) {
-			filter, ferr := NewAdmissionFilter(tc.Admission, router)
+			filter, ferr := intake.NewAdmissionFilter(tc.Admission, router)
 			if tc.ExpectErrorCode != 0 {
 				assertErrCodeMatches(t, ferr, tc.ExpectErrorCode)
 				return
@@ -195,9 +198,9 @@ func TestAdmissionConformance(t *testing.T) {
 			var observeCount, ignoredCount int
 			for _, a := range audits {
 				switch a.Action {
-				case auditActionObserveShadow:
+				case intake.AuditActionObserveShadow:
 					observeCount++
-				case auditActionAdmissionIgnored:
+				case intake.AuditActionAdmissionIgnored:
 					ignoredCount++
 				}
 			}
@@ -206,49 +209,6 @@ func TestAdmissionConformance(t *testing.T) {
 					observeCount, tc.ExpectObserveAudits, ignoredCount, tc.ExpectIgnoredAudits, audits)
 			}
 		})
-	}
-}
-
-func TestAdmissionFilterZeroValueProgrammaticConfigAndTruncationBounds(t *testing.T) {
-	filter, err := NewAdmissionFilter(config.AdmissionConfig{Enabled: true}, nil)
-	if err != nil {
-		t.Fatalf("NewAdmissionFilter failed: %v", err)
-	}
-	// Programmatic config defaults: PureAckEnabled=true, MinLength=2, MaxInlineChars=16384.
-	if res := filter.Evaluate("ok"); res.Decision != AdmissionDecisionIgnore || res.MatchedRule != "pure_ack" {
-		t.Fatalf("expected pure_ack drop with zero-value config, got %#v", res)
-	}
-	if res := filter.Evaluate("a"); res.Decision != AdmissionDecisionIgnore || res.MatchedRule != "min_length" {
-		t.Fatalf("expected min_length drop with zero-value config, got %#v", res)
-	}
-	big := strings.Repeat("日志异常排查：", 3000) // 21000 runes
-	res := filter.Evaluate(big)
-	if res.Decision != AdmissionDecisionAllow || !res.Truncated || res.MatchedRule != "max_inline_chars" {
-		t.Fatalf("expected truncation at 16384 runes, got %#v", res)
-	}
-	if !utf8.ValidString(res.Text) || res.InlineChars > defaultAdmissionMaxInlineChars || res.InlineChars >= res.OriginalChars {
-		t.Fatalf("unexpected inline rune bounds: orig=%d inline=%d valid=%v", res.OriginalChars, res.InlineChars, utf8.ValidString(res.Text))
-	}
-
-	// Tiny maxInline edge cases.
-	for _, limit := range []int{2, 3, 10, 25} {
-		out, trunc, origR, inR := TruncateInlineText("你好世界abcdefghij1234567890EXTRA_RUNES", limit)
-		if !trunc || !utf8.ValidString(out) || inR > limit || inR >= origR {
-			t.Fatalf("TruncateInlineText(limit=%d) invalid: trunc=%v orig=%d inline=%d out=%q", limit, trunc, origR, inR, out)
-		}
-	}
-
-	// Negative bounds fail with ErrConfigInvalid.
-	neg := -1
-	if _, err := NewAdmissionFilter(config.AdmissionConfig{MinLength: &neg}, nil); err == nil {
-		t.Fatal("expected error for negative min_length")
-	} else {
-		assertErrCodeMatches(t, err, errcode.ErrConfigInvalid.Code)
-	}
-	if _, err := NewAdmissionFilter(config.AdmissionConfig{MaxInlineChars: -5}, nil); err == nil {
-		t.Fatal("expected error for negative max_inline_chars")
-	} else {
-		assertErrCodeMatches(t, err, errcode.ErrConfigInvalid.Code)
 	}
 }
 
@@ -475,34 +435,6 @@ func TestObserveModeSkipsGateApprovalsDeclarativeCaseInsensitiveAndZeroPII(t *te
 	}
 }
 
-func TestTruncateInlineTextHeadTailPreservesStackBottomAndResourceID(t *testing.T) {
-	head := "HEADER_CONTEXT_START: service=order-api region=us-east-1 trace=tr-01\n"
-	middle := strings.Repeat("  at internal/worker/frame.go:88 +0x120\n", 100)
-	tail := "Caused by: panic: nil pointer dereference at handler.go:142"
-	full := head + middle + tail
-
-	outPlain, didTrunc, origR, inlineR := TruncateInlineText(full, 400)
-	if !didTrunc || inlineR > 400 || origR <= 400 {
-		t.Fatalf("unexpected TruncateInlineText bounds: trunc=%v orig=%d inline=%d", didTrunc, origR, inlineR)
-	}
-	if !strings.Contains(outPlain, "HEADER_CONTEXT_START: service=order-api") {
-		t.Fatalf("expected head preserved in TruncateInlineText:\n%s", outPlain)
-	}
-	if !strings.Contains(outPlain, "Caused by: panic: nil pointer dereference at handler.go:142") {
-		t.Fatalf("expected stack-bottom tail preserved in TruncateInlineText:\n%s", outPlain)
-	}
-
-	outWithRes, didTruncRes, _, inlineRes := TruncateInlineTextWithResource(full, 400, "req-trace-01")
-	if !didTruncRes || inlineRes > 400 {
-		t.Fatalf("unexpected TruncateInlineTextWithResource bounds: trunc=%v inline=%d", didTruncRes, inlineRes)
-	}
-	if !strings.Contains(outWithRes, "resource_id=req-trace-01") ||
-		!strings.Contains(outWithRes, "HEADER_CONTEXT_START") ||
-		!strings.Contains(outWithRes, "Caused by: panic: nil pointer dereference at handler.go:142") {
-		t.Fatalf("expected head, resource_id, and stack tail in TruncateInlineTextWithResource:\n%s", outWithRes)
-	}
-}
-
 func TestResourceReadChunkToolPaginationValidationAndSymlinkRejection(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -523,7 +455,7 @@ func TestResourceReadChunkToolPaginationValidationAndSymlinkRejection(t *testing
 		t.Fatal(err)
 	}
 
-	tp := NewResourceToolProvider(dataDir)
+	tp := tools.NewResourceToolProvider(dataDir)
 	defs, err := tp.ListTools(ctx)
 	if err != nil || len(defs) != 1 || defs[0].QualifiedName != "resource__read_chunk" {
 		t.Fatalf("expected resource__read_chunk tool definition, got %+v err=%v", defs, err)
@@ -640,9 +572,9 @@ func (s *spyClassifier) Enabled() bool { return true }
 
 func (s *spyClassifier) Threshold() float64 { return 0.75 }
 
-func (s *spyClassifier) Classify(_ context.Context, _ string, _ bool) IntentClassification {
+func (s *spyClassifier) Classify(_ context.Context, _ string, _ bool) intake.IntentClassification {
 	s.calls++
-	return IntentClassification{Intent: IntentTriage, Confidence: 0.99}
+	return intake.IntentClassification{Intent: guard.IntentTriage, Confidence: 0.99}
 }
 
 func TestStage1BroadcastMentionFiltering(t *testing.T) {
@@ -653,8 +585,8 @@ func TestStage1BroadcastMentionFiltering(t *testing.T) {
 			"ops":       {RoutePrefix: "/ops", RouteLabel: "Ops", MentionAliases: []string{"ops"}},
 		},
 	}
-	router := NewRouter(routerCfg)
-	filter, err := NewAdmissionFilter(config.AdmissionConfig{Enabled: true}, router)
+	router := intake.NewRouter(routerCfg)
+	filter, err := intake.NewAdmissionFilter(config.AdmissionConfig{Enabled: true}, router)
 	if err != nil {
 		t.Fatalf("NewAdmissionFilter failed: %v", err)
 	}
@@ -690,7 +622,7 @@ func TestStage1BroadcastMentionFiltering(t *testing.T) {
 	for _, tc := range dropCases {
 		t.Run("drop/"+tc.name, func(t *testing.T) {
 			res := filter.EvaluateEvent(tc.ev)
-			if res.Decision != AdmissionDecisionIgnore || res.Reason != "broadcast_notice" || res.MatchedRule != "broadcast_notice" {
+			if res.Decision != intake.AdmissionDecisionIgnore || res.Reason != "broadcast_notice" || res.MatchedRule != "broadcast_notice" {
 				t.Fatalf("expected broadcast_notice ignore, got %#v", res)
 			}
 		})
@@ -743,7 +675,7 @@ func TestStage1BroadcastMentionFiltering(t *testing.T) {
 	for _, tc := range allowCases {
 		t.Run("allow/"+tc.name, func(t *testing.T) {
 			res := filter.EvaluateEvent(tc.ev)
-			if res.Decision != AdmissionDecisionAllow {
+			if res.Decision != intake.AdmissionDecisionAllow {
 				t.Fatalf("expected allow for fault/explicit broadcast, got %#v", res)
 			}
 		})
@@ -827,12 +759,12 @@ func TestAdmissionMaxOtherMentionsAndMissingClueHint(t *testing.T) {
 	// Negative max_other_mentions is rejected.
 	badAdm := cfg.Admission
 	badAdm.MaxOtherMentions = -1
-	if _, err := NewAdmissionFilter(badAdm, nil); err == nil {
+	if _, err := intake.NewAdmissionFilter(badAdm, nil); err == nil {
 		t.Fatal("expected negative admission.max_other_mentions to fail validation")
 	}
 
-	r := NewRouter(cfg)
-	af, err := NewAdmissionFilter(cfg.Admission, r)
+	r := intake.NewRouter(cfg)
+	af, err := intake.NewAdmissionFilter(cfg.Admission, r)
 	if err != nil {
 		t.Fatalf("NewAdmissionFilter failed: %v", err)
 	}
@@ -845,7 +777,7 @@ func TestAdmissionMaxOtherMentionsAndMissingClueHint(t *testing.T) {
 			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
 		},
 	})
-	if dropRes.Decision != AdmissionDecisionIgnore || dropRes.MatchedRule != "max_other_mentions" {
+	if dropRes.Decision != intake.AdmissionDecisionIgnore || dropRes.MatchedRule != "max_other_mentions" {
 		t.Fatalf("expected max_other_mentions drop, got %+v", dropRes)
 	}
 
@@ -859,7 +791,7 @@ func TestAdmissionMaxOtherMentionsAndMissingClueHint(t *testing.T) {
 			"event_type":        "user_im_message_receive_at",
 		},
 	})
-	if allowAtRes.Decision != AdmissionDecisionAllow {
+	if allowAtRes.Decision != intake.AdmissionDecisionAllow {
 		t.Fatalf("expected 2 other mentions + self to pass cap=2, got %+v", allowAtRes)
 	}
 
@@ -871,7 +803,7 @@ func TestAdmissionMaxOtherMentionsAndMissingClueHint(t *testing.T) {
 			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
 		},
 	})
-	if allowPrefix.Decision != AdmissionDecisionAllow {
+	if allowPrefix.Decision != intake.AdmissionDecisionAllow {
 		t.Fatalf("expected explicit /prefix command to bypass max_other_mentions, got %+v", allowPrefix)
 	}
 	allowDM := af.EvaluateEvent(sdk.Event{
@@ -881,7 +813,7 @@ func TestAdmissionMaxOtherMentionsAndMissingClueHint(t *testing.T) {
 			sdk.MetaKeyChatType: sdk.ChatTypeDirect,
 		},
 	})
-	if allowDM.Decision != AdmissionDecisionAllow {
+	if allowDM.Decision != intake.AdmissionDecisionAllow {
 		t.Fatalf("expected direct DM to bypass max_other_mentions, got %+v", allowDM)
 	}
 
@@ -910,10 +842,10 @@ type missingClueStubClassifier struct{}
 
 func (missingClueStubClassifier) Enabled() bool      { return true }
 func (missingClueStubClassifier) Threshold() float64 { return 0.7 }
-func (missingClueStubClassifier) Classify(_ context.Context, _ string, _ bool) IntentClassification {
-	return IntentClassification{
-		Intent:         IntentTriage,
+func (missingClueStubClassifier) Classify(_ context.Context, _ string, _ bool) intake.IntentClassification {
+	return intake.IntentClassification{
+		Intent:         guard.IntentTriage,
 		Confidence:     0.9,
-		EvidenceStatus: EvidenceMissingKeyClue,
+		EvidenceStatus: intake.EvidenceMissingKeyClue,
 	}
 }

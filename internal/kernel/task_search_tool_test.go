@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -48,20 +49,20 @@ func TestBuiltinToolProviderTaskSearch(t *testing.T) {
 	}
 	found := false
 	for _, d := range defs {
-		if d.QualifiedName == ToolNameTaskSearch {
+		if d.QualifiedName == tools.ToolNameTaskSearch {
 			found = true
 			break
 		}
 	}
 	if !found {
-		t.Fatalf("expected %s in BuiltinToolProvider tools: %+v", ToolNameTaskSearch, defs)
+		t.Fatalf("expected %s in BuiltinToolProvider tools: %+v", tools.ToolNameTaskSearch, defs)
 	}
 
-	res, err := tp.CallTool(ctx, ToolNameTaskSearch, `{"query":"HTTP-502","scope":"all","limit":5}`)
+	res, err := tp.CallTool(ctx, tools.ToolNameTaskSearch, `{"query":"HTTP-502","scope":"all","limit":5}`)
 	if err != nil {
-		t.Fatalf("CallTool(%s) failed: %v", ToolNameTaskSearch, err)
+		t.Fatalf("CallTool(%s) failed: %v", tools.ToolNameTaskSearch, err)
 	}
-	var out taskSearchOutput
+	var out tools.TaskSearchOutput
 	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
 		t.Fatalf("decode task__search output failed: %v", err)
 	}
@@ -73,11 +74,11 @@ func TestBuiltinToolProviderTaskSearch(t *testing.T) {
 	}
 
 	// Scope=tasks returns only tasks.
-	tasksOnly, err := tp.CallTool(ctx, ToolNameTaskSearch, `{"q":"edge-proxy","scope":"tasks"}`)
+	tasksOnly, err := tp.CallTool(ctx, tools.ToolNameTaskSearch, `{"q":"edge-proxy","scope":"tasks"}`)
 	if err != nil {
 		t.Fatalf("CallTool(tasks) failed: %v", err)
 	}
-	var tasksOut taskSearchOutput
+	var tasksOut tools.TaskSearchOutput
 	if err := json.Unmarshal([]byte(tasksOnly.Content), &tasksOut); err != nil {
 		t.Fatal(err)
 	}
@@ -86,11 +87,11 @@ func TestBuiltinToolProviderTaskSearch(t *testing.T) {
 	}
 
 	// Punctuation-only query returns empty matches cleanly.
-	punctRes, err := tp.CallTool(ctx, ToolNameTaskSearch, `{"query":"--- / : * () ???"}`)
+	punctRes, err := tp.CallTool(ctx, tools.ToolNameTaskSearch, `{"query":"--- / : * () ???"}`)
 	if err != nil {
 		t.Fatalf("expected no error on punctuation query, got %v", err)
 	}
-	var punctOut taskSearchOutput
+	var punctOut tools.TaskSearchOutput
 	if err := json.Unmarshal([]byte(punctRes.Content), &punctOut); err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +100,11 @@ func TestBuiltinToolProviderTaskSearch(t *testing.T) {
 	}
 
 	// Invalid scope rejected cleanly.
-	if _, err := tp.CallTool(ctx, ToolNameTaskSearch, `{"query":"HTTP-502","scope":"invalid"}`); !errors.Is(err, errcode.ErrParamInvalid) {
+	if _, err := tp.CallTool(ctx, tools.ToolNameTaskSearch, `{"query":"HTTP-502","scope":"invalid"}`); !errors.Is(err, errcode.ErrParamInvalid) {
 		t.Fatalf("expected ErrParamInvalid for invalid scope, got %v", err)
 	}
 	// Missing query rejected cleanly.
-	if _, err := tp.CallTool(ctx, ToolNameTaskSearch, `{}`); !errors.Is(err, errcode.ErrParamMissing) {
+	if _, err := tp.CallTool(ctx, tools.ToolNameTaskSearch, `{}`); !errors.Is(err, errcode.ErrParamMissing) {
 		t.Fatalf("expected ErrParamMissing for empty query, got %v", err)
 	}
 }

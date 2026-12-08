@@ -10,6 +10,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -21,7 +22,7 @@ import (
 func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	cooldown := config.ParseDurationOr(deps.cfg.Scheduler.AlertCooldown, 12*time.Hour)
 	runner := scheduler.NewRunner(deps.store, deps.host.Channels(), deps.cfg.Gate.OwnerIDs, cooldown)
-	budget := kernel.DefaultSubprocessBudget()
+	budget := execrt.DefaultSubprocessBudget()
 	if eng != nil && eng.SubprocessBudget() != nil {
 		budget = eng.SubprocessBudget()
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -66,12 +68,12 @@ func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipelin
 		p.meta = make(map[string]string)
 	}
 	evForPolicy := p.ev
-	evForPolicy.Text = nonEmpty(p.text, p.ev.Text)
+	evForPolicy.Text = guard.NonEmpty(p.text, p.ev.Text)
 	evForPolicy.Metadata = p.meta
 
 	reqIntent := strings.TrimSpace(p.meta["intent"])
 	if reqIntent == "" && p.route.PolicyDowngraded && p.overrideAgent != "" {
-		reqIntent = IntentCodeFix
+		reqIntent = guard.IntentCodeFix
 	}
 	wasDowngraded := p.route.PolicyDowngraded
 	dec := e.router.ApplyCodeFixPolicy(evForPolicy, &p.route, p.meta, reqIntent)
@@ -79,14 +81,14 @@ func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipelin
 		p.route.ReadOnly = true
 		p.route.PolicyDowngraded = true
 		if p.route.PolicyReason == "" {
-			p.route.PolicyReason = ReasonCodeFixUnauthorizedDowngraded
+			p.route.PolicyReason = guard.ReasonCodeFixUnauthorizedDowngraded
 		}
-		p.meta[MetaKeyCodeFixDowngraded] = metaFlagTrue
-		p.meta[MetaKeyReadOnly] = metaFlagTrue
-		p.meta[MetaKeyCodeFixPolicyReason] = p.route.PolicyReason
-		delete(p.meta, MetaKeyStopBoundary)
-		delete(p.meta, MetaKeyAutoFixStopBoundary)
-	} else if dec.RequestedIntent != IntentCodeFix {
+		p.meta[guard.MetaKeyCodeFixDowngraded] = guard.MetaFlagTrue
+		p.meta[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
+		p.meta[guard.MetaKeyCodeFixPolicyReason] = p.route.PolicyReason
+		delete(p.meta, guard.MetaKeyStopBoundary)
+		delete(p.meta, guard.MetaKeyAutoFixStopBoundary)
+	} else if dec.RequestedIntent != guard.IntentCodeFix {
 		for k, v := range p.route.DispatchMetadata() {
 			if k == "intent" && p.meta["intent"] != "" {
 				continue
@@ -97,7 +99,7 @@ func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipelin
 		}
 	}
 	if dec.Downgraded || p.route.PolicyDowngraded {
-		reason := nonEmpty(dec.AuditReason, nonEmpty(p.route.PolicyReason, ReasonCodeFixUnauthorizedDowngraded))
+		reason := guard.NonEmpty(dec.AuditReason, guard.NonEmpty(p.route.PolicyReason, guard.ReasonCodeFixUnauthorizedDowngraded))
 		e.recordAudit(ctx, p.ev.ActorID, "event.code_fix_downgrade", p.route.AgentName, "downgraded", reason, time.Since(p.start).Milliseconds())
 	}
 }
@@ -111,7 +113,7 @@ func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useO
 	if useOverrideText && strings.TrimSpace(overrideText) != "" {
 		evForOps.Text = overrideText
 	} else {
-		evForOps.Text = nonEmpty(p.text, p.ev.Text)
+		evForOps.Text = guard.NonEmpty(p.text, p.ev.Text)
 	}
 	evForOps.Metadata = p.meta
 	if dec := e.router.CheckOpsEnv(evForOps, p.route.AgentName, ""); dec.Rejected {
@@ -144,14 +146,14 @@ func (e *Engine) isExternalAutoReply(ev sdk.Event) bool {
 		return true
 	}
 	ch := strings.ToLower(strings.TrimSpace(ev.Channel))
-	return ch != "" && ch != controlChannelCLI && ch != controlChannelWeb
+	return ch != "" && ch != guard.ControlChannelCLI && ch != guard.ControlChannelWeb
 }
 
 // verifyPreSendMandateStage re-verifies route Mandate state and recorded fingerprint prior to outbound auto-send.
 func (e *Engine) verifyPreSendMandateStage(
 	ctx context.Context,
 	ev sdk.Event,
-	route RouteResult,
+	route intake.RouteResult,
 	gate store.GateState,
 	meta map[string]string,
 	requireAutoReply bool,
@@ -162,11 +164,11 @@ func (e *Engine) verifyPreSendMandateStage(
 	}
 	recordedFP := ""
 	if meta != nil {
-		recordedFP = strings.TrimSpace(meta[MetaKeyMandateFingerprint])
+		recordedFP = strings.TrimSpace(meta[guard.MetaKeyMandateFingerprint])
 	}
 	inCfg := false
 	if e.cfg != nil {
-		_, inCfg = lookupAgentConfigCaseInsensitive(e.cfg.Agents, route.AgentName)
+		_, inCfg = guard.LookupAgentConfigCaseInsensitive(e.cfg.Agents, route.AgentName)
 	}
 	if recordedFP == "" && !inCfg {
 		return nil
@@ -178,7 +180,7 @@ func (e *Engine) verifyPreSendMandateStage(
 		if errors.Is(err, errcode.ErrFingerprintMismatch) {
 			action = "event.fingerprint_mismatch"
 		}
-		reason := logger.RedactSecrets(nonEmpty(res.Reason, err.Error()))
+		reason := logger.RedactSecrets(guard.NonEmpty(res.Reason, err.Error()))
 		e.recordAudit(ctx, ev.ActorID, action, route.AgentName, metricStatusGateBlocked, reason, durationMS)
 		return &stageExit{
 			result: HandleResult{
@@ -208,30 +210,30 @@ func (e *Engine) evaluateFollowupGateStage(
 		return false, nil
 	}
 	task, hasTask := e.lookupAsyncTask(ctx, followupTaskID, followupExtID)
-	if !hasTask || isTerminalStage2TaskStatus(task.Status) {
+	if !hasTask || guard.IsTerminalStage2TaskStatus(task.Status) {
 		return false, nil
 	}
 	asyncCtx, _ := e.loadAsyncDispatchContext(ctx, task.ID)
-	cand := FollowupCandidateTask{
+	cand := intake.FollowupCandidateTask{
 		TaskID:      task.ID,
-		ExternalID:  nonEmpty(task.ExternalID, asyncCtx.ExternalID),
+		ExternalID:  guard.NonEmpty(task.ExternalID, asyncCtx.ExternalID),
 		Title:       task.Title,
 		Description: asyncCtx.OriginalText,
 		ActorID:     asyncCtx.ActorID,
-		ThreadID:    nonEmpty(asyncCtx.SourceChatID, asyncCtx.ThreadID),
+		ThreadID:    guard.NonEmpty(asyncCtx.SourceChatID, asyncCtx.ThreadID),
 		Metadata:    asyncCtx.Metadata,
 	}
 	if strings.TrimSpace(asyncCtx.SourceMessageID) != "" {
 		cand.MessageIDs = []string{strings.TrimSpace(asyncCtx.SourceMessageID)}
 	}
 	evForGate := p.ev
-	evForGate.Text = nonEmpty(p.text, p.ev.Text)
+	evForGate.Text = guard.NonEmpty(p.text, p.ev.Text)
 	evForGate.Metadata = p.meta
 
-	dec := EvaluateFollowupGate(evForGate, cand)
+	dec := intake.EvaluateFollowupGate(evForGate, cand)
 	switch dec.Verdict {
-	case FollowupVerdictResolvedOrIgnore:
-		if _, err := ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand); err != nil {
+	case intake.FollowupVerdictResolvedOrIgnore:
+		if _, err := intake.ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand); err != nil {
 			return false, &stageExit{err: err}
 		}
 		return false, &stageExit{
@@ -246,11 +248,11 @@ func (e *Engine) evaluateFollowupGateStage(
 			},
 		}
 
-	case FollowupVerdictNewTopic:
+	case intake.FollowupVerdictNewTopic:
 		if len(dec.ConflictingIDs) == 0 {
 			return false, nil
 		}
-		applied, err := ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand)
+		applied, err := intake.ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand)
 		if err != nil {
 			return false, &stageExit{err: err}
 		}

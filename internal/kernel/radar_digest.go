@@ -8,6 +8,8 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -87,7 +89,7 @@ func AppendUnreadFollowupID(meta map[string]string, followupID string, at time.T
 	fid := strings.TrimSpace(followupID)
 	if fid != "" {
 		existing := parseCSVList(out[MetaKeyUnreadFollowupIDs])
-		updated := appendBoundedUniqueID(existing, fid, maxUnreadFollowupIDsCap)
+		updated := intake.AppendBoundedUniqueID(existing, fid, intake.MaxUnreadFollowupIDsCap)
 		out[MetaKeyUnreadFollowupIDs] = strings.Join(updated, ",")
 	}
 	if !at.IsZero() {
@@ -106,12 +108,12 @@ func ConsumeUnreadFollowupIDs(meta map[string]string, targetMsgID string) map[st
 	if len(unread) == 0 {
 		return out
 	}
-	rem := consumeUnreadIDSlice(unread, targetMsgID)
+	rem := intake.ConsumeUnreadIDSlice(unread, targetMsgID)
 	consumedCount := len(unread) - len(rem)
 	if consumedCount > 0 {
 		read := parseCSVList(out[MetaKeyReadFollowupIDs])
 		for _, id := range unread[:consumedCount] {
-			read = appendBoundedUniqueID(read, id, maxUnreadFollowupIDsCap)
+			read = intake.AppendBoundedUniqueID(read, id, intake.MaxUnreadFollowupIDsCap)
 		}
 		out[MetaKeyReadFollowupIDs] = strings.Join(read, ",")
 	}
@@ -134,7 +136,7 @@ func HasBlockingUnreadFollowups(meta map[string]string, targetMsgID string, owne
 			lastFollowup = parsed
 		}
 	}
-	return evaluateUnreadWatermark(unread, lastFollowup, targetMsgID, ownerReplyTime)
+	return intake.EvaluateUnreadWatermark(unread, lastFollowup, targetMsgID, ownerReplyTime)
 }
 
 func parseCSVList(raw string) []string {
@@ -195,7 +197,7 @@ func evTimeBeforeCreatedAt(evTime time.Time, createdAtRFC3339 string) bool {
 func BuildApprovalDigest(ctx context.Context, replyPrefix string, st store.ApprovalStore) (string, int, error) {
 	pfx := strings.TrimSpace(replyPrefix)
 	if pfx == "" {
-		pfx = defaultReplyPrefix
+		pfx = guard.DefaultReplyPrefix
 	}
 	if st == nil {
 		return fmt.Sprintf("%s digest: 0 pending approvals (draft_reply=0, task_dispatch=0)", pfx), 0, nil
@@ -234,7 +236,7 @@ func BuildApprovalDigest(ctx context.Context, replyPrefix string, st store.Appro
 		if shown >= maxDigestPreviewItems {
 			break
 		}
-		lines = append(lines, fmt.Sprintf("- [%s] (%s -> %s) %s", apr.ID, apr.Kind, nonEmpty(apr.TargetAgent, "-"), truncateRunes(apr.Subject, 80)))
+		lines = append(lines, fmt.Sprintf("- [%s] (%s -> %s) %s", apr.ID, apr.Kind, guard.NonEmpty(apr.TargetAgent, "-"), guard.TruncateRunes(apr.Subject, 80)))
 		shown++
 	}
 	if rem := len(pending) - shown; rem > 0 {

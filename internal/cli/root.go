@@ -28,6 +28,9 @@ import (
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/mcp"
 	"github.com/double12gzh/xtwin/internal/node"
@@ -79,7 +82,7 @@ type runtimeDeps struct {
 	host            *pluginhost.Host
 	mcp             *mcp.Manager
 	tools           sdk.ToolProvider
-	handoffs        *kernel.TaskHandoffToolProvider
+	handoffs        *execrt.TaskHandoffToolProvider
 	kbVaults        []knowledge.VaultProvider
 	kbRetriever     kernel.KnowledgeRetriever
 	kbPromoter      kernel.KBPromoter
@@ -113,7 +116,7 @@ func (r *runtimeDeps) newEngine() *kernel.Engine {
 	}
 	if r.handoffs != nil {
 		cfgRef := r.cfg
-		r.handoffs.SetWakeupFunc(func(wakeCtx context.Context, receipt kernel.HandoffDispatchReceipt) error {
+		r.handoffs.SetWakeupFunc(func(wakeCtx context.Context, receipt execrt.HandoffDispatchReceipt) error {
 			text := fmt.Sprintf("Task %s handed off from %s (role=%s): %s", receipt.TaskID, receipt.FromAgent, receipt.Role, receipt.Summary)
 			if cfgRef != nil {
 				if ag, ok := cfgRef.Agents[receipt.ToAgent]; ok && strings.TrimSpace(ag.RoutePrefix) != "" {
@@ -289,9 +292,9 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 
 	mcpMgr := mcp.NewManager(cfg.MCPServers)
 	var (
-		tools           sdk.ToolProvider = mcpMgr
+		toolProvider    sdk.ToolProvider = mcpMgr
 		toolProviders                    = []sdk.ToolProvider{mcpMgr}
-		handoffs        *kernel.TaskHandoffToolProvider
+		handoffs        *execrt.TaskHandoffToolProvider
 		kbVaults        []knowledge.VaultProvider
 		kbRetriever     kernel.KnowledgeRetriever
 		kbPromoter      kernel.KBPromoter
@@ -299,21 +302,21 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbGraduator     kernel.KBGraduator
 	)
 	if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
-		kernel.DefaultSubprocessBudget().SetCrossProcessLockDir(filepath.Join(cfg.Workspace.DataDir, "locks"))
-		toolProviders = append(toolProviders, kernel.NewResourceToolProvider(cfg.Workspace.DataDir))
+		execrt.DefaultSubprocessBudget().SetCrossProcessLockDir(filepath.Join(cfg.Workspace.DataDir, "locks"))
+		toolProviders = append(toolProviders, tools.NewResourceToolProvider(cfg.Workspace.DataDir))
 	}
 	if searchSt, ok := st.(store.TaskAuditSearchStore); ok {
-		if tsTools := kernel.NewTaskSearchToolProvider(searchSt); tsTools != nil {
+		if tsTools := tools.NewTaskSearchToolProvider(searchSt); tsTools != nil {
 			toolProviders = append(toolProviders, tsTools)
 		}
 	}
-	if schTools := kernel.NewScheduleToolProvider(st, st, kernel.NewRouter(cfg), cfg); schTools != nil {
+	if schTools := tools.NewScheduleToolProvider(st, st, intake.NewRouter(cfg), cfg); schTools != nil {
 		toolProviders = append(toolProviders, schTools)
 	}
-	if hbTools := kernel.NewTaskHandbackToolProvider(st, cfg.Roles.Default, st); hbTools != nil {
+	if hbTools := intake.NewTaskHandbackToolProvider(st, cfg.Roles.Default, st); hbTools != nil {
 		toolProviders = append(toolProviders, hbTools)
 	}
-	if hoTools := kernel.NewTaskHandoffToolProvider(st, st, cfg.Gate.EffectiveMaxHandoffHops()); hoTools != nil {
+	if hoTools := execrt.NewTaskHandoffToolProvider(st, st, cfg.Gate.EffectiveMaxHandoffHops()); hoTools != nil {
 		hoTools.SetDataDir(cfg.Workspace.DataDir)
 		handoffs = hoTools
 		toolProviders = append(toolProviders, hoTools)
@@ -348,12 +351,12 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		kbGraduator = &kernelKBGraduatorAdapter{gov: gov, pluginsDir: cfg.Workspace.PluginsDir}
 	}
 	if len(toolProviders) > 1 {
-		tools = mcp.NewCompositeToolProvider(toolProviders...)
+		toolProvider = mcp.NewCompositeToolProvider(toolProviders...)
 	}
 
-	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, tools)...)
+	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, toolProvider)...)
 	if err != nil {
-		_ = tools.Close()
+		_ = toolProvider.Close()
 		_ = st.Close()
 		return nil, err
 	}
@@ -364,7 +367,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		store:           st,
 		host:            host,
 		mcp:             mcpMgr,
-		tools:           tools,
+		tools:           toolProvider,
 		handoffs:        handoffs,
 		kbVaults:        kbVaults,
 		kbRetriever:     kbRetriever,
@@ -406,7 +409,7 @@ func openWorkspaceStore(ctx context.Context, cfg *config.Config) (store.Reposito
 func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *pluginhost.Host) {
 	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica" || cfg.HasAgentUsingExecutor("multica")) {
 		mc := multica.New(*cfg.Executors.Multica)
-		mc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
+		mc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
 		host.MountExecutor(mc, "adapter")
 		host.MountTracker(mc, "adapter")
 	}
@@ -415,14 +418,14 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 	}
 	if piCfg, mountPi := resolvePiMountConfig(cfg); mountPi {
 		piExec := piadapter.New(piCfg, cfg.WorkspaceRoot, st)
-		piExec.SetCallerTokenMinter(kernel.NewCallerTokenMinter(cfg.Workspace.DataDir))
+		piExec.SetCallerTokenMinter(execrt.NewCallerTokenMinter(cfg.Workspace.DataDir))
 		host.MountExecutor(piExec, "adapter")
 	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
 		fc := feishu.NewChannel(*cfg.Channels.Feishu)
 		fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
 		fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
-		fc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
+		fc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
 		host.MountChannel(fc, "adapter")
 	}
 	if cfg.Channels.Telegram != nil && cfg.Channels.Telegram.Enabled {
@@ -438,7 +441,7 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 		if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" {
 			dc.SetOwnerDMConversationID(ownerDM)
 		}
-		dc.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
+		dc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
 		if st != nil {
 			dc.SetAuditStore(st)
 		}
@@ -450,7 +453,7 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 	}
 	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
 		bt := feishu.NewBaseTracker(*cfg.Trackers.FeishuBase)
-		bt.SetSubprocessLimiter(kernel.DefaultSubprocessBudget().Acquire)
+		bt.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
 		host.MountTracker(bt, "adapter")
 	}
 	seenForges := make(map[string]struct{})
@@ -680,7 +683,7 @@ func (a *kernelKBDraftProposerAdapter) ProposeDraft(ctx context.Context, req ker
 }
 
 type kernelEffectExecutor struct {
-	runner *kernel.EffectRunner
+	runner *execrt.EffectRunner
 }
 
 func (e *kernelEffectExecutor) RunEffect(
@@ -698,7 +701,7 @@ func buildGitVaultOptions(cfg *config.Config, st store.Repository) []knowledge.G
 	if !store.IsNil(st) {
 		opts = append(opts,
 			knowledge.WithGitStore(st),
-			knowledge.WithGitEffectExecutor(&kernelEffectExecutor{runner: kernel.NewEffectRunner(st)}),
+			knowledge.WithGitEffectExecutor(&kernelEffectExecutor{runner: execrt.NewEffectRunner(st)}),
 		)
 	}
 	if cfg != nil {

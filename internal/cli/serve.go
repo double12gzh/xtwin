@@ -13,6 +13,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -54,10 +56,10 @@ func (a *app) newServeCmd() *cobra.Command {
 			}
 
 			eng := deps.newEngine()
-			budget := kernel.DefaultSubprocessBudget()
+			budget := execrt.DefaultSubprocessBudget()
 			eng.SetSubprocessBudget(budget)
 			evTimeout := deps.cfg.EventTimeoutDuration()
-			dispatcher := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+			dispatcher := execrt.NewIngressDispatcher(execrt.IngressDispatcherOptions{
 				Router:            eng.Router(),
 				VisionEnricher:    eng.VisionEnricher(),
 				SubprocessLimiter: budget.Acquire,
@@ -186,7 +188,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		}
 	}()
 	baseCtx := evCtx
-	if !kernel.IsEventPreEnriched(evCtx) {
+	if !execrt.IsEventPreEnriched(evCtx) {
 		baseCtx = context.WithoutCancel(evCtx)
 	}
 	hCtx, cancel := context.WithTimeout(baseCtx, eventTimeout)
@@ -198,7 +200,7 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		handleInboundAction(hCtx, eng, channel, ev)
 		return
 	}
-	if !kernel.IsEventPreEnriched(evCtx) && channel != nil {
+	if !execrt.IsEventPreEnriched(evCtx) && channel != nil {
 		if enricher, ok := channel.(sdk.EventEnricher); ok {
 			enriched, keep := enricher.EnrichEvent(hCtx, ev)
 			if !keep {
@@ -220,8 +222,8 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 	if channel != nil && !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) {
 		if pc, ok := channel.(sdk.ProgressChannel); ok {
 			progressCh = pc
-			hCtx = kernel.WithProgressStarter(hCtx, func(startCtx context.Context, startEv sdk.Event, startRoute kernel.RouteResult) string {
-				if startRoute.Mode != kernel.RouteModeDirect && startRoute.Mode != kernel.RouteModeDefault {
+			hCtx = kernel.WithProgressStarter(hCtx, func(startCtx context.Context, startEv sdk.Event, startRoute intake.RouteResult) string {
+				if startRoute.Mode != intake.RouteModeDirect && startRoute.Mode != intake.RouteModeDefault {
 					return ""
 				}
 				ref, startErr := pc.StartProgress(startCtx, startEv, startRoute.AgentName, startRoute.Body)
@@ -326,7 +328,7 @@ func replyMeta(ev sdk.Event) map[string]string {
 }
 
 func sanitizeInboundActionMetadata(raw map[string]string) map[string]string {
-	return kernel.SanitizeInboundMetadata(raw)
+	return execrt.SanitizeInboundMetadata(raw)
 }
 
 func deliverServeMenuCard(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, view *kernel.MenuCardView) bool {

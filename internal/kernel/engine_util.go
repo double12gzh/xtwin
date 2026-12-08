@@ -9,6 +9,8 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -31,7 +33,7 @@ func buildKBRetrievalQuery(routeBody, quotedText, ocrPlain, untrustedFallback st
 }
 
 func composeUntrustedWithQuoted(untrustedPayload, body, quoted string, extraContext ...string) string {
-	base := nonEmpty(untrustedPayload, body)
+	base := guard.NonEmpty(untrustedPayload, body)
 	var sections []string
 	if len(extraContext) > 0 {
 		if cw := strings.TrimSpace(extraContext[0]); cw != "" && !strings.Contains(base, cw) {
@@ -50,7 +52,7 @@ func composeUntrustedWithQuoted(untrustedPayload, body, quoted string, extraCont
 
 func mergeMap(dst, extra map[string]string) {
 	for k, v := range extra {
-		if trimmed := strings.TrimSpace(k); trimmed != "" && trimmed != MetaTrustedControlPlane {
+		if trimmed := strings.TrimSpace(k); trimmed != "" && trimmed != guard.MetaTrustedControlPlane {
 			dst[k] = v
 		}
 	}
@@ -111,7 +113,7 @@ func sanitizeAdmissionReason(reason string) string {
 
 func sanitizeMetricStatus(st string) string {
 	switch strings.ToLower(strings.TrimSpace(st)) {
-	case "ok", RouteModeControl, metricStatusPendingApproval, metricStatusGateBlocked, AdmissionDecisionIgnored, metricStatusDuplicate, defaultShortCircuitStatus, AdmissionDecisionObserveShadow, metricStatusDenied, metricStatusError, metricStatusCoalesced:
+	case "ok", intake.RouteModeControl, metricStatusPendingApproval, metricStatusGateBlocked, intake.AdmissionDecisionIgnored, metricStatusDuplicate, defaultShortCircuitStatus, intake.AdmissionDecisionObserveShadow, metricStatusDenied, metricStatusError, intake.MetricStatusCoalesced:
 		return strings.ToLower(strings.TrimSpace(st))
 	default:
 		return metricOtherLabel
@@ -121,7 +123,7 @@ func sanitizeMetricStatus(st string) string {
 func sanitizeMetricChannel(ch string) string {
 	lower := strings.ToLower(strings.TrimSpace(ch))
 	if lower == "" {
-		return RouteModeDefault
+		return intake.RouteModeDefault
 	}
 	if reMetricChannelLabel.MatchString(lower) {
 		return lower

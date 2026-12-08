@@ -11,6 +11,8 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -43,7 +45,7 @@ type RadarAutoResolveJob struct {
 	store      RadarAutoResolveStore
 	channels   []sdk.Channel
 	trackers   []sdk.Tracker
-	watermarks *kernel.FollowupWatermarkTracker
+	watermarks *intake.FollowupWatermarkTracker
 	interval   time.Duration
 }
 
@@ -74,7 +76,7 @@ func (j *RadarAutoResolveJob) SetTrackers(trackers []sdk.Tracker) {
 
 // SetFollowupWatermarks attaches the engine's unread followup watermark tracker so background polling
 // respects unread_followup_ids before auto-resolving a pending approval.
-func (j *RadarAutoResolveJob) SetFollowupWatermarks(w *kernel.FollowupWatermarkTracker) {
+func (j *RadarAutoResolveJob) SetFollowupWatermarks(w *intake.FollowupWatermarkTracker) {
 	if j == nil {
 		return
 	}
@@ -280,7 +282,7 @@ func (j *RadarAutoResolveJob) silentCloseLinkedTask(ctx context.Context, payload
 
 // SLAAlertEvaluator is implemented by *kernel.Engine to evaluate open external tasks against SLA thresholds.
 type SLAAlertEvaluator interface {
-	EvaluateTaskSLAAlerts(ctx context.Context, now time.Time, sendFn func(context.Context, kernel.SLAThresholdAlert) error) (kernel.SLAEvalResult, error)
+	EvaluateTaskSLAAlerts(ctx context.Context, now time.Time, sendFn func(context.Context, guard.SLAThresholdAlert) error) (guard.SLAEvalResult, error)
 }
 
 // TaskSLAReminderJob periodically evaluates open external tasks against configured 8m/30m SLA thresholds

@@ -80,7 +80,7 @@ flowchart TD
 
 #### 3.1.1 副作用状态机与事务边界铁律
 
-所有对外部世界产生不可逆或可观测影响的动作（发送群/私聊消息、创建 PR/MR、写外部 Tracker、Git 写回知识库），均通过统一封装 `kernel.EffectRunner` 执行，严格遵守三段式边界：
+所有对外部世界产生不可逆或可观测影响的动作（发送群/私聊消息、创建 PR/MR、写外部 Tracker、Git 写回知识库），均通过统一封装 `execrt.EffectRunner`（`internal/kernel/execrt`） 执行，严格遵守三段式边界：
 
 1. **短事务预留（Reserve）**：按 `(effect_kind, idempotency_key)` 插入或校验 `effects` 记录，原子置为 `running` 并递增 `attempt_count`；
    - 若记录已是 `succeeded`：幂等短路，直接返回缓存 `result_json`；

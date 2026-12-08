@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -476,8 +479,8 @@ func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
 	plainCh := &mockRadarPlainChannel{name: "dingtalk"}
 	teamEng := NewEngine(teamCfg, teamSt, &mockRadarHost{exec: &staticEchoExec{}, channels: []sdk.Channel{plainCh}})
 
-	if lane := ClassifyEventLane(teamEng.Router(), sdk.Event{Text: "/digest"}); lane != LaneControlRO {
-		t.Fatalf("expected /digest classified to %s, got %s", LaneControlRO, lane)
+	if lane := execrt.ClassifyEventLane(teamEng.Router(), sdk.Event{Text: "/digest"}); lane != execrt.LaneControlRO {
+		t.Fatalf("expected /digest classified to %s, got %s", execrt.LaneControlRO, lane)
 	}
 
 	dtRes, err := teamEng.HandleEvent(ctx, sdk.Event{
@@ -515,7 +518,7 @@ func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
 		ActorID: "DdOwner01",
 		Text:    "/digest",
 	})
-	if err != nil || digestRes.Status != "control" || digestRes.Route.Action != ControlDigest {
+	if err != nil || digestRes.Status != "control" || digestRes.Route.Action != intake.ControlDigest {
 		t.Fatalf("unexpected /digest result: %+v err=%v", digestRes, err)
 	}
 	if !strings.Contains(digestRes.Reply, dtRes.Approval.ID) || !strings.Contains(digestRes.Reply, taskApr.ID) || !strings.Contains(digestRes.Reply, "draft_reply=1") || !strings.Contains(digestRes.Reply, "task_dispatch=1") {
@@ -572,10 +575,10 @@ func TestEditDraftControlCommandConfirmURLAndOptionIndexResolution(t *testing.T)
 
 	// 1. Router parses /edit <APR-ID> <revised reply> as ActionEditDraft on LaneInteractive.
 	parsed := eng.ParseRoute("/edit C-APR-001 Revised production timeline: 15m ETA.")
-	if parsed.Mode != RouteModeControl || parsed.Action != ActionEditDraft || parsed.Arg != "C-APR-001" || parsed.Body != "Revised production timeline: 15m ETA." {
+	if parsed.Mode != intake.RouteModeControl || parsed.Action != intake.ActionEditDraft || parsed.Arg != "C-APR-001" || parsed.Body != "Revised production timeline: 15m ETA." {
 		t.Fatalf("unexpected /edit route parse: %+v", parsed)
 	}
-	if lane := ClassifyEventLane(eng.Router(), sdk.Event{Text: "/edit C-APR-001 hi"}); lane != LaneInteractive {
+	if lane := execrt.ClassifyEventLane(eng.Router(), sdk.Event{Text: "/edit C-APR-001 hi"}); lane != execrt.LaneInteractive {
 		t.Fatalf("expected /edit on LaneInteractive, got %s", lane)
 	}
 
@@ -631,7 +634,7 @@ func TestEditDraftControlCommandConfirmURLAndOptionIndexResolution(t *testing.T)
 		ThreadID: "dm_owner_1",
 		Text:     "/edit " + draftApr.ID + " Confirmed: fix rolls out in 10 minutes.",
 	})
-	if err != nil || editRes.Status != RouteModeControl || !strings.Contains(editRes.Reply, draftApr.ID) {
+	if err != nil || editRes.Status != intake.RouteModeControl || !strings.Contains(editRes.Reply, draftApr.ID) {
 		t.Fatalf("expected /edit control success, got res=%+v err=%v", editRes, err)
 	}
 	if len(icCh.sentMsgs) != 1 || icCh.sentMsgs[0].ThreadID != "cid_grp_edit" || !strings.Contains(icCh.sentMsgs[0].Text, "Confirmed: fix rolls out in 10 minutes.") {
@@ -822,14 +825,14 @@ func TestOwnerReactionEventAutoResolvesDraftAndContextWindowStaysInsideUntrusted
 		!strings.Contains(dispatched.UntrustedContent, "[Bob]: drop_noise_token saw database deadlock") {
 		t.Fatalf("expected context_window inside UntrustedContent, got:\n%s", dispatched.UntrustedContent)
 	}
-	beforeFence, afterOpen, hasFence := strings.Cut(dispatched.RenderedPrompt, compactFenceOpen)
+	beforeFence, afterOpen, hasFence := strings.Cut(dispatched.RenderedPrompt, guard.CompactFenceOpen)
 	if !hasFence {
 		t.Fatalf("expected compact fence in RenderedPrompt:\n%s", dispatched.RenderedPrompt)
 	}
 	if strings.Contains(beforeFence, "drop_noise_token") || strings.Contains(beforeFence, "context_window:") {
 		t.Fatalf("SECURITY VIOLATION: context_window leaked outside untrusted fence in header:\n%s", beforeFence)
 	}
-	if strings.Count(afterOpen, compactFenceClose) != 2 {
+	if strings.Count(afterOpen, guard.CompactFenceClose) != 2 {
 		t.Fatalf("expected exactly the metadata and untrusted closing fences, got:\n%s", afterOpen)
 	}
 	if !strings.Contains(afterOpen, "XTWIN_UNTRUSTED_DATA_ESCAPED") {

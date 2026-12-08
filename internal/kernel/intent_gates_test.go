@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -56,11 +58,11 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec, channels: []sdk.Channel{mockCh}})
 
 	cls := &captureStructuredClassifier{
-		verdict: IntentClassification{
-			Intent:         IntentTriage,
+		verdict: intake.IntentClassification{
+			Intent:         guard.IntentTriage,
 			Confidence:     0.91,
 			Reason:         "vague failure report without stacktrace or request_id",
-			EvidenceStatus: EvidenceMissingKeyClue,
+			EvidenceStatus: intake.EvidenceMissingKeyClue,
 			MissingClues:   []string{"报错日志或截图", "request_id"},
 		},
 	}
@@ -128,10 +130,10 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 	}
 	// Make classifier return ignore/missing_clue if mistakenly called again on the follow-up;
 	// awaiting_clue resume must wake triage directly without re-gating!
-	cls.verdict = IntentClassification{
-		Intent:         IntentTriage,
+	cls.verdict = intake.IntentClassification{
+		Intent:         guard.IntentTriage,
 		Confidence:     0.95,
-		EvidenceStatus: EvidenceMissingKeyClue,
+		EvidenceStatus: intake.EvidenceMissingKeyClue,
 	}
 
 	// 3. Different actor posting a screenshot in the same thread must NOT claim Alice's awaiting_clue.
@@ -144,8 +146,8 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 		Text:        "",
 		Attachments: []sdk.AttachmentRef{{Kind: sdk.AttachmentKindImage, Name: "unrelated.png"}},
 		Metadata: map[string]string{
-			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
-			metaVisionOCRText:   "some unrelated chart",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			guard.MetaVisionOCRText: "some unrelated chart",
 		},
 	})
 	if err != nil {
@@ -166,8 +168,8 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 		Text:        "",
 		Attachments: []sdk.AttachmentRef{{Kind: sdk.AttachmentKindImage, Name: "err.png"}},
 		Metadata: map[string]string{
-			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
-			metaVisionOCRText:   "panic: runtime error in OrderController.Submit",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			guard.MetaVisionOCRText: "panic: runtime error in OrderController.Submit",
 		},
 	})
 	if err != nil {
@@ -188,10 +190,10 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 	}
 
 	// 5. Also verify raw log text follow-up wakes triage cleanly.
-	cls.verdict = IntentClassification{
-		Intent:         IntentTriage,
+	cls.verdict = intake.IntentClassification{
+		Intent:         guard.IntentTriage,
 		Confidence:     0.90,
-		EvidenceStatus: EvidenceMissingKeyClue,
+		EvidenceStatus: intake.EvidenceMissingKeyClue,
 		MissingClues:   []string{"error log"},
 	}
 	resMissing2, err := eng.HandleEvent(ctx, sdk.Event{
@@ -279,7 +281,7 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 	if _, err := st.SetRadarMode(ctx, store.RadarModeAutoLowRisk, "ou_owner"); err != nil {
 		t.Fatal(err)
 	}
-	cls.verdict = IntentClassification{Intent: IntentHelpOrStatus, Confidence: 0.96, EvidenceStatus: EvidenceSufficient}
+	cls.verdict = intake.IntentClassification{Intent: intake.IntentHelpOrStatus, Confidence: 0.96, EvidenceStatus: intake.EvidenceSufficient}
 	helpRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID:       "ev_t23_help",
 		Channel:  "feishu",
@@ -305,7 +307,7 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 	// 2. `kb_qa` hit (published note without code_drift): 0 executor calls.
 	// (a) Direct reply under AUTO_LOW_RISK
 	kb.publishedHit = "[1] Order API 502 Runbook (path: runbooks/order-502.md, status: published)\nRestart upstream ingress proxy and verify health."
-	cls.verdict = IntentClassification{Intent: IntentKBQA, Confidence: 0.93, EvidenceStatus: EvidenceSufficient}
+	cls.verdict = intake.IntentClassification{Intent: intake.IntentKBQA, Confidence: 0.93, EvidenceStatus: intake.EvidenceSufficient}
 	kbDirect, err := eng.HandleEvent(ctx, sdk.Event{
 		ID:       "ev_t23_kb_direct",
 		Channel:  "feishu",
@@ -357,7 +359,7 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 	if err != nil || kbMiss.Status != "ok" || capExec.calls != 1 {
 		t.Fatalf("expected kb_qa code_drift-only miss to escalate to triage executor once, got res=%+v calls=%d err=%v", kbMiss, capExec.calls, err)
 	}
-	if capExec.lastReq.Metadata["intent"] != IntentTriage || capExec.lastReq.Metadata["kb_qa_escalated"] != "true" {
+	if capExec.lastReq.Metadata["intent"] != guard.IntentTriage || capExec.lastReq.Metadata["kb_qa_escalated"] != "true" {
 		t.Fatalf("expected escalated triage metadata, got %#v", capExec.lastReq.Metadata)
 	}
 
@@ -365,11 +367,11 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 	mockCh.mu.Lock()
 	cardsBefore := len(mockCh.sentCards)
 	mockCh.mu.Unlock()
-	cls.verdict = IntentClassification{
-		Intent:         IntentDecision,
+	cls.verdict = intake.IntentClassification{
+		Intent:         guard.IntentDecision,
 		Confidence:     0.94,
 		Reason:         "canary percentage bump requires owner approval",
-		EvidenceStatus: EvidenceSufficient,
+		EvidenceStatus: intake.EvidenceSufficient,
 	}
 	decRes1, err := eng.HandleEvent(ctx, sdk.Event{
 		ID:       "ev_t23_decision_1",

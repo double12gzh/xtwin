@@ -12,6 +12,8 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -20,13 +22,13 @@ import (
 func (e *Engine) handleMissingClueGate(
 	ctx context.Context,
 	p *dispatchPipeline,
-	verdict IntentClassification,
+	verdict intake.IntentClassification,
 	utteranceOnly, quoted string,
 ) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	origIntent := strings.TrimSpace(verdict.Intent)
-	if origIntent == "" || origIntent == IntentMissingClue {
-		origIntent = IntentTriage
+	if origIntent == "" || origIntent == intake.IntentMissingClue {
+		origIntent = guard.IntentTriage
 	}
 	if clueStore, ok := e.store.(store.AwaitingClueStore); ok && clueStore != nil &&
 		strings.TrimSpace(ev.ThreadID) != "" && strings.TrimSpace(ev.ActorID) != "" {
@@ -36,17 +38,17 @@ func (e *Engine) handleMissingClueGate(
 				cluesJSON = string(raw)
 			}
 		}
-		qSummary := truncateRunes(nonEmpty(utteranceOnly, nonEmpty(route.Body, ev.Text)), 300)
+		qSummary := guard.TruncateRunes(guard.NonEmpty(utteranceOnly, guard.NonEmpty(route.Body, ev.Text)), 300)
 		if qSummary == "" && quoted != "" {
-			qSummary = truncateRunes(quoted, 300)
+			qSummary = guard.TruncateRunes(quoted, 300)
 		}
 		if _, acErr := clueStore.UpsertAwaitingClue(ctx, store.AwaitingClue{
-			Channel:          nonEmpty(ev.Channel, "cli"),
+			Channel:          guard.NonEmpty(ev.Channel, "cli"),
 			ThreadID:         ev.ThreadID,
 			ActorID:          ev.ActorID,
 			AgentName:        route.AgentName,
 			OriginalIntent:   origIntent,
-			OriginalText:     nonEmpty(route.Body, ev.Text),
+			OriginalText:     guard.NonEmpty(route.Body, ev.Text),
 			QuestionSummary:  qSummary,
 			MissingCluesJSON: cluesJSON,
 		}); acErr != nil {
@@ -57,8 +59,8 @@ func (e *Engine) handleMissingClueGate(
 	}
 
 	meta["intent"] = origIntent
-	meta["evidence_status"] = EvidenceMissingKeyClue
-	meta["awaiting_clue"] = metaFlagTrue
+	meta["evidence_status"] = intake.EvidenceMissingKeyClue
+	meta["awaiting_clue"] = guard.MetaFlagTrue
 	if len(verdict.MissingClues) > 0 {
 		meta["missing_clues"] = strings.Join(verdict.MissingClues, ", ")
 	}
@@ -120,7 +122,7 @@ func buildMissingCluePrompt(replyPrefix string, missingClues []string, agentHint
 	return pfx + " " + msg
 }
 
-func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline, route RouteResult) (RouteResult, bool) {
+func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline, route intake.RouteResult) (intake.RouteResult, bool) {
 	if e == nil || p == nil || e.store == nil {
 		return route, false
 	}
@@ -136,7 +138,7 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 		return route, false
 	}
 	now := time.Now().UTC()
-	channel := nonEmpty(ev.Channel, "cli")
+	channel := guard.NonEmpty(ev.Channel, "cli")
 	pending, found, err := clueStore.GetPendingAwaitingClue(ctx, channel, ev.ThreadID, ev.ActorID, now)
 	if err != nil || !found {
 		return route, false
@@ -150,7 +152,7 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 	p.text = mergedText
 	p.ev.Text = mergedText
 	if strings.TrimSpace(p.ev.UntrustedPayload) != "" {
-		orig := strings.TrimSpace(nonEmpty(claimed.QuestionSummary, claimed.OriginalText))
+		orig := strings.TrimSpace(guard.NonEmpty(claimed.QuestionSummary, claimed.OriginalText))
 		if orig != "" && !strings.Contains(p.ev.UntrustedPayload, orig) {
 			p.ev.UntrustedPayload = "[Pending Question]\n" + orig + "\n\n[Follow-up Clue]\n" + strings.TrimSpace(p.ev.UntrustedPayload)
 		}
@@ -158,12 +160,12 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 	if p.meta == nil {
 		p.meta = make(map[string]string, 6)
 	}
-	p.meta["awaiting_clue_resumed"] = metaFlagTrue
+	p.meta["awaiting_clue_resumed"] = guard.MetaFlagTrue
 	p.meta["awaiting_clue_id"] = claimed.ID
-	p.meta["evidence_status"] = EvidenceSufficient
-	p.meta["intent"] = IntentTriage
+	p.meta["evidence_status"] = intake.EvidenceSufficient
+	p.meta["intent"] = guard.IntentTriage
 
-	if route.Mode == RouteModeIgnore || route.Mode == RouteModeDefault || strings.TrimSpace(route.AgentName) == "" {
+	if route.Mode == intake.RouteModeIgnore || route.Mode == intake.RouteModeDefault || strings.TrimSpace(route.AgentName) == "" {
 		targetAgent := strings.TrimSpace(claimed.AgentName)
 		label := targetAgent
 		if targetAgent != "" {
@@ -175,7 +177,7 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 			targetAgent = e.cfg.Roles.Default
 			label = targetAgent
 		}
-		route.Mode = RouteModeDirect
+		route.Mode = intake.RouteModeDirect
 		route.Action = ""
 		route.AgentName = targetAgent
 		route.Label = label
@@ -184,7 +186,7 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 	route.Body = mergedText
 
 	e.recordAudit(ctx, ev.ActorID, "event.awaiting_clue_resumed", route.AgentName, "resumed",
-		fmt.Sprintf("clue_id=%s orig_intent=%s", claimed.ID, nonEmpty(claimed.OriginalIntent, IntentTriage)), 0)
+		fmt.Sprintf("clue_id=%s orig_intent=%s", claimed.ID, guard.NonEmpty(claimed.OriginalIntent, guard.IntentTriage)), 0)
 	return route, true
 }
 
@@ -192,21 +194,21 @@ func (e *Engine) isClueFollowupCandidate(ev sdk.Event, text string, meta map[str
 	if len(ev.Attachments) > 0 || strings.TrimSpace(ev.UntrustedPayload) != "" {
 		return true
 	}
-	if meta != nil && strings.TrimSpace(meta[metaVisionOCRText]) != "" {
+	if meta != nil && strings.TrimSpace(meta[guard.MetaVisionOCRText]) != "" {
 		return true
 	}
-	utterance, _ := SplitQuotedUtterance(sdk.Event{Text: text, Metadata: meta})
+	utterance, _ := guard.SplitQuotedUtterance(sdk.Event{Text: text, Metadata: meta})
 	trimmed := strings.TrimSpace(utterance)
 	if trimmed == "" || trimmed == sdk.PlaceholderImageAttachment {
 		return false
 	}
-	if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {
+	if _, isAck := intake.PureAckSet[intake.NormalizeAckText(trimmed)]; isAck {
 		return false
 	}
-	if isDeferredProvideAck(trimmed) {
+	if intake.IsDeferredProvideAck(trimmed) {
 		return false
 	}
-	if len(extractClassifierFaultSignals(trimmed, meta, true)) > 0 {
+	if len(intake.ExtractClassifierFaultSignals(trimmed, meta, true)) > 0 {
 		return true
 	}
 	if strings.Contains(trimmed, "```") {
@@ -219,7 +221,7 @@ func (e *Engine) isClueFollowupCandidate(ev sdk.Event, text string, meta map[str
 }
 
 func mergeAwaitingClueText(clue store.AwaitingClue, followText string, meta map[string]string) string {
-	orig := strings.TrimSpace(nonEmpty(clue.QuestionSummary, clue.OriginalText))
+	orig := strings.TrimSpace(guard.NonEmpty(clue.QuestionSummary, clue.OriginalText))
 	follow := strings.TrimSpace(followText)
 	var parts []string
 	if orig != "" {
@@ -229,7 +231,7 @@ func mergeAwaitingClueText(clue store.AwaitingClue, followText string, meta map[
 		parts = append(parts, "[Follow-up Clue]\n"+follow)
 	}
 	if meta != nil {
-		if ocr := strings.TrimSpace(meta[metaVisionOCRText]); ocr != "" && !strings.Contains(follow, ocr) {
+		if ocr := strings.TrimSpace(meta[guard.MetaVisionOCRText]); ocr != "" && !strings.Contains(follow, ocr) {
 			parts = append(parts, "[Screenshot OCR]\n"+ocr)
 		}
 	}
@@ -239,7 +241,7 @@ func mergeAwaitingClueText(clue store.AwaitingClue, followText string, meta map[
 	return strings.Join(parts, "\n\n")
 }
 
-func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, route RouteResult) []string {
+func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, route intake.RouteResult) []string {
 	if e == nil || e.store == nil {
 		return nil
 	}
@@ -255,10 +257,10 @@ func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, rout
 
 	var threadMatches, routeMatches []string
 	for _, t := range tasks {
-		if isTerminalStage2TaskStatus(t.Status) {
+		if guard.IsTerminalStage2TaskStatus(t.Status) {
 			continue
 		}
-		summary := fmt.Sprintf("%s [%s] (%s): %s", t.ID, t.Status, nonEmpty(t.Repo, t.AgentName), truncateRunes(t.Title, 80))
+		summary := fmt.Sprintf("%s [%s] (%s): %s", t.ID, t.Status, guard.NonEmpty(t.Repo, t.AgentName), guard.TruncateRunes(t.Title, 80))
 		if threadID != "" && (strings.Contains(t.SourceRef, threadID) || strings.EqualFold(strings.TrimSpace(t.ExternalID), threadID)) {
 			threadMatches = append(threadMatches, summary)
 			continue
@@ -274,17 +276,17 @@ func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, rout
 	return combined
 }
 
-func (e *Engine) boundTargetRepoHints(route RouteResult, meta map[string]string) (string, []string) {
+func (e *Engine) boundTargetRepoHints(route intake.RouteResult, meta map[string]string) (string, []string) {
 	var bound string
 	if meta != nil {
-		bound = strings.TrimSpace(nonEmpty(meta["target_repo"], meta[sdk.MetaKeyOrchestratorTargetPrefix+"repo"]))
+		bound = strings.TrimSpace(guard.NonEmpty(meta["target_repo"], meta[sdk.MetaKeyOrchestratorTargetPrefix+"repo"]))
 	}
 	if e == nil || e.cfg == nil {
 		return bound, nil
 	}
 	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
 	if bound == "" && len(agentCfg.OrchestratorTarget) > 0 {
-		bound = strings.TrimSpace(nonEmpty(agentCfg.OrchestratorTarget["repo"], agentCfg.OrchestratorTarget["project"]))
+		bound = strings.TrimSpace(guard.NonEmpty(agentCfg.OrchestratorTarget["repo"], agentCfg.OrchestratorTarget["project"]))
 	}
 	if len(e.cfg.Repos) == 0 {
 		return bound, nil

@@ -11,6 +11,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -23,7 +25,7 @@ import (
 func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
 
-	if meta["awaiting_clue_resumed"] == metaFlagTrue {
+	if meta["awaiting_clue_resumed"] == guard.MetaFlagTrue {
 		return nil
 	}
 
@@ -36,19 +38,19 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 	evForRoute := ev
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
-	utteranceOnly, quoted := SplitQuotedUtterance(evForRoute)
+	utteranceOnly, quoted := guard.SplitQuotedUtterance(evForRoute)
 	if quoted == "" {
 		quoted = strings.TrimSpace(meta[sdk.MetaKeyQuotedText])
 	}
 	contextWindow := strings.TrimSpace(meta[sdk.MetaKeyContextWindow])
-	ocrSnippet := strings.TrimSpace(meta[metaVisionOCRText])
+	ocrSnippet := strings.TrimSpace(meta[guard.MetaVisionOCRText])
 
-	bodySignals := extractClassifierFaultSignals(utteranceOnly, meta, false)
+	bodySignals := intake.ExtractClassifierFaultSignals(utteranceOnly, meta, false)
 	if payload := strings.TrimSpace(ev.UntrustedPayload); payload != "" {
-		bodySignals = appendUniqueStrings(bodySignals, extractClassifierFaultSignals(payload, nil, false)...)
+		bodySignals = appendUniqueStrings(bodySignals, intake.ExtractClassifierFaultSignals(payload, nil, false)...)
 	}
-	quotedSignals := extractClassifierFaultSignals(quoted, nil, true)
-	ocrSignals := extractClassifierFaultSignals(ocrSnippet, nil, true)
+	quotedSignals := intake.ExtractClassifierFaultSignals(quoted, nil, true)
+	ocrSignals := intake.ExtractClassifierFaultSignals(ocrSnippet, nil, true)
 	allSignals := appendUniqueStrings(appendUniqueStrings(bodySignals, quotedSignals...), ocrSignals...)
 
 	hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" ||
@@ -60,7 +62,7 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 	targetRepoHint, configuredRepos := e.boundTargetRepoHints(route, meta)
 	activeTasks := e.activeOpenTaskSummaries(ctx, ev, route)
 
-	clsInput := IntentClassifyInput{
+	clsInput := intake.IntentClassifyInput{
 		Channel:          ev.Channel,
 		ThreadID:         ev.ThreadID,
 		AgentName:        route.AgentName,
@@ -76,19 +78,19 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 		HasClue:          hasClue,
 	}
 
-	var verdict IntentClassification
-	if sc, ok := cls.(StructuredIntentClassifier); ok {
+	var verdict intake.IntentClassification
+	if sc, ok := cls.(intake.StructuredIntentClassifier); ok {
 		verdict = sc.ClassifyWithInput(ctx, clsInput)
 	} else {
-		verdict = cls.Classify(ctx, formatClassifierPromptPayload(clsInput), hasClue)
+		verdict = cls.Classify(ctx, intake.FormatClassifierPromptPayload(clsInput), hasClue)
 	}
 	if verdict.FellOpen {
 		return nil
 	}
-	if verdict.Intent == IntentIgnore {
+	if verdict.Intent == intake.IntentIgnore {
 		durationMS := time.Since(start).Milliseconds()
 		e.recordAdmissionDropMetric("stage2_ignore")
-		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", nonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
+		e.recordAudit(ctx, ev.ActorID, "event.admission_stage2", guard.NonEmpty(ev.Channel, "cli"), "admission_stage2_ignore",
 			fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence), durationMS)
 		route.Action = "admission_stage2_ignore"
 		p.route = route
@@ -104,10 +106,10 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 		}
 	}
 
-	isMissingClue := verdict.Intent == IntentMissingClue ||
-		(verdict.EvidenceStatus == EvidenceMissingKeyClue &&
-			verdict.Intent != IntentHelpOrStatus &&
-			verdict.Intent != IntentDecision)
+	isMissingClue := verdict.Intent == intake.IntentMissingClue ||
+		(verdict.EvidenceStatus == intake.EvidenceMissingKeyClue &&
+			verdict.Intent != intake.IntentHelpOrStatus &&
+			verdict.Intent != guard.IntentDecision)
 	if isMissingClue {
 		return e.handleMissingClueGate(ctx, p, verdict, utteranceOnly, quoted)
 	}
@@ -125,18 +127,18 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 	p.meta = meta
 
 	switch verdict.Intent {
-	case IntentHelpOrStatus:
+	case intake.IntentHelpOrStatus:
 		return e.handleHelpOrStatusShortCircuit(ctx, p, verdict)
-	case IntentDecision:
+	case guard.IntentDecision:
 		return e.handleDecisionShortCircuit(ctx, p, verdict)
-	case IntentKBQA:
+	case intake.IntentKBQA:
 		return e.handleKBQAShortCircuit(ctx, p, verdict, quoted)
 	default:
 		return nil
 	}
 }
 
-func (e *Engine) handleHelpOrStatusShortCircuit(ctx context.Context, p *dispatchPipeline, verdict IntentClassification) *stageExit {
+func (e *Engine) handleHelpOrStatusShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	replyText := e.buildHelpOrStatusReply(ctx, ev, route, p.gate)
 	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
@@ -160,17 +162,17 @@ func (e *Engine) handleHelpOrStatusShortCircuit(ctx context.Context, p *dispatch
 	}
 }
 
-func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route RouteResult, gate store.GateState) string {
+func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route intake.RouteResult, gate store.GateState) string {
 	prefix := ""
-	display := nonEmpty(route.Label, route.AgentName)
+	display := guard.NonEmpty(route.Label, route.AgentName)
 	if e != nil && e.cfg != nil {
 		prefix = strings.TrimSpace(e.cfg.Identity.ReplyPrefix)
 		if display == "" {
-			display = nonEmpty(e.cfg.Identity.DisplayName, "XTwin")
+			display = guard.NonEmpty(e.cfg.Identity.DisplayName, "XTwin")
 		}
 	}
 	var lines []string
-	header := fmt.Sprintf("Assistant: %s (route=%s)", nonEmpty(display, "assistant"), nonEmpty(route.AgentName, "-"))
+	header := fmt.Sprintf("Assistant: %s (route=%s)", guard.NonEmpty(display, "assistant"), guard.NonEmpty(route.AgentName, "-"))
 	if prefix != "" {
 		header = prefix + " " + header
 	}
@@ -180,9 +182,9 @@ func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route
 	if activeExec == "" && e != nil && e.cfg != nil {
 		activeExec = strings.TrimSpace(e.cfg.Executor.Type)
 	}
-	radarMode := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
+	radarMode := guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)
 	lines = append(lines, fmt.Sprintf("- Service Status: gate=%s paused=%v radar=%s executor=%s",
-		nonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, nonEmpty(activeExec, "echo")))
+		guard.NonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, guard.NonEmpty(activeExec, "echo")))
 
 	if e != nil && e.cfg != nil {
 		_, agentCfg := e.lookupAgentConfig(route.AgentName)
@@ -267,7 +269,7 @@ func metaOrCachedThreadTitle(e *Engine, ev sdk.Event) string {
 	return ""
 }
 
-func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipeline, verdict IntentClassification) *stageExit {
+func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	if e.store == nil {
 		durationMS := time.Since(start).Milliseconds()
@@ -285,17 +287,17 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 
 	_, sourceKind := isRadarInterceptSource(ev)
 	dmThread := e.Radar().ResolveOwnerDMThread(ctx, ev.Channel)
-	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	subject := guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 120)
 	if subject == "" {
-		subject = fmt.Sprintf("Decision required for %s", nonEmpty(ev.ThreadID, ev.Channel))
+		subject = fmt.Sprintf("Decision required for %s", guard.NonEmpty(ev.ThreadID, ev.Channel))
 	}
-	question := nonEmpty(strings.TrimSpace(verdict.Reason), "Owner decision required before dispatching downstream triage.")
+	question := guard.NonEmpty(strings.TrimSpace(verdict.Reason), "Owner decision required before dispatching downstream triage.")
 	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 
 	decisionMeta := cloneMap(meta)
-	decisionMeta["intent"] = IntentDecision
-	decisionMeta[metaKeyDecisionGate] = metaFlagTrue
-	decisionMeta[metaKeyDecisionDownstream] = IntentTriage
+	decisionMeta["intent"] = guard.IntentDecision
+	decisionMeta[metaKeyDecisionGate] = guard.MetaFlagTrue
+	decisionMeta[metaKeyDecisionDownstream] = guard.IntentTriage
 	if sourceKind != "" {
 		decisionMeta["source_kind"] = sourceKind
 	}
@@ -330,11 +332,11 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 	}
 
 	summaryLines := []string{
-		fmt.Sprintf("Source: `%s` (actor `%s`, agent `%s`)", nonEmpty(ev.ThreadID, nonEmpty(sourceKind, ev.Channel)), nonEmpty(ev.ActorID, "-"), nonEmpty(route.AgentName, "-")),
+		fmt.Sprintf("Source: `%s` (actor `%s`, agent `%s`)", guard.NonEmpty(ev.ThreadID, guard.NonEmpty(sourceKind, ev.Channel)), guard.NonEmpty(ev.ActorID, "-"), guard.NonEmpty(route.AgentName, "-")),
 		"Policy: 0-token gate (no external ticket created or agent woken without owner approval).",
 		"",
 		"**Request**:",
-		truncateRunes(nonEmpty(route.Body, ev.Text), 600),
+		guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 600),
 		"",
 		fmt.Sprintf("Reply `/approve %s <note>` (or quote-reply) to inject `owner_decision_note` into downstream dispatch.", apr.ID),
 	}
@@ -342,7 +344,7 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 
 	durationMS := time.Since(start).Milliseconds()
 	e.recordAudit(ctx, ev.ActorID, "event.decision_gate", apr.ID, metricStatusPendingApproval,
-		fmt.Sprintf("decision card %s pushed to owner dm=%s (0 executor calls)", apr.ID, nonEmpty(dmThread, "-")), durationMS)
+		fmt.Sprintf("decision card %s pushed to owner dm=%s (0 executor calls)", apr.ID, guard.NonEmpty(dmThread, "-")), durationMS)
 
 	return &stageExit{
 		result: HandleResult{
@@ -368,7 +370,7 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 	}
 	confirmURL := e.MintActionConfirmURL(*apr)
 	cardMeta := map[string]string{
-		metaKeyDecisionGate: metaFlagTrue,
+		metaKeyDecisionGate: guard.MetaFlagTrue,
 		"source_kind":       payload.SourceKind,
 		"source_chat_id":    payload.SourceChatID,
 		"original_text":     payload.OriginalText,
@@ -388,7 +390,7 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 			Title:      fmt.Sprintf("Decision Gate | %s", apr.ID),
 			Subject:    apr.Subject,
 			AgentName:  apr.TargetAgent,
-			Summary:    truncateRunes(summary, 1000),
+			Summary:    guard.TruncateRunes(summary, 1000),
 			Question:   payload.Question,
 			Options:    payload.Options,
 			Metadata:   cardMeta,
@@ -451,7 +453,7 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 
 var reKBHitStart = regexp.MustCompile(`^(?:\[⚠️|\[\d+\])`)
 
-func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline, verdict IntentClassification, quoted string) *stageExit {
+func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification, quoted string) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	kr := e.knowledgeRetriever()
 	if kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled {
@@ -464,14 +466,14 @@ func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline
 			maxChars = 2400
 		}
 		fallbackUntrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, quoted, meta[sdk.MetaKeyContextWindow])
-		kbQuery := buildKBRetrievalQuery(route.Body, quoted, meta[metaVisionOCRText], fallbackUntrusted)
+		kbQuery := buildKBRetrievalQuery(route.Body, quoted, meta[guard.MetaVisionOCRText], fallbackUntrusted)
 		rawHits, kbErr := kr.RetrieveForDispatch(ctx, kbQuery, topK, maxChars, false)
 		if kbErr != nil {
 			logger.Warn(ctx, "kb_qa knowledge lookup failed; escalating to triage",
 				zap.String("error", logger.RedactSecrets(kbErr.Error())),
 			)
 		} else if cleanHits := filterCleanPublishedKBHits(rawHits); cleanHits != "" {
-			meta["kb_published_hit"] = metaFlagTrue
+			meta["kb_published_hit"] = guard.MetaFlagTrue
 			replyDraft := buildKBQAReply(e.cfg.Identity.ReplyPrefix, cleanHits)
 			if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 				return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, replyDraft, meta, "kb_qa_hit_dm_draft", start)
@@ -496,8 +498,8 @@ func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline
 	}
 
 	// KB miss (or only code_drift / draft notes found): automatically escalate to triage dispatch.
-	meta["intent"] = IntentTriage
-	meta["kb_qa_escalated"] = metaFlagTrue
+	meta["intent"] = guard.IntentTriage
+	meta["kb_qa_escalated"] = guard.MetaFlagTrue
 	p.meta = meta
 	e.recordAudit(ctx, ev.ActorID, "event.kb_qa_escalated", route.AgentName, "escalated",
 		"kb_qa miss or code_drift; escalating to triage", time.Since(start).Milliseconds())
@@ -555,7 +557,7 @@ func buildKBQAReply(replyPrefix, cleanHits string) string {
 	return pfx + " " + body
 }
 
-func (e *Engine) shouldGateShortCircuitReply(ev sdk.Event, route RouteResult, gate store.GateState, meta map[string]string) bool {
+func (e *Engine) shouldGateShortCircuitReply(ev sdk.Event, route intake.RouteResult, gate store.GateState, meta map[string]string) bool {
 	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["auto_reply"]), "false") {
 		return true
 	}
@@ -571,7 +573,7 @@ func (e *Engine) shouldGateShortCircuitReply(ev sdk.Event, route RouteResult, ga
 func (e *Engine) deliverShortCircuitDMDraft(
 	ctx context.Context,
 	ev sdk.Event,
-	route RouteResult,
+	route intake.RouteResult,
 	gate store.GateState,
 	draftReply string,
 	meta map[string]string,
@@ -613,7 +615,7 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 	if gate.Mode != config.GateAllManual || e.Radar().IsConfiguredOwner(ev.ActorID) {
 		return nil
 	}
-	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	subject := guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 120)
 	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
 		Prompt:   prompt,

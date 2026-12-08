@@ -12,6 +12,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/doctor"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -279,7 +280,7 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		if meta == nil {
 			meta = make(map[string]string, 1)
 		}
-		meta[kernel.MetaTrustedControlPlane] = "true"
+		meta[guard.MetaTrustedControlPlane] = "true"
 		ctx = kernel.WithTrustedControlPlane(ctx)
 	}
 	outcome, err := s.opts.Engine.HandleAction(ctx, sdk.ActionEvent{

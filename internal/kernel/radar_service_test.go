@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -158,7 +160,7 @@ func TestRadarServiceStandaloneNilAndOwnerChecks(t *testing.T) {
 	if nilSvc.ResolveOwnerDMThread(context.Background(), "dingtalk") != "" {
 		t.Fatal("expected nil RadarService ResolveOwnerDMThread to return empty string")
 	}
-	if nilSvc.ShouldInterceptIntoDMDraft(sdk.Event{}, RouteResult{}, store.GateState{}, nil) {
+	if nilSvc.ShouldInterceptIntoDMDraft(sdk.Event{}, intake.RouteResult{}, store.GateState{}, nil) {
 		t.Fatal("expected nil RadarService ShouldInterceptIntoDMDraft to return false")
 	}
 	nilSvc.RecordRadarFollowup("t1", "m1", time.Now())
@@ -218,7 +220,7 @@ func TestRadarServiceStandaloneShouldInterceptIntoDMDraft(t *testing.T) {
 	}
 	svc := NewRadarService(RadarServiceDeps{
 		Cfg:    cfg,
-		Router: NewRouter(cfg),
+		Router: intake.NewRouter(cfg),
 	})
 
 	groupEv := sdk.Event{
@@ -242,32 +244,32 @@ func TestRadarServiceStandaloneShouldInterceptIntoDMDraft(t *testing.T) {
 	gateOff := store.GateState{RadarMode: store.RadarModeOff}
 	gateDMDraft := store.GateState{RadarMode: store.RadarModeDMDraft}
 
-	if svc.ShouldInterceptIntoDMDraft(dmEv, RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {
+	if svc.ShouldInterceptIntoDMDraft(dmEv, intake.RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {
 		t.Fatal("expected non-group/non-comment DM event not to intercept")
 	}
-	if svc.ShouldInterceptIntoDMDraft(ownerGroupEv, RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {
+	if svc.ShouldInterceptIntoDMDraft(ownerGroupEv, intake.RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {
 		t.Fatal("expected configured owner event not to intercept into DM draft")
 	}
-	if !svc.ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "manual-bot"}, gateOff, nil) {
+	if !svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "manual-bot"}, gateOff, nil) {
 		t.Fatal("expected auto_reply=false route to intercept even when radar_mode=OFF")
 	}
-	if svc.ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "faq-bot"}, gateDMDraft, nil) {
+	if svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "faq-bot"}, gateDMDraft, nil) {
 		t.Fatal("expected auto_reply=true route to skip DM draft interception")
 	}
-	if !svc.ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "faq-bot"}, gateDMDraft, map[string]string{"intent": IntentDecision}) {
+	if !svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "faq-bot"}, gateDMDraft, map[string]string{"intent": guard.IntentDecision}) {
 		t.Fatal("expected decision intent to force DM draft interception")
 	}
-	if !svc.ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {
+	if !svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {
 		t.Fatal("expected default ops-bot group event under DM_DRAFT to intercept")
 	}
-	if svc.ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "ops-bot"}, gateOff, nil) {
+	if svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "ops-bot"}, gateOff, nil) {
 		t.Fatal("expected default ops-bot group event under OFF not to intercept")
 	}
 }
 
 func TestRadarServiceStandaloneFollowupWatermarks(t *testing.T) {
 	svc := NewRadarService(RadarServiceDeps{
-		Router: NewRouter(&config.Config{}),
+		Router: intake.NewRouter(&config.Config{}),
 	})
 
 	t0 := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)

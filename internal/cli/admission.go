@@ -6,7 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -42,12 +42,12 @@ func (a *app) newAdmissionCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			router := kernel.NewRouter(cfg)
+			router := intake.NewRouter(cfg)
 			if host != nil {
 				router.RegisterAgents(host.DeclarativeAgents())
 			}
 
-			preview, err := kernel.EvaluateAdmissionPreview(*cfg, router, host, sdk.Event{
+			preview, err := intake.EvaluateAdmissionPreview(*cfg, router, host, sdk.Event{
 				Channel: strings.TrimSpace(channel),
 				ActorID: strings.TrimSpace(actor),
 				Text:    rawText,

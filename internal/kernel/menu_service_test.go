@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -155,7 +156,7 @@ func TestMenuServiceStandaloneRevisionAndCacheInvalidation(t *testing.T) {
 	}
 
 	// Typed-nil Store must be guarded safely without panicking.
-	_, err := svc.HandleMenu(context.Background(), sdk.Event{ID: "ev-nil-store", Channel: "dingtalk"}, RouteResult{Mode: RouteModeControl, Action: ActionMenu}, time.Now())
+	_, err := svc.HandleMenu(context.Background(), sdk.Event{ID: "ev-nil-store", Channel: "dingtalk"}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionMenu}, time.Now())
 	if !errors.Is(err, errcode.ErrConfigInvalid) {
 		t.Fatalf("expected ErrConfigInvalid for typed-nil store, got %v", err)
 	}
@@ -220,7 +221,7 @@ func TestMenuServiceStandaloneHelpCardAndMenuProjection(t *testing.T) {
 		ID:        "ev-help-1",
 		RequestID: "req-help-1",
 		Channel:   "dingtalk",
-	}, RouteResult{Mode: RouteModeControl, Action: ActionHelp}, time.Now())
+	}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionHelp}, time.Now())
 	if err != nil {
 		t.Fatalf("HandleHelpCard failed: %v", err)
 	}
@@ -240,7 +241,7 @@ func TestMenuServiceStandaloneHelpCardAndMenuProjection(t *testing.T) {
 		RequestID: "req-menu-p1",
 		Channel:   "dingtalk",
 		ActorID:   "u_owner",
-	}, RouteResult{Mode: RouteModeControl, Action: ActionMenu}, time.Now())
+	}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionMenu}, time.Now())
 	if err != nil {
 		t.Fatalf("HandleMenu page 1 failed: %v", err)
 	}
@@ -261,7 +262,7 @@ func TestMenuServiceStandaloneHelpCardAndMenuProjection(t *testing.T) {
 		Metadata: map[string]string{
 			"menu_intent_id": gateBtn.IntentID,
 		},
-	}, RouteResult{Mode: RouteModeControl, Action: ActionMenu}, time.Now())
+	}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionMenu}, time.Now())
 	if err != nil {
 		t.Fatalf("HandleMenu gate callback failed: %v", err)
 	}
@@ -277,7 +278,7 @@ func TestMenuServiceStandaloneHelpCardAndMenuProjection(t *testing.T) {
 		ID:      "ev-menu-p2",
 		Channel: "dingtalk",
 		ActorID: "u_owner",
-	}, RouteResult{Mode: RouteModeControl, Action: ActionMenu, Arg: "2"}, time.Now())
+	}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionMenu, Arg: "2"}, time.Now())
 	if err != nil {
 		t.Fatalf("HandleMenu page 2 failed: %v", err)
 	}
@@ -341,7 +342,7 @@ func TestMenuServiceStandaloneRefreshMenuHealth(t *testing.T) {
 		ID:      "ev-health-menu",
 		Channel: "dingtalk",
 		ActorID: "u_owner",
-	}, RouteResult{Mode: RouteModeControl, Action: ActionMenu}, time.Now())
+	}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionMenu}, time.Now())
 	if err != nil {
 		t.Fatalf("HandleMenu failed: %v", err)
 	}

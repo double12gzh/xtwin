@@ -15,6 +15,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -329,7 +330,7 @@ func (s *Server) handleActionConfirmPost(w http.ResponseWriter, r *http.Request)
 	selectedOption := strings.TrimSpace(r.PostFormValue("selected_option"))
 
 	meta := map[string]string{
-		kernel.MetaTrustedControlPlane: "true",
+		guard.MetaTrustedControlPlane: "true",
 	}
 	if claims.Fingerprint != "" {
 		meta["expected_fingerprint"] = claims.Fingerprint

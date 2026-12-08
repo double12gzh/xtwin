@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -135,7 +135,7 @@ echo '{"success":true}'
 	}
 
 	// Verify router routes the emitted event to "sre" via Layer 3 @MentionAliases.
-	rt := kernel.NewRouter(&config.Config{
+	rt := intake.NewRouter(&config.Config{
 		Roles: config.RolesConfig{Default: "assistant"},
 		Agents: map[string]config.AgentConfig{
 			"assistant": {},
@@ -147,7 +147,7 @@ echo '{"success":true}'
 		},
 	})
 	routeRes := rt.RouteEvent(ev)
-	if routeRes.AgentName != "sre" || routeRes.Mode != kernel.RouteModeDirect {
+	if routeRes.AgentName != "sre" || routeRes.Mode != intake.RouteModeDirect {
 		t.Fatalf("expected alias-polled event to route to sre, got %#v", routeRes)
 	}
 

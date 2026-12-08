@@ -10,6 +10,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -28,11 +31,11 @@ type RadarServiceStore interface {
 type RadarServiceDeps struct {
 	Cfg                          *config.Config
 	Store                        RadarServiceStore
-	Router                       *Router
-	Admission                    *AdmissionFilter
-	Outbox                       *EffectRunner
+	Router                       *intake.Router
+	Admission                    *intake.AdmissionFilter
+	Outbox                       *execrt.EffectRunner
 	ResolveChannel               func(preferred string) sdk.Channel
-	RouteEvent                   func(ev sdk.Event) RouteMatch
+	RouteEvent                   func(ev sdk.Event) intake.RouteMatch
 	RequestApproval              func(ctx context.Context, kind, targetAgent, subject string, payload ApprovalPayload, channel, threadID string) (store.Approval, error)
 	MintActionConfirmURL         func(apr store.Approval) string
 	SendApprovalCardWithOutbox   func(ctx context.Context, targetCh sdk.InteractiveChannel, threadID string, card sdk.ApprovalCard) (string, error)
@@ -63,14 +66,14 @@ func (r *RadarService) recordAudit(ctx context.Context, actor, action, target, s
 	}
 }
 
-func (r *RadarService) routeEvent(ev sdk.Event) RouteMatch {
+func (r *RadarService) routeEvent(ev sdk.Event) intake.RouteMatch {
 	if r != nil && r.deps.RouteEvent != nil {
 		return r.deps.RouteEvent(ev)
 	}
 	if r != nil && r.deps.Router != nil {
 		return r.deps.Router.RouteEvent(ev)
 	}
-	return (&Router{}).RouteEvent(ev)
+	return (&intake.Router{}).RouteEvent(ev)
 }
 
 func (r *RadarService) mintActionConfirmURL(apr store.Approval) string {
@@ -162,13 +165,13 @@ func (r *RadarService) ResolveOwnerDMThread(ctx context.Context, channelName str
 }
 
 // IsBotAddressedInGroup reports whether a group event explicitly addresses the bot or an agent.
-func (r *RadarService) IsBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
-	if route.Mode == RouteModeControl || route.Prefix != "" || route.MatchedLayer == matchedLayerMentionAlias {
+func (r *RadarService) IsBotAddressedInGroup(ev sdk.Event, route intake.RouteResult) bool {
+	if route.Mode == intake.RouteModeControl || route.Prefix != "" || route.MatchedLayer == intake.MatchedLayerMentionAlias {
 		return true
 	}
 	if ev.Metadata != nil {
 		switch strings.ToLower(strings.TrimSpace(ev.Metadata[sdk.MetaKeyBotAddressed])) {
-		case metaFlagTrue:
+		case guard.MetaFlagTrue:
 			return true
 		case "false":
 			return false
@@ -187,7 +190,7 @@ func (r *RadarService) IsBotAddressedInGroup(ev sdk.Event, route RouteResult) bo
 
 // ShouldInterceptIntoDMDraft determines whether a group or comment event should be held
 // as an owner DM draft_reply approval instead of auto-replying in the source thread.
-func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route RouteResult, gate store.GateState, meta map[string]string) bool {
+func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route intake.RouteResult, gate store.GateState, meta map[string]string) bool {
 	if r == nil || !r.HasOwnerDMTarget() {
 		return false
 	}
@@ -198,7 +201,7 @@ func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route RouteResul
 	if r.IsConfiguredOwner(ev.ActorID) {
 		return false
 	}
-	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["intent"]), IntentDecision) {
+	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["intent"]), guard.IntentDecision) {
 		return true
 	}
 	if r.deps.Router != nil {
@@ -206,7 +209,7 @@ func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route RouteResul
 			return !allowed
 		}
 	}
-	radarMode := strings.ToUpper(strings.TrimSpace(nonEmpty(gate.RadarMode, store.RadarModeDMDraft)))
+	radarMode := strings.ToUpper(strings.TrimSpace(guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)))
 	if radarMode != store.RadarModeDMDraft {
 		return false
 	}
@@ -260,7 +263,7 @@ func (r *RadarService) ShouldSkipRadarGroupProgress(ctx context.Context, ev sdk.
 func (r *RadarService) InterceptRadarDMDraft(
 	ctx context.Context,
 	ev sdk.Event,
-	route RouteResult,
+	route intake.RouteResult,
 	gate store.GateState,
 	dispRes sdk.DispatchResult,
 	draftOutput string,
@@ -272,9 +275,9 @@ func (r *RadarService) InterceptRadarDMDraft(
 	}
 	_, sourceKind := isRadarInterceptSource(ev)
 	dmThread := r.ResolveOwnerDMThread(ctx, ev.Channel)
-	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
+	subject := guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 120)
 	if subject == "" {
-		subject = fmt.Sprintf("Draft reply for %s", nonEmpty(ev.ThreadID, ev.Channel))
+		subject = fmt.Sprintf("Draft reply for %s", guard.NonEmpty(ev.ThreadID, ev.Channel))
 	}
 
 	payload := ApprovalPayload{
@@ -304,7 +307,7 @@ func (r *RadarService) InterceptRadarDMDraft(
 		"radar.dm_draft",
 		apr.ID,
 		metricStatusPendingApproval,
-		fmt.Sprintf("queued DM draft %s from %s -> %s", apr.ID, nonEmpty(ev.ThreadID, sourceKind), dmThread),
+		fmt.Sprintf("queued DM draft %s from %s -> %s", apr.ID, guard.NonEmpty(ev.ThreadID, sourceKind), dmThread),
 		durationMS,
 	)
 
@@ -360,7 +363,7 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 			Title:      fmt.Sprintf("Draft Reply Confirmation | %s", apr.ID),
 			Subject:    apr.Subject,
 			AgentName:  apr.TargetAgent,
-			Summary:    truncateRunes(payload.DraftReply, 800),
+			Summary:    guard.TruncateRunes(payload.DraftReply, 800),
 			Question:   payload.Question,
 			Options:    payload.Options,
 			Metadata:   cardMeta,
@@ -390,19 +393,19 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 	}
 
 	// Plain-text DM fallback for non-interactive channels (such as CLI-backed DingTalk stream).
-	replyPrefix := defaultReplyPrefix
+	replyPrefix := guard.DefaultReplyPrefix
 	if r.deps.Cfg != nil && strings.TrimSpace(r.deps.Cfg.Identity.ReplyPrefix) != "" {
 		replyPrefix = r.deps.Cfg.Identity.ReplyPrefix
 	}
 	lines := []string{
 		fmt.Sprintf("%s Draft Reply Pending | %s", replyPrefix, apr.ID),
-		fmt.Sprintf("Source: %s (%s)", nonEmpty(payload.SourceChatID, payload.SourceKind), apr.TargetAgent),
+		fmt.Sprintf("Source: %s (%s)", guard.NonEmpty(payload.SourceChatID, payload.SourceKind), apr.TargetAgent),
 	}
 	if strings.TrimSpace(payload.OriginalText) != "" {
-		lines = append(lines, "Original: "+truncateRunes(payload.OriginalText, 240))
+		lines = append(lines, "Original: "+guard.TruncateRunes(payload.OriginalText, 240))
 	}
 	if strings.TrimSpace(payload.DraftReply) != "" {
-		lines = append(lines, "", "Proposed Reply:", truncateRunes(payload.DraftReply, 1000))
+		lines = append(lines, "", "Proposed Reply:", guard.TruncateRunes(payload.DraftReply, 1000))
 	}
 	if confirmURL != "" {
 		lines = append(lines, "", "Confirm / Edit in Browser: "+confirmURL)
@@ -455,7 +458,7 @@ func (r *RadarService) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Eve
 	groupID := strings.TrimSpace(ev.ThreadID)
 	var replyRef string
 	if ev.Metadata != nil {
-		replyRef = strings.TrimSpace(nonEmpty(ev.Metadata["reaction_target_id"], nonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["parent_id"])))
+		replyRef = strings.TrimSpace(guard.NonEmpty(ev.Metadata["reaction_target_id"], guard.NonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["parent_id"])))
 	}
 	if groupID == "" && replyRef == "" {
 		return 0, nil
@@ -502,7 +505,7 @@ func (r *RadarService) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Eve
 
 	resolved := 0
 	for _, cand := range targets {
-		targetThread := nonEmpty(groupID, cand.payload.SourceChatID)
+		targetThread := guard.NonEmpty(groupID, cand.payload.SourceChatID)
 		if blocked, unreadIDs := r.HasBlockingUnreadFollowups(cand.payload.Metadata, targetThread, replyRef, ev.Timestamp); blocked {
 			r.recordAudit(
 				ctx,
@@ -534,12 +537,12 @@ func (r *RadarService) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Eve
 			auditSummary,
 			0,
 		)
-		ch := r.ResolveChannelWithContext(ctx, nonEmpty(updated.Channel, ev.Channel))
+		ch := r.ResolveChannelWithContext(ctx, guard.NonEmpty(updated.Channel, ev.Channel))
 		NotifyAutoResolvedCard(ctx, ch, updated, ev.ActorID)
-		taskID := strings.TrimSpace(nonEmpty(cand.payload.TaskID, cand.payload.Metadata["task_id"]))
+		taskID := strings.TrimSpace(guard.NonEmpty(cand.payload.TaskID, cand.payload.Metadata["task_id"]))
 		extID := strings.TrimSpace(cand.payload.Metadata["external_id"])
 		if taskID == "" && extID == "" && r.deps.FindActiveThreadExternalTask != nil {
-			if activeTask, _, found := r.deps.FindActiveThreadExternalTask(ctx, nonEmpty(updated.Channel, ev.Channel), targetThread, updated.TargetAgent); found {
+			if activeTask, _, found := r.deps.FindActiveThreadExternalTask(ctx, guard.NonEmpty(updated.Channel, ev.Channel), targetThread, updated.TargetAgent); found {
 				taskID = activeTask.ID
 				extID = activeTask.ExternalID
 			}
@@ -587,23 +590,23 @@ func (r *RadarService) HasBlockingUnreadFollowups(meta map[string]string, thread
 func (r *RadarService) EvaluateTaskSLAAlerts(
 	ctx context.Context,
 	now time.Time,
-	sendFn func(context.Context, SLAThresholdAlert) error,
-) (SLAEvalResult, error) {
+	sendFn func(context.Context, guard.SLAThresholdAlert) error,
+) (guard.SLAEvalResult, error) {
 	if r == nil || r.deps.Store == nil {
-		return SLAEvalResult{}, nil
+		return guard.SLAEvalResult{}, nil
 	}
 	tasks, err := r.deps.Store.ListTasks(ctx, 200)
 	if err != nil {
-		return SLAEvalResult{}, err
+		return guard.SLAEvalResult{}, err
 	}
 	var cooldowns store.AlertCooldownStore
 	if ac, ok := r.deps.Store.(store.AlertCooldownStore); ok {
 		cooldowns = ac
 	}
-	eval := NewSLAEvaluator(r.deps.Cfg, cooldowns)
+	eval := guard.NewSLAEvaluator(r.deps.Cfg, cooldowns)
 	deliver := sendFn
 	if deliver == nil {
-		deliver = func(sendCtx context.Context, alert SLAThresholdAlert) error {
+		deliver = func(sendCtx context.Context, alert guard.SLAThresholdAlert) error {
 			dmThread := r.ResolveOwnerDMThread(sendCtx, alert.Channel)
 			if dmThread == "" {
 				return nil

@@ -13,6 +13,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -227,8 +228,8 @@ func TestMissingAgentUUIDPreWriteRejectedInOutbox(t *testing.T) {
 	}
 
 	// Archived agent ("ops") or completely missing agent must both fail pre-write with 0 remote writes.
-	outbox := kernel.NewEffectRunner(st)
-	_, execErr := outbox.RunWithOptions(ctx, "approval.task_dispatch", "mc:missing-1", map[string]string{"agent": "ghost-agent"}, kernel.EffectRunOptions{
+	outbox := execrt.NewEffectRunner(st)
+	_, execErr := outbox.RunWithOptions(ctx, "approval.task_dispatch", "mc:missing-1", map[string]string{"agent": "ghost-agent"}, execrt.EffectRunOptions{
 		MaxAttempts:       3,
 		AllowRetryDropped: true,
 	}, func(runCtx context.Context) (string, error) {

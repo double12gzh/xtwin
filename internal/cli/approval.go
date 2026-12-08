@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -199,7 +200,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 					if meta == nil {
 						meta = make(map[string]string, 1)
 					}
-					meta[kernel.MetaTrustedControlPlane] = metaValueTrue
+					meta[guard.MetaTrustedControlPlane] = metaValueTrue
 					ctx = kernel.WithTrustedControlPlane(ctx)
 				}
 				eng := deps.newEngine()
@@ -248,7 +249,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 				if meta == nil {
 					meta = make(map[string]string, 1)
 				}
-				meta[kernel.MetaTrustedControlPlane] = metaValueTrue
+				meta[guard.MetaTrustedControlPlane] = metaValueTrue
 				ctx = kernel.WithTrustedControlPlane(ctx)
 			}
 			eng := deps.newEngine()

@@ -9,6 +9,10 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -53,7 +57,7 @@ type EngineMetricsSnapshot struct {
 type HandleResult struct {
 	RequestID           string              `json:"request_id"`
 	Status              string              `json:"status"` // ok | control | pending_approval | gate_blocked | ignored | duplicate | fast_reply | observe_shadow
-	Route               RouteResult         `json:"route"`
+	Route               intake.RouteResult  `json:"route"`
 	Reply               string              `json:"reply"`
 	SuppressSourceReply bool                `json:"suppress_source_reply,omitempty"`
 	Dispatch            *sdk.DispatchResult `json:"dispatch,omitempty"`
@@ -81,17 +85,17 @@ type EngineStore interface {
 type Engine struct {
 	cfg            *config.Config
 	store          EngineStore
-	router         *Router
-	admission      *AdmissionFilter
-	vision         *VisionEnricher
+	router         *intake.Router
+	admission      *intake.AdmissionFilter
+	vision         *intake.VisionEnricher
 	classifierMu   sync.RWMutex
-	classifier     IntentClassifier
+	classifier     intake.IntentClassifier
 	plugins        PluginResolver
-	dedup          *IdempotencyCache
-	outbox         *EffectRunner
-	stormCoalescer *StormCoalescer
+	dedup          *intake.IdempotencyCache
+	outbox         *execrt.EffectRunner
+	stormCoalescer *intake.StormCoalescer
 	procBudgetMu   sync.RWMutex
-	procBudget     *SubprocessBudget
+	procBudget     *execrt.SubprocessBudget
 	knowledge      knowledgeDeps
 	actions        actionDeps
 	menuMu         sync.RWMutex
@@ -107,55 +111,55 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	if store.IsNil(st) {
 		st = nil
 	}
-	r := NewRouter(cfg)
-	if dp, ok := plugins.(DeclarativeProvider); ok && dp != nil {
+	r := intake.NewRouter(cfg)
+	if dp, ok := plugins.(intake.DeclarativeProvider); ok && dp != nil {
 		r.RegisterAgents(dp.DeclarativeAgents())
 	}
 	var (
-		admFilter  *AdmissionFilter
-		classifier IntentClassifier
-		vision     *VisionEnricher
+		admFilter  *intake.AdmissionFilter
+		classifier intake.IntentClassifier
+		vision     *intake.VisionEnricher
 	)
 	if cfg != nil {
 		var admErr error
-		admFilter, admErr = NewAdmissionFilter(cfg.Admission, r)
+		admFilter, admErr = intake.NewAdmissionFilter(cfg.Admission, r)
 		if admErr != nil {
 			logger.Warn(context.Background(), "failed to initialize admission filter; falling back to pass-through", zap.Error(admErr))
-			admFilter, _ = NewAdmissionFilter(config.AdmissionConfig{Enabled: false}, r)
+			admFilter, _ = intake.NewAdmissionFilter(config.AdmissionConfig{Enabled: false}, r)
 		}
 		if cfg.Admission.Classifier.Enabled {
-			classifier = NewHTTPIntentClassifier(cfg.Admission.Classifier)
+			classifier = intake.NewHTTPIntentClassifier(cfg.Admission.Classifier)
 		}
 		if visCfg := cfg.EffectiveVision(); visCfg.Enabled {
-			vision = NewVisionEnricher(visCfg, cfg.Workspace.DataDir)
+			vision = intake.NewVisionEnricher(visCfg, cfg.Workspace.DataDir)
 		}
 	}
-	var outbox *EffectRunner
+	var outbox *execrt.EffectRunner
 	if st != nil {
-		outbox = NewEffectRunner(st)
+		outbox = execrt.NewEffectRunner(st)
 	}
 	var (
-		resTools       *ResourceToolProvider
+		resTools       *tools.ResourceToolProvider
 		skillRefTools  *pluginhost.SkillReferenceToolProvider
-		stormCoalescer *StormCoalescer
+		stormCoalescer *intake.StormCoalescer
 		defaultAgent   string
 	)
 	if cfg != nil {
 		if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
-			resTools = NewResourceToolProvider(cfg.Workspace.DataDir)
+			resTools = tools.NewResourceToolProvider(cfg.Workspace.DataDir)
 		}
 		if strings.TrimSpace(cfg.Workspace.PluginsDir) != "" {
 			skillRefTools = pluginhost.NewSkillReferenceToolProvider(cfg.Workspace.PluginsDir)
 		}
-		stormCoalescer = NewStormCoalescer(cfg.Admission.StormWindowDuration())
+		stormCoalescer = intake.NewStormCoalescer(cfg.Admission.StormWindowDuration())
 		defaultAgent = cfg.Roles.Default
 	}
 	var maxHops int
 	if cfg != nil {
 		maxHops = cfg.Gate.EffectiveMaxHandoffHops()
 	}
-	taskTools := NewTaskHandbackToolProvider(st, defaultAgent, st)
-	handoffTools := NewTaskHandoffToolProvider(st, st, maxHops)
+	taskTools := intake.NewTaskHandbackToolProvider(st, defaultAgent, st)
+	handoffTools := execrt.NewTaskHandoffToolProvider(st, st, maxHops)
 	eng := &Engine{
 		cfg:            cfg,
 		store:          st,
@@ -164,7 +168,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		vision:         vision,
 		classifier:     classifier,
 		plugins:        plugins,
-		dedup:          NewIdempotencyCache(2000),
+		dedup:          intake.NewIdempotencyCache(2000),
 		outbox:         outbox,
 		stormCoalescer: stormCoalescer,
 		actions:        actionDeps{},
@@ -292,9 +296,9 @@ func (e *Engine) newRadarService() *RadarService {
 			}
 			return e.resolveChannel(preferred)
 		},
-		RouteEvent: func(ev sdk.Event) RouteMatch {
+		RouteEvent: func(ev sdk.Event) intake.RouteMatch {
 			if e == nil {
-				return (&Router{}).RouteEvent(ev)
+				return (&intake.Router{}).RouteEvent(ev)
 			}
 			return e.RouteEvent(ev)
 		},
@@ -378,12 +382,12 @@ func (e *Engine) ConsumeRadarFollowup(threadID, targetMsgID string) {
 }
 
 // EvaluateTaskSLAAlerts evaluates open external tasks against configured SLA reminder thresholds.
-func (e *Engine) EvaluateTaskSLAAlerts(ctx context.Context, now time.Time, sendFn func(context.Context, SLAThresholdAlert) error) (SLAEvalResult, error) {
+func (e *Engine) EvaluateTaskSLAAlerts(ctx context.Context, now time.Time, sendFn func(context.Context, guard.SLAThresholdAlert) error) (guard.SLAEvalResult, error) {
 	return e.Radar().EvaluateTaskSLAAlerts(ctx, now, sendFn)
 }
 
 // VisionEnricher returns the Engine's optional VisionEnricher (may be nil when disabled).
-func (e *Engine) VisionEnricher() *VisionEnricher {
+func (e *Engine) VisionEnricher() *intake.VisionEnricher {
 	if e == nil {
 		return nil
 	}
@@ -391,7 +395,7 @@ func (e *Engine) VisionEnricher() *VisionEnricher {
 }
 
 // SetIntentClassifier attaches an optional Stage-2 IntentClassifier override to Engine.
-func (e *Engine) SetIntentClassifier(c IntentClassifier) {
+func (e *Engine) SetIntentClassifier(c intake.IntentClassifier) {
 	if e == nil {
 		return
 	}
@@ -400,7 +404,7 @@ func (e *Engine) SetIntentClassifier(c IntentClassifier) {
 	e.classifierMu.Unlock()
 }
 
-func (e *Engine) intentClassifier() IntentClassifier {
+func (e *Engine) intentClassifier() intake.IntentClassifier {
 	if e == nil {
 		return nil
 	}
@@ -411,7 +415,7 @@ func (e *Engine) intentClassifier() IntentClassifier {
 }
 
 // StormCoalescer returns Engine's active group alert StormCoalescer (may be nil when disabled).
-func (e *Engine) StormCoalescer() *StormCoalescer {
+func (e *Engine) StormCoalescer() *intake.StormCoalescer {
 	if e == nil {
 		return nil
 	}
@@ -419,7 +423,7 @@ func (e *Engine) StormCoalescer() *StormCoalescer {
 }
 
 // Router returns the Engine's deterministic Router.
-func (e *Engine) Router() *Router {
+func (e *Engine) Router() *intake.Router {
 	if e == nil {
 		return nil
 	}
@@ -427,28 +431,28 @@ func (e *Engine) Router() *Router {
 }
 
 // ParseRoute exposes deterministic zero-token routing preview for channel progress hooks.
-func (e *Engine) ParseRoute(text string) RouteResult {
+func (e *Engine) ParseRoute(text string) intake.RouteResult {
 	return e.router.Parse(text)
 }
 
 // RouteEvent exposes event-aware 6-layer deterministic routing.
-func (e *Engine) RouteEvent(ev sdk.Event) RouteMatch {
+func (e *Engine) RouteEvent(ev sdk.Event) intake.RouteMatch {
 	if e == nil || e.router == nil {
-		return (&Router{}).RouteEvent(ev)
+		return (&intake.Router{}).RouteEvent(ev)
 	}
 	return e.router.RouteEvent(ev)
 }
 
 // PreviewAdmission evaluates Stage-1 admission, routing, and observe mode without side effects.
-func (e *Engine) PreviewAdmission(ev sdk.Event) (AdmissionPreview, error) {
+func (e *Engine) PreviewAdmission(ev sdk.Event) (intake.AdmissionPreview, error) {
 	if e == nil || e.cfg == nil {
-		return AdmissionPreview{}, nil
+		return intake.AdmissionPreview{}, nil
 	}
-	var dp DeclarativeProvider
-	if d, ok := e.plugins.(DeclarativeProvider); ok {
+	var dp intake.DeclarativeProvider
+	if d, ok := e.plugins.(intake.DeclarativeProvider); ok {
 		dp = d
 	}
-	return EvaluateAdmissionPreview(*e.cfg, e.router, dp, ev)
+	return intake.EvaluateAdmissionPreview(*e.cfg, e.router, dp, ev)
 }
 
 // hasConfiguredOwners reports whether any non-empty gate.owner_ids entry exists.
@@ -456,5 +460,5 @@ func (e *Engine) hasConfiguredOwners() bool {
 	if e == nil || e.cfg == nil {
 		return false
 	}
-	return hasConfiguredOwnerIDs(e.cfg.Gate.OwnerIDs)
+	return guard.HasConfiguredOwnerIDs(e.cfg.Gate.OwnerIDs)
 }

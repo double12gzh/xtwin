@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -50,7 +52,7 @@ func (m *MenuService) buildMenuProjection(ctx context.Context, channelName strin
 	items := make([]menuListItem, 0, len(approvals)+len(tasks))
 	for _, apr := range approvals {
 		agentLabel := formatMenuAgentLabel(apr.TargetAgent)
-		line := fmt.Sprintf("- **%s** · %s", apr.ID, truncateRunes(apr.Subject, 56))
+		line := fmt.Sprintf("- **%s** · %s", apr.ID, guard.TruncateRunes(apr.Subject, 56))
 		if agentLabel != "" {
 			line += " · " + agentLabel
 		}
@@ -66,7 +68,7 @@ func (m *MenuService) buildMenuProjection(ctx context.Context, channelName strin
 			continue
 		}
 		agentLabel := formatMenuAgentLabel(t.AgentName)
-		line := fmt.Sprintf("- **%s** (%s) · %s", t.ID, t.Status, truncateRunes(t.Title, 52))
+		line := fmt.Sprintf("- **%s** (%s) · %s", t.ID, t.Status, guard.TruncateRunes(t.Title, 52))
 		if agentLabel != "" {
 			line += " · " + agentLabel
 		}
@@ -102,8 +104,8 @@ func (m *MenuService) buildMenuProjection(ctx context.Context, channelName strin
 	if m.deps.Cfg != nil {
 		defaultExec = m.deps.Cfg.Executor.Type
 	}
-	activeExec := nonEmpty(gate.ExecutorType, defaultExec)
-	radar := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
+	activeExec := guard.NonEmpty(gate.ExecutorType, defaultExec)
+	radar := guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)
 
 	var mdLines []string
 	if channelNotice != "" {
@@ -253,18 +255,18 @@ func (m *MenuService) buildMenuPreviewProjection(ctx context.Context, channelNam
 			fmt.Sprintf("**Subject**: %s", apr.Subject),
 		)
 		if strings.TrimSpace(payload.OriginalText) != "" {
-			mdLines = append(mdLines, "", "**Original Message**:", "> "+truncateRunes(payload.OriginalText, 300))
+			mdLines = append(mdLines, "", "**Original Message**:", "> "+guard.TruncateRunes(payload.OriginalText, 300))
 		}
 		isDraft := strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply)
 		if isDraft && strings.TrimSpace(payload.DraftReply) != "" {
-			mdLines = append(mdLines, "", "**Draft Reply**:", truncateRunes(payload.DraftReply, 600))
+			mdLines = append(mdLines, "", "**Draft Reply**:", guard.TruncateRunes(payload.DraftReply, 600))
 			inputField = &MenuInputField{
 				Label:        "Edit Draft Reply",
 				DefaultValue: payload.DraftReply,
 				LongText:     true,
 			}
 		} else if strings.TrimSpace(payload.Prompt) != "" {
-			mdLines = append(mdLines, "", "**Payload**:", truncateRunes(payload.Prompt, 400))
+			mdLines = append(mdLines, "", "**Payload**:", guard.TruncateRunes(payload.Prompt, 400))
 		}
 		confirmLabel := "Confirm Approve"
 		if isDraft && strings.TrimSpace(payload.DraftReply) != "" {
@@ -300,7 +302,7 @@ func (m *MenuService) buildMenuPreviewProjection(ctx context.Context, channelNam
 		mdLines = append(mdLines,
 			fmt.Sprintf("**Schedule ID**: `%s` (`%s`)", act.ID, act.Status),
 			fmt.Sprintf("**Target Agent**: `%s` | **Run At**: `%s`", act.TargetAgent, act.RunAt),
-			fmt.Sprintf("**Prompt**: %s", truncateRunes(act.Prompt, 300)),
+			fmt.Sprintf("**Prompt**: %s", guard.TruncateRunes(act.Prompt, 300)),
 			"",
 			"Confirm cancelling this pending scheduled action?",
 		)
@@ -346,7 +348,7 @@ func (m *MenuService) buildMenuPreviewProjection(ctx context.Context, channelNam
 		}
 		title = "Preview Radar Change"
 		mdLines = append(mdLines,
-			fmt.Sprintf("**Current Radar**: `%s` -> **Target**: `%s`", nonEmpty(gs.RadarMode, store.RadarModeDMDraft), intent.Value),
+			fmt.Sprintf("**Current Radar**: `%s` -> **Target**: `%s`", guard.NonEmpty(gs.RadarMode, store.RadarModeDMDraft), intent.Value),
 			"",
 			"Confirm switching mention radar mode?",
 		)
@@ -453,7 +455,7 @@ func (m *MenuService) buildMenuSchedulesProjection(ctx context.Context, channelN
 		mdLines = append(mdLines, "")
 		for _, act := range slice {
 			mdLines = append(mdLines, fmt.Sprintf("- [`%s` | %s] `%s` @ `%s` — %s",
-				act.ID, act.Status, act.TargetAgent, act.RunAt, truncateRunes(act.Prompt, 48)))
+				act.ID, act.Status, act.TargetAgent, act.RunAt, guard.TruncateRunes(act.Prompt, 48)))
 		}
 	}
 
@@ -520,7 +522,7 @@ func (m *MenuService) listKnownMenuAgents() []string {
 		add(m.deps.Cfg.Roles.Default)
 		add(m.deps.Cfg.Roles.Coordinator)
 	}
-	if dp, ok := m.deps.Plugins.(DeclarativeProvider); ok && dp != nil {
+	if dp, ok := m.deps.Plugins.(intake.DeclarativeProvider); ok && dp != nil {
 		for k := range dp.DeclarativeAgents() {
 			add(k)
 		}
@@ -536,7 +538,7 @@ func (m *MenuService) buildMenuControlsProjection(ctx context.Context, channelNa
 	if err != nil {
 		return nil, "", err
 	}
-	radar := nonEmpty(gs.RadarMode, store.RadarModeDMDraft)
+	radar := guard.NonEmpty(gs.RadarMode, store.RadarModeDMDraft)
 	agents := m.listKnownMenuAgents()
 
 	var mdLines []string

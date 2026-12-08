@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -35,39 +36,39 @@ func TestBuiltinScheduleToolsLifecycle(t *testing.T) {
 		t.Fatal("expected non-nil BuiltinToolProvider")
 	}
 
-	tools, err := tp.ListTools(ctx)
+	toolDefs, err := tp.ListTools(ctx)
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
 	expected := map[string]bool{
-		ToolNameScheduleList:   false,
-		ToolNameScheduleGet:    false,
-		ToolNameScheduleCreate: false,
-		ToolNameScheduleCancel: false,
+		tools.ToolNameScheduleList:   false,
+		tools.ToolNameScheduleGet:    false,
+		tools.ToolNameScheduleCreate: false,
+		tools.ToolNameScheduleCancel: false,
 	}
-	for _, td := range tools {
+	for _, td := range toolDefs {
 		if _, ok := expected[td.QualifiedName]; ok {
 			expected[td.QualifiedName] = true
-			if td.Server != toolServerSchedule {
-				t.Fatalf("expected server=%q for %s, got %q", toolServerSchedule, td.QualifiedName, td.Server)
+			if td.Server != tools.ToolServerSchedule {
+				t.Fatalf("expected server=%q for %s, got %q", tools.ToolServerSchedule, td.QualifiedName, td.Server)
 			}
 		}
 	}
 	for name, seen := range expected {
 		if !seen {
-			t.Fatalf("expected %s in BuiltinToolProvider, got %+v", name, tools)
+			t.Fatalf("expected %s in BuiltinToolProvider, got %+v", name, toolDefs)
 		}
 	}
 
 	// 1. schedule__create rejects expires_at <= at.
-	_, badExpErr := tp.CallTool(ctx, ToolNameScheduleCreate, `{"at":"+30m","expires_at":"+10m","prompt":"Should reject"}`)
+	_, badExpErr := tp.CallTool(ctx, tools.ToolNameScheduleCreate, `{"at":"+30m","expires_at":"+10m","prompt":"Should reject"}`)
 	if !errors.Is(badExpErr, errcode.ErrParamInvalid) {
 		t.Fatalf("expected ErrParamInvalid when expires_at <= at, got %v", badExpErr)
 	}
 
 	// 2. schedule__create succeeds with valid at, expires_at, and post_check_delay_sec.
 	agentCtx := sdk.WithAgentName(ctx, "ops")
-	createRes, err := tp.CallTool(agentCtx, ToolNameScheduleCreate, `{
+	createRes, err := tp.CallTool(agentCtx, tools.ToolNameScheduleCreate, `{
 		"at": "+15m",
 		"expires_at": "+1h",
 		"prompt": "Check release health",
@@ -89,7 +90,7 @@ func TestBuiltinScheduleToolsLifecycle(t *testing.T) {
 	}
 
 	// 3. schedule__list returns created pending action.
-	listRes, err := tp.CallTool(ctx, ToolNameScheduleList, `{"status":"pending","limit":10}`)
+	listRes, err := tp.CallTool(ctx, tools.ToolNameScheduleList, `{"status":"pending","limit":10}`)
 	if err != nil {
 		t.Fatalf("schedule__list failed: %v", err)
 	}
@@ -105,13 +106,13 @@ func TestBuiltinScheduleToolsLifecycle(t *testing.T) {
 	}
 
 	// 4. schedule__get fetches action by ID.
-	getRes, err := tp.CallTool(ctx, ToolNameScheduleGet, `{"id":"`+createOut.Action.ID+`"}`)
+	getRes, err := tp.CallTool(ctx, tools.ToolNameScheduleGet, `{"id":"`+createOut.Action.ID+`"}`)
 	if err != nil || !strings.Contains(getRes.Content, createOut.Action.ID) {
 		t.Fatalf("schedule__get failed: res=%+v err=%v", getRes, err)
 	}
 
 	// 5. schedule__cancel transitions pending action to cancelled.
-	cancelRes, err := tp.CallTool(agentCtx, ToolNameScheduleCancel, `{"id":"`+createOut.Action.ID+`"}`)
+	cancelRes, err := tp.CallTool(agentCtx, tools.ToolNameScheduleCancel, `{"id":"`+createOut.Action.ID+`"}`)
 	if err != nil {
 		t.Fatalf("schedule__cancel failed: %v", err)
 	}
@@ -126,7 +127,7 @@ func TestBuiltinScheduleToolsLifecycle(t *testing.T) {
 	}
 
 	// Cancelling again fails cleanly.
-	if _, err := tp.CallTool(agentCtx, ToolNameScheduleCancel, `{"id":"`+createOut.Action.ID+`"}`); !errors.Is(err, errcode.ErrParamInvalid) {
+	if _, err := tp.CallTool(agentCtx, tools.ToolNameScheduleCancel, `{"id":"`+createOut.Action.ID+`"}`); !errors.Is(err, errcode.ErrParamInvalid) {
 		t.Fatalf("expected ErrParamInvalid on duplicate cancel, got %v", err)
 	}
 }

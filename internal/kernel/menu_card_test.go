@@ -13,6 +13,8 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -39,13 +41,13 @@ func TestMenuRouterLaneAndOwnerAuthorization(t *testing.T) {
 	eng := NewEngine(cfg, st, nil)
 
 	route := eng.ParseRoute("/menu")
-	if route.Mode != RouteModeControl || route.Action != ControlMenu {
+	if route.Mode != intake.RouteModeControl || route.Action != intake.ControlMenu {
 		t.Fatalf("expected /menu routed to ControlMenu, got %+v", route)
 	}
-	if lane := ClassifyEventLane(eng.Router(), sdk.Event{Text: "/menu"}); lane != LaneControlRO {
+	if lane := execrt.ClassifyEventLane(eng.Router(), sdk.Event{Text: "/menu"}); lane != execrt.LaneControlRO {
 		t.Fatalf("expected /menu classified as LaneControlRO, got %s", lane)
 	}
-	if lane := ClassifyEventLane(eng.Router(), sdk.Event{Kind: "card", Metadata: map[string]string{"menu_intent_id": "mnu_abcdef123456"}}); lane != LaneInteractive {
+	if lane := execrt.ClassifyEventLane(eng.Router(), sdk.Event{Kind: "card", Metadata: map[string]string{"menu_intent_id": "mnu_abcdef123456"}}); lane != execrt.LaneInteractive {
 		t.Fatalf("expected menu card callback classified as LaneInteractive, got %s", lane)
 	}
 
@@ -1075,7 +1077,7 @@ func TestIMControlCommandsApproveRejectReplyAndDMQuoteQuickApproval(t *testing.T
 			sdk.MetaKeyChatType:   sdk.ChatTypeDirect,
 			sdk.MetaKeyQuotedText: "Normal assistant answer without approval reference",
 		},
-	}); route.Mode == RouteModeControl {
+	}); route.Mode == intake.RouteModeControl {
 		t.Fatalf("expected non-approval DM quote NOT routed as control, got %+v", route)
 	}
 }

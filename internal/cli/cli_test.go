@@ -20,6 +20,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -646,7 +647,7 @@ func TestServeDispatcherDrainsInFlightEventBeforeStoreClose(t *testing.T) {
 	eng := kernel.NewEngine(cfg, st, host)
 	evTimeout := cfg.EventTimeoutDuration()
 
-	disp := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+	disp := execrt.NewIngressDispatcher(execrt.IngressDispatcherOptions{
 		Router:           eng.Router(),
 		DeferredStore:    st,
 		DeferredTTL:      cfg.Outbox.DeferredTTLDuration(),
@@ -703,7 +704,7 @@ func TestServeDispatcherDrainsInFlightEventBeforeStoreClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	slowEng := kernel.NewEngine(cfg, st, slowHost)
-	slowDisp := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+	slowDisp := execrt.NewIngressDispatcher(execrt.IngressDispatcherOptions{
 		Router:       slowEng.Router(),
 		EventTimeout: 30 * time.Second,
 		Handler: func(hCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
@@ -1005,7 +1006,7 @@ channels:
 	_, _ = deps.store.SetRadarMode(ctx, store.RadarModeOff, "DdOwner1")
 
 	// Total=3, ReservedInteractive=1 -> maxBackground=2.
-	budget := kernel.NewSubprocessBudget(3, 1)
+	budget := execrt.NewSubprocessBudget(3, 1)
 	eng := deps.newEngine()
 	eng.SetSubprocessBudget(budget)
 	runner := buildScheduler(deps, eng)

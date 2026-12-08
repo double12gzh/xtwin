@@ -3,6 +3,9 @@ package kernel
 import (
 	"sync"
 
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 )
 
@@ -25,9 +28,9 @@ type actionDeps struct {
 
 // toolDeps groups the built-in ToolProviders injected into executor contexts.
 type toolDeps struct {
-	resource  *ResourceToolProvider
-	tasks     *TaskHandbackToolProvider
-	handoffs  *TaskHandoffToolProvider
+	resource  *tools.ResourceToolProvider
+	tasks     *intake.TaskHandbackToolProvider
+	handoffs  *execrt.TaskHandoffToolProvider
 	skillRefs *pluginhost.SkillReferenceToolProvider
 }
 

@@ -11,7 +11,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/gitutil"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -131,7 +131,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 							}
 						}
 					}
-					if revGateErr := kernel.VerifyTaskReviewGate(existingTask, headSHA); revGateErr != nil {
+					if revGateErr := execrt.VerifyTaskReviewGate(existingTask, headSHA); revGateErr != nil {
 						return revGateErr
 					}
 				}

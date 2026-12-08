@@ -18,7 +18,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -1048,7 +1048,7 @@ func TestRadarAutoResolveRespectsUnreadWatermarkAndSilentClosesTracker(t *testin
 	}
 	ch := &stubActivityChannel{name: "dingtalk", active: true, actor: "owner-1"}
 	tr := &stubSilentTracker{}
-	wm := kernel.NewFollowupWatermarkTracker()
+	wm := intake.NewFollowupWatermarkTracker()
 	wm.RecordFollowup("cid_rdr_1", "msg-followup-2", time.Now().UTC().Add(time.Minute))
 
 	job := NewRadarAutoResolveJob(cfg, st, []sdk.Channel{ch})

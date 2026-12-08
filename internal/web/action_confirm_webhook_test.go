@@ -21,6 +21,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -501,7 +502,7 @@ func TestMultiSourceWebhookIngressSecretsMaxBytesAndObserveMode(t *testing.T) {
 	}
 
 	// 6. Webhook ingress WITH real IngressDispatcher (matching `xtwin serve --web` where channel == nil)!
-	disp := kernel.NewIngressDispatcher(kernel.IngressDispatcherOptions{
+	disp := execrt.NewIngressDispatcher(execrt.IngressDispatcherOptions{
 		Router:       eng.Router(),
 		WorkWorkers:  2,
 		EventTimeout: 5 * time.Second,

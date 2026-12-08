@@ -14,6 +14,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -120,7 +123,7 @@ func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.E
 	ctx = e.withSubprocessContext(ctx, interactive)
 
 	var (
-		guardMgr *CommandGuardManager
+		guardMgr *guard.CommandGuardManager
 		minted   string
 	)
 	if mgr := e.commandGuardManager(ctx); mgr != nil {
@@ -130,7 +133,7 @@ func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.E
 		guardMgr = mgr
 		req.Metadata = cloneMetadataMap(req.Metadata)
 		req.Metadata[config.MetaKeyWorkerBinDir] = mgr.WorkerBinDir()
-		if IsOutboxCommandAuthorized(ctx) {
+		if guard.IsOutboxCommandAuthorized(ctx) {
 			tok, err := mgr.MintOutboxAuthToken()
 			if err != nil {
 				return sdk.DispatchResult{}, err
@@ -156,15 +159,15 @@ func (e *Engine) AttachSubprocessContext(ctx context.Context, ev sdk.Event) cont
 	if b := e.SubprocessBudget(); b != nil && sdk.SubprocessLimiterFromContext(ctx) == nil {
 		ctx = sdk.WithSubprocessLimiter(ctx, b.Acquire)
 	}
-	if isDeferredReplayContext(ctx) {
+	if guard.IsDeferredReplayContext(ctx) {
 		return sdk.WithInteractiveExecution(ctx, false)
 	}
 	if !sdk.HasInteractiveExecution(ctx) {
-		var r *Router
+		var r *intake.Router
 		if e != nil {
 			r = e.router
 		}
-		interactive := IsInteractiveEvent(ev) || ClassifyEventLane(r, ev) != LaneWork
+		interactive := execrt.IsInteractiveEvent(ev) || execrt.ClassifyEventLane(r, ev) != execrt.LaneWork
 		ctx = sdk.WithInteractiveExecution(ctx, interactive)
 	}
 	return ctx
@@ -179,7 +182,7 @@ func (e *Engine) withSubprocessContext(ctx context.Context, interactive bool) co
 }
 
 // SubprocessBudget returns the Engine's configured SubprocessBudget, or nil when unset.
-func (e *Engine) SubprocessBudget() *SubprocessBudget {
+func (e *Engine) SubprocessBudget() *execrt.SubprocessBudget {
 	if e == nil {
 		return nil
 	}
@@ -190,7 +193,7 @@ func (e *Engine) SubprocessBudget() *SubprocessBudget {
 }
 
 // SetSubprocessBudget attaches an optional SubprocessBudget semaphore for OS child subprocess call sites.
-func (e *Engine) SetSubprocessBudget(b *SubprocessBudget) {
+func (e *Engine) SetSubprocessBudget(b *execrt.SubprocessBudget) {
 	if e == nil {
 		return
 	}
@@ -201,8 +204,8 @@ func (e *Engine) SetSubprocessBudget(b *SubprocessBudget) {
 
 type engineBudgetExtras struct {
 	mu           sync.Mutex
-	agentLimiter *AgentConcurrencyLimiter
-	commandGuard *CommandGuardManager
+	agentLimiter *execrt.AgentConcurrencyLimiter
+	commandGuard *guard.CommandGuardManager
 	tempGuardDir string
 }
 
@@ -237,7 +240,7 @@ func getEngineBudgetExtras(e *Engine) *engineBudgetExtras {
 
 // AgentConcurrencyLimiter returns the Engine's per-agent concurrency limiter,
 // lazily initializing one from e.cfg when unset.
-func (e *Engine) AgentConcurrencyLimiter() *AgentConcurrencyLimiter {
+func (e *Engine) AgentConcurrencyLimiter() *execrt.AgentConcurrencyLimiter {
 	if e == nil {
 		return nil
 	}
@@ -245,13 +248,13 @@ func (e *Engine) AgentConcurrencyLimiter() *AgentConcurrencyLimiter {
 	ex.mu.Lock()
 	defer ex.mu.Unlock()
 	if ex.agentLimiter == nil {
-		ex.agentLimiter = NewAgentConcurrencyLimiterFromConfig(e.cfg)
+		ex.agentLimiter = execrt.NewAgentConcurrencyLimiterFromConfig(e.cfg)
 	}
 	return ex.agentLimiter
 }
 
 // SetAgentConcurrencyLimiter attaches a custom per-agent concurrency limiter to Engine.
-func (e *Engine) SetAgentConcurrencyLimiter(l *AgentConcurrencyLimiter) {
+func (e *Engine) SetAgentConcurrencyLimiter(l *execrt.AgentConcurrencyLimiter) {
 	if e == nil {
 		return
 	}
@@ -263,11 +266,11 @@ func (e *Engine) SetAgentConcurrencyLimiter(l *AgentConcurrencyLimiter) {
 
 // CommandGuardManager returns the Engine's declarative command-guard shim manager,
 // lazily initializing it when workspace paths or explicit command_guards are configured.
-func (e *Engine) CommandGuardManager() *CommandGuardManager {
+func (e *Engine) CommandGuardManager() *guard.CommandGuardManager {
 	return e.commandGuardManager(context.Background())
 }
 
-func (e *Engine) commandGuardManager(ctx context.Context) *CommandGuardManager {
+func (e *Engine) commandGuardManager(ctx context.Context) *guard.CommandGuardManager {
 	if e == nil {
 		return nil
 	}
@@ -301,7 +304,7 @@ func (e *Engine) commandGuardManager(ctx context.Context) *CommandGuardManager {
 		dataDir = tmpDir
 	}
 
-	mgr, err := NewCommandGuardManager(
+	mgr, err := guard.NewCommandGuardManager(
 		filepath.Join(dataDir, "worker-bin"),
 		filepath.Join(dataDir, "worker-tokens"),
 		e.cfg.CommandGuards,
@@ -315,7 +318,7 @@ func (e *Engine) commandGuardManager(ctx context.Context) *CommandGuardManager {
 }
 
 // SetCommandGuardManager attaches a custom CommandGuardManager to Engine.
-func (e *Engine) SetCommandGuardManager(m *CommandGuardManager) {
+func (e *Engine) SetCommandGuardManager(m *guard.CommandGuardManager) {
 	if e == nil {
 		return
 	}

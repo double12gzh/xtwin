@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/store"
 )
 
@@ -169,17 +169,17 @@ func TestMCPServeStdioRejectsCallerAgentSpoofing(t *testing.T) {
 	}
 	_ = st.Close()
 
-	key, err := kernel.ResolveCallerHMACKey(dataDir)
+	key, err := execrt.ResolveCallerHMACKey(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	coderTok, err := kernel.MintCallerToken(key, "coder", task.ID, time.Hour)
+	coderTok, err := execrt.MintCallerToken(key, "coder", task.ID, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	t.Setenv(kernel.EnvCallerAgent, "coder")
-	t.Setenv(kernel.EnvCallerToken, coderTok)
+	t.Setenv(execrt.EnvCallerAgent, "coder")
+	t.Setenv(execrt.EnvCallerToken, coderTok)
 
 	var reqStream bytes.Buffer
 	reqStream.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task__handoff","arguments":{"task_id":"` + task.ID + `","to_agent":"release","summary":"spoof review","commit_sha":"sha-mcp-1","role":"review","caller_agent":"reviewer"}}}` + "\n")

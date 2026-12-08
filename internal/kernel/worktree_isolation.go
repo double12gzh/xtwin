@@ -16,6 +16,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -98,7 +99,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	}
 	evalBaseDir = filepath.Clean(evalBaseDir)
 
-	holder := nonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("wt"))
+	holder := guard.NonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("wt"))
 	var slotter store.SlotStore
 	if e.store != nil {
 		if sl, ok := e.store.(store.SlotStore); ok && !store.IsNil(sl) {
@@ -146,14 +147,14 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		taskID = strings.TrimSpace(meta["task_id"])
 	}
 	if taskID == "" && e.store != nil {
-		taskTitle := truncateRunes(nonEmpty(title, "Isolated worktree task"), 96)
-		created, cErr := e.store.CreateTask(ctx, taskTitle, agentName, store.TaskStatusInProgress, nonEmpty(channel, "cli"), "", holder)
+		taskTitle := guard.TruncateRunes(guard.NonEmpty(title, "Isolated worktree task"), 96)
+		created, cErr := e.store.CreateTask(ctx, taskTitle, agentName, store.TaskStatusInProgress, guard.NonEmpty(channel, "cli"), "", holder)
 		if cErr == nil {
 			taskID = created.ID
 		}
 	}
 
-	seg := sanitizeWorktreeSegment(nonEmpty(taskID, holder))
+	seg := sanitizeWorktreeSegment(guard.NonEmpty(taskID, holder))
 	wtPath := filepath.Join(wtBaseDir, seg)
 	if filepath.Dir(wtPath) != filepath.Clean(wtBaseDir) {
 		releaseInitSlot()
@@ -180,7 +181,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 			releaseInitSlot()
 			return "", noop, baseErr
 		}
-		branchName = BuildWorktreeBranchName(repoCfg, nonEmpty(taskID, holder), title)
+		branchName = BuildWorktreeBranchName(repoCfg, guard.NonEmpty(taskID, holder), title)
 		_, _ = runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "worktree", "prune")
 
 		var addArgs []string
@@ -253,7 +254,7 @@ func BuildWorktreeBranchName(repoCfg config.RepoConfig, taskRef, title string) s
 	ipfx := strings.ToUpper(strings.TrimSpace(repoCfg.IssuePrefix))
 	if ipfx != "" {
 		num := extractIssueDigits(taskRef, ipfx)
-		tail := nonEmpty(titleSlug, refSlug)
+		tail := guard.NonEmpty(titleSlug, refSlug)
 		if strings.EqualFold(tail, ipfx+"-"+num) || tail == "" {
 			tail = "work"
 		}
@@ -518,7 +519,7 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 	}
 	defer func() { _ = cli.Close() }()
 
-	holder := nonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("rwt"))
+	holder := guard.NonEmpty(strings.TrimSpace(reqID), logger.NewRequestID("rwt"))
 	var slotter store.SlotStore
 	if e.store != nil {
 		if sl, slOK := e.store.(store.SlotStore); slOK && !store.IsNil(sl) {
@@ -565,20 +566,20 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 		taskID = strings.TrimSpace(meta["task_id"])
 	}
 	if taskID == "" && e.store != nil {
-		taskTitle := truncateRunes(nonEmpty(title, "Remote isolated worktree task"), 96)
-		created, cErr := e.store.CreateTask(ctx, taskTitle, agentName, store.TaskStatusInProgress, nonEmpty(channel, "cli"), "", holder)
+		taskTitle := guard.TruncateRunes(guard.NonEmpty(title, "Remote isolated worktree task"), 96)
+		created, cErr := e.store.CreateTask(ctx, taskTitle, agentName, store.TaskStatusInProgress, guard.NonEmpty(channel, "cli"), "", holder)
 		if cErr == nil {
 			taskID = created.ID
 		}
 	}
 
 	repoCfg := resolveRepoConfigForWorktree(e.cfg, remoteRepo, meta)
-	branchName := BuildWorktreeBranchName(repoCfg, nonEmpty(taskID, holder), title)
+	branchName := BuildWorktreeBranchName(repoCfg, guard.NonEmpty(taskID, holder), title)
 	baseRef := strings.TrimSpace(repoCfg.DefaultBranch)
 	if baseRef == "" {
 		baseRef = "HEAD"
 	}
-	seg := sanitizeWorktreeSegment(nonEmpty(taskID, holder))
+	seg := sanitizeWorktreeSegment(guard.NonEmpty(taskID, holder))
 	wtTarget := path.Join(wtRoots[0], seg)
 
 	wtRes, wtErr := cli.GitWorktreeAdd(ctx, node.WorktreeAddParams{

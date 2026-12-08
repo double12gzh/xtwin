@@ -24,6 +24,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -103,7 +104,7 @@ type Options struct {
 	Store        ServerStore
 	Host         *pluginhost.Host
 	Engine       *kernel.Engine
-	Dispatcher   *kernel.IngressDispatcher
+	Dispatcher   *execrt.IngressDispatcher
 	Tools        sdk.ToolProvider
 	Scheduler    *scheduler.Runner
 }

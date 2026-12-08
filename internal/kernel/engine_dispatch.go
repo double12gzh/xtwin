@@ -10,6 +10,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -20,8 +23,8 @@ import (
 func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string) (string, string, config.AgentConfig, string) {
 	ev, meta, route := p.ev, p.meta, p.route
 	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
-	payload := PromptPayload{
-		SourceLabel:      nonEmpty(ev.Channel, "cli"),
+	payload := guard.PromptPayload{
+		SourceLabel:      guard.NonEmpty(ev.Channel, "cli"),
 		UntrustedContent: untrusted,
 		KnowledgeContext: knowledgeCtx,
 		Instruction:      instruction,
@@ -30,7 +33,7 @@ func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx st
 	rendered := payload.Render(e.cfg.Executor.RenderMode)
 	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
 	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
-	if dp, ok := e.plugins.(DeclarativeProvider); ok && dp != nil {
+	if dp, ok := e.plugins.(intake.DeclarativeProvider); ok && dp != nil {
 		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
 			if systemPrompt != "" {
 				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
@@ -58,7 +61,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			shouldCommitDedup := p != nil && p.executed || res.Approval != nil || retErr == nil
 			if shouldCommitDedup {
 				if claimedStoreDedup && e.store != nil {
-					promCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+					promCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execrt.OutboxFinalizeTimeout)
 					if promErr := e.store.PromoteInboundDedup(promCtx, ev.Channel, claimedDedupID, store.InboundDedupAccepted, dedupTTL); promErr != nil {
 						logger.Warn(ctx, "failed promoting inbound dedup claim to accepted", zap.Error(promErr))
 					}
@@ -66,7 +69,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 				}
 			} else {
 				if claimedStoreDedup && e.store != nil {
-					delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+					delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execrt.OutboxFinalizeTimeout)
 					if delErr := e.store.DeleteInboundDedup(delCtx, ev.Channel, claimedDedupID); delErr != nil {
 						logger.Warn(ctx, "failed releasing inbound dedup claim after error", zap.Error(delErr))
 					}
@@ -133,7 +136,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			}
 		}
 		if isDup {
-			if isDeferredReplayContext(ctx) && existingDecision == store.InboundDedupInFlight {
+			if guard.IsDeferredReplayContext(ctx) && existingDecision == store.InboundDedupInFlight {
 				return HandleResult{
 					RequestID:  ev.RequestID,
 					Status:     metricStatusInFlight,
@@ -155,14 +158,14 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
 		ev.Text = sdk.PlaceholderImageAttachment
 	}
-	if !isVisionEnriched(ctx) && e.vision != nil && e.vision.Enabled() && len(ev.Attachments) > 0 {
+	if !intake.IsVisionEnriched(ctx) && e.vision != nil && e.vision.Enabled() && len(ev.Attachments) > 0 {
 		ev = e.vision.EnrichEvent(ctx, e.Radar().ResolveChannelWithContext(ctx, ev.Channel), ev)
-		ctx = withVisionEnriched(ctx)
+		ctx = intake.WithVisionEnriched(ctx)
 	}
 
 	text := ev.Text
 	meta := cloneMap(ev.Metadata)
-	delete(meta, MetaTrustedControlPlane)
+	delete(meta, guard.MetaTrustedControlPlane)
 
 	// Track A passive stream observation: auto-resolve pending group draft_reply items when owner replies or reacts in group.
 	if strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction") {
@@ -203,7 +206,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}
 	}
 
-	_, extractedQuote := SplitQuotedUtterance(ev)
+	_, extractedQuote := guard.SplitQuotedUtterance(ev)
 	if extractedQuote != "" && strings.TrimSpace(meta[sdk.MetaKeyQuotedText]) == "" {
 		meta[sdk.MetaKeyQuotedText] = extractedQuote
 	}
@@ -224,13 +227,13 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
 	route := e.router.RouteEvent(evForRoute)
-	if route.Mode != RouteModeControl && !route.BlockedExclusive {
+	if route.Mode != intake.RouteModeControl && !route.BlockedExclusive {
 		if resumedRoute, resumed := e.tryResumeAwaitingClue(ctx, p, route); resumed {
 			route = resumedRoute
 			ev, meta = p.ev, p.meta
 		}
 	}
-	if route.Mode == RouteModeIgnore {
+	if route.Mode == intake.RouteModeIgnore {
 		return HandleResult{
 			RequestID:  ev.RequestID,
 			Status:     "ignored",
@@ -240,12 +243,12 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume).
-	if route.Mode == RouteModeControl {
+	if route.Mode == intake.RouteModeControl {
 		return e.handleControl(ctx, ev, route, start)
 	}
 
 	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
-	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.Radar().IsConfiguredOwner(ev.ActorID) && !e.Radar().IsBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != metaFlagTrue {
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.Radar().IsConfiguredOwner(ev.ActorID) && !e.Radar().IsBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != guard.MetaFlagTrue {
 		return HandleResult{
 			RequestID:           ev.RequestID,
 			Status:              "ignored",
@@ -285,9 +288,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	if route.AutoReply != nil {
 		if *route.AutoReply {
-			meta[MetaKeyAutoReply] = metaFlagTrue
+			meta[guard.MetaKeyAutoReply] = guard.MetaFlagTrue
 		} else {
-			meta[MetaKeyAutoReply] = metaFlagFalse
+			meta[guard.MetaKeyAutoReply] = guard.MetaFlagFalse
 		}
 	}
 	p.meta = meta
@@ -298,12 +301,12 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		durationMS := time.Since(start).Milliseconds()
 		e.recordObserveShadowMetric()
 		matchedRule := "agent.admission_mode=observe"
-		if meta["admission_truncated"] == metaFlagTrue {
+		if meta["admission_truncated"] == guard.MetaFlagTrue {
 			matchedRule = "max_inline_chars,agent.admission_mode=observe"
 		}
 		summary := fmt.Sprintf("agent=%s channel=%s reason=admission_mode_observe matched_rule=%s",
-			route.AgentName, nonEmpty(ev.Channel, "cli"), matchedRule)
-		e.recordAudit(ctx, ev.ActorID, auditActionObserveShadow, route.AgentName, "observe_shadow", summary, durationMS)
+			route.AgentName, guard.NonEmpty(ev.Channel, "cli"), matchedRule)
+		e.recordAudit(ctx, ev.ActorID, intake.AuditActionObserveShadow, route.AgentName, "observe_shadow", summary, durationMS)
 		return HandleResult{
 			RequestID:  ev.RequestID,
 			Status:     "observe_shadow",
@@ -343,7 +346,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	if !isDirectDM &&
 		strings.TrimSpace(meta["followup_task_id"]) == "" &&
 		strings.TrimSpace(meta["followup_external_id"]) == "" &&
-		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), metaFlagTrue) {
+		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), guard.MetaFlagTrue) {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
 			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, ev.Channel, ev.ThreadID, route.AgentName); found {
 				meta["followup_task_id"] = activeTask.ID
@@ -481,7 +484,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor, agentCfg config.AgentConfig, rendered, instruction, systemPrompt string) (sdk.DispatchResult, *stageExit) {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 
-	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
 	if wtErr != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: wtErr}
@@ -490,7 +493,7 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 
 	if !agentCfg.IsolateWorktree && e.store != nil && strings.TrimSpace(meta["task_id"]) == "" {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && !strings.EqualFold(strings.TrimSpace(execImpl.Name()), "echo") {
-			if _, bindErr := EnsureDispatchTask(ctx, e.store, route.AgentName, nonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta); bindErr != nil {
+			if _, bindErr := execrt.EnsureDispatchTask(ctx, e.store, route.AgentName, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta); bindErr != nil {
 				logger.Warn(ctx, "failed ensuring dispatch task binding for solo executor",
 					zap.String("agent", route.AgentName),
 					zap.String("executor", execImpl.Name()),
@@ -523,7 +526,7 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 		zap.String("channel", ev.Channel),
 	)
 
-	interactiveExec := IsInteractiveExecution(ctx) && !isDeferredReplayContext(ctx)
+	interactiveExec := execrt.IsInteractiveExecution(ctx) && !guard.IsDeferredReplayContext(ctx)
 	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
 	if err != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
@@ -555,7 +558,7 @@ func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline,
 		return dispRes, &stageExit{err: hookErr}
 	}
 	if !dec.Allow {
-		reason := nonEmpty(dec.DenyReason, "response blocked by after_result hook")
+		reason := guard.NonEmpty(dec.DenyReason, "response blocked by after_result hook")
 		e.recordAudit(ctx, ev.ActorID, "event.after_result", route.AgentName, "denied", reason, time.Since(start).Milliseconds())
 		return dispRes, &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
 	}
@@ -566,7 +569,7 @@ func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline,
 }
 
 // consolidateStormLeader applies the storm-coalescing leader outcome to the result.
-func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
+func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *intake.StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
 	if !isLeader || stormFlight == nil {
 		return dispRes
 	}
@@ -615,7 +618,7 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 	}
 	ctx = e.AttachSubprocessContext(ctx, ev)
 	preview, err := e.PreviewAdmission(ev)
-	if err == nil && (preview.Decision == AdmissionDecisionIgnored || preview.ObserveShadow) {
+	if err == nil && (preview.Decision == intake.AdmissionDecisionIgnored || preview.ObserveShadow) {
 		return true
 	}
 	if e != nil && e.stormCoalescer != nil && e.stormCoalescer.Enabled() &&
@@ -641,7 +644,7 @@ type dispatchPipeline struct {
 	ev              sdk.Event
 	text            string
 	meta            map[string]string
-	route           RouteResult
+	route           intake.RouteResult
 	gate            store.GateState
 	untrusted       string
 	overrideAgent   string
@@ -650,7 +653,7 @@ type dispatchPipeline struct {
 
 // ProgressStarter starts an optional channel progress card only after Stage-1 and Stage-2
 // admission/intent gates allow execution.
-type ProgressStarter func(ctx context.Context, ev sdk.Event, route RouteResult) string
+type ProgressStarter func(ctx context.Context, ev sdk.Event, route intake.RouteResult) string
 
 type progressStarterContextKey struct{}
 
@@ -707,10 +710,10 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 
 	if e.admission != nil {
 		adm := e.admission.EvaluateEvent(ev)
-		if adm.Decision == AdmissionDecisionIgnore {
+		if adm.Decision == intake.AdmissionDecisionIgnore {
 			durationMS := time.Since(p.start).Milliseconds()
 			e.recordAdmissionDropMetric(adm.Reason)
-			e.recordAudit(ctx, ev.ActorID, auditActionAdmissionIgnored, nonEmpty(ev.Channel, "cli"), "ignored",
+			e.recordAudit(ctx, ev.ActorID, intake.AuditActionAdmissionIgnored, guard.NonEmpty(ev.Channel, "cli"), "ignored",
 				fmt.Sprintf("reason=%s matched_rule=%s", adm.Reason, adm.MatchedRule), durationMS)
 			return &stageExit{result: HandleResult{
 				RequestID:  ev.RequestID,
@@ -722,7 +725,7 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 		if adm.Truncated {
 			inlineOut := adm.Text
 			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
-				resID := sanitizeRequestID(ev.RequestID)
+				resID := intake.SanitizeRequestID(ev.RequestID)
 				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, resID, text); ok {
 					meta["admission_archive_path"] = archivePath
 					meta["admission_resource_id"] = resID
@@ -731,25 +734,25 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 			}
 			text = inlineOut
 			ev.Text = inlineOut
-			meta["admission_truncated"] = metaFlagTrue
+			meta["admission_truncated"] = guard.MetaFlagTrue
 		}
 	}
 	if e.cfg != nil && e.cfg.Admission.Enabled && ev.UntrustedPayload != "" {
 		maxInline := e.cfg.Admission.MaxInlineChars
 		if maxInline <= 0 {
-			maxInline = defaultAdmissionMaxInlineChars
+			maxInline = intake.DefaultAdmissionMaxInlineChars
 		}
-		if bounded, payloadTrunc, _, _ := TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
+		if bounded, payloadTrunc, _, _ := intake.TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
 			if strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
-				payloadResID := sanitizeRequestID(ev.RequestID) + "-payload"
+				payloadResID := intake.SanitizeRequestID(ev.RequestID) + "-payload"
 				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
 					meta["admission_payload_archive_path"] = archivePath
 					meta["admission_payload_resource_id"] = payloadResID
-					bounded, _, _, _ = TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
+					bounded, _, _, _ = intake.TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
 				}
 			}
 			ev.UntrustedPayload = bounded
-			meta["admission_payload_truncated"] = metaFlagTrue
+			meta["admission_payload_truncated"] = guard.MetaFlagTrue
 		}
 	}
 
@@ -777,7 +780,7 @@ func (e *Engine) stageBeforeRoute(ctx context.Context, p *dispatchPipeline) *sta
 		return &stageExit{err: err}
 	}
 	if !dec.Allow {
-		reason := nonEmpty(dec.DenyReason, "blocked at before_route")
+		reason := guard.NonEmpty(dec.DenyReason, "blocked at before_route")
 		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, p.ev.Channel, "denied", reason, time.Since(p.start).Milliseconds())
 		return &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
 	}
@@ -788,9 +791,9 @@ func (e *Engine) stageBeforeRoute(ctx context.Context, p *dispatchPipeline) *sta
 	p.meta = meta
 	p.overrideAgent = strings.TrimSpace(dec.OverrideAgent)
 	if dec.ShortCircuit {
-		status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+		status := guard.NonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
 		durationMS := time.Since(p.start).Milliseconds()
-		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, nonEmpty(p.ev.Channel, "cli"), status, "short-circuited by before_route hook", durationMS)
+		e.recordAudit(ctx, p.ev.ActorID, auditActionBeforeRoute, guard.NonEmpty(p.ev.Channel, "cli"), status, "short-circuited by before_route hook", durationMS)
 		return &stageExit{result: HandleResult{
 			RequestID:  p.ev.RequestID,
 			Status:     status,
@@ -828,9 +831,9 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 	if gate.RadarMode != "" && meta["radar_mode"] == "" {
 		meta["radar_mode"] = gate.RadarMode
 	}
-	if e.router != nil && strings.TrimSpace(meta[MetaKeyMandateFingerprint]) == "" {
+	if e.router != nil && strings.TrimSpace(meta[guard.MetaKeyMandateFingerprint]) == "" {
 		if fp, ok := e.router.RouteMandateFingerprint(route.AgentName, gate); ok {
-			meta[MetaKeyMandateFingerprint] = fp
+			meta[guard.MetaKeyMandateFingerprint] = fp
 		}
 	}
 	p.meta = meta
@@ -865,7 +868,7 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 			return &stageExit{err: err}
 		}
 		if !dec.Allow {
-			reason := nonEmpty(dec.DenyReason, "blocked at before_dispatch")
+			reason := guard.NonEmpty(dec.DenyReason, "blocked at before_dispatch")
 			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, "denied", reason, time.Since(start).Milliseconds())
 			return &stageExit{err: errcode.ErrHookDenied.WithMsg(reason)}
 		}
@@ -878,7 +881,7 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 		}
 		mergeMap(meta, dec.ExtraMeta)
 		if dec.ShortCircuit {
-			status := nonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
+			status := guard.NonEmpty(strings.TrimSpace(dec.ShortCircuitStatus), defaultShortCircuitStatus)
 			durationMS := time.Since(start).Milliseconds()
 			e.recordAudit(ctx, ev.ActorID, auditActionBeforeDispatch, route.AgentName, status, "short-circuited by before_dispatch hook", durationMS)
 			return &stageExit{
@@ -941,8 +944,8 @@ func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, unt
 	ev, meta, route := p.ev, p.meta, p.route
 	_ = ev
 	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
-		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[metaVisionOCRText], untrusted)
-		if meta["intent"] == IntentKBQA {
+		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[guard.MetaVisionOCRText], untrusted)
+		if meta["intent"] == intake.IntentKBQA {
 			if pubHit, pubErr := kr.RetrieveForDispatch(
 				ctx,
 				kbQuery,
@@ -950,7 +953,7 @@ func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, unt
 				e.cfg.Knowledge.Inject.MaxChars,
 				false,
 			); pubErr == nil && strings.TrimSpace(pubHit) != "" {
-				meta["kb_published_hit"] = metaFlagTrue
+				meta["kb_published_hit"] = guard.MetaFlagTrue
 				return pubHit
 			}
 		}
@@ -974,7 +977,7 @@ func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, unt
 
 // stormStage performs storm-coalescing acquisition for group alerts. On a coalesced follower
 // it returns a terminal stageExit marked keepClaim (the follower's dedup claim must survive).
-func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted string) (*StormFlight, bool, *stageExit) {
+func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted string) (*intake.StormFlight, bool, *stageExit) {
 	ev, route, meta, gate, start := p.ev, p.route, p.meta, p.gate, p.start
 
 	if e.stormCoalescer == nil ||
@@ -1007,13 +1010,13 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 		sameThread := strings.TrimSpace(ev.ThreadID) != "" && ev.ThreadID == leaderThreadID
 		followerReply := leaderReply
 		if !sameThread {
-			followerReply = formatCrossThreadFollowerReply(leaderDisp.Output, ev)
+			followerReply = intake.FormatCrossThreadFollowerReply(leaderDisp.Output, ev)
 		}
-		e.recordAudit(ctx, ev.ActorID, "event.storm_coalesced", route.AgentName, metricStatusCoalesced,
+		e.recordAudit(ctx, ev.ActorID, "event.storm_coalesced", route.AgentName, intake.MetricStatusCoalesced,
 			fmt.Sprintf("leader_thread=%s same_thread=%v", leaderThreadID, sameThread), durationMS)
 		return nil, false, &stageExit{result: HandleResult{
 			RequestID:           ev.RequestID,
-			Status:              metricStatusCoalesced,
+			Status:              intake.MetricStatusCoalesced,
 			Route:               route,
 			Reply:               followerReply,
 			SuppressSourceReply: sameThread,
@@ -1028,7 +1031,7 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 func (e *Engine) completeAsyncDispatch(
 	ctx context.Context,
 	ev sdk.Event,
-	route RouteResult,
+	route intake.RouteResult,
 	gate store.GateState,
 	dispRes sdk.DispatchResult,
 	meta map[string]string,
@@ -1053,7 +1056,7 @@ func (e *Engine) completeAsyncDispatch(
 		"event.dispatch_async",
 		route.AgentName,
 		TaskStatusDispatched,
-		fmt.Sprintf("executor=%s external_id=%s", dispRes.Executor, nonEmpty(dispRes.ExternalID, "-")),
+		fmt.Sprintf("executor=%s external_id=%s", dispRes.Executor, guard.NonEmpty(dispRes.ExternalID, "-")),
 		durationMS,
 	)
 	return HandleResult{

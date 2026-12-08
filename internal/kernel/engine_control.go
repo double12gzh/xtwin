@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -27,25 +29,25 @@ func parseRememberNote(raw string) (title, body string) {
 			}
 		}
 		if title == "" {
-			title = truncateRunes(restBody, 64)
+			title = guard.TruncateRunes(restBody, 64)
 		}
 		if restBody == "" {
 			restBody = title
 		}
-		return truncateRunes(title, 80), restBody
+		return guard.TruncateRunes(title, 80), restBody
 	}
 	if hasRest && strings.TrimSpace(rest) != "" {
 		title = strings.TrimSpace(strings.TrimLeft(firstLine, "#-* "))
 		if title == "" {
-			title = truncateRunes(strings.TrimSpace(rest), 64)
+			title = guard.TruncateRunes(strings.TrimSpace(rest), 64)
 		}
-		return truncateRunes(title, 80), strings.TrimSpace(rest)
+		return guard.TruncateRunes(title, 80), strings.TrimSpace(rest)
 	}
 	clean := strings.TrimSpace(strings.TrimLeft(trimmed, "#-* "))
 	if clean == "" {
 		clean = trimmed
 	}
-	return truncateRunes(clean, 64), trimmed
+	return guard.TruncateRunes(clean, 64), trimmed
 }
 
 func (e *Engine) formattedAgentRoutes() string {
@@ -62,10 +64,10 @@ func (e *Engine) formattedAgentRoutes() string {
 	return " | agents: " + strings.Join(prefixes, ", ")
 }
 
-func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
+func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time) (HandleResult, error) {
 	authorized := e.Radar().IsConfiguredOwner(ev.ActorID) ||
-		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI))
-	if route.Action != ActionStatus && route.Action != ActionHelp && !authorized {
+		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == guard.ControlChannelWeb || ev.Channel == guard.ControlChannelCLI))
+	if route.Action != intake.ActionStatus && route.Action != intake.ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrUnauthorized
 	}
@@ -76,16 +78,16 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		err   error
 	)
 	switch route.Action {
-	case ActionStatus:
+	case intake.ActionStatus:
 		gate, err = e.store.GetGateState(ctx)
 		if err != nil {
 			return HandleResult{}, err
 		}
-		activeExec := nonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
-		radar := nonEmpty(gate.RadarMode, store.RadarModeDMDraft)
+		activeExec := guard.NonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
+		radar := guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
-	case ActionHelp:
-		if authorized && ev.Channel != controlChannelCLI && ev.Channel != controlChannelWeb {
+	case intake.ActionHelp:
+		if authorized && ev.Channel != guard.ControlChannelCLI && ev.Channel != guard.ControlChannelWeb {
 			if _, isIC := e.Radar().ResolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
 				return e.Menu().HandleHelpCard(ctx, ev, route, start)
 			}
@@ -101,9 +103,9 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			e.cfg.Identity.ReplyPrefix,
 			strings.Replace(routes, " | agents: ", "\n- agents: ", 1),
 		)
-	case ActionMenu:
+	case intake.ActionMenu:
 		return e.Menu().HandleMenu(ctx, ev, route, start)
-	case ActionDigest:
+	case intake.ActionDigest:
 		if e.store != nil {
 			gate, _ = e.store.GetGateState(ctx)
 		}
@@ -111,7 +113,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		if err != nil {
 			return HandleResult{}, err
 		}
-	case ActionGateSet:
+	case intake.ActionGateSet:
 		gate, err = e.store.SetGateMode(ctx, route.GateMode, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
@@ -119,7 +121,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s gate mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.Mode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_mode", gate.Mode, "ok", reply, time.Since(start).Milliseconds())
-	case ActionEngineSet:
+	case intake.ActionEngineSet:
 		if e.plugins != nil {
 			if _, ok := e.plugins.ResolveExecutor(route.ExecutorType); !ok {
 				return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("executor %q is not registered", route.ExecutorType))
@@ -132,7 +134,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s active executor switched to %s", e.cfg.Identity.ReplyPrefix, gate.ExecutorType)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_executor", gate.ExecutorType, "ok", reply, time.Since(start).Milliseconds())
-	case ActionRadarSet:
+	case intake.ActionRadarSet:
 		gate, err = e.store.SetRadarMode(ctx, route.RadarMode, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
@@ -140,7 +142,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s mention radar mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.RadarMode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_radar", gate.RadarMode, "ok", reply, time.Since(start).Milliseconds())
-	case ActionPause:
+	case intake.ActionPause:
 		gate, err = e.store.SetPaused(ctx, true, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
@@ -148,7 +150,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s workspace paused", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.pause", "workspace", "ok", reply, time.Since(start).Milliseconds())
-	case ActionResume:
+	case intake.ActionResume:
 		gate, err = e.store.SetPaused(ctx, false, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
@@ -156,8 +158,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s workspace resumed", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.resume", "workspace", "ok", reply, time.Since(start).Milliseconds())
-	case ActionReset:
-		cleared, resetErr := e.store.DeleteSessionsByThread(ctx, nonEmpty(ev.Channel, "default"), ev.ThreadID)
+	case intake.ActionReset:
+		cleared, resetErr := e.store.DeleteSessionsByThread(ctx, guard.NonEmpty(ev.Channel, "default"), ev.ThreadID)
 		if resetErr != nil {
 			return HandleResult{}, resetErr
 		}
@@ -167,8 +169,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		} else {
 			reply = fmt.Sprintf("%s no active session found for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix)
 		}
-		e.recordAudit(ctx, ev.ActorID, "session.reset", nonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
-	case ActionRemember:
+		e.recordAudit(ctx, ev.ActorID, "session.reset", guard.NonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
+	case intake.ActionRemember:
 		gate, _ = e.store.GetGateState(ctx)
 		note := strings.TrimSpace(route.Body)
 		if note == "" {
@@ -184,7 +186,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		draftRes, propErr := proposer.ProposeDraft(ctx, KBDraftProposeRequest{
 			Title:        title,
 			MarkdownBody: body,
-			CreatedBy:    nonEmpty(ev.ActorID, "remember"),
+			CreatedBy:    guard.NonEmpty(ev.ActorID, "remember"),
 		})
 		if propErr != nil {
 			return HandleResult{}, propErr
@@ -195,9 +197,9 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 			overlapNote = fmt.Sprintf(" (overlap_candidates=%d)", draftRes.OverlapCount)
 		}
 		reply = fmt.Sprintf("%s captured knowledge draft %s (%s -> %s); approval=%s%s",
-			e.cfg.Identity.ReplyPrefix, draftRes.DraftID, draftRes.DraftRelPath, draftRes.TargetRelPath, nonEmpty(draftRes.ApprovalID, "-"), overlapNote)
+			e.cfg.Identity.ReplyPrefix, draftRes.DraftID, draftRes.DraftRelPath, draftRes.TargetRelPath, guard.NonEmpty(draftRes.ApprovalID, "-"), overlapNote)
 		e.recordAudit(ctx, ev.ActorID, "kb.remember", draftRes.DraftID, "ok", reply, time.Since(start).Milliseconds())
-	case ActionEditDraft:
+	case intake.ActionEditDraft:
 		aprID := strings.TrimSpace(route.Arg)
 		revisedText := strings.TrimSpace(route.Body)
 		if aprID == "" || revisedText == "" {
@@ -228,7 +230,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
 		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
-	case ActionApprove:
+	case intake.ActionApprove:
 		if e.store == nil {
 			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /approve")
 		}
@@ -259,7 +261,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
 		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
-	case ActionReject:
+	case intake.ActionReject:
 		if e.store == nil {
 			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /reject")
 		}
@@ -285,7 +287,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
 		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
-	case ActionReply:
+	case intake.ActionReply:
 		if e.store == nil {
 			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /reply")
 		}
@@ -330,8 +332,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 }
 
 func trustedControlMeta(ctx context.Context, ev sdk.Event) map[string]string {
-	if IsTrustedControlPlane(ctx) && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI) {
-		return map[string]string{MetaTrustedControlPlane: metaFlagTrue}
+	if IsTrustedControlPlane(ctx) && (ev.Channel == guard.ControlChannelWeb || ev.Channel == guard.ControlChannelCLI) {
+		return map[string]string{guard.MetaTrustedControlPlane: guard.MetaFlagTrue}
 	}
 	return nil
 }
@@ -345,9 +347,9 @@ func (e *Engine) resolveControlApprovalID(ctx context.Context, ev sdk.Event, exp
 			return mID
 		}
 	}
-	_, quoted := SplitQuotedUtterance(ev)
+	_, quoted := guard.SplitQuotedUtterance(ev)
 	if strings.TrimSpace(quoted) != "" {
-		if m := reApprovalID.FindStringSubmatch(quoted); len(m) > 1 {
+		if m := intake.ReApprovalID.FindStringSubmatch(quoted); len(m) > 1 {
 			return strings.TrimSpace(m[1])
 		}
 	}
@@ -365,7 +367,7 @@ func (e *Engine) resolveControlApprovalID(ctx context.Context, ev sdk.Event, exp
 	return ""
 }
 
-func (e *Engine) resolveReplyControlTarget(ctx context.Context, ev sdk.Event, route RouteResult) (aprID, replyText string) {
+func (e *Engine) resolveReplyControlTarget(ctx context.Context, ev sdk.Event, route intake.RouteResult) (aprID, replyText string) {
 	if explicitID := strings.TrimSpace(route.Arg); explicitID != "" {
 		return explicitID, strings.TrimSpace(route.Body)
 	}
@@ -374,7 +376,7 @@ func (e *Engine) resolveReplyControlTarget(ctx context.Context, ev sdk.Event, ro
 		return "", ""
 	}
 	fields := strings.Fields(rawBody)
-	if len(fields) > 0 && reApprovalID.MatchString(fields[0]) {
+	if len(fields) > 0 && intake.ReApprovalID.MatchString(fields[0]) {
 		aprID = strings.TrimSpace(fields[0])
 		rest := strings.TrimSpace(strings.TrimPrefix(rawBody, fields[0]))
 		return aprID, rest

@@ -21,6 +21,8 @@ import (
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -366,8 +368,8 @@ type staticDecisionClassifier struct{}
 
 func (staticDecisionClassifier) Enabled() bool      { return true }
 func (staticDecisionClassifier) Threshold() float64 { return 0.75 }
-func (staticDecisionClassifier) Classify(_ context.Context, _ string, _ bool) kernel.IntentClassification {
-	return kernel.IntentClassification{Intent: kernel.IntentDecision, Confidence: 0.95}
+func (staticDecisionClassifier) Classify(_ context.Context, _ string, _ bool) intake.IntentClassification {
+	return intake.IntentClassification{Intent: guard.IntentDecision, Confidence: 0.95}
 }
 
 func TestServeDoesNotLeakDraftReplyIntoPublicGroupProgressCard(t *testing.T) {
@@ -425,12 +427,12 @@ func TestServeDoesNotLeakDraftReplyIntoPublicGroupProgressCard(t *testing.T) {
 }
 
 type staticVerdictClassifier struct {
-	verdict kernel.IntentClassification
+	verdict intake.IntentClassification
 }
 
 func (c staticVerdictClassifier) Enabled() bool      { return true }
 func (c staticVerdictClassifier) Threshold() float64 { return 0.75 }
-func (c staticVerdictClassifier) Classify(_ context.Context, _ string, _ bool) kernel.IntentClassification {
+func (c staticVerdictClassifier) Classify(_ context.Context, _ string, _ bool) intake.IntentClassification {
 	return c.verdict
 }
 
@@ -474,10 +476,10 @@ func TestServeDefersProgressCardPastStage2IgnoreAndMissingClue(t *testing.T) {
 
 	// 1. Stage-2 IntentIgnore must leave zero progress cards and zero group replies.
 	eng.SetIntentClassifier(staticVerdictClassifier{
-		verdict: kernel.IntentClassification{
-			Intent:         kernel.IntentIgnore,
+		verdict: intake.IntentClassification{
+			Intent:         intake.IntentIgnore,
 			Confidence:     0.95,
-			EvidenceStatus: kernel.EvidenceSufficient,
+			EvidenceStatus: intake.EvidenceSufficient,
 		},
 	})
 	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
@@ -501,10 +503,10 @@ func TestServeDefersProgressCardPastStage2IgnoreAndMissingClue(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.SetIntentClassifier(staticVerdictClassifier{
-		verdict: kernel.IntentClassification{
-			Intent:         kernel.IntentTriage,
+		verdict: intake.IntentClassification{
+			Intent:         guard.IntentTriage,
 			Confidence:     0.92,
-			EvidenceStatus: kernel.EvidenceMissingKeyClue,
+			EvidenceStatus: intake.EvidenceMissingKeyClue,
 			MissingClues:   []string{"stacktrace"},
 		},
 	})
@@ -529,10 +531,10 @@ func TestServeDefersProgressCardPastStage2IgnoreAndMissingClue(t *testing.T) {
 
 	// 3. Stage-2 help_or_status & decision short-circuits must also leave zero orphan progress cards.
 	eng.SetIntentClassifier(staticVerdictClassifier{
-		verdict: kernel.IntentClassification{
-			Intent:         kernel.IntentHelpOrStatus,
+		verdict: intake.IntentClassification{
+			Intent:         intake.IntentHelpOrStatus,
 			Confidence:     0.96,
-			EvidenceStatus: kernel.EvidenceSufficient,
+			EvidenceStatus: intake.EvidenceSufficient,
 		},
 	})
 	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{
@@ -556,10 +558,10 @@ func TestServeDefersProgressCardPastStage2IgnoreAndMissingClue(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.SetIntentClassifier(staticVerdictClassifier{
-		verdict: kernel.IntentClassification{
-			Intent:         kernel.IntentTriage,
+		verdict: intake.IntentClassification{
+			Intent:         guard.IntentTriage,
 			Confidence:     0.96,
-			EvidenceStatus: kernel.EvidenceSufficient,
+			EvidenceStatus: intake.EvidenceSufficient,
 		},
 	})
 	handleServeChannelEvent(ctx, 5*time.Second, eng, pc, sdk.Event{

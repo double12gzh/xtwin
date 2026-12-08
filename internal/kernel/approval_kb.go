@@ -16,6 +16,8 @@ import (
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -39,8 +41,8 @@ func (e *Engine) buildKBPromoteRequest(apr store.Approval, payload ApprovalPaylo
 		ApprovalID:        apr.ID,
 		TargetFingerprint: apr.TargetFingerprint,
 		ActorID:           strings.TrimSpace(actorID),
-		VaultID:           nonEmpty(payload.Metadata[store.ApprovalMetaVaultID], nonEmpty(payload.Repo, apr.TargetAgent)),
-		DraftID:           nonEmpty(payload.Metadata[store.ApprovalMetaDraftID], payload.TaskID),
+		VaultID:           guard.NonEmpty(payload.Metadata[store.ApprovalMetaVaultID], guard.NonEmpty(payload.Repo, apr.TargetAgent)),
+		DraftID:           guard.NonEmpty(payload.Metadata[store.ApprovalMetaDraftID], payload.TaskID),
 		DraftRelPath:      strings.TrimSpace(payload.Metadata[store.ApprovalMetaDraftRelPath]),
 		TargetRelPath:     strings.TrimSpace(payload.Metadata[store.ApprovalMetaTargetRelPath]),
 		DraftSHA256:       strings.TrimSpace(payload.Metadata[store.ApprovalMetaDraftSHA256]),
@@ -66,7 +68,7 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 		return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("knowledge engine is disabled or kb_promote handler is not configured")
 	}
 
-	allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
+	allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == guard.MetaFlagTrue
 	req := e.buildKBPromoteRequest(apr, payload, act.ActorID, act.SelectedOption, allowOverwrite)
 
 	var promoteRes KBPromoteResult
@@ -81,7 +83,7 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 			store.ApprovalMetaTargetRelPath: req.TargetRelPath,
 			"target_fingerprint":            apr.TargetFingerprint,
 		}
-		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_promote", idemKey, effPayload, EffectRunOptions{
+		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_promote", idemKey, effPayload, execrt.EffectRunOptions{
 			MaxAttempts:       3,
 			AllowRetryDropped: true,
 		}, func(runCtx context.Context) (string, error) {
@@ -137,7 +139,7 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 		"approval.approve",
 		apr.ID,
 		"ok",
-		fmt.Sprintf("promoted draft %s to %s (%d links rewritten)", nonEmpty(promoteRes.DraftID, req.DraftID), nonEmpty(promoteRes.TargetRelPath, req.TargetRelPath), promoteRes.RewrittenFiles),
+		fmt.Sprintf("promoted draft %s to %s (%d links rewritten)", guard.NonEmpty(promoteRes.DraftID, req.DraftID), guard.NonEmpty(promoteRes.TargetRelPath, req.TargetRelPath), promoteRes.RewrittenFiles),
 		time.Since(start).Milliseconds(),
 	)
 	return sdk.ActionOutcome{
@@ -147,10 +149,10 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 		Theme:      "green",
 		Body: fmt.Sprintf(
 			"KB draft **%s** (`%s`) promoted to `%s` in vault `%s` by `%s` (%d file(s) wikilinks updated).",
-			nonEmpty(promoteRes.DraftID, req.DraftID),
-			nonEmpty(promoteRes.DraftRelPath, req.DraftRelPath),
-			nonEmpty(promoteRes.TargetRelPath, req.TargetRelPath),
-			nonEmpty(promoteRes.VaultID, req.VaultID),
+			guard.NonEmpty(promoteRes.DraftID, req.DraftID),
+			guard.NonEmpty(promoteRes.DraftRelPath, req.DraftRelPath),
+			guard.NonEmpty(promoteRes.TargetRelPath, req.TargetRelPath),
+			guard.NonEmpty(promoteRes.VaultID, req.VaultID),
 			act.ActorID,
 			promoteRes.RewrittenFiles,
 		),
@@ -165,7 +167,7 @@ func (e *Engine) buildKBGraduateRequest(apr store.Approval, payload ApprovalPayl
 	return KBGraduateRequest{
 		ApprovalID:     apr.ID,
 		ActorID:        strings.TrimSpace(actorID),
-		VaultID:        nonEmpty(payload.Metadata[store.ApprovalMetaVaultID], nonEmpty(payload.Repo, apr.TargetAgent)),
+		VaultID:        guard.NonEmpty(payload.Metadata[store.ApprovalMetaVaultID], guard.NonEmpty(payload.Repo, apr.TargetAgent)),
 		NoteID:         strings.TrimSpace(payload.Metadata[store.ApprovalMetaNoteID]),
 		RelPath:        strings.TrimSpace(payload.Metadata[store.ApprovalMetaNoteRelPath]),
 		NoteSHA256:     strings.TrimSpace(payload.Metadata[store.ApprovalMetaNoteSHA256]),
@@ -195,7 +197,7 @@ func (e *Engine) verifyKBGraduate(ctx context.Context, req KBGraduateRequest) er
 	if req.NoteSHA256 != "" {
 		sum := sha256.Sum256([]byte(req.Prompt))
 		actual := hex.EncodeToString(sum[:])
-		if !constantTimeEqualHex(req.NoteSHA256, actual) {
+		if !guard.ConstantTimeEqualHex(req.NoteSHA256, actual) {
 			return errcode.ErrFingerprintMismatch.WithMsg("kb_graduate payload content sha256 mismatch")
 		}
 	}
@@ -207,7 +209,7 @@ func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payl
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, err
 	}
-	allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == metaFlagTrue
+	allowOverwrite := act.Metadata != nil && act.Metadata[metaAllowOverwrite] == guard.MetaFlagTrue
 	req := e.buildKBGraduateRequest(apr, payload, act.ActorID, act.SelectedOption, allowOverwrite)
 
 	runGrad := func(runCtx context.Context) (KBGraduateResult, error) {
@@ -229,7 +231,7 @@ func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payl
 			store.ApprovalMetaPackSlug:    req.PackSlug,
 			"target_fingerprint":          apr.TargetFingerprint,
 		}
-		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_graduate", idemKey, effPayload, EffectRunOptions{
+		out, execErr := e.outbox.RunWithOptions(ctx, "approval.kb_graduate", idemKey, effPayload, execrt.EffectRunOptions{
 			MaxAttempts:       3,
 			AllowRetryDropped: true,
 		}, func(runCtx context.Context) (string, error) {
@@ -272,8 +274,8 @@ func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payl
 		}
 	}
 
-	targetDesc := nonEmpty(gradRes.TargetPath, nonEmpty(gradRes.PackDir, gradRes.RelPath))
-	summary := fmt.Sprintf("graduated note %s (%s) -> %s", nonEmpty(gradRes.RelPath, req.NoteID), nonEmpty(gradRes.ArchiveMode, "skill_pack"), nonEmpty(targetDesc, req.PackSlug))
+	targetDesc := guard.NonEmpty(gradRes.TargetPath, guard.NonEmpty(gradRes.PackDir, gradRes.RelPath))
+	summary := fmt.Sprintf("graduated note %s (%s) -> %s", guard.NonEmpty(gradRes.RelPath, req.NoteID), guard.NonEmpty(gradRes.ArchiveMode, "skill_pack"), guard.NonEmpty(targetDesc, req.PackSlug))
 	e.recordAudit(ctx, act.ActorID, "kb.graduate", apr.ID, "ok", summary, time.Since(start).Milliseconds())
 	return sdk.ActionOutcome{
 		ApprovalID: apr.ID,
@@ -282,9 +284,9 @@ func (e *Engine) executeKBGraduate(ctx context.Context, apr store.Approval, payl
 		Theme:      "green",
 		Body: fmt.Sprintf(
 			"Knowledge note `%s` archived (%s) to `%s` by `%s`.",
-			nonEmpty(req.RelPath, req.NoteID),
-			nonEmpty(gradRes.ArchiveMode, "skill_pack"),
-			nonEmpty(targetDesc, nonEmpty(gradRes.PackSlug, req.PackSlug)),
+			guard.NonEmpty(req.RelPath, req.NoteID),
+			guard.NonEmpty(gradRes.ArchiveMode, "skill_pack"),
+			guard.NonEmpty(targetDesc, guard.NonEmpty(gradRes.PackSlug, req.PackSlug)),
 			act.ActorID,
 		),
 	}, nil
@@ -300,11 +302,11 @@ func BuildKBApprovalCard(apr store.Approval, payload ApprovalPayload, confirmURL
 		}
 	}
 	if len(options) == 0 && strings.EqualFold(strings.TrimSpace(apr.Kind), ApprovalKindKBGraduate) {
-		kbDir := nonEmpty(payload.Metadata[kbMetaArchiveKBDir], "01-Project-Knowledge")
-		rbDir := nonEmpty(payload.Metadata[kbMetaArchiveRunbookDir], "02-Runbooks")
+		kbDir := guard.NonEmpty(payload.Metadata[kbMetaArchiveKBDir], "01-Project-Knowledge")
+		rbDir := guard.NonEmpty(payload.Metadata[kbMetaArchiveRunbookDir], "02-Runbooks")
 		skillOpt := "Update L1 Skill Reference"
-		if targetSkill := nonEmpty(payload.Metadata[kbMetaTargetSkill], payload.Metadata[store.ApprovalMetaPackSlug]); targetSkill != "" {
-			topic := nonEmpty(payload.Metadata[kbMetaTargetRefFile], "topic.md")
+		if targetSkill := guard.NonEmpty(payload.Metadata[kbMetaTargetSkill], payload.Metadata[store.ApprovalMetaPackSlug]); targetSkill != "" {
+			topic := guard.NonEmpty(payload.Metadata[kbMetaTargetRefFile], "topic.md")
 			skillOpt = fmt.Sprintf("Update L1 Skill Reference (%s/references/%s)", targetSkill, topic)
 		}
 		options = []string{
@@ -315,7 +317,7 @@ func BuildKBApprovalCard(apr store.Approval, payload ApprovalPayload, confirmURL
 	}
 
 	var summaryLines []string
-	if src := nonEmpty(payload.Metadata[store.ApprovalMetaNoteRelPath], payload.Metadata[store.ApprovalMetaDraftRelPath]); src != "" {
+	if src := guard.NonEmpty(payload.Metadata[store.ApprovalMetaNoteRelPath], payload.Metadata[store.ApprovalMetaDraftRelPath]); src != "" {
 		summaryLines = append(summaryLines, "Source: `"+src+"`")
 	}
 	if rawOverlaps := strings.TrimSpace(payload.Metadata[kbMetaSkillOverlapJSON]); rawOverlaps != "" {
@@ -329,7 +331,7 @@ func BuildKBApprovalCard(apr store.Approval, payload ApprovalPayload, confirmURL
 		}
 	}
 	if body := strings.TrimSpace(payload.Prompt); body != "" {
-		summaryLines = append(summaryLines, truncateRunes(body, 320))
+		summaryLines = append(summaryLines, guard.TruncateRunes(body, 320))
 	}
 
 	meta := map[string]string{}
@@ -347,7 +349,7 @@ func BuildKBApprovalCard(apr store.Approval, payload ApprovalPayload, confirmURL
 	if strings.TrimSpace(confirmURL) != "" {
 		meta[sdk.MetaKeyConfirmURL] = strings.TrimSpace(confirmURL)
 	}
-	question := nonEmpty(payload.Question, "Choose archival destination:")
+	question := guard.NonEmpty(payload.Question, "Choose archival destination:")
 	titlePrefix := "KB Graduation"
 	if strings.EqualFold(strings.TrimSpace(apr.Kind), ApprovalKindKBPromote) {
 		titlePrefix = "KB Draft Review"
@@ -375,7 +377,7 @@ func (e *Engine) DeliverKBApprovalCard(ctx context.Context, apr *store.Approval,
 	if strings.TrimSpace(apr.PayloadJSON) != "" {
 		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 	}
-	ch := e.Radar().ResolveChannelWithContext(ctx, nonEmpty(preferredChannel, apr.Channel))
+	ch := e.Radar().ResolveChannelWithContext(ctx, guard.NonEmpty(preferredChannel, apr.Channel))
 	if ch == nil {
 		return "", errcode.ErrConfigInvalid.WithMsg("no channel mounted to deliver KB approval card")
 	}
@@ -494,7 +496,7 @@ func validateKernelPackDir(pluginsDir, packSlug string, allowOverwrite, createDi
 func writeFallbackGraduatedPack(req KBGraduateRequest, fallbackTitle string) (KBGraduateResult, error) {
 	if req.NoteSHA256 != "" {
 		sum := sha256.Sum256([]byte(req.Prompt))
-		if !constantTimeEqualHex(req.NoteSHA256, hex.EncodeToString(sum[:])) {
+		if !guard.ConstantTimeEqualHex(req.NoteSHA256, hex.EncodeToString(sum[:])) {
 			return KBGraduateResult{}, errcode.ErrFingerprintMismatch.WithMsg("kb_graduate payload content sha256 mismatch")
 		}
 	}
@@ -508,7 +510,7 @@ func writeFallbackGraduatedPack(req KBGraduateRequest, fallbackTitle string) (KB
 		Version:     "0.1.0",
 		Kind:        sdk.PluginKindPack,
 		Transport:   sdk.TransportDeclarative,
-		Description: logger.RedactSecrets(nonEmpty(fallbackTitle, fmt.Sprintf("Graduated skill pack %s", req.PackSlug))),
+		Description: logger.RedactSecrets(guard.NonEmpty(fallbackTitle, fmt.Sprintf("Graduated skill pack %s", req.PackSlug))),
 		SkillFiles:  []string{"SKILL.md"},
 		AttachTo:    []string{"*"},
 	}

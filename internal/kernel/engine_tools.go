@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"github.com/double12gzh/xtwin/internal/kernel/tools"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -23,18 +24,18 @@ func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider
 			all = append(all, e.tools.skillRefs)
 		}
 		if searchStore, ok := e.store.(store.TaskAuditSearchStore); ok && !store.IsNil(searchStore) {
-			if tsp := NewTaskSearchToolProvider(searchStore); tsp != nil {
+			if tsp := tools.NewTaskSearchToolProvider(searchStore); tsp != nil {
 				all = append(all, tsp)
 			}
 		}
 		if schedStore, ok := e.store.(store.ScheduledActionStore); ok && !store.IsNil(schedStore) {
-			if stp := NewScheduleToolProvider(schedStore, e.store, e.router, e.cfg); stp != nil {
+			if stp := tools.NewScheduleToolProvider(schedStore, e.store, e.router, e.cfg); stp != nil {
 				all = append(all, stp)
 			}
 		}
 	}
 	all = append(all, extra...)
-	return ComposeToolProviders(all...)
+	return tools.ComposeToolProviders(all...)
 }
 
 // ResourceToolProvider returns the built-in resource__read_chunk ToolProvider when DataDir is configured.

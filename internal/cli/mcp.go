@@ -16,7 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/builtin"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -119,7 +119,7 @@ func (a *app) newMCPCmd() *cobra.Command {
 			defer deps.close()
 
 			serveCtx := attachCallerContextFromEnv(ctx, deps)
-			provider := scopeProviderFromFlags(deps.toolProvider(), serveToolsAllow, os.Getenv(kernel.EnvMCPTools))
+			provider := scopeProviderFromFlags(deps.toolProvider(), serveToolsAllow, os.Getenv(execrt.EnvMCPTools))
 			return serveMCPStdio(serveCtx, cmd.InOrStdin(), cmd.OutOrStdout(), provider)
 		},
 	}
@@ -158,20 +158,20 @@ func attachCallerContextFromEnv(ctx context.Context, deps *runtimeDeps) context.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tok := strings.TrimSpace(os.Getenv(kernel.EnvCallerToken))
-	envAgent := strings.TrimSpace(os.Getenv(kernel.EnvCallerAgent))
+	tok := strings.TrimSpace(os.Getenv(execrt.EnvCallerToken))
+	envAgent := strings.TrimSpace(os.Getenv(execrt.EnvCallerAgent))
 	if envAgent == "" {
 		envAgent = strings.TrimSpace(os.Getenv("XTWIN_AGENT"))
 	}
 	if tok != "" {
-		ctx = kernel.WithCallerToken(ctx, tok)
+		ctx = execrt.WithCallerToken(ctx, tok)
 		var dataDir string
 		if deps != nil && deps.cfg != nil {
 			dataDir = deps.cfg.Workspace.DataDir
 		}
-		if key, err := kernel.ResolveCallerHMACKey(dataDir); err == nil {
-			ctx = kernel.WithCallerHMACKey(ctx, key)
-			if claims, vErr := kernel.VerifyCallerToken(key, tok, time.Now().UTC()); vErr == nil {
+		if key, err := execrt.ResolveCallerHMACKey(dataDir); err == nil {
+			ctx = execrt.WithCallerHMACKey(ctx, key)
+			if claims, vErr := execrt.VerifyCallerToken(key, tok, time.Now().UTC()); vErr == nil {
 				if envAgent != "" {
 					ctx = sdk.WithAgentName(ctx, envAgent)
 				} else {

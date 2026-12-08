@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
-	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -56,7 +56,7 @@ type RouteEvalCaseOutcome struct {
 	MatchedLayer string                   `json:"matched_layer,omitempty"`
 	MatchedRule  string                   `json:"matched_rule,omitempty"`
 	LatencyUS    int64                    `json:"latency_us"`
-	Result       kernel.RouteDryRunResult `json:"result"`
+	Result       intake.RouteDryRunResult `json:"result"`
 }
 
 func (a *app) newRouteCmd() *cobra.Command {
@@ -97,14 +97,14 @@ func (a *app) newRouteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			router := kernel.NewRouter(&cfgCopy)
+			router := intake.NewRouter(&cfgCopy)
 			if host != nil {
 				router.RegisterAgents(host.DeclarativeAgents())
 			}
 
-			var classifier kernel.IntentClassifier
+			var classifier intake.IntentClassifier
 			if liveClassifier && cfgCopy.Admission.Classifier.Enabled {
-				classifier = kernel.NewHTTPIntentClassifier(cfgCopy.Admission.Classifier)
+				classifier = intake.NewHTTPIntentClassifier(cfgCopy.Admission.Classifier)
 			}
 
 			outcomes := make([]RouteEvalCaseOutcome, 0, len(cases))
@@ -113,8 +113,8 @@ func (a *app) newRouteCmd() *cobra.Command {
 
 			agentLabels := make(map[string]struct{})
 			decisionLabels := map[string]struct{}{
-				kernel.AdmissionDecisionAllow:  {},
-				kernel.AdmissionDecisionIgnore: {},
+				intake.AdmissionDecisionAllow:  {},
+				intake.AdmissionDecisionIgnore: {},
 			}
 			type labelPair struct {
 				expected string
@@ -146,7 +146,7 @@ func (a *app) newRouteCmd() *cobra.Command {
 					Text:     tc.Text,
 					Metadata: meta,
 				}
-				res, dryErr := kernel.EvaluateRouteDryRun(ctx, cfgCopy, router, host, classifier, ev)
+				res, dryErr := intake.EvaluateRouteDryRun(ctx, cfgCopy, router, host, classifier, ev)
 				if dryErr != nil {
 					return dryErr
 				}
@@ -156,13 +156,13 @@ func (a *app) newRouteCmd() *cobra.Command {
 					if res.Allowed != *tc.ExpectedAllowed {
 						mismatches = append(mismatches, fmt.Sprintf("allowed: expected %v, got %v (%s)", *tc.ExpectedAllowed, res.Allowed, res.Decision))
 					}
-					expDec := kernel.AdmissionDecisionIgnore
+					expDec := intake.AdmissionDecisionIgnore
 					if *tc.ExpectedAllowed {
-						expDec = kernel.AdmissionDecisionAllow
+						expDec = intake.AdmissionDecisionAllow
 					}
-					actDec := kernel.AdmissionDecisionIgnore
+					actDec := intake.AdmissionDecisionIgnore
 					if res.Allowed {
-						actDec = kernel.AdmissionDecisionAllow
+						actDec = intake.AdmissionDecisionAllow
 					}
 					decisionPairs = append(decisionPairs, labelPair{expected: expDec, actual: actDec})
 				}
