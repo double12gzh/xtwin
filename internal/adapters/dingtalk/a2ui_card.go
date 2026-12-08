@@ -1029,8 +1029,8 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 			LongText:     true,
 		}
 	}
-	md := buildApprovalMarkdown(card)
-	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, card.ApprovalID, title, md, buttons, field, true, false)
+	body := buildApprovalCaptionBody(card)
+	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, card.ApprovalID, title, body, buttons, field, true, true)
 }
 
 // UpdateCallbackCard implements sdk.InteractiveChannel via `dws chat message update-a2ui-card`.
@@ -1040,8 +1040,10 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 		return nil
 	}
 	flowStatus := flowStatusFinish
+	statusEmoji := "✅"
 	if strings.EqualFold(outcome.Status, "error") {
 		flowStatus = flowStatusError
+		statusEmoji = "⚠️"
 	}
 	state, found := c.ensureCardPool().markFinished(lookup, flowStatus)
 	bizID := nonEmpty(state.BizID, strings.TrimSpace(callbackToken))
@@ -1054,7 +1056,11 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 	}
 	title := nonEmpty(outcome.Title, fmt.Sprintf("Resolved | %s", outcome.ApprovalID))
 	c.recordSentCardTitle(title)
-	contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(surfaceID, title, nonEmpty(outcome.Body, outcome.Status), nil))
+	rawBody := strings.TrimSpace(nonEmpty(outcome.Body, outcome.Status))
+	if rawBody != "" && !strings.HasPrefix(rawBody, statusEmoji) && !strings.HasPrefix(rawBody, "✅") && !strings.HasPrefix(rawBody, "⚠️") {
+		rawBody = statusEmoji + " " + rawBody
+	}
+	contentJSON, err := EncodeA2UIMessages(buildDeltaA2UICardMessagesWithField(surfaceID, title, rawBody, nil, nil, true))
 	if err != nil {
 		return err
 	}
@@ -1074,8 +1080,8 @@ func (c *Channel) StartProgress(ctx context.Context, ev sdk.Event, agentName, su
 	}
 	surfaceID := "xtwin-prog-" + sanitizeSurfaceID(nonEmpty(ev.RequestID, ev.ID))
 	title := fmt.Sprintf("Working | %s", nonEmpty(agentName, "agent"))
-	body := fmt.Sprintf("Processing request: %s", nonEmpty(summary, "running..."))
-	return c.sendAndTrackA2UICard(ctx, target, surfaceID, "", title, body, nil)
+	body := fmt.Sprintf("⏳ Processing request: %s", nonEmpty(summary, "running..."))
+	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, "", title, body, nil, nil, false, true)
 }
 
 // FinishProgress implements sdk.ProgressChannel via `dws chat message update-a2ui-card` with FINISH or ERROR.
@@ -1085,10 +1091,12 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 		return nil
 	}
 	flowStatus := flowStatusFinish
+	statusEmoji := "✅"
 	title := fmt.Sprintf("Completed | %s", nonEmpty(agentName, res.AgentName))
 	body := strings.TrimSpace(res.Output)
 	if dispatchErr != nil {
 		flowStatus = flowStatusError
+		statusEmoji = "⚠️"
 		title = fmt.Sprintf("Failed | %s", nonEmpty(agentName, "agent"))
 		if body == "" {
 			body = logger.RedactSecrets(dispatchErr.Error())
@@ -1097,6 +1105,9 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 	if body == "" {
 		body = "Done."
 	}
+	if !strings.HasPrefix(body, "✅") && !strings.HasPrefix(body, "⚠️") && !strings.HasPrefix(body, "⏳") && !strings.HasPrefix(body, "ℹ️") {
+		body = statusEmoji + " " + body
+	}
 	c.recordSentCardTitle(title)
 
 	state, found := c.ensureCardPool().markFinished(bizID, flowStatus)
@@ -1104,7 +1115,7 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 	if !found || surfaceID == "" {
 		surfaceID = "xtwin-prog-" + sanitizeSurfaceID(bizID)
 	}
-	contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(surfaceID, title, body, nil))
+	contentJSON, err := EncodeA2UIMessages(buildDeltaA2UICardMessagesWithField(surfaceID, title, body, nil, nil, true))
 	if err != nil {
 		return err
 	}
@@ -1207,10 +1218,6 @@ func (c *Channel) sendMenuCardWithOptions(ctx context.Context, threadID, existin
 		c.recordMenuRevision(bizID, revision)
 	}
 	return bizID, err
-}
-
-func (c *Channel) sendAndTrackA2UICard(ctx context.Context, threadID, surfaceID, approvalID, title, markdownBody string, buttons []CardButtonSpec) (string, error) {
-	return c.sendAndTrackA2UICardWithField(ctx, threadID, surfaceID, approvalID, title, markdownBody, buttons, nil, false, false)
 }
 
 func buildInitialAckDeltaMessages(surfaceID, title string) []map[string]any {
@@ -1373,27 +1380,28 @@ func extractA2UIBizID(res map[string]any) string {
 	return firstMapString(containers, "bizId", metaKeyBizID, "cardBizId", "outTrackId")
 }
 
-func buildApprovalMarkdown(card sdk.ApprovalCard) string {
+func buildApprovalCaptionBody(card sdk.ApprovalCard) string {
 	view := sdk.BuildApprovalCardView(card)
-	lines := []string{
-		fmt.Sprintf("**%s**: `%s`", view.IDLabel, view.IDValue),
-		fmt.Sprintf("**Subject**: %s", view.Subject),
-	}
+	metaLine := fmt.Sprintf("%s: %s", view.IDLabel, view.IDValue)
 	if view.AgentName != "" {
-		lines = append(lines, fmt.Sprintf("**Agent**: `%s`", view.AgentName))
+		metaLine += " · 智能体: " + view.AgentName
+	}
+	lines := []string{
+		metaLine,
+		"主题: " + view.Subject,
 	}
 	if view.SourceURL != "" {
-		lines = append(lines, fmt.Sprintf("**Source**: %s", view.SourceURL))
+		lines = append(lines, "来源: "+view.SourceURL)
 	}
 	if view.OriginalText != "" {
-		lines = append(lines, "", "**Original Message**:", "> "+view.OriginalText)
+		lines = append(lines, "", "原消息: "+view.OriginalText)
 	}
 	if view.Question != "" {
-		lines = append(lines, "", "**Question**: "+view.Question)
+		lines = append(lines, "", "问题: "+view.Question)
 	}
 	if view.Summary != "" {
 		if view.IsDraftReply {
-			lines = append(lines, "", "**Proposed Reply**:", view.Summary)
+			lines = append(lines, "", "建议回复:", view.Summary)
 		} else {
 			lines = append(lines, "", view.Summary)
 		}

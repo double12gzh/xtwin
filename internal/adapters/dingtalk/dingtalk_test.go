@@ -2619,4 +2619,14 @@ func TestDingTalkDropsRobotSendTypeAndExternalO2ODirectMessages(t *testing.T) {
 	if ev, ok := ch.AcceptInboundEvent(ctx, dynamicCardEcho); ok {
 		t.Fatalf("expected dynamic sent A2UI card title echo dropped, got ev=%+v", ev)
 	}
+
+	// 8. Unexpanded ${...} placeholder in OwnerDMConversationID must be ignored rather than dropping real DMs.
+	chPlaceholder := NewChannel(config.DingTalkChannelConfig{
+		Enabled:               true,
+		OwnerDMConversationID: "${DINGTALK_OWNER_DM_CONVERSATION_ID}",
+	})
+	chPlaceholder.SetOwnerIDs([]string{"DdOwner01"})
+	if ev, ok := chPlaceholder.AcceptInboundEvent(ctx, ownerSelf); !ok || ev.ActorID != "DdOwner01" {
+		t.Fatalf("expected unexpanded OwnerDMConversationID placeholder to allow owner self-DM, got ok=%v ev=%+v", ok, ev)
+	}
 }

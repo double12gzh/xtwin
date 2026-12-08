@@ -319,12 +319,20 @@ func (c *Channel) SetPollStatePath(path string) {
 	}
 }
 
+func isUnexpandedEnvPlaceholder(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return strings.HasPrefix(trimmed, "${") && strings.HasSuffix(trimmed, "}")
+}
+
 // SetOwnerDMConversationID configures an explicit owner self-DM conversation ID for `poll-owner-dm`.
 func (c *Channel) SetOwnerDMConversationID(cid string) {
 	if c == nil {
 		return
 	}
 	trimmed := strings.TrimSpace(cid)
+	if isUnexpandedEnvPlaceholder(trimmed) {
+		return
+	}
 	c.pollMu.Lock()
 	st := c.ensurePollStateLocked()
 	if trimmed != "" {
@@ -341,7 +349,7 @@ func (c *Channel) SetAliasGroups(groups map[string][]string) {
 	cloned := make(map[string][]string, len(groups))
 	for rawCID, aliases := range groups {
 		cid := strings.TrimSpace(rawCID)
-		if cid == "" || strings.HasPrefix(cid, "dm:") || (strings.HasPrefix(cid, "${") && strings.HasSuffix(cid, "}")) {
+		if cid == "" || strings.HasPrefix(cid, "dm:") || isUnexpandedEnvPlaceholder(cid) {
 			continue
 		}
 		norm := normalizeAliasList(aliases)
@@ -446,7 +454,7 @@ func (c *Channel) effectiveAliasGroupMap() map[string][]string {
 	addMap := func(src map[string][]string) {
 		for rawCID, aliases := range src {
 			cid := strings.TrimSpace(rawCID)
-			if cid == "" || strings.HasPrefix(cid, "dm:") {
+			if cid == "" || strings.HasPrefix(cid, "dm:") || isUnexpandedEnvPlaceholder(cid) {
 				continue
 			}
 			combined := make([]string, 0, len(aliases)+len(c.cfg.GlobalMentionAliases))
@@ -954,6 +962,9 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 	c.pollMu.Lock()
 	st := c.ensurePollStateLocked()
 	ownerDMCID := strings.TrimSpace(c.cfg.OwnerDMConversationID)
+	if isUnexpandedEnvPlaceholder(ownerDMCID) {
+		ownerDMCID = ""
+	}
 	if ownerDMCID == "" {
 		ownerDMCID = strings.TrimSpace(st.OwnerDMCID)
 	}

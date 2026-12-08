@@ -1910,7 +1910,7 @@ func (c *Channel) shouldDropExternalDirectMessage(raw map[string]any, ev sdk.Eve
 	if !c.isConfiguredOwnerEvent(raw, ev) {
 		return true
 	}
-	if ownerDMCID := strings.TrimSpace(c.cfg.OwnerDMConversationID); ownerDMCID != "" {
+	if ownerDMCID := strings.TrimSpace(c.cfg.OwnerDMConversationID); ownerDMCID != "" && !isUnexpandedEnvPlaceholder(ownerDMCID) {
 		convID := strings.TrimSpace(ev.ThreadID)
 		if convID == "" && ev.Metadata != nil {
 			convID = strings.TrimSpace(ev.Metadata[metaKeyConversationID])
