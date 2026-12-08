@@ -1,0 +1,386 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+// Validate checks critical configuration invariants.
+func (c *Config) Validate() error {
+	switch c.Gate.Mode {
+	case GateAuto, GateAutoLowRisk, GateAllManual:
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported gate.mode %q (expected AUTO, AUTO_LOW_RISK, or ALL_MANUAL)", c.Gate.Mode))
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Executor.RenderMode)) {
+	case "", "markdown", "compact":
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.render_mode %q is invalid (expected markdown or compact)", c.Executor.RenderMode))
+	}
+	if len(c.Agents) == 0 {
+		return errcode.ErrConfigInvalid.WithMsg("at least one agent must be configured under agents")
+	}
+	if _, ok := c.Agents[c.Roles.Default]; !ok {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("roles.default %q does not exist in agents", c.Roles.Default))
+	}
+	for name, agent := range c.Agents {
+		switch strings.ToLower(strings.TrimSpace(agent.AdmissionMode)) {
+		case "", AdmissionModeAuto, AdmissionModeObserve:
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("agents.%s.admission_mode %q is invalid (expected auto or observe)", name, agent.AdmissionMode))
+		}
+		for i, kw := range agent.MatchKeywords {
+			if _, err := regexp.Compile(kw); err != nil {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("agents.%s.match_keywords[%d] invalid RE2 regex %q: %v", name, i, kw, err)).Wrap(err)
+			}
+		}
+	}
+	for pIdx, pm := range c.Plugins {
+		for i, kw := range pm.MatchKeywords {
+			if _, err := regexp.Compile(kw); err != nil {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("plugins[%d].match_keywords[%d] invalid RE2 regex %q: %v", pIdx, i, kw, err)).Wrap(err)
+			}
+		}
+	}
+	if err := c.validateAdmission(); err != nil {
+		return err
+	}
+	if err := c.validateOutbox(); err != nil {
+		return err
+	}
+	if err := c.validateRepos(); err != nil {
+		return err
+	}
+	if c.Channels.Feishu != nil && c.Channels.Feishu.ContextWindowMessages < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("channels.feishu.context_window_messages must be >= 0")
+	}
+	if c.Channels.DingTalk != nil {
+		if c.Channels.DingTalk.ContextWindowMessages < 0 {
+			return errcode.ErrConfigInvalid.WithMsg("channels.dingtalk.context_window_messages must be >= 0")
+		}
+		if err := validatePositiveDuration("channels.dingtalk.max_command_age", c.Channels.DingTalk.MaxCommandAge); err != nil {
+			return err
+		}
+		if err := validateOptionalStreamDuration("channels.dingtalk.stream_idle_timeout", c.Channels.DingTalk.StreamIdleTimeout); err != nil {
+			return err
+		}
+		if err := validateOptionalStreamDuration("channels.dingtalk.stream_max_age", c.Channels.DingTalk.StreamMaxAge); err != nil {
+			return err
+		}
+	}
+	if c.Channels.DingTalkBroadcast != nil {
+		if err := validatePositiveDuration("channels.dingtalk_broadcast.timeout", c.Channels.DingTalkBroadcast.Timeout); err != nil {
+			return err
+		}
+	}
+	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
+		return err
+	}
+	for i, raw := range c.Scheduler.SLAReminderIntervals {
+		field := fmt.Sprintf("scheduler.sla_reminder_intervals[%d]", i)
+		if strings.TrimSpace(raw) == "" {
+			return errcode.ErrConfigInvalid.WithMsg(field + " must not be empty")
+		}
+		if err := validatePositiveDuration(field, raw); err != nil {
+			return err
+		}
+	}
+	if pubURL := strings.TrimSpace(c.Web.PublicURL); pubURL != "" {
+		u, uErr := url.Parse(pubURL)
+		if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.public_url %q must be a valid http:// or https:// URL", c.Web.PublicURL))
+		}
+	}
+	for i, h := range c.Web.ExpectedHosts {
+		if strings.Contains(h, "://") || strings.ContainsAny(h, "/?#@ \t\r\n") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.expected_hosts[%d] %q must be a host or host:port without URL scheme or path", i, h))
+		}
+	}
+	for srcName, wh := range c.Web.Webhooks {
+		switch strings.ToLower(strings.TrimSpace(wh.AdmissionMode)) {
+		case "", AdmissionModeAuto, AdmissionModeObserve:
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.webhooks.%s.admission_mode %q is invalid (expected auto or observe)", srcName, wh.AdmissionMode))
+		}
+	}
+	for nodeName, rn := range c.RemoteNodes {
+		hasRoots := strings.TrimSpace(rn.AllowedRoot) != "" || rn.HasDualRoots()
+		if !hasRoots && len(rn.Command) == 0 {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root or allowed_repo_roots/allowed_worktree_roots", nodeName))
+		}
+		if strings.HasPrefix(strings.TrimSpace(rn.Host), "-") || strings.HasPrefix(strings.TrimSpace(rn.User), "-") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not start with '-'", nodeName))
+		}
+		if strings.HasPrefix(strings.TrimSpace(rn.ControlPath), "-") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.control_path must not start with '-'", nodeName))
+		}
+	}
+	if err := c.validateStore(); err != nil {
+		return err
+	}
+	return c.validateKnowledge()
+}
+
+var reSQLIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+func (c *Config) validateStore() error {
+	switch strings.ToLower(strings.TrimSpace(c.Store.Driver)) {
+	case "", StoreDriverSQLite, StoreDriverPostgres:
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported store.driver %q (expected sqlite or postgres)", c.Store.Driver))
+	}
+	if c.Store.MaxOpenConns < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("store.max_open_conns must be >= 0")
+	}
+	if c.Store.MaxIdleConns < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("store.max_idle_conns must be >= 0")
+	}
+	if ch := strings.TrimSpace(c.Store.NotifyChannel); ch != "" && !reSQLIdent.MatchString(ch) {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("store.notify_channel %q must be a valid SQL identifier", ch))
+	}
+	return nil
+}
+
+func (c *Config) validateAdmission() error {
+	if c.Admission.MinLength != nil && *c.Admission.MinLength < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.min_length must be >= 0")
+	}
+	if c.Admission.MaxInlineChars < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.max_inline_chars must be >= 0")
+	}
+	if sw := strings.ToLower(strings.TrimSpace(c.Admission.StormWindow)); sw != "" && !isDisabledDurationToken(sw) {
+		if _, err := time.ParseDuration(sw); err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.storm_window invalid duration %q: %v", c.Admission.StormWindow, err)).Wrap(err)
+		}
+	}
+	for i, pat := range c.Admission.IgnorePatterns {
+		if _, err := regexp.Compile(pat); err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)
+		}
+	}
+	if _, ok := NormalizeClassifierProtocol(c.Admission.Classifier.Protocol); !ok {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.classifier.protocol %q is unsupported (use auto, openai-completions, openai-responses, or anthropic-messages)", c.Admission.Classifier.Protocol))
+	}
+	if err := validatePositiveDuration("admission.classifier.timeout", c.Admission.Classifier.Timeout); err != nil {
+		return err
+	}
+	if err := validateOptionalStreamDuration("admission.classifier.cache_ttl", c.Admission.Classifier.CacheTTL); err != nil {
+		return err
+	}
+	if c.Admission.Classifier.CacheSize < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.classifier.cache_size must be >= 0")
+	}
+	if c.Admission.Classifier.ConfidenceThreshold < 0 || c.Admission.Classifier.ConfidenceThreshold > 1 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.classifier.confidence_threshold must be between 0 and 1")
+	}
+	effVis := c.Vision
+	if !effVis.Enabled && c.Admission.Vision != nil {
+		effVis = *c.Admission.Vision
+	}
+	if effVis.MaxImages < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("vision.max_images must be >= 0")
+	}
+	if effVis.MaxImageBytes < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("vision.max_image_bytes must be >= 0")
+	}
+	return validatePositiveDuration("vision.timeout", effVis.Timeout)
+}
+
+func (c *Config) validateOutbox() error {
+	if err := validatePositiveDuration("outbox.dedup_ttl", c.Outbox.DedupTTL); err != nil {
+		return err
+	}
+	if err := validatePositiveDuration("outbox.deferred_ttl", c.Outbox.DeferredTTL); err != nil {
+		return err
+	}
+	if c.Outbox.DeferredMaxItems < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("outbox.deferred_max_items must be >= 0")
+	}
+	if c.Outbox.RetentionDays < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("outbox.retention_days must be >= 0")
+	}
+	return nil
+}
+
+func (c *Config) validateRepos() error {
+	for name, repo := range c.Repos {
+		forge := strings.ToLower(strings.TrimSpace(repo.Forge))
+		switch forge {
+		case "", ForgeGitHub, ForgeGitCode, ForgeGitLab:
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.forge %q is unsupported (expected github, gitcode, or gitlab)", name, repo.Forge))
+		}
+		allowedSet := make(map[string]struct{}, len(repo.AllowedBases))
+		for _, rawBase := range repo.AllowedBases {
+			b := strings.TrimSpace(rawBase)
+			if !isValidRepoBranchName(b) {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.allowed_bases contains invalid branch name %q", name, rawBase))
+			}
+			allowedSet[b] = struct{}{}
+		}
+		if def := strings.TrimSpace(repo.DefaultBranch); def != "" && len(allowedSet) > 0 {
+			if _, ok := allowedSet[def]; !ok {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.default_branch %q must be included in allowed_bases", name, repo.DefaultBranch))
+			}
+		}
+		seenCtx := make(map[string]string, len(repo.ContextRules))
+		for _, rule := range repo.ContextRules {
+			ctxKey := strings.TrimSpace(rule.Context)
+			base := strings.TrimSpace(rule.Base)
+			if ctxKey == "" {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules contains empty context", name))
+			}
+			if !isValidRepoBranchName(base) {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules[%q] has invalid base branch %q", name, ctxKey, rule.Base))
+			}
+			if len(allowedSet) > 0 {
+				if _, ok := allowedSet[base]; !ok {
+					return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules[%q] base %q must be included in allowed_bases", name, ctxKey, base))
+				}
+			}
+			if prev, dup := seenCtx[ctxKey]; dup && prev != base {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("repos.%s.context_rules has conflicting bases for context %q", name, ctxKey))
+			}
+			seenCtx[ctxKey] = base
+		}
+	}
+	return nil
+}
+
+var repoBranchNamePattern = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,200}$`)
+
+func isValidRepoBranchName(name string) bool {
+	if name == "" ||
+		strings.Contains(name, "..") ||
+		strings.Contains(name, "//") ||
+		strings.Contains(name, "@{") ||
+		strings.HasPrefix(name, "/") ||
+		strings.HasPrefix(name, "-") ||
+		strings.HasPrefix(name, ".") ||
+		strings.HasSuffix(name, "/") ||
+		strings.HasSuffix(name, ".") ||
+		strings.HasSuffix(name, ".lock") {
+		return false
+	}
+	return repoBranchNamePattern.MatchString(name)
+}
+
+func (c *Config) validateKnowledge() error {
+	if c.Knowledge.Inject.TopK < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge.inject.top_k must be >= 0")
+	}
+	if c.Knowledge.Inject.MaxChars < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge.inject.max_chars must be >= 0")
+	}
+	if err := validatePositiveDuration("knowledge.embedding.timeout", c.Knowledge.Embedding.Timeout); err != nil {
+		return err
+	}
+	if c.Knowledge.Enabled && len(c.Knowledge.Vaults) == 0 {
+		return errcode.ErrConfigInvalid.WithMsg("knowledge.vaults must define at least one vault when knowledge.enabled is true")
+	}
+	seenIDs := make(map[string]struct{}, len(c.Knowledge.Vaults))
+	for i, v := range c.Knowledge.Vaults {
+		id := strings.TrimSpace(v.ID)
+		if id == "" {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].id must not be empty", i))
+		}
+		if _, dup := seenIDs[id]; dup {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].id %q is duplicated", i, id))
+		}
+		seenIDs[id] = struct{}{}
+
+		mode := strings.ToLower(strings.TrimSpace(v.Mode))
+		switch mode {
+		case VaultModeLocal:
+			if c.Knowledge.Enabled && strings.TrimSpace(v.RootPath) == "" {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].root_path must not be empty for local mode", i))
+			}
+		case VaultModeGit:
+			if c.Knowledge.Enabled && strings.TrimSpace(v.GitRemoteURL) == "" {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].git_remote_url must not be empty for git mode", i))
+			}
+			ws := strings.ToLower(strings.TrimSpace(v.GitWriteStrategy))
+			switch ws {
+			case "", GitWritePRBranch, GitWriteDirectPush, GitWriteReadonly:
+			default:
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].git_write_strategy %q is invalid (expected pr_branch, direct_push, or readonly)", i, v.GitWriteStrategy))
+			}
+		default:
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("knowledge.vaults[%d].mode %q is invalid (expected local or git)", i, v.Mode))
+		}
+	}
+	return nil
+}
+
+func validatePositiveDuration(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q is not a valid duration: %v", field, raw, err)).Wrap(err)
+	}
+	if d <= 0 {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q must be > 0", field, raw))
+	}
+	return nil
+}
+
+func validateOptionalStreamDuration(field, raw string) error {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || isDisabledDurationToken(s) {
+		return nil
+	}
+	if _, err := time.ParseDuration(s); err != nil {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q is not a valid duration: %v", field, raw, err)).Wrap(err)
+	}
+	return nil
+}
+
+// ValidateAgentSoulFragments checks all configured workspace agent SOUL.md files for invalid, missing,
+// or symlinked {{fragment:<name>}} directives and returns human-readable error descriptions.
+func (c *Config) ValidateAgentSoulFragments() []string {
+	if c == nil || len(c.Agents) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.Agents))
+	for name := range c.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var problems []string
+	for _, name := range names {
+		ag := c.Agents[name]
+		if strings.TrimSpace(ag.SoulFile) == "" {
+			continue
+		}
+		b, err := os.ReadFile(ag.SoulFile) // #nosec G304 -- workspace-scoped agent persona file
+		if err != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" || !strings.Contains(s, "{{fragment:") {
+			continue
+		}
+		var fragDirs []string
+		if strings.TrimSpace(c.WorkspaceRoot) != "" {
+			fragDirs = append(fragDirs, filepath.Join(c.WorkspaceRoot, "agents", "fragments"))
+		} else {
+			fragDirs = append(fragDirs, filepath.Join(filepath.Dir(filepath.Dir(ag.SoulFile)), "fragments"))
+		}
+		if _, expErr := ExpandPromptFragments(s, fragDirs...); expErr != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", name, expErr))
+		}
+	}
+	return problems
+}

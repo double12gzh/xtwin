@@ -1,0 +1,242 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
+)
+
+func resolvePaths(workspaceDir, explicitConfigPath string) (cfgPath, wsRoot string, err error) {
+	if explicit := strings.TrimSpace(explicitConfigPath); explicit != "" {
+		absCfg, absErr := filepath.Abs(explicit)
+		if absErr != nil {
+			return "", "", errcode.ErrParamInvalid.Wrap(absErr)
+		}
+		if ws := strings.TrimSpace(workspaceDir); ws != "" {
+			absWS, wsErr := filepath.Abs(ws)
+			if wsErr != nil {
+				return "", "", errcode.ErrParamInvalid.Wrap(wsErr)
+			}
+			return absCfg, absWS, nil
+		}
+		return absCfg, filepath.Dir(absCfg), nil
+	}
+
+	ws := strings.TrimSpace(workspaceDir)
+	if ws == "" {
+		ws = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
+	}
+	if ws == "" {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil {
+			return "", "", errcode.ErrInternal.Wrap(wdErr)
+		}
+		ws = wd
+	}
+	absWS, absErr := filepath.Abs(ws)
+	if absErr != nil {
+		return "", "", errcode.ErrParamInvalid.Wrap(absErr)
+	}
+	for _, candidate := range []string{"config.yaml", "config.yml", filepath.Join("config", "config.yaml")} {
+		p := filepath.Join(absWS, candidate)
+		if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
+			return p, absWS, nil
+		}
+	}
+	return filepath.Join(absWS, "config.yaml"), absWS, nil
+}
+
+func applyEnvOverrides(cfg *Config) {
+	if owners := strings.TrimSpace(os.Getenv("XTWIN_OWNER_IDS")); owners != "" {
+		cfg.Gate.OwnerIDs = ParseCSV(owners)
+	}
+	if dmThread := strings.TrimSpace(os.Getenv("XTWIN_OWNER_DM_THREAD_ID")); dmThread != "" {
+		cfg.Gate.OwnerDMThreadID = dmThread
+	}
+	if mode := strings.TrimSpace(os.Getenv("XTWIN_GATE_MODE")); mode != "" {
+		cfg.Gate.Mode = strings.ToUpper(mode)
+	}
+	if execType := strings.TrimSpace(os.Getenv("XTWIN_EXECUTOR_TYPE")); execType != "" {
+		cfg.Executor.Type = strings.ToLower(execType)
+	}
+	if storeDriver := strings.TrimSpace(os.Getenv("XTWIN_STORE_DRIVER")); storeDriver != "" {
+		cfg.Store.Driver = strings.ToLower(storeDriver)
+	}
+	if cfg.Channels.Feishu != nil {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" {
+			cfg.Channels.Feishu.AppID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_BOT_OPEN_ID")); v != "" {
+			cfg.Channels.Feishu.BotOpenID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_TENANT_DOMAIN")); v != "" {
+			cfg.Channels.Feishu.TenantDomain = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_CHAT_ID")); v != "" {
+			cfg.Channels.Feishu.DefaultChatID = v
+		} else if v := strings.TrimSpace(os.Getenv("FEISHU_GROUP_CHAT_ID")); v != "" && cfg.Channels.Feishu.DefaultChatID == "" {
+			cfg.Channels.Feishu.DefaultChatID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("LARK_CLI_COMMAND")); v != "" {
+			cfg.Channels.Feishu.CLIBin = v
+		}
+	}
+	if cfg.Channels.Telegram != nil {
+		if v := strings.TrimSpace(os.Getenv("TELEGRAM_DEFAULT_CHAT_ID")); v != "" {
+			cfg.Channels.Telegram.DefaultChatID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")); v != "" {
+			cfg.Channels.Telegram.APIBase = v
+		}
+	}
+	if cfg.Channels.DingTalk != nil {
+		if v := strings.TrimSpace(os.Getenv("DWS_CLI_COMMAND")); v != "" {
+			cfg.Channels.DingTalk.CLIBin = v
+		}
+		if v := strings.TrimSpace(os.Getenv("DWS_PROFILE")); v != "" {
+			cfg.Channels.DingTalk.Profile = v
+		}
+		if v := strings.TrimSpace(os.Getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" {
+			cfg.Channels.DingTalk.DefaultChatID = v
+		}
+	}
+	if cfg.Trackers.FeishuBase != nil {
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" {
+			cfg.Trackers.FeishuBase.BaseToken = v
+		}
+		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_TABLE_ID")); v != "" {
+			cfg.Trackers.FeishuBase.TableID = v
+		}
+	}
+	if cfg.Executors.Multica != nil {
+		if v := strings.TrimSpace(os.Getenv("MULTICA_PROFILE")); v != "" {
+			cfg.Executors.Multica.Profile = v
+		}
+		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_ID")); v != "" {
+			cfg.Executors.Multica.WorkspaceID = v
+		}
+		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_SLUG")); v != "" {
+			cfg.Executors.Multica.WorkspaceSlug = v
+		}
+		if v := strings.TrimSpace(os.Getenv("MULTICA_CLI_COMMAND")); v != "" {
+			cfg.Executors.Multica.CLIBin = v
+		}
+	}
+	for name, rn := range cfg.RemoteNodes {
+		prefix := "XTWIN_NODE_" + strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_")) + "_"
+		if v := strings.TrimSpace(os.Getenv(prefix + "HOST")); v != "" {
+			rn.Host = v
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "USER")); v != "" {
+			rn.User = v
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "PORT")); v != "" {
+			if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
+				rn.Port = p
+			}
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "XTWIN_BIN")); v != "" {
+			rn.XTwinBin = v
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
+			rn.AllowedRepoRoots = ParseCSV(v)
+		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_WORKTREE_ROOTS")); v != "" {
+			rn.AllowedWorktreeRoots = ParseCSV(v)
+		}
+		cfg.RemoteNodes[name] = rn
+	}
+	if cfg.Executors.Pi != nil {
+		if v := strings.TrimSpace(os.Getenv("PI_CLI_COMMAND")); v != "" {
+			cfg.Executors.Pi.CLIBin = v
+		}
+	}
+	for name, repo := range cfg.Repos {
+		if repo.Path != "" {
+			repo.Path = resolveRelPath(cfg.WorkspaceRoot, repo.Path, "")
+		}
+		if repo.Repo == "" {
+			repo.Repo = name
+		}
+		if repo.DefaultBranch == "" && len(repo.AllowedBases) == 0 {
+			repo.DefaultBranch = defaultMainBranch
+		}
+		repo.Forge = strings.ToLower(strings.TrimSpace(repo.Forge))
+		if repo.Forge == "" {
+			repo.Forge = ForgeGitHub
+		}
+		cfg.Repos[name] = repo
+	}
+}
+
+// ParseCSV splits a comma- or whitespace-separated list into trimmed non-empty tokens.
+func ParseCSV(raw string) []string {
+	cleaned := strings.ReplaceAll(raw, ",", " ")
+	fields := strings.Fields(cleaned)
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if t := strings.TrimSpace(f); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func resolveRelPath(root, configured, fallbackRel string) string {
+	val := strings.TrimSpace(configured)
+	if val == "" || (strings.HasPrefix(val, "${") && strings.HasSuffix(val, "}")) {
+		if fallbackRel == "" {
+			return ""
+		}
+		val = fallbackRel
+	}
+	if val == "~" || strings.HasPrefix(val, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			if val == "~" {
+				return filepath.Clean(home)
+			}
+			return filepath.Clean(filepath.Join(home, strings.TrimPrefix(val, "~/")))
+		}
+	}
+	if filepath.IsAbs(val) {
+		return filepath.Clean(val)
+	}
+	return filepath.Join(root, val)
+}
+
+var reYAMLEnvPlaceholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandYAMLStringEnvPlaceholders expands ${VAR_NAME} placeholders inside YAML string scalar values
+// when the corresponding environment variable is set and non-empty (leaving unset placeholders intact
+// for offline verification and preventing YAML structural injection).
+func expandYAMLStringEnvPlaceholders(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			expandYAMLStringEnvPlaceholders(child)
+		}
+	case yaml.MappingNode:
+		for i := 1; i < len(node.Content); i += 2 {
+			expandYAMLStringEnvPlaceholders(node.Content[i])
+		}
+	case yaml.ScalarNode:
+		if (node.Tag == "!!str" || node.Tag == "") && strings.Contains(node.Value, "${") {
+			node.Value = reYAMLEnvPlaceholder.ReplaceAllStringFunc(node.Value, func(match string) string {
+				name := match[2 : len(match)-1]
+				if val, ok := os.LookupEnv(name); ok && strings.TrimSpace(val) != "" {
+					return val
+				}
+				return match
+			})
+		}
+	}
+}
