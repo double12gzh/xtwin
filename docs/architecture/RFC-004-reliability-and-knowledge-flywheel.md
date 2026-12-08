@@ -182,7 +182,7 @@ CREATE INDEX IF NOT EXISTS idx_deferred_pending ON deferred_events(created_at AS
 
 ### 3.3 Stage-1 确定性抗噪门禁、路由 `observe` 影子模式与 Hook 短路能力
 
-#### 3.3.1 Stage-1 确定性零成本快筛（`internal/kernel/admission.go`）
+#### 3.3.1 Stage-1 确定性零成本快筛（`internal/kernel/intake/admission.go`）
 
 在 `Engine.HandleEvent` 进入路由与 LLM Executor 之前，插入纯 Go（RE2 安全，无负向断言）零 Token 门禁：
 
@@ -558,7 +558,7 @@ knowledge:
 | 阶段 | 交付范围 | 核心验收门禁 | 预计工作量 |
 |---|---|---|---|
 | **Phase A：可靠性存储与审批指纹** | `inbound_dedup`、`effects` Outbox 账本、`deferred_events`、`approvals.target_fingerprint`、`EffectRunner`、`deferred_replayer` / `data_retention_pruner` Jobs、`xtwin effect` / `xtwin deferred` CLI | `conformance/outbox_lifecycle.json` 与 `approval_fingerprint_cases.json` 100% 通过；`make check` 全绿；`solo` 启动时间无退化 | 4–5 天 |
-| **Phase B：抗噪门禁与 SDK 短路扩展** | `internal/kernel/admission.go`、路由级 `observe` 影子模式、`sdk.HookDecision` 短路与路由覆盖、`xtwin admission test` | `conformance/admission_cases.json` 100% 通过；现有 L1/L2/L3 插件零破坏兼容 | 3 天 |
+| **Phase B：抗噪门禁与 SDK 短路扩展** | `internal/kernel/intake/admission.go`、路由级 `observe` 影子模式、`sdk.HookDecision` 短路与路由覆盖、`xtwin admission test` | `conformance/admission_cases.json` 100% 通过；现有 L1/L2/L3 插件零破坏兼容 | 3 天 |
 | **Phase C：外设与 Web 安全加固包** | GitLab Forge + Quick Actions 防注入、LLM `<think>` 剥离、Web CSP/CSRF/Host/30s 票据/`/metrics`、DingTalk `dws` 实战加固 | Web 安全单测覆盖 DNS Rebinding/CSRF/票据单次消费；GitLab Quick Actions 注入测试全拦截；`golangci-lint` 零告警 | 4–5 天 |
 | **Phase D：通用知识引擎核心（Mode A）** | `internal/knowledge`（`local` VaultProvider、保序 Frontmatter、CJK+ASCII FTS5、可选 Embedding Fail-Open RRF）、Pre-Dispatch 注入、内置 `kb__*` ToolProvider、`xtwin kb sync/search/lint` | `conformance/kb_retrieval_cases.json` 100% 通过；零外部中间件下完成 5,000 篇中英混合笔记毫秒级检索；Embedding 断网严格 Fail-Open | 5–6 天 |
 | **Phase E：知识治理飞轮与 Git 模式（Mode B）** | 脱敏草稿捕获 + 重叠检测 + 复用 `approvals` 审批晋升 + 全库 `[[wikilink]]` 重写；Mode B `git` VaultProvider（隔离 worktree + 走 Outbox `kb.git_publish` + 冲突退避开 PR/MR）；Web 控制台面板与 `doctor` 探针 | Mode A 热编辑与 Mode B 分支/MR 写回与冲突退避全绿；绝不出现 `git push --force`；全链路 `go test -race ./...` 通过 | 5–6 天 |
@@ -579,8 +579,8 @@ xtwin/
 │   │   ├── effects.go                    # [新增] inbound_dedup / effects / deferred_events
 │   │   └── knowledge.go                  # [新增] kb_notes / kb_notes_fts / kb_embeddings / kb_telemetry / kb_drafts
 │   ├── kernel/
-│   │   ├── admission.go                  # [新增] Stage-1 确定性快筛 + observe 影子模式
-│   │   ├── outbox.go                     # [新增] EffectRunner 三段式事务边界执行器
+│   │   ├── intake/admission.go           # [新增] Stage-1 确定性快筛 + observe 影子模式
+│   │   ├── execrt/outbox.go              # [新增] EffectRunner 三段式事务边界执行器
 │   │   ├── approval.go                   # [扩展] ComputeTargetFingerprint + kb_promote 执行分支
 │   │   └── engine.go                     # [扩展] 持久化去重、门禁、Hook 短路、Pre-Dispatch 知识注入
 │   ├── knowledge/                        # [新增] 通用知识与记忆引擎
@@ -599,7 +599,7 @@ xtwin/
 │   │   ├── forge/forge.go                # [扩展] 原生 GitLab 支持 + Quick Actions 防注入门禁
 │   │   └── dingtalk/dingtalk.go          # [扩展] DWS_DISABLE_KEYCHAIN=1 / 2MiB 帧上限 / 90s 时效窗
 │   ├── builtin/executors.go              # [扩展] StripThinkBlocks 推理标签剥离
-│   ├── scheduler/jobs.go                 # [扩展] deferred_replayer / data_retention_pruner / kb_vault_sync
+│   ├── scheduler/job_*.go                # [扩展] deferred_replayer / data_retention_pruner / kb_vault_sync
 │   ├── web/server.go                     # [扩展] 安全头 / CSRF / Host 防护 / 30s 票据 / metrics / 新控制面 API
 │   ├── doctor/doctor.go                  # [扩展] outbox / deferred / kb 健康卡
 │   └── cli/                              # [扩展] effect / deferred / admission / kb / web login-url 子命令

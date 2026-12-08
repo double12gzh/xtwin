@@ -13,7 +13,7 @@
 - `pkg/app/` — Public CLI launcher (`app.Run()`) for external L3 Go SDK custom distributions
 - `pkg/{errcode,logger,response,version}/` — Shared error codes, structured `X-Request-Id` logging, JSON response contract, build metadata
 - `internal/config/` — Layered `config.yaml` + `.env` loader including cache-aware `BudgetConfig` pricing (zero company/personal hardcoding)
-- `internal/kernel/` — Microkernel: dynamic router, policy gate, atomic approval state machine, budget hard-stop guardrails, secure `PromptPayload` fencing, execution pipeline
+- `internal/kernel/` — Microkernel: core orchestration (`Engine`, dispatch pipeline, atomic approval state machine, async tasks, `MenuService`, `RadarService`) + subpackages `guard/` (command/policy/prompt fences), `intake/` (admission, router, intent classifier, storm coalescer, vision, watermarks), `execrt/` (outbox, proc budget, ingress dispatcher, handoff), and `tools/` (built-in tool providers)
 - `internal/scheduler/` — Unified 0-Token background job runner (overlap guard, `sync_cursors` freshness, `alert_cooldowns`, built-in reconciler/watcher/watchdog jobs)
 - `internal/service/` — Cross-platform per-workspace OS daemon supervisor (`launchd` / `systemd`: `io.xtwin.<workspace>`)
 - `internal/security/` — Clean-room 3-stage plugin/skill/PR security audit pipeline (confined static scan, file-role contextual denoiser, optional budget-capped LLM intent review)
