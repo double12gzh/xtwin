@@ -1,4 +1,4 @@
-package kernel
+package intake
 
 import (
 	"encoding/json"
@@ -8,6 +8,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -51,7 +52,7 @@ func makeDirectoryKey(channel, threadID string) string {
 
 // ResolveEventTitle returns ev's explicit conversation title or falls back to LookupTitle without mutating disk.
 func (d *DirectoryCache) ResolveEventTitle(ev sdk.Event) string {
-	if title := extractEventThreadTitle(ev); title != "" {
+	if title := guard.ExtractEventThreadTitle(ev); title != "" {
 		return title
 	}
 	if d == nil {
@@ -63,9 +64,9 @@ func (d *DirectoryCache) ResolveEventTitle(ev sdk.Event) string {
 // ObserveEvent records any conversation title carried in ev.Metadata under (ev.Channel, ev.ThreadID).
 func (d *DirectoryCache) ObserveEvent(ev sdk.Event) string {
 	if d == nil {
-		return extractEventThreadTitle(ev)
+		return guard.ExtractEventThreadTitle(ev)
 	}
-	title := extractEventThreadTitle(ev)
+	title := guard.ExtractEventThreadTitle(ev)
 	threadID := strings.TrimSpace(ev.ThreadID)
 	if threadID == "" {
 		return title

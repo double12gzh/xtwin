@@ -1,4 +1,4 @@
-package kernel
+package intake
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -25,7 +26,8 @@ const (
 	ToolNameTaskHandbackFollowup = "task__handback_followup"
 	toolActionHandbackFollowup   = "handback_followup"
 
-	metricStatusCoalesced = "coalesced"
+	// MetricStatusCoalesced is the dispatch/audit status recorded for coalesced storm followers.
+	MetricStatusCoalesced = "coalesced"
 	minSharedStormTokens  = 2
 	minStormJaccard       = 0.5
 
@@ -440,7 +442,7 @@ type FollowupGateDecision struct {
 // EvaluateFollowupGate evaluates an inbound followup event against an active candidate task across
 // three deterministic states: same_topic_followup, new_topic, or resolved_or_ignore.
 func EvaluateFollowupGate(ev sdk.Event, candidate FollowupCandidateTask) FollowupGateDecision {
-	utterance, _ := SplitQuotedUtterance(ev)
+	utterance, _ := guard.SplitQuotedUtterance(ev)
 	msgText := strings.TrimSpace(utterance)
 	if msgText == "" {
 		msgText = strings.TrimSpace(ev.Text)
@@ -540,7 +542,7 @@ func ApplyFollowupGate(
 		}
 		followupText := strings.TrimSpace(ev.Text)
 		if followupText == "" {
-			followupText, _ = SplitQuotedUtterance(ev)
+			followupText, _ = guard.SplitQuotedUtterance(ev)
 		}
 		if followupText == "" {
 			followupText = "Split followup"
@@ -563,7 +565,7 @@ func ApplyFollowupGate(
 		if audits != nil && !store.IsNil(audits) {
 			_ = audits.RecordAudit(ctx, store.AuditEntry{
 				RequestID: logger.RequestIDFromContext(ctx),
-				Actor:     nonEmpty(strings.TrimSpace(ev.ActorID), "system"),
+				Actor:     guard.NonEmpty(strings.TrimSpace(ev.ActorID), "system"),
 				Action:    "task.followup_self_heal_close",
 				Target:    parentID,
 				Status:    store.TaskStatusClosed,
@@ -583,10 +585,10 @@ func isDeterministicFollowupResolvedOrIgnore(text string, instances map[string]s
 		return !hasMedia
 	}
 	if len(instances) == 0 && !hasMedia {
-		if _, isAck := pureAckSet[normalizeAckText(bare)]; isAck {
+		if _, isAck := PureAckSet[NormalizeAckText(bare)]; isAck {
 			return true
 		}
-		if isDeferredProvideAck(bare) {
+		if IsDeferredProvideAck(bare) {
 			return true
 		}
 	}
@@ -602,7 +604,7 @@ func isExplicitReplyToCandidate(ev sdk.Event, candidate FollowupCandidateTask) b
 	if ev.Metadata == nil {
 		return false
 	}
-	replyTo := strings.TrimSpace(nonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["reply_to_message_id"]))
+	replyTo := strings.TrimSpace(guard.NonEmpty(ev.Metadata[sdk.MetaKeyReplyTo], ev.Metadata["reply_to_message_id"]))
 	if replyTo == "" {
 		return false
 	}
@@ -630,7 +632,7 @@ func isSameFollowupSender(ev sdk.Event, candidate FollowupCandidateTask) bool {
 	evActor := strings.TrimSpace(ev.ActorID)
 	candActor := strings.TrimSpace(candidate.ActorID)
 	if candActor == "" && candidate.Metadata != nil {
-		candActor = strings.TrimSpace(nonEmpty(candidate.Metadata["sender_user_id"], candidate.Metadata["requested_by_user_id"]))
+		candActor = strings.TrimSpace(guard.NonEmpty(candidate.Metadata["sender_user_id"], candidate.Metadata["requested_by_user_id"]))
 	}
 	if evActor != "" && candActor != "" {
 		return evActor == candActor
@@ -962,7 +964,8 @@ func formatSameThreadFollowerMentions(leader StormParticipant, followers []Storm
 	return out
 }
 
-func formatCrossThreadFollowerReply(baseOutput string, ev sdk.Event) string {
+// FormatCrossThreadFollowerReply prefixes baseOutput with the follower's @mention handle when available.
+func FormatCrossThreadFollowerReply(baseOutput string, ev sdk.Event) string {
 	handle := participantMentionHandle(StormParticipant{
 		ActorID:   ev.ActorID,
 		ActorName: ev.ActorName,
@@ -975,7 +978,7 @@ func formatCrossThreadFollowerReply(baseOutput string, ev sdk.Event) string {
 }
 
 func participantMentionHandle(p StormParticipant) string {
-	label := nonEmpty(p.ActorName, p.ActorID)
+	label := guard.NonEmpty(p.ActorName, p.ActorID)
 	if label == "" {
 		return ""
 	}
@@ -1016,7 +1019,7 @@ func (p *TaskHandbackToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefin
 	}
 	return []sdk.ToolDefinition{
 		{
-			Server:        toolServerTask,
+			Server:        guard.ToolServerTask,
 			Name:          toolActionHandbackFollowup,
 			QualifiedName: ToolNameTaskHandbackFollowup,
 			Description:   "Idempotently split a mis-grouped follow-up message out of parent_task_id into a fresh independent task so nothing is lost.",
@@ -1128,7 +1131,7 @@ func splitHandbackFollowupTask(
 		}
 	}
 
-	agentName := nonEmpty(defaultAgent, "assistant")
+	agentName := guard.NonEmpty(defaultAgent, "assistant")
 	channel := "cli"
 	if parentTask, err := tasks.GetTask(ctx, parentID); err == nil {
 		if strings.TrimSpace(parentTask.AgentName) != "" {
@@ -1139,7 +1142,7 @@ func splitHandbackFollowupTask(
 		}
 	}
 
-	title := truncateRunes(followup, 120)
+	title := guard.TruncateRunes(followup, 120)
 	reqID := logger.RequestIDFromContext(ctx)
 	created, err := tasks.CreateTask(ctx, title, agentName, "open", channel, externalKey, reqID)
 	if err != nil {
@@ -1163,7 +1166,7 @@ func splitHandbackFollowupTask(
 			Action:    "task.handback_followup",
 			Target:    updated.ID,
 			Status:    "ok",
-			Summary:   fmt.Sprintf("parent=%s reason=%s", parentID, nonEmpty(reason, "split_followup")),
+			Summary:   fmt.Sprintf("parent=%s reason=%s", parentID, guard.NonEmpty(reason, "split_followup")),
 		})
 	}
 	return updated, false, nil

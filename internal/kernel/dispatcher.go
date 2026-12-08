@@ -98,7 +98,7 @@ func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
 	if r == nil {
 		r = NewRouter(&config.Config{})
 	}
-	route := r.routeEvent(ev, false)
+	route := r.RouteEventReadOnly(ev)
 	if route.Mode == RouteModeControl {
 		if route.Action == ActionMenu {
 			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(route.Arg)), "mnu_") {

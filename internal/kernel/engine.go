@@ -20,13 +20,6 @@ type PluginResolver interface {
 	EvaluateHooks(ctx context.Context, stage sdk.HookStage, payload sdk.HookPayload) (sdk.HookDecision, error)
 }
 
-// DeclarativeProvider is an optional interface implemented by PluginResolver to contribute
-// L1 declarative pack routes, SOUL.md personas, and SKILL.md prompt instructions.
-type DeclarativeProvider interface {
-	DeclarativeAgents() map[string]config.AgentConfig
-	SystemPromptAddendum(agentName string) string
-}
-
 // ChannelProvider is an optional interface implemented by PluginResolver to expose mounted Channels
 // for proactive interactive approval cards when ALL_MANUAL gates an incoming event.
 type ChannelProvider interface {

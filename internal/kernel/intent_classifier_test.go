@@ -347,11 +347,11 @@ func TestHTTPIntentClassifier_LRUCacheHitExpiryEvictionAndNoCacheOnError(t *test
 	cls := NewHTTPIntentClassifier(cfg)
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
-	cls.cache.nowFn = func() time.Time {
+	cls.SetCacheClock(func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		return now
-	}
+	})
 
 	// 1. First call hits HTTP; second identical call within 120s hits LRU cache (0 extra HTTP calls).
 	v1 := cls.Classify(ctx, "how to configure timeout?", false)

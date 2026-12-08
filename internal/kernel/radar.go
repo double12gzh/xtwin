@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -28,8 +27,7 @@ const (
 	// MetaKeyLastFollowupAt stores the RFC3339 timestamp of the newest recorded followup message.
 	MetaKeyLastFollowupAt = "last_followup_at"
 
-	maxDigestPreviewItems   = 15
-	maxUnreadFollowupIDsCap = 20
+	maxDigestPreviewItems = 15
 )
 
 // RadarDigestStore combines pending approval queries with alert cooldown persistence.
@@ -167,10 +165,10 @@ func (e *Engine) isBotAddressedInGroup(ev sdk.Event, route RouteResult) bool {
 		}
 	}
 	if e != nil && e.admission != nil {
-		if e.admission.hasExplicitAgentMention(ev.Text) {
+		if e.admission.HasExplicitAgentMention(ev.Text) {
 			return true
 		}
-		if ev.Metadata != nil && e.admission.hasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames]) {
+		if ev.Metadata != nil && e.admission.HasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames]) {
 			return true
 		}
 	}
@@ -522,90 +520,6 @@ func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (i
 	return resolved, nil
 }
 
-// FollowupWatermarkTracker tracks per-thread unread followup message IDs and timestamps so
-// owner replies in a group do not prematurely auto-resolve pending items when new followups arrive.
-type FollowupWatermarkTracker struct {
-	mu      sync.Mutex
-	threads map[string]*threadFollowupWatermark
-}
-
-type threadFollowupWatermark struct {
-	unreadIDs    []string
-	lastFollowup time.Time
-}
-
-// NewFollowupWatermarkTracker constructs an empty FollowupWatermarkTracker.
-func NewFollowupWatermarkTracker() *FollowupWatermarkTracker {
-	return &FollowupWatermarkTracker{
-		threads: make(map[string]*threadFollowupWatermark),
-	}
-}
-
-// RecordFollowup appends followupMsgID to threadID's unread_followup_ids watermark.
-func (t *FollowupWatermarkTracker) RecordFollowup(threadID, followupMsgID string, at time.Time) {
-	if t == nil {
-		return
-	}
-	tid := strings.TrimSpace(threadID)
-	fid := strings.TrimSpace(followupMsgID)
-	if tid == "" || fid == "" {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	w := t.threads[tid]
-	if w == nil {
-		w = &threadFollowupWatermark{}
-		t.threads[tid] = w
-	}
-	w.unreadIDs = appendBoundedUniqueID(w.unreadIDs, fid, maxUnreadFollowupIDsCap)
-	if !at.IsZero() && (w.lastFollowup.IsZero() || at.After(w.lastFollowup)) {
-		w.lastFollowup = at.UTC()
-	}
-}
-
-// ConsumeFollowup marks unread followups up to targetMsgID as consumed (or all when targetMsgID is empty).
-func (t *FollowupWatermarkTracker) ConsumeFollowup(threadID, targetMsgID string) {
-	if t == nil {
-		return
-	}
-	tid := strings.TrimSpace(threadID)
-	if tid == "" {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	w := t.threads[tid]
-	if w == nil {
-		return
-	}
-	rem := consumeUnreadIDSlice(w.unreadIDs, targetMsgID)
-	if len(rem) == 0 {
-		delete(t.threads, tid)
-		return
-	}
-	w.unreadIDs = rem
-}
-
-// HasBlockingUnread reports whether threadID has unread followups not addressed by targetMsgID
-// or newer than replyTime.
-func (t *FollowupWatermarkTracker) HasBlockingUnread(threadID, targetMsgID string, replyTime time.Time) (bool, []string) {
-	if t == nil {
-		return false, nil
-	}
-	tid := strings.TrimSpace(threadID)
-	if tid == "" {
-		return false, nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	w := t.threads[tid]
-	if w == nil {
-		return false, nil
-	}
-	return evaluateUnreadWatermark(w.unreadIDs, w.lastFollowup, targetMsgID, replyTime)
-}
-
 // RecordRadarFollowup records a newly arrived followup message ID onto the Engine's watermark tracker.
 func (e *Engine) RecordRadarFollowup(threadID, followupMsgID string, at time.Time) {
 	if e == nil || e.router == nil {
@@ -692,25 +606,6 @@ func HasBlockingUnreadFollowups(meta map[string]string, targetMsgID string, owne
 	return evaluateUnreadWatermark(unread, lastFollowup, targetMsgID, ownerReplyTime)
 }
 
-func evaluateUnreadWatermark(unread []string, lastFollowup time.Time, targetMsgID string, ownerReplyTime time.Time) (bool, []string) {
-	if !ownerReplyTime.IsZero() && !lastFollowup.IsZero() && lastFollowup.After(ownerReplyTime) {
-		return true, append([]string(nil), unread...)
-	}
-	if len(unread) == 0 {
-		return false, nil
-	}
-	target := strings.TrimSpace(targetMsgID)
-	if target == "" {
-		return true, append([]string(nil), unread...)
-	}
-	for _, fid := range unread {
-		if fid != target {
-			return true, append([]string(nil), unread...)
-		}
-	}
-	return false, nil
-}
-
 func parseCSVList(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -723,40 +618,6 @@ func parseCSVList(raw string) []string {
 		}
 	}
 	return out
-}
-
-func appendBoundedUniqueID(ids []string, id string, capLen int) []string {
-	out := make([]string, 0, len(ids)+1)
-	for _, existing := range ids {
-		if existing != id {
-			out = append(out, existing)
-		}
-	}
-	out = append(out, id)
-	if capLen > 0 && len(out) > capLen {
-		out = out[len(out)-capLen:]
-	}
-	return out
-}
-
-func consumeUnreadIDSlice(unread []string, targetMsgID string) []string {
-	target := strings.TrimSpace(targetMsgID)
-	if target == "" {
-		return nil
-	}
-	idx := -1
-	for i, id := range unread {
-		if id == target {
-			idx = i
-		}
-	}
-	if idx < 0 {
-		return append([]string(nil), unread...)
-	}
-	if idx == len(unread)-1 {
-		return nil
-	}
-	return append([]string(nil), unread[idx+1:]...)
 }
 
 // EvaluateTaskSLAAlerts evaluates open external tasks against configured SLA reminder thresholds

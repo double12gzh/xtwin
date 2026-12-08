@@ -1,6 +1,7 @@
-// Package kernel implements XTwin's zero-business-coupling microkernel:
-// dynamic config-driven routing, untrusted input fencing, approval gates, and hook/executor orchestration.
-package kernel
+// Package intake implements XTwin's inbound event intake pipeline: deterministic layered routing,
+// Stage-1 admission filtering, group directory caching, Stage-2 intent classification,
+// storm coalescing, vision OCR enrichment, and followup watermark tracking.
+package intake
 
 import (
 	"fmt"
@@ -11,10 +12,18 @@ import (
 	"sync/atomic"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
+
+// DeclarativeProvider is an optional interface implemented by PluginResolver to contribute
+// L1 declarative pack routes, SOUL.md personas, and SKILL.md prompt instructions.
+type DeclarativeProvider interface {
+	DeclarativeAgents() map[string]config.AgentConfig
+	SystemPromptAddendum(agentName string) string
+}
 
 // RouteMode enumerates deterministic router classifications.
 const (
@@ -23,7 +32,8 @@ const (
 	RouteModeDirect  = "direct"
 	RouteModeDefault = "default"
 
-	matchedLayerMentionAlias = "mention_alias"
+	// MatchedLayerMentionAlias identifies Layer-3 @MentionAliases matches.
+	MatchedLayerMentionAlias = "mention_alias"
 )
 
 // Control actions handled deterministically at zero token cost.
@@ -80,26 +90,26 @@ func (r RouteResult) DispatchMetadata() map[string]string {
 		out["intent"] = r.Intent
 	}
 	if r.StopBoundary != "" {
-		out[MetaKeyStopBoundary] = r.StopBoundary
-		out[MetaKeyAutoFixStopBoundary] = r.StopBoundary
+		out[guard.MetaKeyStopBoundary] = r.StopBoundary
+		out[guard.MetaKeyAutoFixStopBoundary] = r.StopBoundary
 	}
 	if r.ReadOnly {
-		out[MetaKeyReadOnly] = metaFlagTrue
+		out[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
 	}
 	if r.PolicyDowngraded {
-		out[MetaKeyCodeFixDowngraded] = metaFlagTrue
+		out[guard.MetaKeyCodeFixDowngraded] = guard.MetaFlagTrue
 	}
 	if r.PolicyReason != "" {
-		out[MetaKeyCodeFixPolicyReason] = r.PolicyReason
+		out[guard.MetaKeyCodeFixPolicyReason] = r.PolicyReason
 	}
 	if r.ResolvedEnv != "" {
 		out["resolved_env"] = r.ResolvedEnv
 	}
 	if r.AutoReply != nil {
 		if *r.AutoReply {
-			out[MetaKeyAutoReply] = metaFlagTrue
+			out[guard.MetaKeyAutoReply] = guard.MetaFlagTrue
 		} else {
-			out[MetaKeyAutoReply] = metaFlagFalse
+			out[guard.MetaKeyAutoReply] = guard.MetaFlagFalse
 		}
 	}
 	return out
@@ -151,22 +161,23 @@ type Router struct {
 }
 
 var (
-	reStatus       = regexp.MustCompile(`(?i)^/status$`)
-	reHelp         = regexp.MustCompile(`(?i)^/help$`)
-	reDigest       = regexp.MustCompile(`(?i)^/digest$`)
-	reMenu         = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
-	reGate         = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine       = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
-	reRadar        = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	rePause        = regexp.MustCompile(`(?i)^/pause$`)
-	reResume       = regexp.MustCompile(`(?i)^/resume$`)
-	reReset        = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	reRemember     = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
-	reEditDraft    = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reApprove      = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReject       = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReply        = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
-	reApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
+	reStatus    = regexp.MustCompile(`(?i)^/status$`)
+	reHelp      = regexp.MustCompile(`(?i)^/help$`)
+	reDigest    = regexp.MustCompile(`(?i)^/digest$`)
+	reMenu      = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
+	reGate      = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine    = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
+	reRadar     = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	rePause     = regexp.MustCompile(`(?i)^/pause$`)
+	reResume    = regexp.MustCompile(`(?i)^/resume$`)
+	reReset     = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember  = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	reEditDraft = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reApprove   = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReject    = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReply     = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	// ReApprovalID matches approval IDs such as APR-123 or WS-APR-123 in control and quote commands.
+	ReApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
 	reDMQuoteReply = regexp.MustCompile(`(?is)^(?:回复|reply)\s*[:：]\s*(.+)$`)
 	rePrefix       = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
 
@@ -340,7 +351,7 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 			}
 		}
 
-		label := nonEmpty(agent.cfg.RouteLabel, trimmedName)
+		label := guard.NonEmpty(agent.cfg.RouteLabel, trimmedName)
 		pr := prefixRoute{AgentName: trimmedName, Label: label}
 		agents[trimmedName] = pr
 		agentsLower[lowerName] = pr
@@ -609,7 +620,7 @@ func (r *Router) ResolveAgentAlias(name string) (canonicalName, label string, ok
 			if canonical, lbl, found := r.ResolveAgent(k); found {
 				return canonical, lbl, true
 			}
-			return k, strings.TrimSpace(nonEmpty(cfg.RouteLabel, k)), true
+			return k, strings.TrimSpace(guard.NonEmpty(cfg.RouteLabel, k)), true
 		}
 	}
 	return "", "", false
@@ -659,12 +670,12 @@ func (r *Router) IsCodeFixAllowed(ev sdk.Event, agentName string) bool {
 	}
 	tbl := r.currentTable()
 	agentCfg, _ := r.AgentConfig(agentName)
-	return isActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, tbl.ownerIDs)
+	return guard.IsActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, tbl.ownerIDs)
 }
 
 // ApplyCodeFixPolicy evaluates code_fix_allowlist authorization for route/meta and applies
 // deterministic triage downgrade or stop_boundary="draft_mr" enforcement.
-func (r *Router) ApplyCodeFixPolicy(ev sdk.Event, route *RouteResult, meta map[string]string, intent string) CodeFixPolicyDecision {
+func (r *Router) ApplyCodeFixPolicy(ev sdk.Event, route *RouteResult, meta map[string]string, intent string) guard.CodeFixPolicyDecision {
 	agentName := ""
 	if route != nil {
 		agentName = route.AgentName
@@ -678,48 +689,48 @@ func (r *Router) ApplyCodeFixPolicy(ev sdk.Event, route *RouteResult, meta map[s
 		ownerIDs = tbl.ownerIDs
 		agentCfg, _ = r.AgentConfig(agentName)
 	}
-	dec := EvaluateCodeFixPolicy(ev, agentName, agentCfg, ownerIDs, intent)
+	dec := guard.EvaluateCodeFixPolicy(ev, agentName, agentCfg, ownerIDs, intent)
 	if route != nil {
 		if dec.EffectiveIntent != "" {
 			route.Intent = dec.EffectiveIntent
 		}
-		if dec.RequestedIntent == IntentCodeFix {
+		if dec.RequestedIntent == guard.IntentCodeFix {
 			route.StopBoundary = dec.StopBoundary
 			route.ReadOnly = dec.ReadOnly
 			route.PolicyDowngraded = dec.Downgraded
 			route.PolicyReason = dec.ReasonCode
 			if dec.Downgraded && strings.TrimSpace(route.Action) == "" {
-				route.Action = IntentTriage
+				route.Action = guard.IntentTriage
 			}
 		}
 	}
-	if meta != nil && dec.RequestedIntent == IntentCodeFix {
+	if meta != nil && dec.RequestedIntent == guard.IntentCodeFix {
 		meta["intent"] = dec.EffectiveIntent
-		meta[MetaKeyCodeFixPolicyReason] = dec.ReasonCode
+		meta[guard.MetaKeyCodeFixPolicyReason] = dec.ReasonCode
 		if dec.Downgraded {
-			meta[MetaKeyCodeFixDowngraded] = metaFlagTrue
-			meta[MetaKeyReadOnly] = metaFlagTrue
-			delete(meta, MetaKeyStopBoundary)
-			delete(meta, MetaKeyAutoFixStopBoundary)
+			meta[guard.MetaKeyCodeFixDowngraded] = guard.MetaFlagTrue
+			meta[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
+			delete(meta, guard.MetaKeyStopBoundary)
+			delete(meta, guard.MetaKeyAutoFixStopBoundary)
 		} else if dec.StopBoundary != "" {
-			meta[MetaKeyStopBoundary] = dec.StopBoundary
-			meta[MetaKeyAutoFixStopBoundary] = dec.StopBoundary
-			delete(meta, MetaKeyReadOnly)
-			delete(meta, MetaKeyCodeFixDowngraded)
+			meta[guard.MetaKeyStopBoundary] = dec.StopBoundary
+			meta[guard.MetaKeyAutoFixStopBoundary] = dec.StopBoundary
+			delete(meta, guard.MetaKeyReadOnly)
+			delete(meta, guard.MetaKeyCodeFixDowngraded)
 		}
 	}
 	return dec
 }
 
 // CheckOpsEnv enforces allowed_ops_envs and rejects prod/production automated ops mutations.
-func (r *Router) CheckOpsEnv(ev sdk.Event, agentName, requestedEnv string) OpsGuardDecision {
+func (r *Router) CheckOpsEnv(ev sdk.Event, agentName, requestedEnv string) guard.OpsGuardDecision {
 	var cfg *config.Config
 	if r != nil {
 		r.mu.Lock()
 		cfg = r.baseCfg
 		r.mu.Unlock()
 	}
-	return EvaluateOpsEnvGuard(cfg, agentName, ev, requestedEnv)
+	return guard.EvaluateOpsEnvGuard(cfg, agentName, ev, requestedEnv)
 }
 
 // RouteMandateFingerprint computes the live Mandate fingerprint for agentName.
@@ -730,22 +741,22 @@ func (r *Router) RouteMandateFingerprint(agentName string, gate store.GateState)
 	r.mu.Lock()
 	cfg := r.baseCfg
 	r.mu.Unlock()
-	mandate, ok := BuildRouteMandate(cfg, agentName, gate)
+	mandate, ok := guard.BuildRouteMandate(cfg, agentName, gate)
 	if !ok {
 		return "", false
 	}
-	return ComputeRouteMandateFingerprint(mandate), true
+	return guard.ComputeRouteMandateFingerprint(mandate), true
 }
 
 // VerifyPreSendMandate re-verifies live Mandate state and recorded fingerprint prior to outbound delivery.
-func (r *Router) VerifyPreSendMandate(agentName string, gate store.GateState, recordedFingerprint string, requireAutoReply bool) (MandateVerificationResult, error) {
+func (r *Router) VerifyPreSendMandate(agentName string, gate store.GateState, recordedFingerprint string, requireAutoReply bool) (guard.MandateVerificationResult, error) {
 	var cfg *config.Config
 	if r != nil {
 		r.mu.Lock()
 		cfg = r.baseCfg
 		r.mu.Unlock()
 	}
-	return RevalidatePreSendMandate(cfg, agentName, gate, recordedFingerprint, requireAutoReply)
+	return guard.RevalidatePreSendMandate(cfg, agentName, gate, recordedFingerprint, requireAutoReply)
 }
 
 // FollowupWatermarks returns the Router's thread-safe unread_followup_ids watermark tracker.
@@ -787,6 +798,11 @@ func (r *Router) RouteEvent(ev sdk.Event) RouteMatch {
 	return r.routeEvent(ev, true)
 }
 
+// RouteEventReadOnly classifies ev across the 6 priority layers without mutating the directory cache.
+func (r *Router) RouteEventReadOnly(ev sdk.Event) RouteMatch {
+	return r.routeEvent(ev, false)
+}
+
 func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 	var threadTitle string
 	if dc := r.DirectoryCache(); dc != nil {
@@ -796,11 +812,11 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 			threadTitle = dc.ResolveEventTitle(ev)
 		}
 	} else {
-		threadTitle = extractEventThreadTitle(ev)
+		threadTitle = guard.ExtractEventThreadTitle(ev)
 	}
 
 	if ev.Metadata != nil {
-		if menuTok := nonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); menuTok != "" {
+		if menuTok := guard.NonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); menuTok != "" {
 			return RouteResult{
 				Mode:         RouteModeControl,
 				Action:       ActionMenu,
@@ -817,7 +833,7 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		return RouteResult{Mode: RouteModeIgnore, Action: "empty_message"}
 	}
 
-	utteranceRaw, quotedRaw := SplitQuotedUtterance(ev)
+	utteranceRaw, quotedRaw := guard.SplitQuotedUtterance(ev)
 	utterance := strings.TrimSpace(utteranceRaw)
 	if utterance == "" {
 		utterance = cleaned
@@ -896,7 +912,7 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 					Label:        matcher.Label,
 					Body:         utterance,
 					Cleaned:      cleaned,
-					MatchedLayer: matchedLayerMentionAlias,
+					MatchedLayer: MatchedLayerMentionAlias,
 				})
 			}
 		}
@@ -968,7 +984,7 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 	}
 
 	// Layer 6: Roles.Default fallback (guarded against unmatched group events when configured).
-	if tbl.dropUnmatchedGroupEvents && isGroupEvent(ev) {
+	if tbl.dropUnmatchedGroupEvents && guard.IsGroupEvent(ev) {
 		return RouteResult{
 			Mode:         RouteModeIgnore,
 			Action:       ActionNoRouteMatch,
@@ -992,7 +1008,7 @@ func (r *Router) resolveThreadTitle(ev sdk.Event) string {
 			return dc.ResolveEventTitle(ev)
 		}
 	}
-	return extractEventThreadTitle(ev)
+	return guard.ExtractEventThreadTitle(ev)
 }
 
 func (r *Router) finalizeAgentRoute(ev sdk.Event, utterance string, res RouteResult) RouteResult {
@@ -1005,8 +1021,8 @@ func (r *Router) finalizeAgentRoute(ev sdk.Event, utterance string, res RouteRes
 			res.ResolvedEnv = resolvedEnv
 		}
 	}
-	if DetectCodeFixRequest(utterance, ev.Metadata) {
-		r.ApplyCodeFixPolicy(ev, &res, nil, IntentCodeFix)
+	if guard.DetectCodeFixRequest(utterance, ev.Metadata) {
+		r.ApplyCodeFixPolicy(ev, &res, nil, guard.IntentCodeFix)
 	}
 	return res
 }
@@ -1130,7 +1146,7 @@ func parseDMQuoteQuickApproval(ev sdk.Event, utterance, quoted string) (RouteRes
 		aprID = strings.TrimSpace(ev.Metadata[sdk.MetaKeyApprovalID])
 	}
 	if aprID == "" && strings.TrimSpace(quoted) != "" {
-		if m := reApprovalID.FindStringSubmatch(quoted); len(m) > 1 {
+		if m := ReApprovalID.FindStringSubmatch(quoted); len(m) > 1 {
 			aprID = strings.TrimSpace(m[1])
 		}
 	}
@@ -1150,7 +1166,7 @@ func parseDMQuoteQuickApproval(ev sdk.Event, utterance, quoted string) (RouteRes
 		}
 	}
 
-	norm := normalizeAckText(strings.TrimSpace(utterance))
+	norm := NormalizeAckText(strings.TrimSpace(utterance))
 	if norm == "ye"+"s" {
 		return RouteResult{
 			Mode:   RouteModeControl,

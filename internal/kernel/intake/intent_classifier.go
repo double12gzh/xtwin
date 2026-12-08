@@ -1,4 +1,4 @@
-package kernel
+package intake
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
@@ -143,6 +144,19 @@ func NewHTTPIntentClassifier(cfg config.IntentClassifierConfig) *HTTPIntentClass
 	}
 }
 
+// SetCacheClock overrides the clock function used by HTTPIntentClassifier's TTL LRU cache (primarily for tests).
+func (c *HTTPIntentClassifier) SetCacheClock(fn func() time.Time) {
+	if c == nil || c.cache == nil {
+		return
+	}
+	if fn == nil {
+		fn = time.Now
+	}
+	c.cache.mu.Lock()
+	c.cache.nowFn = fn
+	c.cache.mu.Unlock()
+}
+
 // Enabled reports whether Stage-2 intent classification is enabled.
 func (c *HTTPIntentClassifier) Enabled() bool {
 	return c != nil && c.cfg.Enabled
@@ -156,7 +170,7 @@ func (c *HTTPIntentClassifier) Threshold() float64 {
 	return c.cfg.EffectiveConfidenceThreshold()
 }
 
-// Classify evaluates utterance into one of the canonical intents, failing open to IntentTriage on error or low confidence.
+// Classify evaluates utterance into one of the canonical intents, failing open to guard.IntentTriage on error or low confidence.
 func (c *HTTPIntentClassifier) Classify(ctx context.Context, utterance string, hasClueAttachment bool) IntentClassification {
 	return c.ClassifyWithInput(ctx, IntentClassifyInput{
 		Utterance: utterance,
@@ -167,7 +181,7 @@ func (c *HTTPIntentClassifier) Classify(ctx context.Context, utterance string, h
 // ClassifyWithInput evaluates enriched Stage-2 context with TTL LRU caching and multi-protocol LLM support.
 func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentClassifyInput) IntentClassification {
 	if !c.Enabled() {
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 
 	protocol := c.cfg.EffectiveProtocol()
@@ -175,7 +189,7 @@ func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentC
 	model := strings.TrimSpace(c.cfg.Model)
 	if model == "" {
 		logger.Warn(ctx, "stage-2 intent classifier enabled without model; failing open to triage")
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 
 	envName := c.cfg.EffectiveAPIKeyEnv()
@@ -184,7 +198,7 @@ func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentC
 		logger.Warn(ctx, "stage-2 intent classifier missing API key; failing open to triage",
 			zap.String("api_key_env", envName),
 		)
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 
 	userContent := buildClassifierUserContent(in)
@@ -204,7 +218,7 @@ func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentC
 		logger.Warn(ctx, "failed building stage-2 intent classifier request; failing open",
 			zap.String("error", logger.RedactSecrets(err.Error())),
 		)
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
 		httpReq.Header.Set(logger.RequestIDHeader, reqID)
@@ -215,7 +229,7 @@ func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentC
 		logger.Warn(ctx, "stage-2 intent classifier request failed; failing open to triage",
 			zap.String("error", logger.RedactSecrets(err.Error())),
 		)
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 	defer resp.Body.Close()
 
@@ -230,7 +244,7 @@ func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentC
 		logger.Warn(ctx, "stage-2 intent classifier upstream error; failing open to triage",
 			zap.String("error", logger.RedactSecrets(detail)),
 		)
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 
 	rawAssistantText, ok := extractClassifierProtocolText(protocol, rawResp)
@@ -238,13 +252,13 @@ func (c *HTTPIntentClassifier) ClassifyWithInput(ctx context.Context, in IntentC
 		logger.Warn(ctx, "stage-2 intent classifier returned unreadable response; failing open to triage",
 			zap.String("protocol", protocol),
 		)
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 
 	verdict, parsedOK := parseClassifierOutput(rawAssistantText, in.HasClue, threshold)
 	if !parsedOK {
 		logger.Warn(ctx, "stage-2 intent classifier output was not valid JSON intent; failing open to triage")
-		return IntentClassification{Intent: IntentTriage, FellOpen: true}
+		return IntentClassification{Intent: guard.IntentTriage, FellOpen: true}
 	}
 	if !verdict.FellOpen && c.cache != nil {
 		c.cache.put(cacheKey, verdict)
@@ -402,7 +416,7 @@ func extractClassifierProtocolText(protocol string, rawResp []byte) (string, boo
 			return "", false
 		}
 		msg := completion.Choices[0].Message
-		text := nonEmpty(msg.Content, msg.ReasoningContent)
+		text := guard.NonEmpty(msg.Content, msg.ReasoningContent)
 		if text == "" {
 			return "", false
 		}
@@ -411,13 +425,13 @@ func extractClassifierProtocolText(protocol string, rawResp []byte) (string, boo
 }
 
 func buildClassifierUserContent(in IntentClassifyInput) string {
-	fenced := formatClassifierPromptPayload(in)
+	fenced := FormatClassifierPromptPayload(in)
 	return fmt.Sprintf("has_clue=%t\n%s", in.HasClue, fenced)
 }
 
-// formatClassifierPromptPayload formats all untrusted chat context, fault signals, active tasks,
+// FormatClassifierPromptPayload formats all untrusted chat context, fault signals, active tasks,
 // and repo hints inside PromptPayload + <UNTRUSTED_CHAT_DATA> with dynamic fence escaping.
-func formatClassifierPromptPayload(in IntentClassifyInput) string {
+func FormatClassifierPromptPayload(in IntentClassifyInput) string {
 	var body strings.Builder
 	addSection := func(label, val string) {
 		trimmed := strings.TrimSpace(val)
@@ -437,10 +451,10 @@ func formatClassifierPromptPayload(in IntentClassifyInput) string {
 	addSection("Quoted Message", in.QuotedText)
 	addSection("Recent Context Window", in.ContextWindow)
 	if ocr := strings.TrimSpace(in.VisionOCRText); ocr != "" && !strings.Contains(in.Utterance, ocr) {
-		addSection("Image OCR", truncateRunes(ocr, 1000))
+		addSection("Image OCR", guard.TruncateRunes(ocr, 1000))
 	}
 	if pl := strings.TrimSpace(in.UntrustedPayload); pl != "" && pl != strings.TrimSpace(in.Utterance) {
-		addSection("Payload", truncateRunes(pl, 1000))
+		addSection("Payload", guard.TruncateRunes(pl, 1000))
 	}
 	if len(in.FaultSignals) > 0 {
 		addSection("Body Fault Signals", strings.Join(in.FaultSignals, ", "))
@@ -455,8 +469,8 @@ func formatClassifierPromptPayload(in IntentClassifyInput) string {
 		addSection("Configured Repos", strings.Join(in.ConfiguredRepos, ", "))
 	}
 
-	payload := PromptPayload{
-		SourceLabel:      nonEmpty(in.Channel, "chat"),
+	payload := guard.PromptPayload{
+		SourceLabel:      guard.NonEmpty(in.Channel, "chat"),
 		UntrustedContent: body.String(),
 	}
 	return wrapUntrustedChatData(payload.RenderCompact())
@@ -485,10 +499,10 @@ var (
 	reQuotedErrorPhrase = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])(?:error|exception|timeout|timed?\s*out|deadline\s+exceeded|connection\s+refused|failed|failure|panic|crash(?:ed|loop)?|oom|oomkilled)(?:$|[^A-Za-z0-9_])|报错|异常|超时|失败|挂了`)
 )
 
-// extractClassifierFaultSignals detects concrete fault clues (stacktrace, trace/request/job IDs,
+// ExtractClassifierFaultSignals detects concrete fault clues (stacktrace, trace/request/job IDs,
 // dlid, HTTP 5xx, observability links) without firing on vague "broken/报错了" phrases in message bodies.
 // When includeQuotedErrorPhrases is true (for quoted reply context), explicit error phrases are also treated as clues.
-func extractClassifierFaultSignals(text string, meta map[string]string, includeQuotedErrorPhrases bool) []string {
+func ExtractClassifierFaultSignals(text string, meta map[string]string, includeQuotedErrorPhrases bool) []string {
 	var signals []string
 	seen := make(map[string]struct{}, 6)
 	add := func(sig string) {
@@ -505,10 +519,10 @@ func extractClassifierFaultSignals(text string, meta map[string]string, includeQ
 
 	if meta != nil {
 		if dlid := strings.TrimSpace(meta["dlid"]); dlid != "" {
-			add("dlid:" + truncateRunes(dlid, 40))
+			add("dlid:" + guard.TruncateRunes(dlid, 40))
 		}
 		if tid := strings.TrimSpace(meta["trace_id"]); tid != "" {
-			add("trace_id:" + truncateRunes(tid, 40))
+			add("trace_id:" + guard.TruncateRunes(tid, 40))
 		}
 	}
 
@@ -517,12 +531,12 @@ func extractClassifierFaultSignals(text string, meta map[string]string, includeQ
 		return signals
 	}
 	if m := reFaultDlidOrLive.FindStringSubmatch(s); len(m) > 1 && m[1] != "" {
-		add("dlid:" + truncateRunes(m[1], 40))
+		add("dlid:" + guard.TruncateRunes(m[1], 40))
 	}
 	if m := reFaultTraceOrJob.FindStringSubmatch(s); len(m) > 0 {
-		tok := nonEmpty(m[1], m[2])
+		tok := guard.NonEmpty(m[1], m[2])
 		if tok != "" {
-			add("trace_or_id:" + truncateRunes(tok, 40))
+			add("trace_or_id:" + guard.TruncateRunes(tok, 40))
 		}
 	}
 	if m := reFaultHTTP5xx.FindStringSubmatch(s); len(m) > 1 && m[1] != "" {
@@ -574,9 +588,9 @@ func parseClassifierOutput(raw string, hasClue bool, threshold float64) (IntentC
 				conf = 0
 			}
 			reason := collapseWhitespace(stringField(obj, "reason"), 120)
-			targetRepoHint := truncateRunes(stringField(obj, "target_repo_hint"), 100)
-			baseBranchHint := truncateRunes(stringField(obj, "base_branch_hint"), 100)
-			shortDesc := truncateRunes(stringField(obj, "short_desc"), 80)
+			targetRepoHint := guard.TruncateRunes(stringField(obj, "target_repo_hint"), 100)
+			baseBranchHint := guard.TruncateRunes(stringField(obj, "base_branch_hint"), 100)
+			shortDesc := guard.TruncateRunes(stringField(obj, "short_desc"), 80)
 
 			evStatus := strings.ToLower(strings.TrimSpace(stringField(obj, "evidence_status")))
 			switch evStatus {
@@ -592,7 +606,7 @@ func parseClassifierOutput(raw string, hasClue bool, threshold float64) (IntentC
 
 			if intent == IntentMissingClue && hasClue {
 				return IntentClassification{
-					Intent:         IntentTriage,
+					Intent:         guard.IntentTriage,
 					Confidence:     conf,
 					Reason:         reason,
 					EvidenceStatus: EvidenceSufficient,
@@ -609,7 +623,7 @@ func parseClassifierOutput(raw string, hasClue bool, threshold float64) (IntentC
 
 			if conf < threshold {
 				return IntentClassification{
-					Intent:         IntentTriage,
+					Intent:         guard.IntentTriage,
 					Confidence:     conf,
 					Reason:         reason,
 					EvidenceStatus: evStatus,
@@ -638,7 +652,7 @@ func parseClassifierOutput(raw string, hasClue bool, threshold float64) (IntentC
 
 func isSupportedClassifierIntent(intent string) bool {
 	switch intent {
-	case IntentIgnore, IntentHelpOrStatus, IntentKBQA, IntentTriage, IntentDecision, IntentCodeFix, IntentMissingClue:
+	case IntentIgnore, IntentHelpOrStatus, IntentKBQA, guard.IntentTriage, guard.IntentDecision, guard.IntentCodeFix, IntentMissingClue:
 		return true
 	default:
 		return false
@@ -804,7 +818,7 @@ func collapseWhitespace(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return collapsed
 	}
-	return truncateRunes(collapsed, maxRunes)
+	return guard.TruncateRunes(collapsed, maxRunes)
 }
 
 var reClueSplit = regexp.MustCompile(`[,，、;；]+`)
@@ -815,7 +829,7 @@ func parseMissingCluesField(raw any) []string {
 		if len(out) >= 6 {
 			return
 		}
-		clean := truncateRunes(collapseWhitespace(item, 60), 60)
+		clean := guard.TruncateRunes(collapseWhitespace(item, 60), 60)
 		if clean != "" {
 			out = append(out, clean)
 		}

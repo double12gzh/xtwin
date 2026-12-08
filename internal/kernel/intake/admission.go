@@ -1,4 +1,4 @@
-package kernel
+package intake
 
 import (
 	"context"
@@ -11,12 +11,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const (
-	defaultAdmissionMaxInlineChars = 16384
+	// DefaultAdmissionMaxInlineChars is the default inline character budget before Stage-1 truncation triggers.
+	DefaultAdmissionMaxInlineChars = 16384
 
 	// AdmissionDecisionAllow indicates an event passed Stage-1 admission (or offline preview admitted it).
 	AdmissionDecisionAllow = "allow"
@@ -29,8 +31,10 @@ const (
 	// AdmissionDecisionObserveShadow is the offline preview decision label for observe shadow mode.
 	AdmissionDecisionObserveShadow = "observe_shadow"
 
-	auditActionAdmissionIgnored = "event.admission_ignored"
-	auditActionObserveShadow    = "event.observe_shadow"
+	// AuditActionAdmissionIgnored is the audit action emitted when Stage-1 admission drops an inbound event.
+	AuditActionAdmissionIgnored = "event.admission_ignored"
+	// AuditActionObserveShadow is the audit action emitted when an event executes in observe shadow mode.
+	AuditActionObserveShadow = "event.observe_shadow"
 )
 
 var (
@@ -52,7 +56,8 @@ var (
 		`\S+\.(?:go|py|js|ts|java|rs|rb|cpp|c|h):\d+|` +
 		`报错|错误|失败|异常|告警|报警|故障|宕机|断流|无声|卡死|卡住|超时|挂了|崩了|崩溃|跑不通|打不开|没反应|没生效|回滚|降级|排查|定位|查日志|查一下|查下|修一下|修复|压测)`)
 
-	pureAckSet = map[string]struct{}{
+	// PureAckSet lists normalized pure acknowledgement/greeting utterances filtered by Stage-1 admission.
+	PureAckSet = map[string]struct{}{
 		// English
 		"ok":          {},
 		"okay":        {},
@@ -184,7 +189,7 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 	}
 	maxInline := cfg.MaxInlineChars
 	if maxInline <= 0 {
-		maxInline = defaultAdmissionMaxInlineChars
+		maxInline = DefaultAdmissionMaxInlineChars
 	}
 
 	compiled := make([]*regexp.Regexp, 0, len(cfg.IgnorePatterns))
@@ -210,13 +215,13 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 }
 
 // EvaluateOpsEnv enforces the generic ops environment guard (allowed_ops_envs, hard-rejecting prod/production).
-func (f *AdmissionFilter) EvaluateOpsEnv(ev sdk.Event, requestedEnv string) OpsGuardDecision {
+func (f *AdmissionFilter) EvaluateOpsEnv(ev sdk.Event, requestedEnv string) guard.OpsGuardDecision {
 	var route RouteResult
 	if f != nil && f.router != nil {
 		route = f.router.routeEvent(ev, false)
 		return f.router.CheckOpsEnv(ev, route.AgentName, requestedEnv)
 	}
-	return EvaluateOpsEnvGuard(nil, "", ev, requestedEnv)
+	return guard.EvaluateOpsEnvGuard(nil, "", ev, requestedEnv)
 }
 
 // Evaluate applies Stage-1 deterministic filtering purely in-memory with zero side effects.
@@ -228,7 +233,7 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 // isolating the user's new utterance from any quoted reply history.
 func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 	rawText := ev.Text
-	utteranceRaw, _ := SplitQuotedUtterance(ev)
+	utteranceRaw, _ := guard.SplitQuotedUtterance(ev)
 
 	var route RouteResult
 	if f != nil && f.router != nil {
@@ -294,13 +299,13 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 	}
 
 	isPrefixCommand := route.Prefix != ""
-	explicitAddressed := isPrefixCommand || route.MatchedLayer == matchedLayerMentionAlias || f.hasExplicitAgentMention(utteranceRaw)
+	explicitAddressed := isPrefixCommand || route.MatchedLayer == MatchedLayerMentionAlias || f.HasExplicitAgentMention(utteranceRaw)
 	if !explicitAddressed && ev.Metadata != nil {
-		explicitAddressed = f.hasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames])
+		explicitAddressed = f.HasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames])
 	}
 
 	if !hasAttachments && f.filterPureAck && !isPrefixCommand {
-		if _, isAck := pureAckSet[normalizeAckText(trimmed)]; isAck {
+		if _, isAck := PureAckSet[NormalizeAckText(trimmed)]; isAck {
 			return AdmissionResult{
 				Decision:          AdmissionDecisionIgnore,
 				Reason:            "pure_ack",
@@ -327,7 +332,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
-	if !hasAttachments && f.filterDeferredProvide && !isPrefixCommand && isDeferredProvideAck(trimmed) {
+	if !hasAttachments && f.filterDeferredProvide && !isPrefixCommand && IsDeferredProvideAck(trimmed) {
 		return AdmissionResult{
 			Decision:          AdmissionDecisionIgnore,
 			Reason:            "deferred_provide",
@@ -353,7 +358,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		}
 	}
 
-	if isGroupEvent(ev) && !hasAttachments && f.maxOtherMentions > 0 && !isPrefixCommand && !explicitAddressed {
+	if guard.IsGroupEvent(ev) && !hasAttachments && f.maxOtherMentions > 0 && !isPrefixCommand && !explicitAddressed {
 		if countOtherMentions(ev, trimmed) > f.maxOtherMentions {
 			return AdmissionResult{
 				Decision:          AdmissionDecisionIgnore,
@@ -505,7 +510,8 @@ func isPureCCNoise(ev sdk.Event, utterance string) bool {
 	return !reRequestOrAsk.MatchString(utterance)
 }
 
-func isDeferredProvideAck(utterance string) bool {
+// IsDeferredProvideAck reports whether utterance is a short "I'll grab logs/info in a moment" deferral.
+func IsDeferredProvideAck(utterance string) bool {
 	if utf8.RuneCountInString(utterance) > 80 {
 		return false
 	}
@@ -538,7 +544,8 @@ func isBroadcastNonTechNotice(ev sdk.Event, utterance string) bool {
 	return !reBroadcastSignal.MatchString(bareNoURLs)
 }
 
-func (f *AdmissionFilter) hasExplicitAgentMention(text string) bool {
+// HasExplicitAgentMention reports whether text contains an explicit @<agent> mention for any registered agent.
+func (f *AdmissionFilter) HasExplicitAgentMention(text string) bool {
 	if f == nil || f.router == nil {
 		return false
 	}
@@ -554,7 +561,7 @@ func (f *AdmissionFilter) hasExplicitAgentMention(text string) bool {
 // TruncateWithResource formats raw using the filter's max_inline_chars budget and Head 65% + Tail 35%
 // truncation while preserving any direct agent route prefix and embedding resourceID in the middle marker.
 func (f *AdmissionFilter) TruncateWithResource(raw string, route RouteResult, resourceID string) string {
-	maxInline := defaultAdmissionMaxInlineChars
+	maxInline := DefaultAdmissionMaxInlineChars
 	if f != nil && f.maxInlineChars > 0 {
 		maxInline = f.maxInlineChars
 	}
@@ -582,7 +589,7 @@ func TruncateInlineText(raw string, maxInline int) (truncatedText string, trunca
 // embedding resourceID in the middle marker when non-empty.
 func TruncateInlineTextWithResource(raw string, maxInline int, resourceID string) (truncatedText string, truncated bool, origRunes int, inlineRunes int) {
 	if maxInline <= 0 {
-		maxInline = defaultAdmissionMaxInlineChars
+		maxInline = DefaultAdmissionMaxInlineChars
 	}
 	runes := []rune(raw)
 	origRunes = len(runes)
@@ -659,9 +666,9 @@ func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins Declara
 
 	adm := filter.EvaluateEvent(ev)
 	route := adm.Route
-	channel := nonEmpty(strings.TrimSpace(ev.Channel), "cli")
+	channel := guard.NonEmpty(strings.TrimSpace(ev.Channel), "cli")
 	actor := strings.TrimSpace(ev.ActorID)
-	ownerAllowed := hasConfiguredOwnerIDs(cfg.Gate.OwnerIDs) && router.IsOwnerAllowed(actor)
+	ownerAllowed := guard.HasConfiguredOwnerIDs(cfg.Gate.OwnerIDs) && router.IsOwnerAllowed(actor)
 
 	truncated := adm.Truncated
 	matchedRule := adm.MatchedRule
@@ -689,8 +696,8 @@ func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins Declara
 
 	if adm.Decision == AdmissionDecisionIgnore || route.Mode == RouteModeIgnore {
 		preview.Decision = AdmissionDecisionIgnored
-		preview.MatchedRule = nonEmpty(matchedRule, nonEmpty(route.Action, "empty_message"))
-		preview.Reason = nonEmpty(adm.Reason, nonEmpty(route.Action, "empty_message"))
+		preview.MatchedRule = guard.NonEmpty(matchedRule, guard.NonEmpty(route.Action, "empty_message"))
+		preview.Reason = guard.NonEmpty(adm.Reason, guard.NonEmpty(route.Action, "empty_message"))
 		return preview, nil
 	}
 
@@ -701,7 +708,7 @@ func EvaluateAdmissionPreview(cfg config.Config, router *Router, plugins Declara
 	}
 
 	targetAgent := route.AgentName
-	admMode := resolveAgentAdmissionMode(&cfg, plugins, targetAgent)
+	admMode := ResolveAgentAdmissionMode(&cfg, plugins, targetAgent)
 	observeShadow := admMode == config.AdmissionModeObserve
 
 	preview.TargetAgent = targetAgent
@@ -767,7 +774,7 @@ func EvaluateRouteDryRun(
 		strings.EqualFold(chatType, sdk.ChatTypeGroup) &&
 		classifier != nil &&
 		classifier.Enabled() {
-		utteranceOnly, _ := SplitQuotedUtterance(ev)
+		utteranceOnly, _ := guard.SplitQuotedUtterance(ev)
 		hasClue := strings.TrimSpace(ev.UntrustedPayload) != "" || len(ev.Attachments) > 0
 		verdict := classifier.Classify(ctx, utteranceOnly, hasClue)
 		stage2 = &verdict
@@ -777,17 +784,17 @@ func EvaluateRouteDryRun(
 			preview.MatchedRule = "stage2_ignore"
 			preview.Reason = fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence)
 			preview.TargetAgent = ""
-		} else if !verdict.FellOpen && verdict.Intent == IntentCodeFix && router != nil {
-			router.ApplyCodeFixPolicy(ev, &preview.Route, nil, IntentCodeFix)
+		} else if !verdict.FellOpen && verdict.Intent == guard.IntentCodeFix && router != nil {
+			router.ApplyCodeFixPolicy(ev, &preview.Route, nil, guard.IntentCodeFix)
 		}
 	}
 
 	if allowed {
-		var opsDec OpsGuardDecision
+		var opsDec guard.OpsGuardDecision
 		if router != nil {
 			opsDec = router.CheckOpsEnv(ev, preview.TargetAgent, "")
 		} else {
-			opsDec = EvaluateOpsEnvGuard(&cfg, preview.TargetAgent, ev, "")
+			opsDec = guard.EvaluateOpsEnvGuard(&cfg, preview.TargetAgent, ev, "")
 		}
 		if opsDec.Rejected {
 			allowed = false
@@ -823,7 +830,8 @@ func EvaluateRouteDryRun(
 	}, nil
 }
 
-func resolveAgentAdmissionMode(cfg *config.Config, plugins DeclarativeProvider, agentName string) string {
+// ResolveAgentAdmissionMode resolves the effective admission_mode for agentName across cfg and optional plugins.
+func ResolveAgentAdmissionMode(cfg *config.Config, plugins DeclarativeProvider, agentName string) string {
 	trimmed := strings.TrimSpace(agentName)
 	if trimmed == "" {
 		return config.AdmissionModeAuto
@@ -867,7 +875,8 @@ func lookupAgentAdmissionMode(agents map[string]config.AgentConfig, agentName st
 	return ""
 }
 
-func normalizeAckText(trimmed string) string {
+// NormalizeAckText normalizes an acknowledgement utterance for deterministic PureAckSet matching.
+func NormalizeAckText(trimmed string) string {
 	fields := strings.Fields(strings.ToLower(trimmed))
 	if len(fields) == 0 {
 		return ""
@@ -882,7 +891,8 @@ func normalizeAckText(trimmed string) string {
 	}
 }
 
-func sanitizeRequestID(reqID string) string {
+// SanitizeRequestID normalizes reqID into a safe filename/resource identifier token.
+func SanitizeRequestID(reqID string) string {
 	trimmed := strings.TrimSpace(reqID)
 	if trimmed == "" {
 		return "event"

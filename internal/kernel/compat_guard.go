@@ -236,14 +236,6 @@ func constantTimeEqualHex(a, b string) bool {
 	return guard.ConstantTimeEqualHex(a, b)
 }
 
-func isGroupEvent(ev sdk.Event) bool {
-	return guard.IsGroupEvent(ev)
-}
-
-func extractEventThreadTitle(ev sdk.Event) string {
-	return guard.ExtractEventThreadTitle(ev)
-}
-
 func isTerminalStage2TaskStatus(status string) bool {
 	return guard.IsTerminalStage2TaskStatus(status)
 }
@@ -266,8 +258,4 @@ func lookupAgentConfigNamedCaseInsensitive(agents map[string]config.AgentConfig,
 
 func parseTaskCreatedAt(raw string) (time.Time, error) {
 	return guard.ParseTaskCreatedAt(raw)
-}
-
-func isActorAllowedForCodeFix(ev sdk.Event, allowlist, ownerIDs []string) bool {
-	return guard.IsActorAllowedForCodeFix(ev, allowlist, ownerIDs)
 }
