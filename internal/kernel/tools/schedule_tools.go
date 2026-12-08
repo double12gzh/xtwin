@@ -1,4 +1,4 @@
-package kernel
+package tools
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -16,12 +17,17 @@ import (
 
 // Qualified built-in schedule tool names exposed by ScheduleToolProvider.
 const (
-	ToolNameScheduleList   = "schedule__list"
-	ToolNameScheduleGet    = "schedule__get"
+	// ToolNameScheduleList lists one-shot scheduled actions.
+	ToolNameScheduleList = "schedule__list"
+	// ToolNameScheduleGet fetches a single scheduled action by ID.
+	ToolNameScheduleGet = "schedule__get"
+	// ToolNameScheduleCreate schedules a one-shot future agent action.
 	ToolNameScheduleCreate = "schedule__create"
+	// ToolNameScheduleCancel cancels a pending one-shot scheduled action.
 	ToolNameScheduleCancel = "schedule__cancel"
+	// ToolServerSchedule is the server name exposed by ScheduleToolProvider.
+	ToolServerSchedule = "schedule"
 
-	toolServerSchedule   = "schedule"
 	toolActionSchedList  = "list"
 	toolActionSchedGet   = "get"
 	toolActionSchedNew   = "create"
@@ -32,12 +38,12 @@ const (
 type ScheduleToolProvider struct {
 	sched        store.ScheduledActionStore
 	audits       store.AuditStore
-	router       *Router
+	router       *intake.Router
 	defaultAgent string
 }
 
 // NewScheduleToolProvider constructs a ScheduleToolProvider backed by store.ScheduledActionStore.
-func NewScheduleToolProvider(sched store.ScheduledActionStore, audits store.AuditStore, router *Router, cfg *config.Config) *ScheduleToolProvider {
+func NewScheduleToolProvider(sched store.ScheduledActionStore, audits store.AuditStore, router *intake.Router, cfg *config.Config) *ScheduleToolProvider {
 	if store.IsNil(sched) {
 		return nil
 	}
@@ -60,7 +66,7 @@ func (p *ScheduleToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinitio
 	}
 	return []sdk.ToolDefinition{
 		{
-			Server:        toolServerSchedule,
+			Server:        ToolServerSchedule,
 			Name:          toolActionSchedList,
 			QualifiedName: ToolNameScheduleList,
 			Description:   "List one-shot scheduled actions, optionally filtered by status (pending, consumed, cancelled, failed, expired).",
@@ -80,7 +86,7 @@ func (p *ScheduleToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinitio
 			},
 		},
 		{
-			Server:        toolServerSchedule,
+			Server:        ToolServerSchedule,
 			Name:          toolActionSchedGet,
 			QualifiedName: ToolNameScheduleGet,
 			Description:   "Fetch a single scheduled action by ID (including expires_at and post_check_status).",
@@ -96,7 +102,7 @@ func (p *ScheduleToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinitio
 			},
 		},
 		{
-			Server:        toolServerSchedule,
+			Server:        ToolServerSchedule,
 			Name:          toolActionSchedNew,
 			QualifiedName: ToolNameScheduleCreate,
 			Description:   "Schedule a one-shot future agent action with optional expiry and delayed read-only post-check.",
@@ -148,7 +154,7 @@ func (p *ScheduleToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinitio
 			},
 		},
 		{
-			Server:        toolServerSchedule,
+			Server:        ToolServerSchedule,
 			Name:          toolActionSchedAbort,
 			QualifiedName: ToolNameScheduleCancel,
 			Description:   "Cancel a pending one-shot scheduled action before execution.",

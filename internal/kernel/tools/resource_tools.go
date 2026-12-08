@@ -1,4 +1,5 @@
-package kernel
+// Package tools provides built-in tool providers for workspace resource reading, scheduling, and task search.
+package tools
 
 import (
 	"context"

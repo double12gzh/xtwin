@@ -1,4 +1,4 @@
-package kernel
+package tools
 
 import (
 	"context"
@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-// ToolNameTaskSearch is the qualified built-in tool name for searching local tasks and audit logs via FTS5 BM25.
 const (
+	// ToolNameTaskSearch is the qualified built-in tool name for searching local tasks and audit logs via FTS5 BM25.
 	ToolNameTaskSearch = "task__search"
 	toolActionSearch   = "search"
 
@@ -44,7 +45,7 @@ func (p *TaskSearchToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefinit
 	}
 	return []sdk.ToolDefinition{
 		{
-			Server:        toolServerTask,
+			Server:        guard.ToolServerTask,
 			Name:          toolActionSearch,
 			QualifiedName: ToolNameTaskSearch,
 			Description:   "Search local historical tasks and audit logs by error code, keyword, repo, or CJK phrase using BM25 ranking.",
@@ -108,7 +109,8 @@ type taskSearchArgs struct {
 	Limit     int    `json:"limit"`
 }
 
-type taskSearchOutput struct {
+// TaskSearchOutput represents the JSON payload returned by `task__search`.
+type TaskSearchOutput struct {
 	Query  string                   `json:"query"`
 	Scope  string                   `json:"scope"`
 	Tasks  []store.TaskSearchMatch  `json:"tasks"`
@@ -134,7 +136,7 @@ func (p *TaskSearchToolProvider) CallTool(ctx context.Context, qualifiedName, ar
 		return sdk.ToolCallResult{}, errcode.ErrParamInvalid.WithMsg("invalid JSON arguments for task__search").Wrap(err)
 	}
 
-	query := strings.TrimSpace(nonEmpty(args.Query, args.Q))
+	query := strings.TrimSpace(guard.NonEmpty(args.Query, args.Q))
 	if query == "" {
 		return sdk.ToolCallResult{}, errcode.ErrParamMissing.WithMsg("query is required for task__search")
 	}
@@ -157,7 +159,7 @@ func (p *TaskSearchToolProvider) CallTool(ctx context.Context, qualifiedName, ar
 		limit = maxTaskSearchLim
 	}
 
-	out := taskSearchOutput{
+	out := TaskSearchOutput{
 		Query:  query,
 		Scope:  scope,
 		Tasks:  []store.TaskSearchMatch{},
