@@ -25,18 +25,12 @@ const (
 	// ApprovalKindKBGraduate identifies human-in-the-loop approvals for graduating a knowledge note to an L1 SKILL.md pack.
 	ApprovalKindKBGraduate = store.ApprovalKindKBGraduate
 
-	// MetaTrustedControlPlane marks an internal authenticated control-plane action (Web/CLI)
-	// when paired with an unforgeable trustedControlPlaneKey in context.Context.
-	MetaTrustedControlPlane = "trusted_control_plane"
-
 	defaultApprovalKind            = store.ApprovalKindTaskDispatch
 	approvalKeyPrefix              = "approval:"
 	metaExpectedFingerprint        = "expected_fingerprint"
 	metaAllowOverwrite             = "allow_overwrite"
 	approvalAuditDenied            = "denied"
 	approvalAuditError             = "error"
-	controlChannelWeb              = "web"
-	controlChannelCLI              = "cli"
 	actionSendDraftReply           = "send_draft_reply"
 	actionConvertDraftToTask       = "convert_draft_to_task"
 	actionHandoffTask              = "handoff_task"

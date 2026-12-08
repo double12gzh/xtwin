@@ -31,7 +31,6 @@ const (
 
 	auditActionAdmissionIgnored = "event.admission_ignored"
 	auditActionObserveShadow    = "event.observe_shadow"
-	metaFlagTrue                = "true"
 )
 
 var (

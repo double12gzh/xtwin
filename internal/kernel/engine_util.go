@@ -64,14 +64,6 @@ func cloneMap(src map[string]string) map[string]string {
 	return out
 }
 
-func truncateRunes(s string, maxLen int) string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) <= maxLen {
-		return string(r)
-	}
-	return string(r[:maxLen]) + "..."
-}
-
 func archiveOversizedResource(ctx context.Context, dataDir, resID, raw string) (string, bool) {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(resID) == "" {
 		return "", false
@@ -135,23 +127,6 @@ func sanitizeMetricChannel(ch string) string {
 		return lower
 	}
 	return metricOtherLabel
-}
-
-func isDeferredReplayContext(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	v, _ := ctx.Value(deferredReplayContextKey{}).(bool)
-	return v
-}
-
-// WithDeferredReplay marks ctx as originating from DeferredReplayerJob so in-flight
-// dedup collisions return ErrEventInFlight instead of a silent "duplicate" status.
-func WithDeferredReplay(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, deferredReplayContextKey{}, true)
 }
 
 // ErrEventInFlight indicates an inbound event is currently being processed by another active worker.

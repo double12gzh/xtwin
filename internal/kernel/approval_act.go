@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -154,15 +153,6 @@ func IsTrustedControlPlane(ctx context.Context) bool {
 	}
 	ok, _ := ctx.Value(trustedControlPlaneKey{}).(bool)
 	return ok
-}
-
-func constantTimeEqualHex(a, b string) bool {
-	ta := strings.TrimSpace(a)
-	tb := strings.TrimSpace(b)
-	if len(ta) != len(tb) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(ta), []byte(tb)) == 1
 }
 
 const actTokenSigDomain = "act-v1:"

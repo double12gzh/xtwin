@@ -23,7 +23,6 @@ import (
 const (
 	// ToolNameTaskHandbackFollowup splits a mis-grouped follow-up into an independent store.Task.
 	ToolNameTaskHandbackFollowup = "task__handback_followup"
-	toolServerTask               = "task"
 	toolActionHandbackFollowup   = "handback_followup"
 
 	metricStatusCoalesced = "coalesced"

@@ -49,18 +49,6 @@ func makeDirectoryKey(channel, threadID string) string {
 	return ch + ":" + strings.TrimSpace(threadID)
 }
 
-func extractEventThreadTitle(ev sdk.Event) string {
-	if len(ev.Metadata) == 0 {
-		return ""
-	}
-	for _, k := range []string{sdk.MetaKeyThreadName, "chat_name", "conversation_title"} {
-		if v := strings.TrimSpace(ev.Metadata[k]); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 // ResolveEventTitle returns ev's explicit conversation title or falls back to LookupTitle without mutating disk.
 func (d *DirectoryCache) ResolveEventTitle(ev sdk.Event) string {
 	if title := extractEventThreadTitle(ev); title != "" {

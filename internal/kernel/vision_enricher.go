@@ -30,7 +30,6 @@ const (
 
 	ocrMarkerOpenPrefix    = "<<<UNTRUSTED_IMAGE_OCR_DATA"
 	ocrMarkerClose         = "<<<END_UNTRUSTED_IMAGE_OCR_DATA>>>"
-	metaVisionOCRText      = "vision_ocr_text"
 	defaultImageMimeType   = "image/png"
 	maxFileKeyCacheEntries = 4096
 )

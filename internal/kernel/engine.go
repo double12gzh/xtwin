@@ -258,14 +258,3 @@ func (e *Engine) hasConfiguredOwners() bool {
 	}
 	return hasConfiguredOwnerIDs(e.cfg.Gate.OwnerIDs)
 }
-
-func hasConfiguredOwnerIDs(ids []string) bool {
-	for _, id := range ids {
-		if strings.TrimSpace(id) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-type deferredReplayContextKey struct{}

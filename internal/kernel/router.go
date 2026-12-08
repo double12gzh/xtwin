@@ -771,48 +771,6 @@ func (r *Router) IsOwnerAllowed(actorID string) bool {
 	return ok
 }
 
-// SplitQuotedUtterance separates the user's new utterance from any quoted reply context
-// carried in ev.Metadata["quoted_text"] or leading Markdown `> ` quote lines.
-func SplitQuotedUtterance(ev sdk.Event) (utterance, quoted string) {
-	if ev.Metadata != nil {
-		quoted = strings.TrimSpace(ev.Metadata[sdk.MetaKeyQuotedText])
-	}
-	raw := ev.Text
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
-		return raw, quoted
-	}
-
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	var quoteLines []string
-	idx := 0
-	for idx < len(lines) {
-		lt := strings.TrimSpace(lines[idx])
-		if lt == "" && len(quoteLines) > 0 {
-			idx++
-			break
-		}
-		if strings.HasPrefix(lt, ">") {
-			quoteLines = append(quoteLines, strings.TrimSpace(strings.TrimPrefix(lt, ">")))
-			idx++
-			continue
-		}
-		break
-	}
-	if len(quoteLines) > 0 && idx < len(lines) {
-		rest := strings.TrimSpace(strings.Join(lines[idx:], "\n"))
-		if rest != "" {
-			extractedQuote := strings.Join(quoteLines, "\n")
-			if quoted == "" {
-				quoted = extractedQuote
-			}
-			return rest, quoted
-		}
-	}
-	return raw, quoted
-}
-
 // Parse deterministically classifies an incoming text payload (delegating to RouteEvent).
 func (r *Router) Parse(rawText string) RouteResult {
 	return r.routeEvent(sdk.Event{Text: rawText}, false)
@@ -1051,13 +1009,6 @@ func (r *Router) finalizeAgentRoute(ev sdk.Event, utterance string, res RouteRes
 		r.ApplyCodeFixPolicy(ev, &res, nil, IntentCodeFix)
 	}
 	return res
-}
-
-func isGroupEvent(ev sdk.Event) bool {
-	if ev.Metadata == nil {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup)
 }
 
 func parseControlWithTable(cleaned string) (RouteResult, bool) {

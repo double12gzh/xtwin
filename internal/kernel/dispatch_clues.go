@@ -274,15 +274,6 @@ func (e *Engine) activeOpenTaskSummaries(ctx context.Context, ev sdk.Event, rout
 	return combined
 }
 
-func isTerminalStage2TaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case store.TaskStatusClosed, store.TaskStatusMerged, "done", "cancelled", "canceled":
-		return true
-	default:
-		return false
-	}
-}
-
 func (e *Engine) boundTargetRepoHints(route RouteResult, meta map[string]string) (string, []string) {
 	var bound string
 	if meta != nil {

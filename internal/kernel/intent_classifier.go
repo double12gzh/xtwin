@@ -27,10 +27,7 @@ import (
 
 // Canonical Stage-2 group message intent classifications.
 const (
-	IntentTriage       = "triage"
-	IntentCodeFix      = "code_fix"
 	IntentKBQA         = "kb_qa"
-	IntentDecision     = "decision"
 	IntentHelpOrStatus = "help_or_status"
 	IntentMissingClue  = "missing_clue" // Legacy compatibility alias; prefer EvidenceMissingKeyClue with underlying intent.
 	IntentIgnore       = "ignore"

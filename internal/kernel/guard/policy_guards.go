@@ -1,4 +1,4 @@
-package kernel
+package guard
 
 import (
 	"context"
@@ -23,36 +23,57 @@ import (
 
 // Policy guard metadata keys, stop boundaries, and deterministic audit reason codes.
 const (
+	// ReasonCodeFixUnauthorizedDowngraded indicates an unauthorized code_fix request was downgraded to triage.
 	ReasonCodeFixUnauthorizedDowngraded = "code_fix_unauthorized_downgraded_to_triage"
-	ReasonCodeFixAuthorized             = "code_fix_authorized"
+	// ReasonCodeFixAuthorized indicates a code_fix request passed actor authorization.
+	ReasonCodeFixAuthorized = "code_fix_authorized"
 
-	ReasonOpsProdForbidden    = "ops_prod_mutation_forbidden"
-	ReasonOpsEnvNotAllowlist  = "ops_env_not_allowlisted"
-	ReasonAutoReplyDisabled   = "route_auto_reply_disabled"
-	ReasonAutoReplyObserve    = "route_observe_only"
-	ReasonAutoReplyPaused     = "workspace_paused"
-	ReasonAutoReplyDecision   = "decision_requires_manual_review"
+	// ReasonOpsProdForbidden indicates an automated ops mutation targeted production and was blocked.
+	ReasonOpsProdForbidden = "ops_prod_mutation_forbidden"
+	// ReasonOpsEnvNotAllowlist indicates an ops mutation targeted an environment outside allowed_ops_envs.
+	ReasonOpsEnvNotAllowlist = "ops_env_not_allowlisted"
+	// ReasonAutoReplyDisabled indicates automatic reply is disabled by route or metadata policy.
+	ReasonAutoReplyDisabled = "route_auto_reply_disabled"
+	// ReasonAutoReplyObserve indicates the target route is in observe admission mode.
+	ReasonAutoReplyObserve = "route_observe_only"
+	// ReasonAutoReplyPaused indicates the workspace gate is currently paused.
+	ReasonAutoReplyPaused = "workspace_paused"
+	// ReasonAutoReplyDecision indicates decision intent requires manual owner review.
+	ReasonAutoReplyDecision = "decision_requires_manual_review"
+	// ReasonMandateMissingRoute indicates the target route name is empty during mandate verification.
 	ReasonMandateMissingRoute = "mandate_missing_route"
+	// ReasonMandateRouteMissing indicates the target route is missing or disabled in live config.
 	ReasonMandateRouteMissing = "mandate_route_missing"
-	ReasonMandatePaused       = "mandate_workspace_paused"
-	ReasonMandateObserveOnly  = "mandate_route_observe_only"
+	// ReasonMandatePaused indicates the workspace is paused during pre-send mandate verification.
+	ReasonMandatePaused = "mandate_workspace_paused"
+	// ReasonMandateObserveOnly indicates the route switched out of auto admission mode.
+	ReasonMandateObserveOnly = "mandate_route_observe_only"
+	// ReasonMandateAutoReplyOff indicates route auto_reply is disabled during mandate verification.
 	ReasonMandateAutoReplyOff = "mandate_auto_reply_disabled"
-	ReasonMandateDrift        = "mandate_fingerprint_drift"
+	// ReasonMandateDrift indicates the live route mandate fingerprint drifted from the recorded one.
+	ReasonMandateDrift = "mandate_fingerprint_drift"
 
-	StopBoundaryDraftMR  = "draft_mr"
+	// StopBoundaryDraftMR restricts code_fix execution to producing a draft merge/pull request.
+	StopBoundaryDraftMR = "draft_mr"
+	// StopBoundaryReadOnly restricts execution to read-only inspection.
 	StopBoundaryReadOnly = "read_only"
 	opsEnvProd           = "prod"
 
-	MetaKeyStopBoundary        = "stop_boundary"
+	// MetaKeyStopBoundary stores the effective execution stop boundary in dispatch metadata.
+	MetaKeyStopBoundary = "stop_boundary"
+	// MetaKeyAutoFixStopBoundary stores the auto-fix stop boundary in dispatch metadata.
 	MetaKeyAutoFixStopBoundary = "auto_fix_stop_boundary"
-	MetaKeyCodeFixDowngraded   = "code_fix_downgraded"
+	// MetaKeyCodeFixDowngraded indicates whether a code_fix request was downgraded to triage.
+	MetaKeyCodeFixDowngraded = "code_fix_downgraded"
+	// MetaKeyCodeFixPolicyReason records the code_fix policy decision reason code.
 	MetaKeyCodeFixPolicyReason = "code_fix_policy_reason"
-	MetaKeyReadOnly            = "read_only"
-	MetaKeyAutoReply           = "auto_reply"
-	MetaKeyMandateFingerprint  = "mandate_fingerprint"
+	// MetaKeyReadOnly marks dispatch metadata as read-only.
+	MetaKeyReadOnly = "read_only"
+	// MetaKeyAutoReply records whether automatic outbound reply is allowed.
+	MetaKeyAutoReply = "auto_reply"
+	// MetaKeyMandateFingerprint stores the computed route mandate fingerprint.
+	MetaKeyMandateFingerprint = "mandate_fingerprint"
 
-	metaFlagFalse            = "false"
-	defaultReplyPrefix       = "[XTwin]"
 	oncePerThresholdCooldown = 3650 * 24 * time.Hour
 )
 
@@ -125,7 +146,7 @@ func EvaluateCodeFixPolicy(
 		}
 	}
 
-	authorized := isActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, ownerIDs)
+	authorized := IsActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, ownerIDs)
 	if authorized {
 		return CodeFixPolicyDecision{
 			RequestedIntent: IntentCodeFix,
@@ -155,7 +176,9 @@ func EvaluateCodeFixPolicy(
 	}
 }
 
-func isActorAllowedForCodeFix(ev sdk.Event, allowlist, ownerIDs []string) bool {
+// IsActorAllowedForCodeFix reports whether ev's actor is authorized to perform code_fix
+// given route allowlist and configured ownerIDs.
+func IsActorAllowedForCodeFix(ev sdk.Event, allowlist, ownerIDs []string) bool {
 	candidates := collectStableActorIDs(ev)
 	isExternal := isExternalGroupOrChannelActor(ev)
 	if !isExternal && len(candidates) == 0 {
@@ -177,7 +200,7 @@ func isActorAllowedForCodeFix(ev sdk.Event, allowlist, ownerIDs []string) bool {
 }
 
 func isExternalGroupOrChannelActor(ev sdk.Event) bool {
-	if isGroupEvent(ev) {
+	if IsGroupEvent(ev) {
 		return true
 	}
 	if ev.Metadata != nil {
@@ -187,7 +210,7 @@ func isExternalGroupOrChannelActor(ev sdk.Event) bool {
 		}
 	}
 	ch := strings.ToLower(strings.TrimSpace(ev.Channel))
-	return ch != "" && ch != controlChannelCLI
+	return ch != "" && ch != ControlChannelCLI
 }
 
 func collectStableActorIDs(ev sdk.Event) []string {
@@ -296,7 +319,7 @@ func EvaluateOpsEnvGuard(cfg *config.Config, agentName string, ev sdk.Event, req
 	var agentCfg config.AgentConfig
 	if cfg != nil {
 		globalGate = cfg.Gate
-		if ag, ok := lookupAgentConfigCaseInsensitive(cfg.Agents, agentName); ok {
+		if ag, ok := LookupAgentConfigCaseInsensitive(cfg.Agents, agentName); ok {
 			agentCfg = ag
 		}
 	}
@@ -305,7 +328,7 @@ func EvaluateOpsEnvGuard(cfg *config.Config, agentName string, ev sdk.Event, req
 	isOps := IsOpsMutationRequest(utterance, ev.Metadata) || strings.TrimSpace(requestedEnv) != ""
 	targetEnv := ExtractOpsEnvFromEvent(ev, requestedEnv)
 	if isOps && targetEnv == "" {
-		targetEnv = strings.ToLower(strings.TrimSpace(agentCfg.ResolveThreadEnv(ev.ThreadID, extractEventThreadTitle(ev))))
+		targetEnv = strings.ToLower(strings.TrimSpace(agentCfg.ResolveThreadEnv(ev.ThreadID, ExtractEventThreadTitle(ev))))
 	}
 
 	if isProdTargetEnv(targetEnv) {
@@ -427,7 +450,7 @@ func EvaluateAutoReplyPolicy(
 
 	var agentCfg config.AgentConfig
 	if cfg != nil {
-		if ag, ok := lookupAgentConfigCaseInsensitive(cfg.Agents, agentName); ok {
+		if ag, ok := LookupAgentConfigCaseInsensitive(cfg.Agents, agentName); ok {
 			agentCfg = ag
 		}
 	}
@@ -461,7 +484,7 @@ func EvaluateAutoReplyPolicy(
 				Reason:          "decision intent requires manual owner review",
 			}
 		}
-		if ar := strings.ToLower(strings.TrimSpace(meta["auto_reply_allowed"])); ar == "0" || ar == metaFlagFalse || ar == "no" {
+		if ar := strings.ToLower(strings.TrimSpace(meta["auto_reply_allowed"])); ar == "0" || ar == MetaFlagFalse || ar == "no" {
 			return AutoReplyPolicyDecision{
 				Allowed:         false,
 				Explicit:        explicit,
@@ -506,7 +529,7 @@ func BuildRouteMandate(cfg *config.Config, agentName string, gate store.GateStat
 	if cfg == nil || trimmed == "" {
 		return RouteMandate{AgentName: trimmed, Enabled: false}, false
 	}
-	canonicalName, agentCfg, ok := lookupAgentConfigNamedCaseInsensitive(cfg.Agents, trimmed)
+	canonicalName, agentCfg, ok := LookupAgentConfigNamedCaseInsensitive(cfg.Agents, trimmed)
 	if !ok {
 		return RouteMandate{AgentName: trimmed, Enabled: false}, false
 	}
@@ -620,7 +643,7 @@ func RevalidatePreSendMandate(
 			CurrentFingerprint:  currentFP,
 		}, errcode.ErrGateBlocked.WithMsg(msg)
 	}
-	if recFP != "" && !constantTimeEqualHex(recFP, currentFP) {
+	if recFP != "" && !ConstantTimeEqualHex(recFP, currentFP) {
 		msg := fmt.Sprintf("route %q mandate fingerprint drifted (recorded=%s current=%s); manual review required", mandate.AgentName, recFP, currentFP)
 		return MandateVerificationResult{
 			OK:                  false,
@@ -640,12 +663,14 @@ func RevalidatePreSendMandate(
 	}, nil
 }
 
-func lookupAgentConfigCaseInsensitive(agents map[string]config.AgentConfig, name string) (config.AgentConfig, bool) {
-	_, ag, ok := lookupAgentConfigNamedCaseInsensitive(agents, name)
+// LookupAgentConfigCaseInsensitive finds an AgentConfig in agents by case-insensitive name or orchestrator target.
+func LookupAgentConfigCaseInsensitive(agents map[string]config.AgentConfig, name string) (config.AgentConfig, bool) {
+	_, ag, ok := LookupAgentConfigNamedCaseInsensitive(agents, name)
 	return ag, ok
 }
 
-func lookupAgentConfigNamedCaseInsensitive(agents map[string]config.AgentConfig, name string) (string, config.AgentConfig, bool) {
+// LookupAgentConfigNamedCaseInsensitive finds an AgentConfig and its canonical key in agents by case-insensitive name or orchestrator target.
+func LookupAgentConfigNamedCaseInsensitive(agents map[string]config.AgentConfig, name string) (string, config.AgentConfig, bool) {
 	trimmed := strings.TrimSpace(name)
 	if len(agents) == 0 || trimmed == "" {
 		return "", config.AgentConfig{}, false
@@ -766,13 +791,13 @@ func (s *SLAEvaluator) EvaluateTasks(
 
 	var res SLAEvalResult
 	for _, task := range tasks {
-		if isTerminalStage2TaskStatus(task.Status) {
+		if IsTerminalStage2TaskStatus(task.Status) {
 			continue
 		}
 		if !s.includeInternal && !isExternalSLATask(task) {
 			continue
 		}
-		createdAt, err := parseTaskCreatedAt(task.CreatedAt)
+		createdAt, err := ParseTaskCreatedAt(task.CreatedAt)
 		if err != nil {
 			continue
 		}
@@ -891,7 +916,7 @@ func (s *SLAEvaluator) markAlerted(ctx context.Context, alertKey, summary string
 }
 
 func (s *SLAEvaluator) formatOwnerSLAAlertMessage(task store.Task, label string, elapsed time.Duration, sev sdk.HealthState) string {
-	prefix := defaultReplyPrefix
+	prefix := DefaultReplyPrefix
 	if s.cfg != nil && strings.TrimSpace(s.cfg.Identity.ReplyPrefix) != "" {
 		prefix = strings.TrimSpace(s.cfg.Identity.ReplyPrefix)
 	}
@@ -905,9 +930,9 @@ func (s *SLAEvaluator) formatOwnerSLAAlertMessage(task store.Task, label string,
 		header,
 		label,
 		task.ID,
-		nonEmpty(task.AgentName, "-"),
-		nonEmpty(task.Channel, "external"),
-		nonEmpty(task.Status, "open"),
+		NonEmpty(task.AgentName, "-"),
+		NonEmpty(task.Channel, "external"),
+		NonEmpty(task.Status, "open"),
 		elapsed.Truncate(time.Second),
 	)
 }
@@ -917,10 +942,11 @@ func isExternalSLATask(task store.Task) bool {
 		return true
 	}
 	ch := strings.ToLower(strings.TrimSpace(task.Channel))
-	return ch != "" && ch != controlChannelCLI
+	return ch != "" && ch != ControlChannelCLI
 }
 
-func parseTaskCreatedAt(raw string) (time.Time, error) {
+// ParseTaskCreatedAt parses a task's RFC3339Nano or RFC3339 created_at timestamp string.
+func ParseTaskCreatedAt(raw string) (time.Time, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return time.Time{}, errcode.ErrParamMissing.WithMsg("empty task created_at")
