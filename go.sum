@@ -2,8 +2,8 @@ github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6N
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/double12gzh/zap-demo v0.0.3 h1:8+Jfp/ckatgkAiHNdw7sIaqSqGhgvI5M0I5jvW6iOEo=
-github.com/double12gzh/zap-demo v0.0.3/go.mod h1:XhJOQMtGsbScAzoGf50WyoLSFUOYHwRZzE46vGjSVfI=
+github.com/double12gzh/zap-demo v0.1.0 h1:htqXjdObmRjk5R52Jf1iMzDw6gBNsbA1Ifo/8kXAlK0=
+github.com/double12gzh/zap-demo v0.1.0/go.mod h1:XhJOQMtGsbScAzoGf50WyoLSFUOYHwRZzE46vGjSVfI=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=

@@ -3,7 +3,7 @@ module github.com/double12gzh/xtwin
 go 1.26.3
 
 require (
-	github.com/double12gzh/zap-demo v0.0.3
+	github.com/double12gzh/zap-demo v0.1.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.4
 	github.com/spf13/cobra v1.10.2

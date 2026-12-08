@@ -35,6 +35,7 @@ RUN apk add --no-cache ca-certificates tzdata \
     && chown -R xtwin:xtwin /workspace
 
 COPY --from=builder /out/xtwin /usr/local/bin/xtwin
+COPY --from=builder /src/LICENSE /src/NOTICE /usr/share/licenses/xtwin/
 
 USER xtwin
 WORKDIR /workspace
