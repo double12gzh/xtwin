@@ -50,6 +50,14 @@ type AuditLog struct {
 	CreatedAt  string
 }
 
+type AuditLogsFt struct {
+	AuditID    string
+	ActionTok  string
+	ActorTok   string
+	TargetTok  string
+	SummaryTok string
+}
+
 type AwaitingClue struct {
 	ID               string
 	Channel          string
@@ -194,6 +202,7 @@ type ScheduledAction struct {
 	CreatedBy         string
 	CreatedAt         string
 	UpdatedAt         string
+	ExpiresAt         string
 }
 
 type Slot struct {
@@ -242,6 +251,14 @@ type TaskReview struct {
 	Verdict    string
 	Summary    string
 	CreatedAt  string
+}
+
+type TasksFt struct {
+	TaskID   string
+	TitleTok string
+	AgentTok string
+	RepoTok  string
+	MetaTok  string
 }
 
 type UsageLog struct {
