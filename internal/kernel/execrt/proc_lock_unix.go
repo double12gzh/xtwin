@@ -1,6 +1,6 @@
 //go:build darwin || linux || freebsd || openbsd || netbsd
 
-package kernel
+package execrt
 
 import (
 	"errors"

@@ -1,4 +1,6 @@
-package kernel
+// Package execrt implements XTwin's execution runtime primitives: outbox effect runner,
+// subprocess and agent concurrency budgets, 3-lane ingress dispatcher, and guarded multi-agent task handoff.
+package execrt
 
 import (
 	"context"
@@ -15,7 +17,8 @@ import (
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
-const outboxFinalizeTimeout = 5 * time.Second
+// OutboxFinalizeTimeout bounds Phase-3 Outbox finalization transactions.
+const OutboxFinalizeTimeout = 5 * time.Second
 
 // EffectFunc executes an external side effect outside any SQLite transaction and
 // returns an optional JSON result payload.
@@ -89,7 +92,7 @@ func (r *EffectRunner) RunWithOptions(ctx context.Context, kind, idempotencyKey 
 	resultJSON, execErr := executeEffectProtected(ctx, fn)
 
 	// Phase 3: short FinalizeEffect transaction using non-canceled context so running rows never linger.
-	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxFinalizeTimeout)
+	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), OutboxFinalizeTimeout)
 	defer cancel()
 
 	if execErr == nil {

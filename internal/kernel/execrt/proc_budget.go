@@ -1,4 +1,4 @@
-package kernel
+package execrt
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -50,7 +51,7 @@ func IsInteractiveEvent(ev sdk.Event) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(ev.Channel)) {
-	case controlChannelCLI, controlChannelWeb:
+	case guard.ControlChannelCLI, guard.ControlChannelWeb:
 		return true
 	default:
 		return false

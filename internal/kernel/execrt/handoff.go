@@ -1,4 +1,4 @@
-package kernel
+package execrt
 
 import (
 	"context"
@@ -22,36 +22,45 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-// ToolNameTaskHandoff is the qualified built-in tool name for guarded multi-agent task handoff.
 const (
+	// ToolNameTaskHandoff is the qualified built-in tool name for guarded multi-agent task handoff.
 	ToolNameTaskHandoff = "task__handoff"
 	toolActionHandoff   = "handoff"
 
 	handoffRoleImplement = "implement"
 	handoffRoleReview    = "review"
 
-	execStatusComplete = "complete"
-	execStatusRejected = "rejected"
+	// ExecStatusComplete marks a completed task handoff or review verdict execution.
+	ExecStatusComplete = "complete"
+	// ExecStatusRejected marks a rejected task handoff or review verdict execution.
+	ExecStatusRejected = "rejected"
 
-	// ReviewRiskLow, ReviewRiskHigh, and ReviewRiskXHigh classify changed-file review risk.
-	ReviewRiskLow   = "low"
-	ReviewRiskHigh  = "high"
+	// ReviewRiskLow classifies docs-only changes as low review risk.
+	ReviewRiskLow = "low"
+	// ReviewRiskHigh classifies standard code changes as high review risk.
+	ReviewRiskHigh = "high"
+	// ReviewRiskXHigh classifies sensitive security/infra/kernel changes as extra-high review risk.
 	ReviewRiskXHigh = "xhigh"
 
 	defaultBareGitMaxPatchBytes = 256 * 1024
 
-	// Environment and metadata keys for unified task binding and HMAC caller verification.
-	EnvTaskID      = "XTWIN_TASK_ID"
+	// EnvTaskID carries the bound XTwin task ID into child agent subprocesses.
+	EnvTaskID = "XTWIN_TASK_ID"
+	// EnvCallerAgent carries the caller agent identity into child agent subprocesses.
 	EnvCallerAgent = "XTWIN_CALLER_AGENT"
+	// EnvCallerToken carries the signed caller identity token into child agent subprocesses.
 	EnvCallerToken = "XTWIN_CALLER_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
-	EnvMCPTools    = "XTWIN_MCP_TOOLS"
-	EnvWorkspace   = "XTWIN_WORKSPACE"
+	// EnvMCPTools carries the allowed MCP tool filter into child agent subprocesses.
+	EnvMCPTools = "XTWIN_MCP_TOOLS"
+	// EnvWorkspace carries the resolved workspace path into child agent subprocesses.
+	EnvWorkspace = "XTWIN_WORKSPACE"
 
 	// DefaultCallerTokenTTL is the lifetime of short-lived HMAC-signed caller identity tokens.
 	DefaultCallerTokenTTL = time.Hour
@@ -334,13 +343,13 @@ func EnsureDispatchTask(
 			return store.Task{}, err
 		}
 	}
-	taskTitle := truncateRunes(nonEmpty(strings.TrimSpace(title), "Agent dispatch: "+nonEmpty(strings.TrimSpace(agentName), "default")), 96)
+	taskTitle := guard.TruncateRunes(guard.NonEmpty(strings.TrimSpace(title), "Agent dispatch: "+guard.NonEmpty(strings.TrimSpace(agentName), "default")), 96)
 	created, err := tasks.CreateTask(
 		ctx,
 		taskTitle,
-		nonEmpty(strings.TrimSpace(agentName), "default"),
+		guard.NonEmpty(strings.TrimSpace(agentName), "default"),
 		store.TaskStatusInProgress,
-		nonEmpty(strings.TrimSpace(channel), "cli"),
+		guard.NonEmpty(strings.TrimSpace(channel), "cli"),
 		"",
 		strings.TrimSpace(reqID),
 	)
@@ -469,7 +478,7 @@ func (p *TaskHandoffToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefini
 	}
 	return []sdk.ToolDefinition{
 		{
-			Server:        toolServerTask,
+			Server:        guard.ToolServerTask,
 			Name:          toolActionHandoff,
 			QualifiedName: ToolNameTaskHandoff,
 			Description:   "Hand off a task to another agent with loop-bounded hop_count, distinct-reviewer commit SHA, three-state verdict tracking, persistent dispatch receipt, and async downstream wakeup.",
@@ -528,7 +537,8 @@ type taskHandoffArgs struct {
 	CallerToken string `json:"caller_token"`
 }
 
-type taskHandoffOutput struct {
+// TaskHandoffOutput is the JSON payload returned by the task__handoff built-in tool.
+type TaskHandoffOutput struct {
 	TaskID          string `json:"task_id"`
 	FromAgent       string `json:"from_agent"`
 	ToAgent         string `json:"to_agent"`
@@ -568,7 +578,7 @@ func (p *TaskHandoffToolProvider) verifyCallerIdentity(ctx context.Context, task
 	requireToken := p.requireCallerToken
 	p.mu.RUnlock()
 
-	token := nonEmpty(strings.TrimSpace(explicitToken), CallerTokenFromContext(ctx))
+	token := guard.NonEmpty(strings.TrimSpace(explicitToken), CallerTokenFromContext(ctx))
 	claimed := strings.TrimSpace(claimedAgent)
 	ctxAgent := sdk.AgentNameFromContext(ctx)
 
@@ -599,7 +609,7 @@ func (p *TaskHandoffToolProvider) verifyCallerIdentity(ctx context.Context, task
 		return claims.AgentName, nil
 	}
 
-	return nonEmpty(ctxAgent, fallbackAgent), nil
+	return guard.NonEmpty(ctxAgent, fallbackAgent), nil
 }
 
 // CallTool executes `task__handoff`, atomically enforcing max_handoff_hops, distinct-agent review,
@@ -651,7 +661,7 @@ func (p *TaskHandoffToolProvider) CallTool(ctx context.Context, qualifiedName, a
 		if !store.IsNil(p.audits) {
 			_ = p.audits.RecordAudit(ctx, store.AuditEntry{
 				RequestID: logger.RequestIDFromContext(ctx),
-				Actor:     nonEmpty(nonEmpty(strings.TrimSpace(args.CallerAgent), sdk.AgentNameFromContext(ctx)), "agent"),
+				Actor:     guard.NonEmpty(guard.NonEmpty(strings.TrimSpace(args.CallerAgent), sdk.AgentNameFromContext(ctx)), "agent"),
 				Action:    "task.handoff",
 				Target:    taskID,
 				Status:    "unauthorized",
@@ -675,7 +685,7 @@ func (p *TaskHandoffToolProvider) CallTool(ctx context.Context, qualifiedName, a
 		if !store.IsNil(p.audits) {
 			_ = p.audits.RecordAudit(ctx, store.AuditEntry{
 				RequestID: logger.RequestIDFromContext(ctx),
-				Actor:     nonEmpty(currentAgent, "agent"),
+				Actor:     guard.NonEmpty(currentAgent, "agent"),
 				Action:    "task.handoff",
 				Target:    taskID,
 				Status:    "blocked",
@@ -693,13 +703,13 @@ func (p *TaskHandoffToolProvider) CallTool(ctx context.Context, qualifiedName, a
 		updated.ReviewedBy != updated.CoderAgent
 	outVerdict := ""
 	approved := false
-	execStatus := execStatusComplete
+	execStatus := ExecStatusComplete
 	if role == handoffRoleReview {
 		if reviewRecorded {
 			outVerdict = updated.ReviewVerdict
 			approved = updated.ReviewVerdict == store.ReviewVerdictApprove
 		} else {
-			execStatus = execStatusRejected
+			execStatus = ExecStatusRejected
 		}
 	}
 
@@ -708,7 +718,7 @@ func (p *TaskHandoffToolProvider) CallTool(ctx context.Context, qualifiedName, a
 	if !store.IsNil(p.audits) {
 		_ = p.audits.RecordAudit(ctx, store.AuditEntry{
 			RequestID: logger.RequestIDFromContext(ctx),
-			Actor:     nonEmpty(currentAgent, "agent"),
+			Actor:     guard.NonEmpty(currentAgent, "agent"),
 			Action:    "task.handoff",
 			Target:    updated.ID,
 			Status:    "ok",
@@ -716,7 +726,7 @@ func (p *TaskHandoffToolProvider) CallTool(ctx context.Context, qualifiedName, a
 		})
 	}
 
-	raw, err := json.Marshal(taskHandoffOutput{
+	raw, err := json.Marshal(TaskHandoffOutput{
 		TaskID:          updated.ID,
 		FromAgent:       currentAgent,
 		ToAgent:         updated.AgentName,
@@ -806,7 +816,7 @@ func (p *TaskHandoffToolProvider) recordReceiptAndWakeup(
 				if !store.IsNil(p.audits) {
 					_ = p.audits.RecordAudit(runCtx, store.AuditEntry{
 						RequestID: logger.RequestIDFromContext(runCtx),
-						Actor:     nonEmpty(fromAgent, "handoff"),
+						Actor:     guard.NonEmpty(fromAgent, "handoff"),
 						Action:    "task.handoff_wakeup",
 						Target:    updated.ID,
 						Status:    "error",
@@ -816,7 +826,7 @@ func (p *TaskHandoffToolProvider) recordReceiptAndWakeup(
 			}
 		}()
 	} else if p.schedules != nil {
-		prompt := fmt.Sprintf("Handoff from %s for task %s (role=%s): %s", nonEmpty(fromAgent, "agent"), updated.ID, role, summary)
+		prompt := fmt.Sprintf("Handoff from %s for task %s (role=%s): %s", guard.NonEmpty(fromAgent, "agent"), updated.ID, role, summary)
 		if created, sErr := p.schedules.CreateScheduledAction(ctx, store.ScheduledAction{
 			Kind:        "task_handoff_wakeup",
 			TargetAgent: updated.AgentName,
@@ -824,7 +834,7 @@ func (p *TaskHandoffToolProvider) recordReceiptAndWakeup(
 			Prompt:      prompt,
 			PayloadJSON: string(receiptBytes),
 			RunAt:       now.Format(time.RFC3339),
-			CreatedBy:   nonEmpty(fromAgent, "handoff"),
+			CreatedBy:   guard.NonEmpty(fromAgent, "handoff"),
 		}); sErr == nil {
 			wakeupActionID = created.ID
 		}
@@ -925,7 +935,7 @@ func RecordReviewVerdictWithOutbox(
 			Verdict:         updated.ReviewVerdict,
 			VerdictRecorded: true,
 			Approved:        updated.ReviewVerdict == store.ReviewVerdictApprove,
-			ExecutionStatus: execStatusComplete,
+			ExecutionStatus: ExecStatusComplete,
 		}
 		raw, mErr := json.Marshal(outcome)
 		if mErr != nil {

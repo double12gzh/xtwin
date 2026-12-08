@@ -1,4 +1,4 @@
-package kernel
+package execrt
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -75,7 +77,7 @@ func SanitizeInboundMetadata(raw map[string]string) map[string]string {
 	}
 	cp := make(map[string]string, len(raw))
 	for k, v := range raw {
-		if k == MetaTrustedControlPlane {
+		if k == guard.MetaTrustedControlPlane {
 			continue
 		}
 		cp[k] = v
@@ -87,7 +89,7 @@ func SanitizeInboundMetadata(raw map[string]string) map[string]string {
 }
 
 // ClassifyEventLane deterministically assigns an inbound event to control_ro, interactive, or work.
-func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
+func ClassifyEventLane(router *intake.Router, ev sdk.Event) IngressLane {
 	if ev.Metadata != nil && (strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "") {
 		return LaneInteractive
 	}
@@ -96,17 +98,17 @@ func ClassifyEventLane(router *Router, ev sdk.Event) IngressLane {
 	}
 	r := router
 	if r == nil {
-		r = NewRouter(&config.Config{})
+		r = intake.NewRouter(&config.Config{})
 	}
 	route := r.RouteEventReadOnly(ev)
-	if route.Mode == RouteModeControl {
-		if route.Action == ActionMenu {
+	if route.Mode == intake.RouteModeControl {
+		if route.Action == intake.ActionMenu {
 			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(route.Arg)), "mnu_") {
 				return LaneInteractive
 			}
 			return LaneControlRO
 		}
-		if route.Action == ActionStatus || route.Action == ActionHelp || route.Action == ActionDigest {
+		if route.Action == intake.ActionStatus || route.Action == intake.ActionHelp || route.Action == intake.ActionDigest {
 			return LaneControlRO
 		}
 		return LaneInteractive
@@ -119,8 +121,8 @@ type IngressHandlerFunc func(ctx context.Context, channel sdk.ServeableChannel, 
 
 // IngressDispatcherOptions configures a bounded 3-lane IngressDispatcher.
 type IngressDispatcherOptions struct {
-	Router             *Router
-	VisionEnricher     *VisionEnricher
+	Router             *intake.Router
+	VisionEnricher     *intake.VisionEnricher
 	SubprocessLimiter  sdk.SubprocessAcquireFunc
 	DeferredStore      store.DeferredEventStore
 	DeferredTTL        time.Duration
@@ -166,8 +168,8 @@ type threadMailbox struct {
 // IngressDispatcher schedules inbound channel events across bounded control_ro, interactive, and work lanes
 // with pre-lock enrichment, per-(channel, threadID) FIFO serialization, overflow deferral, and graceful shutdown drain.
 type IngressDispatcher struct {
-	router            *Router
-	vision            *VisionEnricher
+	router            *intake.Router
+	vision            *intake.VisionEnricher
 	subprocessLimiter sdk.SubprocessAcquireFunc
 	deferred          store.DeferredEventStore
 	deferredTTL       time.Duration
@@ -602,7 +604,7 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	defer cleanup()
 	hCtx = withPreEnriched(hCtx)
 	if task.visionDone {
-		hCtx = withVisionEnriched(hCtx)
+		hCtx = intake.WithVisionEnriched(hCtx)
 	}
 
 	defer func() {
@@ -626,7 +628,7 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 
 func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane, ev sdk.Event) (context.Context, func()) {
 	base := context.WithoutCancel(parent)
-	interactive := (lane != LaneWork || IsInteractiveEvent(ev)) && !isDeferredReplayContext(parent)
+	interactive := (lane != LaneWork || IsInteractiveEvent(ev)) && !guard.IsDeferredReplayContext(parent)
 	base = WithInteractiveExecution(base, interactive)
 	if d.subprocessLimiter != nil {
 		base = sdk.WithSubprocessLimiter(base, d.subprocessLimiter)

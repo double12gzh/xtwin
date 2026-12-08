@@ -1,4 +1,4 @@
-package kernel
+package execrt
 
 import (
 	"context"
@@ -80,7 +80,7 @@ func assertErrCodeMatches(t *testing.T, err error, wantCode int) {
 }
 
 func TestOutboxLifecycleConformance(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "conformance", "outbox_lifecycle.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "conformance", "outbox_lifecycle.json"))
 	if err != nil {
 		t.Fatalf("read conformance fixture: %v", err)
 	}
