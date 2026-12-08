@@ -63,7 +63,7 @@ func (e *Engine) formattedAgentRoutes() string {
 }
 
 func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteResult, start time.Time) (HandleResult, error) {
-	authorized := e.isConfiguredOwner(ev.ActorID) ||
+	authorized := e.Radar().IsConfiguredOwner(ev.ActorID) ||
 		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == controlChannelWeb || ev.Channel == controlChannelCLI))
 	if route.Action != ActionStatus && route.Action != ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
@@ -86,7 +86,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route RouteRes
 		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case ActionHelp:
 		if authorized && ev.Channel != controlChannelCLI && ev.Channel != controlChannelWeb {
-			if _, isIC := e.resolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
+			if _, isIC := e.Radar().ResolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
 				return e.Menu().HandleHelpCard(ctx, ev, route, start)
 			}
 		}

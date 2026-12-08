@@ -156,7 +156,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		ev.Text = sdk.PlaceholderImageAttachment
 	}
 	if !isVisionEnriched(ctx) && e.vision != nil && e.vision.Enabled() && len(ev.Attachments) > 0 {
-		ev = e.vision.EnrichEvent(ctx, e.resolveChannelWithContext(ctx, ev.Channel), ev)
+		ev = e.vision.EnrichEvent(ctx, e.Radar().ResolveChannelWithContext(ctx, ev.Channel), ev)
 		ctx = withVisionEnriched(ctx)
 	}
 
@@ -166,7 +166,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 
 	// Track A passive stream observation: auto-resolve pending group draft_reply items when owner replies or reacts in group.
 	if strings.EqualFold(strings.TrimSpace(ev.Kind), "reaction") {
-		if e.isConfiguredOwner(ev.ActorID) {
+		if e.Radar().IsConfiguredOwner(ev.ActorID) {
 			if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
 				logger.Warn(ctx, "failed observing owner reaction for radar auto-resolve", zap.Error(obsErr))
 			}
@@ -178,7 +178,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			DurationMS:          time.Since(start).Milliseconds(),
 		}, nil
 	}
-	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) {
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.Radar().IsConfiguredOwner(ev.ActorID) {
 		if _, obsErr := e.ObserveOwnerGroupActivity(ctx, ev); obsErr != nil {
 			logger.Warn(ctx, "failed observing owner group activity for radar auto-resolve", zap.Error(obsErr))
 		}
@@ -245,7 +245,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
-	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.isConfiguredOwner(ev.ActorID) && !e.isBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != metaFlagTrue {
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.Radar().IsConfiguredOwner(ev.ActorID) && !e.Radar().IsBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != metaFlagTrue {
 		return HandleResult{
 			RequestID:           ev.RequestID,
 			Status:              "ignored",
@@ -454,8 +454,8 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}
 	}
 
-	if e.shouldInterceptIntoDMDraft(ev, route, liveGate, meta) {
-		return e.interceptRadarDMDraft(ctx, ev, route, liveGate, dispRes, output, meta, start)
+	if e.Radar().ShouldInterceptIntoDMDraft(ev, route, liveGate, meta) {
+		return e.Radar().InterceptRadarDMDraft(ctx, ev, route, liveGate, dispRes, output, meta, start)
 	}
 
 	if exit := e.verifyPreSendMandateStage(ctx, ev, route, liveGate, meta, e.isExternalAutoReply(ev), start); exit != nil {
@@ -625,7 +625,7 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 			return true
 		}
 	}
-	return e.shouldSkipRadarGroupProgress(ctx, ev)
+	return e.Radar().ShouldSkipRadarGroupProgress(ctx, ev)
 }
 
 // ShouldSkipProgress returns true when Stage-1 AdmissionFilter, observe shadow mode,
@@ -980,7 +980,7 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 	if e.stormCoalescer == nil ||
 		!e.stormCoalescer.Enabled() ||
 		!strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) ||
-		e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+		e.Radar().ShouldInterceptIntoDMDraft(ev, route, gate, meta) {
 		return nil, false, nil
 	}
 	var stormHints []string

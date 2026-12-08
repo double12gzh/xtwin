@@ -439,7 +439,7 @@ func (e *Engine) ingestTrackerReport(
 		agentName = strings.TrimSpace(nonEmpty(asyncCtx.AgentName, nonEmpty(task.AgentName, nonEmpty(ev.Metadata["agent_name"], nonEmpty(report.AgentName, defaultAgent)))))
 	}
 
-	dmThread := e.resolveOwnerDMThread(ctx, targetChannel)
+	dmThread := e.Radar().ResolveOwnerDMThread(ctx, targetChannel)
 	draftReply := strings.TrimSpace(nonEmpty(report.DraftReply, nonEmpty(report.Summary, nonEmpty(ev.Text, rec.Title))))
 	subject := truncateRunes(nonEmpty(rec.Title, nonEmpty(task.Title, nonEmpty(asyncCtx.OriginalText, fmt.Sprintf("Task %s completed", nonEmpty(taskID, externalID))))), 120)
 
@@ -497,7 +497,7 @@ func (e *Engine) ingestTrackerReport(
 	if err != nil {
 		return HandleResult{}, err
 	}
-	e.deliverRadarDraftCard(ctx, &apr, payload, dmThread)
+	e.Radar().DeliverRadarDraftCard(ctx, &apr, payload, dmThread)
 
 	if hasTask && task.ID != "" {
 		if updErr := e.store.UpdateTaskStatus(ctx, task.ID, store.TaskStatusPending, "", 0, "", ""); updErr != nil {
@@ -713,7 +713,7 @@ func (e *Engine) ResolveTaskByOwner(ctx context.Context, taskID, actorID, reason
 				continue
 			}
 			if updated, ok, trErr := e.store.TransitionApproval(ctx, apr.ID, store.ApprovalResolvedByOwner, actorID); trErr == nil && ok {
-				ch := e.resolveChannelWithContext(ctx, updated.Channel)
+				ch := e.Radar().ResolveChannelWithContext(ctx, updated.Channel)
 				NotifyAutoResolvedCard(ctx, ch, updated, actorID)
 			}
 		}

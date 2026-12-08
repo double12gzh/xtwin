@@ -284,7 +284,7 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 	}
 
 	_, sourceKind := isRadarInterceptSource(ev)
-	dmThread := e.resolveOwnerDMThread(ctx, ev.Channel)
+	dmThread := e.Radar().ResolveOwnerDMThread(ctx, ev.Channel)
 	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)
 	if subject == "" {
 		subject = fmt.Sprintf("Decision required for %s", nonEmpty(ev.ThreadID, ev.Channel))
@@ -362,7 +362,7 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 	if e == nil || apr == nil || strings.TrimSpace(dmThread) == "" {
 		return
 	}
-	ch := e.resolveChannelWithContext(ctx, apr.Channel)
+	ch := e.Radar().ResolveChannelWithContext(ctx, apr.Channel)
 	if ch == nil {
 		return
 	}
@@ -559,10 +559,10 @@ func (e *Engine) shouldGateShortCircuitReply(ev sdk.Event, route RouteResult, ga
 	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["auto_reply"]), "false") {
 		return true
 	}
-	if e.shouldInterceptIntoDMDraft(ev, route, gate, meta) {
+	if e.Radar().ShouldInterceptIntoDMDraft(ev, route, gate, meta) {
 		return true
 	}
-	if gate.Mode == config.GateAllManual && !e.isConfiguredOwner(ev.ActorID) {
+	if gate.Mode == config.GateAllManual && !e.Radar().IsConfiguredOwner(ev.ActorID) {
 		return true
 	}
 	return false
@@ -591,7 +591,7 @@ func (e *Engine) deliverShortCircuitDMDraft(
 			},
 		}
 	}
-	res, err := e.interceptRadarDMDraft(ctx, ev, route, gate, sdk.DispatchResult{
+	res, err := e.Radar().InterceptRadarDMDraft(ctx, ev, route, gate, sdk.DispatchResult{
 		Executor:  "kernel_gate",
 		AgentName: route.AgentName,
 		Output:    draftReply,
@@ -610,7 +610,7 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	gate := p.gate
 
-	if gate.Mode != config.GateAllManual || e.isConfiguredOwner(ev.ActorID) {
+	if gate.Mode != config.GateAllManual || e.Radar().IsConfiguredOwner(ev.ActorID) {
 		return nil
 	}
 	subject := truncateRunes(nonEmpty(route.Body, ev.Text), 120)

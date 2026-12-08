@@ -415,7 +415,7 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		finalText = prefix + "\n" + finalText
 	}
 
-	ch := e.resolveChannelWithContext(ctx, nonEmpty(apr.Channel, act.Channel))
+	ch := e.Radar().ResolveChannelWithContext(ctx, nonEmpty(apr.Channel, act.Channel))
 	if ch == nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg("no channel mounted to deliver draft reply")

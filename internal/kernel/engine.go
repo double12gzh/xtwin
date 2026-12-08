@@ -96,6 +96,8 @@ type Engine struct {
 	actions        actionDeps
 	menuMu         sync.RWMutex
 	menu           *MenuService
+	radarMu        sync.RWMutex
+	radar          *RadarService
 	tools          toolDeps
 	metrics        metricsState
 }
@@ -178,6 +180,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		},
 	}
 	eng.menu = eng.newMenuService()
+	eng.radar = eng.newRadarService()
 	return eng
 }
 
@@ -271,6 +274,112 @@ func (e *Engine) InvalidateMenuCache() uint64 {
 		return 0
 	}
 	return e.Menu().InvalidateMenuCache()
+}
+
+func (e *Engine) newRadarService() *RadarService {
+	if e == nil {
+		return nil
+	}
+	return NewRadarService(RadarServiceDeps{
+		Cfg:       e.cfg,
+		Store:     e.store,
+		Router:    e.router,
+		Admission: e.admission,
+		Outbox:    e.outbox,
+		ResolveChannel: func(preferred string) sdk.Channel {
+			if e == nil {
+				return nil
+			}
+			return e.resolveChannel(preferred)
+		},
+		RouteEvent: func(ev sdk.Event) RouteMatch {
+			if e == nil {
+				return (&Router{}).RouteEvent(ev)
+			}
+			return e.RouteEvent(ev)
+		},
+		RequestApproval: func(ctx context.Context, kind, targetAgent, subject string, payload ApprovalPayload, channel, threadID string) (store.Approval, error) {
+			if e == nil {
+				return store.Approval{}, errcode.ErrConfigInvalid.WithMsg("engine is nil")
+			}
+			return e.RequestApproval(ctx, kind, targetAgent, subject, payload, channel, threadID)
+		},
+		MintActionConfirmURL: func(apr store.Approval) string {
+			if e == nil {
+				return ""
+			}
+			return e.MintActionConfirmURL(apr)
+		},
+		SendApprovalCardWithOutbox: func(ctx context.Context, targetCh sdk.InteractiveChannel, threadID string, card sdk.ApprovalCard) (string, error) {
+			if e == nil {
+				return "", errcode.ErrConfigInvalid.WithMsg("engine is nil")
+			}
+			return e.sendApprovalCardWithOutbox(ctx, targetCh, threadID, card)
+		},
+		FindActiveThreadExternalTask: func(ctx context.Context, channel, threadID, agentName string) (store.Task, asyncDispatchContext, bool) {
+			if e == nil {
+				return store.Task{}, asyncDispatchContext{}, false
+			}
+			return e.findActiveThreadExternalTask(ctx, channel, threadID, agentName)
+		},
+		CloseAndSyncExternalTask: func(ctx context.Context, taskID, externalID, reason, actorID string) {
+			if e == nil {
+				return
+			}
+			e.closeAndSyncExternalTask(ctx, taskID, externalID, reason, actorID)
+		},
+		RecordAudit: func(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {
+			if e == nil {
+				return
+			}
+			e.recordAudit(ctx, actor, action, target, status, summary, durationMS)
+		},
+		InvalidateMenuCache: func() uint64 {
+			if e == nil {
+				return 0
+			}
+			return e.InvalidateMenuCache()
+		},
+	})
+}
+
+// Radar returns the Engine's RadarService, lazily initializing one for struct-literal test Engines.
+func (e *Engine) Radar() *RadarService {
+	if e == nil {
+		return nil
+	}
+	e.radarMu.RLock()
+	svc := e.radar
+	e.radarMu.RUnlock()
+	if svc != nil {
+		return svc
+	}
+	e.radarMu.Lock()
+	defer e.radarMu.Unlock()
+	if e.radar == nil {
+		e.radar = e.newRadarService()
+	}
+	return e.radar
+}
+
+// ObserveOwnerGroupActivity implements Track A passive owner auto-resolution for pending group drafts.
+func (e *Engine) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Event) (int, error) {
+	return e.Radar().ObserveOwnerGroupActivity(ctx, ev)
+}
+
+// RecordRadarFollowup records a newly arrived followup message ID onto the Engine's watermark tracker.
+func (e *Engine) RecordRadarFollowup(threadID, followupMsgID string, at time.Time) {
+	e.Radar().RecordRadarFollowup(threadID, followupMsgID, at)
+}
+
+// ConsumeRadarFollowup clears consumed followup IDs up to targetMsgID for threadID.
+func (e *Engine) ConsumeRadarFollowup(threadID, targetMsgID string) {
+	e.Radar().ConsumeRadarFollowup(threadID, targetMsgID)
+}
+
+// EvaluateTaskSLAAlerts evaluates open external tasks against configured SLA reminder thresholds.
+func (e *Engine) EvaluateTaskSLAAlerts(ctx context.Context, now time.Time, sendFn func(context.Context, SLAThresholdAlert) error) (SLAEvalResult, error) {
+	return e.Radar().EvaluateTaskSLAAlerts(ctx, now, sendFn)
 }
 
 // VisionEnricher returns the Engine's optional VisionEnricher (may be nil when disabled).

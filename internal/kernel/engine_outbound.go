@@ -97,7 +97,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 		// Operator approval cards (which carry Approve/Reject controls and signed confirm URLs)
 		// must ALWAYS be delivered to the configured Owner DM when available — never leaked
 		// back to a third-party DM, bot chat, or external group thread.
-		if ownerThread := e.resolveOwnerDMThread(ctx, targetCh.Name()); ownerThread != "" {
+		if ownerThread := e.Radar().ResolveOwnerDMThread(ctx, targetCh.Name()); ownerThread != "" {
 			targetThread = ownerThread
 			delete(cardMeta, "sender_open_dingtalk_id")
 			delete(cardMeta, sdk.MetaKeyChatType)
@@ -133,11 +133,11 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	}
 
 	// Plain-text fallback for non-interactive channels when mounted.
-	plainCh := e.resolveChannelWithContext(ctx, ev.Channel)
+	plainCh := e.Radar().ResolveChannelWithContext(ctx, ev.Channel)
 	if plainCh == nil {
 		return
 	}
-	plainThread := e.resolveOwnerDMThread(ctx, plainCh.Name())
+	plainThread := e.Radar().ResolveOwnerDMThread(ctx, plainCh.Name())
 	if plainThread == "" {
 		plainThread = targetThread
 	}
@@ -194,7 +194,7 @@ func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Appro
 	if e == nil || strings.TrimSpace(apr.ExternalRef) == "" {
 		return
 	}
-	ch := e.resolveChannelWithContext(ctx, nonEmpty(apr.Channel, fallbackChannel))
+	ch := e.Radar().ResolveChannelWithContext(ctx, nonEmpty(apr.Channel, fallbackChannel))
 	if ch == nil {
 		return
 	}

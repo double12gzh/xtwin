@@ -405,14 +405,14 @@ func TestAutoReplyOverrideAndMandateFingerprintBlock(t *testing.T) {
 	}
 
 	// 1. Per-route auto_reply=false intercepts into DM draft even when workspace radar_mode=OFF.
-	if !eng.shouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "manual-bot"}, gateOff, nil) {
+	if !eng.Radar().ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "manual-bot"}, gateOff, nil) {
 		t.Fatal("expected per-route auto_reply=false to intercept into DM draft even with radar_mode=OFF")
 	}
 	// Per-route auto_reply=true bypasses DM draft even when radar_mode=DM_DRAFT (unless intent=decision).
-	if eng.shouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "faq-bot"}, gateDMDraft, nil) {
+	if eng.Radar().ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "faq-bot"}, gateDMDraft, nil) {
 		t.Fatal("expected per-route auto_reply=true to permit auto-reply under radar_mode=DM_DRAFT")
 	}
-	if !eng.shouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "faq-bot"}, gateDMDraft, map[string]string{"intent": IntentDecision}) {
+	if !eng.Radar().ShouldInterceptIntoDMDraft(groupEv, RouteResult{AgentName: "faq-bot"}, gateDMDraft, map[string]string{"intent": IntentDecision}) {
 		t.Fatal("expected decision intent to still intercept into DM draft even when auto_reply=true")
 	}
 

@@ -137,7 +137,7 @@ func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useO
 }
 
 func (e *Engine) isExternalAutoReply(ev sdk.Event) bool {
-	if e != nil && e.isConfiguredOwner(ev.ActorID) {
+	if e != nil && e.Radar().IsConfiguredOwner(ev.ActorID) {
 		return false
 	}
 	if isSource, _ := isRadarInterceptSource(ev); isSource {

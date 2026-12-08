@@ -375,11 +375,11 @@ func (e *Engine) DeliverKBApprovalCard(ctx context.Context, apr *store.Approval,
 	if strings.TrimSpace(apr.PayloadJSON) != "" {
 		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 	}
-	ch := e.resolveChannelWithContext(ctx, nonEmpty(preferredChannel, apr.Channel))
+	ch := e.Radar().ResolveChannelWithContext(ctx, nonEmpty(preferredChannel, apr.Channel))
 	if ch == nil {
 		return "", errcode.ErrConfigInvalid.WithMsg("no channel mounted to deliver KB approval card")
 	}
-	dmThread := e.resolveOwnerDMThread(ctx, ch.Name())
+	dmThread := e.Radar().ResolveOwnerDMThread(ctx, ch.Name())
 	if dmThread == "" && e.cfg != nil && len(e.cfg.Gate.OwnerIDs) > 0 {
 		dmThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
 	}

@@ -593,7 +593,7 @@ func TestEditDraftControlCommandConfirmURLAndOptionIndexResolution(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.deliverRadarDraftCard(ctx, &draftApr, draftPayload, "dm_owner_1")
+	eng.Radar().DeliverRadarDraftCard(ctx, &draftApr, draftPayload, "dm_owner_1")
 	if len(icCh.sentCards) != 1 {
 		t.Fatalf("expected 1 interactive draft card, got %d", len(icCh.sentCards))
 	}
@@ -651,7 +651,7 @@ func TestEditDraftControlCommandConfirmURLAndOptionIndexResolution(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	engPlain.deliverRadarDraftCard(ctx, &plainDraft, draftPayload, "dm_owner_1")
+	engPlain.Radar().DeliverRadarDraftCard(ctx, &plainDraft, draftPayload, "dm_owner_1")
 	if len(plainCh.sentMsgs) != 1 || !strings.Contains(plainCh.sentMsgs[0].Text, "Confirm / Edit in Browser: https://console.internal.test/act/tok-"+plainDraft.ID) {
 		t.Fatalf("expected Confirm / Edit in Browser link in plain draft notice, got %+v", plainCh.sentMsgs)
 	}
