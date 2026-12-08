@@ -183,6 +183,9 @@ type AgentConfig struct {
 	MaxConcurrent      int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
 	CodeFixAllowlist   []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
 	AllowedOpsEnvs     []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
+	GroupEnvMap        map[string]string `json:"group_env_map,omitempty" yaml:"group_env_map,omitempty"`
+	MissingCluePrompt  string            `json:"missing_clue_prompt,omitempty" yaml:"missing_clue_prompt,omitempty"`
+	StormKeywords      []string          `json:"storm_keywords,omitempty" yaml:"storm_keywords,omitempty"`
 	AutoReply          *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
 	Env                map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
@@ -207,6 +210,44 @@ func (a AgentConfig) EffectiveAllowedOpsEnvs(global GateConfig) []string {
 		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs)
 	}
 	return global.EffectiveAllowedOpsEnvs()
+}
+
+// ResolveThreadEnv resolves a configured environment label from GroupEnvMap using an exact
+// threadID match first, then the longest case-insensitive substring match on threadTitle
+// (breaking length ties lexicographically for determinism).
+func (a AgentConfig) ResolveThreadEnv(threadID, threadTitle string) string {
+	if len(a.GroupEnvMap) == 0 {
+		return ""
+	}
+	tid := strings.TrimSpace(threadID)
+	if tid != "" {
+		if raw, ok := a.GroupEnvMap[tid]; ok {
+			if clean := strings.TrimSpace(raw); clean != "" {
+				return clean
+			}
+		}
+	}
+	title := strings.TrimSpace(threadTitle)
+	if title == "" {
+		return ""
+	}
+	lowTitle := strings.ToLower(title)
+	bestKey := ""
+	bestVal := ""
+	for k, v := range a.GroupEnvMap {
+		cleanKey := strings.TrimSpace(k)
+		cleanVal := strings.TrimSpace(v)
+		if cleanKey == "" || cleanVal == "" {
+			continue
+		}
+		if strings.Contains(lowTitle, strings.ToLower(cleanKey)) {
+			if len(cleanKey) > len(bestKey) || (len(cleanKey) == len(bestKey) && cleanKey < bestKey) {
+				bestKey = cleanKey
+				bestVal = cleanVal
+			}
+		}
+	}
+	return bestVal
 }
 
 // ExecutorConfig configures the active execution backend.
@@ -1107,6 +1148,7 @@ type AdmissionConfig struct {
 	FilterDeferredProvide bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
 	MinLength             *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
 	MaxInlineChars        int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
+	MaxOtherMentions      int                    `json:"max_other_mentions,omitempty" yaml:"max_other_mentions,omitempty"`
 	StormWindow           string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
 	IgnorePatterns        []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
 	Classifier            IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`

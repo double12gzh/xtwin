@@ -806,3 +806,26 @@ executor:
 		t.Fatalf("expected remote_nodes.build-node-1.host expanded, got %q", cfg.RemoteNodes["build-node-1"].Host)
 	}
 }
+
+func TestAgentConfigResolveThreadEnvDeterminism(t *testing.T) {
+	ag := AgentConfig{
+		GroupEnvMap: map[string]string{
+			"cid_exact_test": "uat",
+			"Alert":          "test",
+			"Prod Alert":     "prod",
+			"Staging Room":   "test/dev",
+		},
+	}
+	if got := ag.ResolveThreadEnv("cid_exact_test", "Prod Alert Group"); got != "uat" {
+		t.Fatalf("expected exact threadID match to take priority -> 'uat', got %q", got)
+	}
+	if got := ag.ResolveThreadEnv("cid_other", "Critical Prod Alert Room"); got != "prod" {
+		t.Fatalf("expected longest substring match 'Prod Alert' -> 'prod', got %q", got)
+	}
+	if got := ag.ResolveThreadEnv("cid_other", "Staging Room Ops"); got != "test/dev" {
+		t.Fatalf("expected substring match 'Staging Room' -> 'test/dev', got %q", got)
+	}
+	if got := ag.ResolveThreadEnv("cid_other", "General Chat"); got != "" {
+		t.Fatalf("expected empty env for unmatched room, got %q", got)
+	}
+}
