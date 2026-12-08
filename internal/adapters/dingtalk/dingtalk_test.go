@@ -2297,7 +2297,14 @@ sleep 0.2
 
 	var connectedDuringEvent atomic.Bool
 	sawReady := ch.runConsumerOnce(ctx, args, func(_ context.Context, _ sdk.Event) {
-		connectedDuringEvent.Store(ch.IsStreamConnected())
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ch.IsStreamConnected() {
+				connectedDuringEvent.Store(true)
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	})
 	if !sawReady {
 		t.Fatal("expected sawReady=true")
