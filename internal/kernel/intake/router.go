@@ -263,6 +263,20 @@ func (r *Router) currentTable() *routerTable {
 	return &routerTable{}
 }
 
+// ValidateRouterConfig compiles and validates routing rules for cfg and optional decl
+// without mutating any live Router instance.
+func ValidateRouterConfig(cfg *config.Config, decl DeclarativeProvider) error {
+	if cfg == nil {
+		return errcode.ErrConfigInvalid.WithMsg("config is nil")
+	}
+	var extra map[string]config.AgentConfig
+	if decl != nil {
+		extra = decl.DeclarativeAgents()
+	}
+	_, err := buildRouterTable(cfg, extra, true)
+	return err
+}
+
 // Reload atomically compiles and swaps in an updated routing table from cfg and optional decl.
 // If any MatchKeywords regex or route constraint is invalid, the Last-Known-Good table is retained
 // and ErrConfigInvalid is returned.
@@ -633,8 +647,11 @@ func (r *Router) ResolveAgentAlias(name string) (canonicalName, label string, ok
 		if strings.EqualFold(strings.TrimSpace(cfg.OrchestratorTarget["agent"]), trimmed) ||
 			strings.EqualFold(strings.TrimSpace(cfg.OrchestratorTarget["role_key"]), trimmed) ||
 			strings.EqualFold(strings.TrimSpace(cfg.RouteLabel), trimmed) {
-			if canonical, lbl, found := r.ResolveAgent(k); found {
-				return canonical, lbl, true
+			if pr, exists := tbl.agents[k]; exists {
+				return pr.AgentName, pr.Label, true
+			}
+			if pr, exists := tbl.agentsLower[strings.ToLower(k)]; exists {
+				return pr.AgentName, pr.Label, true
 			}
 			return k, strings.TrimSpace(guard.NonEmpty(cfg.RouteLabel, k)), true
 		}
@@ -685,7 +702,7 @@ func (r *Router) IsCodeFixAllowed(ev sdk.Event, agentName string) bool {
 		return false
 	}
 	tbl := r.currentTable()
-	agentCfg, _ := r.AgentConfig(agentName)
+	agentCfg := tbl.agentConfigs[strings.ToLower(strings.TrimSpace(agentName))]
 	return guard.IsActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, tbl.ownerIDs)
 }
 
@@ -703,7 +720,7 @@ func (r *Router) ApplyCodeFixPolicy(ev sdk.Event, route *RouteResult, meta map[s
 	if r != nil {
 		tbl := r.currentTable()
 		ownerIDs = tbl.ownerIDs
-		agentCfg, _ = r.AgentConfig(agentName)
+		agentCfg = tbl.agentConfigs[strings.ToLower(strings.TrimSpace(agentName))]
 	}
 	dec := guard.EvaluateCodeFixPolicy(ev, agentName, agentCfg, ownerIDs, intent)
 	if route != nil {

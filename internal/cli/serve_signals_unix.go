@@ -21,3 +21,17 @@ func stopMaintenanceSignal(ch chan<- os.Signal) {
 	}
 	signal.Stop(ch)
 }
+
+func notifyReloadSignal(ch chan<- os.Signal) {
+	if ch == nil {
+		return
+	}
+	signal.Notify(ch, syscall.SIGHUP)
+}
+
+func stopReloadSignal(ch chan<- os.Signal) {
+	if ch == nil {
+		return
+	}
+	signal.Stop(ch)
+}

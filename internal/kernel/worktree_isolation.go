@@ -89,10 +89,11 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	}
 
 	wsRoot := ""
-	if e.cfg != nil {
-		wsRoot = strings.TrimSpace(e.cfg.WorkspaceRoot)
-		if wsRoot == "" && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
-			wsRoot = filepath.Dir(e.cfg.Workspace.DataDir)
+	cfg := e.currentConfig()
+	if cfg != nil {
+		wsRoot = strings.TrimSpace(cfg.WorkspaceRoot)
+		if wsRoot == "" && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+			wsRoot = filepath.Dir(cfg.Workspace.DataDir)
 		}
 	}
 	if wsRoot == "" {
@@ -188,7 +189,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 			return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree directory escaped .worktrees")
 		}
 	case os.IsNotExist(existsErr):
-		repoCfg := resolveRepoConfigForWorktree(e.cfg, absRepo, mainCheckout, meta)
+		repoCfg := resolveRepoConfigForWorktree(e.currentConfig(), absRepo, mainCheckout, meta)
 		baseRef, baseErr := resolveWorktreeBaseRef(ctx, cleanEnv, mainCheckout, repoCfg.DefaultBranch)
 		if baseErr != nil {
 			releaseInitSlot()
@@ -511,10 +512,11 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 	meta map[string]string,
 ) (string, func(), error) {
 	noop := func() {}
-	if e.cfg == nil {
+	cfg := e.currentConfig()
+	if cfg == nil {
 		return "", noop, errcode.ErrConfigInvalid.WithMsg("remote node worktree isolation requires workspace config")
 	}
-	rnCfg, ok := e.cfg.RemoteNodes[remoteNodeName]
+	rnCfg, ok := cfg.RemoteNodes[remoteNodeName]
 	if !ok {
 		return "", noop, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unknown remote node %q for worktree isolation", remoteNodeName))
 	}
@@ -595,7 +597,7 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 		}
 	}
 
-	repoCfg := resolveRepoConfigForWorktree(e.cfg, remoteRepo, remoteRepo, meta)
+	repoCfg := resolveRepoConfigForWorktree(cfg, remoteRepo, remoteRepo, meta)
 	branchName := BuildWorktreeBranchName(repoCfg, guard.NonEmpty(taskID, holder), title)
 	baseRef := strings.TrimSpace(repoCfg.DefaultBranch)
 	if baseRef == "" {

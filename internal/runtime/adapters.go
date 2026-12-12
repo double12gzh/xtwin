@@ -17,6 +17,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const adapterPluginSource = "adapter"
@@ -27,6 +28,10 @@ func MountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 }
 
 func mountConfiguredAdaptersWithClosers(cfg *config.Config, st store.Repository, host *pluginhost.Host) []io.Closer {
+	return mountConfiguredAdaptersWithPreserved(cfg, st, host, nil)
+}
+
+func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repository, host *pluginhost.Host, preserved map[string]sdk.ServeableChannel) []io.Closer {
 	if cfg == nil || host == nil {
 		return nil
 	}
@@ -52,34 +57,56 @@ func mountConfiguredAdaptersWithClosers(cfg *config.Config, st store.Repository,
 		host.MountExecutor(acpExec, adapterPluginSource)
 	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
-		fc := feishu.NewChannel(*cfg.Channels.Feishu)
-		fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
-		fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
-		fc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
-		host.MountChannel(fc, adapterPluginSource)
+		if existing, ok := preserved["feishu"]; ok {
+			if fc, isFeishu := existing.(*feishu.Channel); isFeishu {
+				fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+			}
+			host.MountChannel(existing, adapterPluginSource)
+		} else {
+			fc := feishu.NewChannel(*cfg.Channels.Feishu)
+			fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+			fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+			fc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
+			host.MountChannel(fc, adapterPluginSource)
+		}
 	}
 	if cfg.Channels.Telegram != nil && cfg.Channels.Telegram.Enabled {
-		tc := telegram.NewChannel(*cfg.Channels.Telegram)
-		tc.SetOwnerIDs(cfg.Gate.OwnerIDs)
-		host.MountChannel(tc, adapterPluginSource)
+		if existing, ok := preserved["telegram"]; ok {
+			if tc, isTelegram := existing.(*telegram.Channel); isTelegram {
+				tc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+			}
+			host.MountChannel(existing, adapterPluginSource)
+		} else {
+			tc := telegram.NewChannel(*cfg.Channels.Telegram)
+			tc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+			host.MountChannel(tc, adapterPluginSource)
+		}
 	}
 	if cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled {
-		dc := dingtalk.NewChannel(*cfg.Channels.DingTalk)
-		dc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
-		dc.SetOwnerIDs(cfg.Gate.OwnerIDs)
-		dc.SetAgents(cfg.Agents)
-		if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" {
-			dc.SetOwnerDMConversationID(ownerDM)
+		if existing, ok := preserved["dingtalk"]; ok {
+			if dc, isDingTalk := existing.(*dingtalk.Channel); isDingTalk {
+				dc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+				dc.SetAgents(cfg.Agents)
+			}
+			host.MountChannel(existing, adapterPluginSource)
+		} else {
+			dc := dingtalk.NewChannel(*cfg.Channels.DingTalk)
+			dc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
+			dc.SetOwnerIDs(cfg.Gate.OwnerIDs)
+			dc.SetAgents(cfg.Agents)
+			if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" {
+				dc.SetOwnerDMConversationID(ownerDM)
+			}
+			dc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
+			if st != nil {
+				dc.SetAuditStore(st)
+			}
+			if dataDir := strings.TrimSpace(cfg.Workspace.DataDir); dataDir != "" {
+				dc.SetCardPoolPath(filepath.Join(dataDir, "dingtalk_cards.json"))
+				dc.SetPollStatePath(filepath.Join(dataDir, "dingtalk_poll_state.json"))
+			}
+			host.MountChannel(dc, adapterPluginSource)
 		}
-		dc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
-		if st != nil {
-			dc.SetAuditStore(st)
-		}
-		if dataDir := strings.TrimSpace(cfg.Workspace.DataDir); dataDir != "" {
-			dc.SetCardPoolPath(filepath.Join(dataDir, "dingtalk_cards.json"))
-			dc.SetPollStatePath(filepath.Join(dataDir, "dingtalk_poll_state.json"))
-		}
-		host.MountChannel(dc, adapterPluginSource)
 	}
 	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
 		bt := feishu.NewBaseTracker(*cfg.Trackers.FeishuBase)

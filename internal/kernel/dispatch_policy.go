@@ -120,8 +120,8 @@ func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useO
 		durationMS := time.Since(p.start).Milliseconds()
 		e.recordAudit(ctx, p.ev.ActorID, "event.ops_env_blocked", p.route.AgentName, metricStatusGateBlocked, dec.Reason, durationMS)
 		reply := dec.Reason
-		if e.cfg != nil && strings.TrimSpace(e.cfg.Identity.ReplyPrefix) != "" {
-			reply = strings.TrimSpace(e.cfg.Identity.ReplyPrefix) + " " + reply
+		if cfg := e.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Identity.ReplyPrefix) != "" {
+			reply = strings.TrimSpace(cfg.Identity.ReplyPrefix) + " " + reply
 		}
 		return &stageExit{
 			result: HandleResult{

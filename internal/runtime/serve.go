@@ -14,6 +14,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -37,6 +38,7 @@ type ServeOptions struct {
 	WebAddr          string
 	DrainTimeout     time.Duration
 	MaintenanceSigCh <-chan os.Signal
+	ReloadSigCh      <-chan os.Signal
 	HA               HAOptions
 }
 
@@ -93,10 +95,21 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 				default:
 				}
 			},
+			OnReload: func(reloadCtx context.Context) (web.RuntimeReloadResult, error) {
+				res, reloadErr := c.Reload(reloadCtx)
+				if reloadErr != nil {
+					return web.RuntimeReloadResult{}, reloadErr
+				}
+				return res.toWebResult(), nil
+			},
 		})
 		if err != nil {
 			return err
 		}
+		unregWebReload := c.registerReloadHook(func(cfg *config.Config, host *pluginhost.Host) {
+			webSrv.UpdateRuntimeSnapshot(cfg, host)
+		})
+		defer unregWebReload()
 		eng.SetActionConfirmURLMinter(webSrv.MintActionConfirmURL)
 	}
 
@@ -155,6 +168,14 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 				}
 			}, opts.HA)
 		}(sc)
+	}
+
+	if opts.ReloadSigCh != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.runReloadSignalLoop(serveCtx, opts.ReloadSigCh)
+		}()
 	}
 
 	drainDeadline := WaitForServeShutdownOrMaintenance(

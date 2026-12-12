@@ -42,8 +42,8 @@ func (e *Engine) recordAudit(ctx context.Context, actor, action, target, status,
 	if err := e.store.RecordAudit(ctx, entry); err != nil {
 		logger.Warn(ctx, "failed to record audit entry", zap.Error(err))
 	}
-	if e.plugins != nil {
-		_, _ = e.plugins.EvaluateHooks(ctx, sdk.HookStageOnAudit, sdk.HookPayload{
+	if plugins := e.currentPlugins(); plugins != nil {
+		_, _ = plugins.EvaluateHooks(ctx, sdk.HookStageOnAudit, sdk.HookPayload{
 			Stage:      sdk.HookStageOnAudit,
 			RequestID:  entry.RequestID,
 			ActorID:    actor,
@@ -60,13 +60,20 @@ func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispR
 	if e.store == nil || dispRes.Usage == nil {
 		return
 	}
-	model := e.cfg.Executor.Model
+	cfg := e.currentConfig()
+	model := ""
+	if cfg != nil {
+		model = cfg.Executor.Model
+	}
 	if dispRes.Metadata != nil && strings.TrimSpace(dispRes.Metadata["model"]) != "" {
 		model = strings.TrimSpace(dispRes.Metadata["model"])
 	} else if strings.TrimSpace(dispRes.Usage.Model) != "" {
 		model = strings.TrimSpace(dispRes.Usage.Model)
 	}
-	costUSD := e.cfg.Budget.CalculateCost(model, dispRes.Usage)
+	var costUSD float64
+	if cfg != nil {
+		costUSD = cfg.Budget.CalculateCost(model, dispRes.Usage)
+	}
 	if costUSD == 0 && dispRes.Usage.CostUSD > 0 {
 		costUSD = dispRes.Usage.CostUSD
 	}
@@ -87,8 +94,8 @@ func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispR
 		logger.Warn(ctx, "failed to record usage entry", zap.Error(err))
 		return
 	}
-	if e.cfg.Budget.MonthlyLimitUSD > 0 {
-		if sum, err := e.store.MonthlyUsageSummary(ctx, "", e.cfg.Budget.MonthlyLimitUSD, e.cfg.Budget.WarnPercent); err == nil && sum.RiskLevel != store.BudgetRiskSafe {
+	if cfg != nil && cfg.Budget.MonthlyLimitUSD > 0 {
+		if sum, err := e.store.MonthlyUsageSummary(ctx, "", cfg.Budget.MonthlyLimitUSD, cfg.Budget.WarnPercent); err == nil && sum.RiskLevel != store.BudgetRiskSafe {
 			logger.Warn(ctx, "monthly budget threshold reached",
 				zap.String("risk_level", sum.RiskLevel),
 				zap.Float64("total_cost_usd", sum.TotalCostUSD),
@@ -100,15 +107,16 @@ func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispR
 }
 
 func (e *Engine) checkBudget(ctx context.Context, actor, target string, start time.Time) error {
-	if e.store == nil || e.cfg.Budget.MonthlyLimitUSD <= 0 || !e.cfg.Budget.HardStop {
+	cfg := e.currentConfig()
+	if e.store == nil || cfg == nil || cfg.Budget.MonthlyLimitUSD <= 0 || !cfg.Budget.HardStop {
 		return nil
 	}
-	summary, err := e.store.MonthlyUsageSummary(ctx, "", e.cfg.Budget.MonthlyLimitUSD, e.cfg.Budget.WarnPercent)
+	summary, err := e.store.MonthlyUsageSummary(ctx, "", cfg.Budget.MonthlyLimitUSD, cfg.Budget.WarnPercent)
 	if err != nil {
 		return err
 	}
-	if summary.TotalCostUSD >= e.cfg.Budget.MonthlyLimitUSD {
-		msg := fmt.Sprintf("monthly token budget limit exceeded ($%.4f / $%.2f USD)", summary.TotalCostUSD, e.cfg.Budget.MonthlyLimitUSD)
+	if summary.TotalCostUSD >= cfg.Budget.MonthlyLimitUSD {
+		msg := fmt.Sprintf("monthly token budget limit exceeded ($%.4f / $%.2f USD)", summary.TotalCostUSD, cfg.Budget.MonthlyLimitUSD)
 		e.recordAudit(ctx, actor, "budget.hard_stop", target, "blocked", msg, time.Since(start).Milliseconds())
 		return errcode.ErrBudgetExceeded.WithMsg(msg)
 	}
@@ -264,7 +272,7 @@ func (e *Engine) AgentConcurrencyLimiter() *execrt.AgentConcurrencyLimiter {
 	ex.mu.Lock()
 	defer ex.mu.Unlock()
 	if ex.agentLimiter == nil {
-		ex.agentLimiter = execrt.NewAgentConcurrencyLimiterFromConfig(e.cfg)
+		ex.agentLimiter = execrt.NewAgentConcurrencyLimiterFromConfig(e.currentConfig())
 	}
 	return ex.agentLimiter
 }
@@ -296,19 +304,20 @@ func (e *Engine) commandGuardManager(ctx context.Context) *guard.CommandGuardMan
 	if ex.commandGuard != nil {
 		return ex.commandGuard
 	}
-	if e.cfg == nil {
+	cfg := e.currentConfig()
+	if cfg == nil {
 		return nil
 	}
 
 	var dataDir string
-	if d := strings.TrimSpace(e.cfg.Workspace.DataDir); d != "" {
+	if d := strings.TrimSpace(cfg.Workspace.DataDir); d != "" {
 		dataDir = d
-	} else if ws := strings.TrimSpace(e.cfg.WorkspaceRoot); ws != "" {
+	} else if ws := strings.TrimSpace(cfg.WorkspaceRoot); ws != "" {
 		dataDir = filepath.Join(ws, "data")
 	}
 
 	if dataDir == "" {
-		if len(e.cfg.CommandGuards) == 0 {
+		if len(cfg.CommandGuards) == 0 {
 			return nil
 		}
 		tmpDir, err := os.MkdirTemp("", "xtwin-command-guard-*")
@@ -323,7 +332,7 @@ func (e *Engine) commandGuardManager(ctx context.Context) *guard.CommandGuardMan
 	mgr, err := guard.NewCommandGuardManager(
 		filepath.Join(dataDir, "worker-bin"),
 		filepath.Join(dataDir, "worker-tokens"),
-		e.cfg.CommandGuards,
+		cfg.CommandGuards,
 	)
 	if err != nil {
 		logger.Warn(ctx, "failed to initialize command guard manager", zap.Error(err))

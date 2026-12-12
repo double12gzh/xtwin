@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,7 +37,8 @@ type agentView struct {
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	cfg := s.opts.Config
+	cfg := s.currentConfig()
+	host := s.currentHost()
 	gate, _ := s.opts.Store.GetGateState(ctx)
 	pending, _ := s.opts.Store.ListApprovals(ctx, store.ApprovalPending, 100)
 
@@ -60,8 +62,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	channels := make([]string, 0, 3)
 	executors := make([]string, 0, 6)
 	pluginCount := 0
-	if s.opts.Host != nil {
-		list := s.opts.Host.List()
+	if host != nil {
+		list := host.List()
 		pluginCount = len(list)
 		seenExec := make(map[string]struct{}, len(list))
 		for _, p := range list {
@@ -73,7 +75,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sort.Strings(executors)
-		for _, ch := range s.opts.Host.Channels() {
+		for _, ch := range host.Channels() {
 			channels = append(channels, ch.Name())
 		}
 	}
@@ -126,10 +128,15 @@ func (s *Server) currentDrainStatus() execrt.DrainStatus {
 
 func (s *Server) handleRuntimeDrainGet(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	cfg := s.currentConfig()
+	configuredTimeout := ""
+	if cfg != nil {
+		configuredTimeout = cfg.Serve.DrainTimeoutDuration().String()
+	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
 		"dispatcher_attached":      s.opts.Dispatcher != nil,
 		"drain":                    s.currentDrainStatus(),
-		"configured_drain_timeout": s.opts.Config.Serve.DrainTimeoutDuration().String(),
+		"configured_drain_timeout": configuredTimeout,
 	})
 }
 
@@ -177,7 +184,11 @@ func (s *Server) handleRuntimeDrainPost(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	timeout := s.opts.Config.Serve.DrainTimeoutDuration()
+	cfg := s.currentConfig()
+	timeout := config.DefaultServeDrainTimeout
+	if cfg != nil {
+		timeout = cfg.Serve.DrainTimeoutDuration()
+	}
 	if rawTimeout := strings.TrimSpace(req.DrainTimeout); rawTimeout != "" {
 		d, err := time.ParseDuration(rawTimeout)
 		if err != nil || d <= 0 {
@@ -221,9 +232,50 @@ func (s *Server) handleRuntimeDrainPost(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+type reloadActorContextKey struct{}
+
+// WithReloadActor attaches the caller principal/actor identifier to ctx for runtime reload auditing.
+func WithReloadActor(ctx context.Context, actor string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(actor)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, reloadActorContextKey{}, trimmed)
+}
+
+// ReloadActorFromContext extracts the reload actor attached via WithReloadActor, or "" when unset.
+func ReloadActorFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(reloadActorContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+func (s *Server) handleRuntimeReloadPost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.opts.OnReload == nil {
+		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrConfigInvalid.WithMsg("runtime reload handler is not initialized"))
+		return
+	}
+	actor := s.principalFromRequest(r)
+	res, err := s.opts.OnReload(WithReloadActor(ctx, actor))
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"status": "reloaded",
+		"reload": res,
+	})
+}
+
 func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	summary := doctor.RunWithTools(ctx, s.opts.Config, s.opts.Store, s.opts.Host, s.opts.Tools)
+	summary := doctor.RunWithTools(ctx, s.currentConfig(), s.opts.Store, s.currentHost(), s.opts.Tools)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = response.WriteJSON(ctx, w, summary)
@@ -421,8 +473,8 @@ func (s *Server) handleGateSet(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if execType := strings.ToLower(strings.TrimSpace(req.ExecutorType)); execType != "" {
-		if s.opts.Host != nil {
-			if _, ok := s.opts.Host.ResolveExecutor(execType); !ok {
+		if host := s.currentHost(); host != nil {
+			if _, ok := host.ResolveExecutor(execType); !ok {
 				writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("executor %q is not registered", execType)))
 				return
 			}
@@ -523,13 +575,14 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	month := strings.TrimSpace(r.URL.Query().Get("month"))
-	sum, err := s.opts.Store.MonthlyUsageSummary(ctx, month, s.opts.Config.Budget.MonthlyLimitUSD, s.opts.Config.Budget.WarnPercent)
+	cfg := s.currentConfig()
+	sum, err := s.opts.Store.MonthlyUsageSummary(ctx, month, cfg.Budget.MonthlyLimitUSD, cfg.Budget.WarnPercent)
 	if err != nil {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"hard_stop": s.opts.Config.Budget.HardStop,
+		"hard_stop": cfg.Budget.HardStop,
 		"summary":   sum,
 	})
 }

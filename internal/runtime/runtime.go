@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
@@ -59,10 +60,19 @@ type Container struct {
 	KBDraftProposer kernel.KBDraftProposer
 	KBGraduator     kernel.KBGraduator
 
-	registry  *sdk.Registry
-	closers   []io.Closer
-	closeOnce sync.Once
-	closeErr  error
+	registry      *sdk.Registry
+	workspaceDir  string
+	configPath    string
+	reloadMu      sync.Mutex
+	snapMu        sync.RWMutex
+	enginesMu     sync.Mutex
+	engines       []weak.Pointer[kernel.Engine]
+	reloadHooksMu sync.Mutex
+	reloadHooks   map[uint64]func(*config.Config, *pluginhost.Host)
+	nextHookID    uint64
+	closers       []io.Closer
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // DaemonConsoleLogs resolves whether long-lived daemon mode should emit console logs
@@ -102,10 +112,21 @@ func Bootstrap(ctx context.Context, opts Options) (*Container, error) {
 		reg = sdk.DefaultRegistry()
 	}
 
+	wsDir := opts.WorkspaceDir
+	cfgPath := opts.ConfigPath
+	if strings.TrimSpace(wsDir) == "" && strings.TrimSpace(cfg.WorkspaceRoot) != "" {
+		wsDir = cfg.WorkspaceRoot
+	}
+	if strings.TrimSpace(cfgPath) == "" && strings.TrimSpace(cfg.ConfigPath) != "" {
+		cfgPath = cfg.ConfigPath
+	}
+
 	c := &Container{
-		Config:   cfg,
-		Store:    st,
-		registry: reg,
+		Config:       cfg,
+		Store:        st,
+		registry:     reg,
+		workspaceDir: wsDir,
+		configPath:   cfgPath,
 	}
 
 	var toolProviders []sdk.ToolProvider
@@ -237,7 +258,13 @@ func (c *Container) NewEngine() *kernel.Engine {
 	if c == nil {
 		return nil
 	}
-	eng := kernel.NewEngine(c.Config, c.Store, c.Host)
+	cfg := c.CurrentConfig()
+	host := c.CurrentHost()
+	eng := kernel.NewEngine(cfg, c.Store, host)
+	if souls := snapshotWorkspaceAgentSouls(cfg); souls != nil {
+		eng.SetAgentSoulSnapshot(souls)
+	}
+	c.trackEngine(eng)
 	if c.KBRetriever != nil {
 		eng.SetKnowledgeRetriever(c.KBRetriever)
 	}
@@ -251,10 +278,9 @@ func (c *Container) NewEngine() *kernel.Engine {
 		eng.SetKBGraduator(c.KBGraduator)
 	}
 	if c.Handoffs != nil {
-		cfgRef := c.Config
 		c.Handoffs.SetWakeupFunc(func(wakeCtx context.Context, receipt execrt.HandoffDispatchReceipt) error {
 			text := fmt.Sprintf("Task %s handed off from %s (role=%s): %s", receipt.TaskID, receipt.FromAgent, receipt.Role, receipt.Summary)
-			if cfgRef != nil {
+			if cfgRef := c.CurrentConfig(); cfgRef != nil {
 				if ag, ok := cfgRef.Agents[receipt.ToAgent]; ok && strings.TrimSpace(ag.RoutePrefix) != "" {
 					text = strings.TrimSpace(ag.RoutePrefix) + " " + text
 				}
@@ -286,10 +312,9 @@ func (c *Container) NewEngine() *kernel.Engine {
 			return hErr
 		})
 	}
-	if c.Config != nil && (c.Config.Web.Enabled || strings.TrimSpace(c.Config.Web.PublicURL) != "") {
-		cfgRef := c.Config
+	if cfg != nil && (cfg.Web.Enabled || strings.TrimSpace(cfg.Web.PublicURL) != "") {
 		eng.SetActionConfirmURLMinter(func(apr store.Approval, ttl time.Duration) string {
-			return web.MintWorkspaceActionConfirmURL(cfgRef, apr, ttl)
+			return web.MintWorkspaceActionConfirmURL(c.CurrentConfig(), apr, ttl)
 		})
 	}
 	return eng

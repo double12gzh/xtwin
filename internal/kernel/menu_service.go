@@ -30,8 +30,10 @@ type MenuStore interface {
 // MenuServiceDeps configures an independent MenuService without coupling to *Engine.
 type MenuServiceDeps struct {
 	Cfg                        *config.Config
+	GetCfg                     func() *config.Config
 	Store                      MenuStore
 	Plugins                    PluginResolver
+	GetPlugins                 func() PluginResolver
 	Registry                   *MenuIntentRegistry
 	HandleAction               func(ctx context.Context, act sdk.ActionEvent) (sdk.ActionOutcome, error)
 	RecordAudit                func(ctx context.Context, actor, action, target, status, summary string, durationMS int64)
@@ -72,12 +74,13 @@ func (m *MenuService) Registry() *MenuIntentRegistry {
 	if m == nil {
 		return nil
 	}
+	cfg := m.currentConfig()
 	m.mu.RLock()
 	reg := m.registry
 	m.mu.RUnlock()
 	if reg != nil {
-		if m.deps.Cfg != nil && strings.TrimSpace(m.deps.Cfg.Workspace.DataDir) != "" {
-			reg.setAgentModesDir(m.deps.Cfg.Workspace.DataDir)
+		if cfg != nil && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+			reg.setAgentModesDir(cfg.Workspace.DataDir)
 		}
 		return reg
 	}
@@ -86,8 +89,8 @@ func (m *MenuService) Registry() *MenuIntentRegistry {
 	if m.registry == nil {
 		m.registry = NewMenuIntentRegistry()
 	}
-	if m.deps.Cfg != nil && strings.TrimSpace(m.deps.Cfg.Workspace.DataDir) != "" {
-		m.registry.setAgentModesDir(m.deps.Cfg.Workspace.DataDir)
+	if cfg != nil && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+		m.registry.setAgentModesDir(cfg.Workspace.DataDir)
 	}
 	return m.registry
 }
@@ -97,13 +100,34 @@ func (m *MenuService) RegistryIfInitialized() *MenuIntentRegistry {
 	if m == nil {
 		return nil
 	}
+	cfg := m.currentConfig()
 	m.mu.RLock()
 	reg := m.registry
 	m.mu.RUnlock()
-	if reg != nil && m.deps.Cfg != nil && strings.TrimSpace(m.deps.Cfg.Workspace.DataDir) != "" {
-		reg.setAgentModesDir(m.deps.Cfg.Workspace.DataDir)
+	if reg != nil && cfg != nil && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
+		reg.setAgentModesDir(cfg.Workspace.DataDir)
 	}
 	return reg
+}
+
+func (m *MenuService) currentConfig() *config.Config {
+	if m == nil {
+		return nil
+	}
+	if m.deps.GetCfg != nil {
+		return m.deps.GetCfg()
+	}
+	return m.deps.Cfg
+}
+
+func (m *MenuService) currentPlugins() PluginResolver {
+	if m == nil {
+		return nil
+	}
+	if m.deps.GetPlugins != nil {
+		return m.deps.GetPlugins()
+	}
+	return m.deps.Plugins
 }
 
 // MenuRevision returns the MenuService's current monotonic `/menu` projection revision.
@@ -123,15 +147,15 @@ func (m *MenuService) InvalidateMenuCache() uint64 {
 }
 
 func (m *MenuService) displayName() string {
-	if m != nil && m.deps.Cfg != nil {
-		return guard.NonEmpty(m.deps.Cfg.Identity.DisplayName, "XTwin")
+	if cfg := m.currentConfig(); cfg != nil {
+		return guard.NonEmpty(cfg.Identity.DisplayName, "XTwin")
 	}
 	return "XTwin"
 }
 
 func (m *MenuService) replyPrefix() string {
-	if m != nil && m.deps.Cfg != nil {
-		return m.deps.Cfg.Identity.ReplyPrefix
+	if cfg := m.currentConfig(); cfg != nil {
+		return cfg.Identity.ReplyPrefix
 	}
 	return ""
 }
@@ -160,10 +184,10 @@ func (m *MenuService) resolveAgentAdmissionMode(agentName string) string {
 	}
 	var dp intake.DeclarativeProvider
 	if m != nil {
-		if d, ok := m.deps.Plugins.(intake.DeclarativeProvider); ok {
+		if d, ok := m.currentPlugins().(intake.DeclarativeProvider); ok {
 			dp = d
 		}
-		return intake.ResolveAgentAdmissionMode(m.deps.Cfg, dp, agentName)
+		return intake.ResolveAgentAdmissionMode(m.currentConfig(), dp, agentName)
 	}
 	return config.AdmissionModeAuto
 }
@@ -181,8 +205,8 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route inta
 	}
 	reg := m.Registry()
 	var agentPrefixes []string
-	if m.deps.Cfg != nil {
-		for _, agent := range m.deps.Cfg.Agents {
+	if cfg := m.currentConfig(); cfg != nil {
+		for _, agent := range cfg.Agents {
 			if p := strings.TrimSpace(agent.RoutePrefix); p != "" {
 				agentPrefixes = append(agentPrefixes, p)
 			}
@@ -629,7 +653,7 @@ func (m *MenuService) resolveOriginatingMenuChannel(ctx context.Context, channel
 	if target == "" || m == nil {
 		return nil
 	}
-	cp, ok := m.deps.Plugins.(ChannelProvider)
+	cp, ok := m.currentPlugins().(ChannelProvider)
 	if !ok || cp == nil {
 		return nil
 	}
@@ -649,7 +673,7 @@ func (m *MenuService) RefreshMenuHealth(ctx context.Context, channels ...sdk.Cha
 		return
 	}
 	if len(channels) == 0 {
-		if cp, ok := m.deps.Plugins.(ChannelProvider); ok && cp != nil {
+		if cp, ok := m.currentPlugins().(ChannelProvider); ok && cp != nil {
 			channels = cp.Channels()
 		}
 	}

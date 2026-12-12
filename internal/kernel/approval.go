@@ -82,8 +82,9 @@ func validateSelectedOption(selected string, allowed []string) (string, bool) {
 // RequestApproval creates a pending human-in-the-loop approval record and records an audit entry.
 func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject string, payload ApprovalPayload, channel, threadID string) (store.Approval, error) {
 	ctx, reqID := logger.EnsureRequestID(ctx, "apr")
-	if strings.TrimSpace(targetAgent) == "" {
-		targetAgent = guard.NonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default)
+	cfg := e.currentConfig()
+	if strings.TrimSpace(targetAgent) == "" && cfg != nil {
+		targetAgent = guard.NonEmpty(cfg.Roles.Coordinator, cfg.Roles.Default)
 	}
 	effKind := guard.NonEmpty(kind, defaultApprovalKind)
 	var gate store.GateState
@@ -367,7 +368,7 @@ func (e *Engine) isAuthorizedApprover(ctx context.Context, act sdk.ActionEvent) 
 }
 
 func (e *Engine) resolveChannel(preferred string) sdk.Channel {
-	cp, ok := e.plugins.(ChannelProvider)
+	cp, ok := e.currentPlugins().(ChannelProvider)
 	if !ok || cp == nil {
 		return nil
 	}
@@ -444,8 +445,10 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("draft %q has empty draft_reply", apr.ID))
 	}
 	finalText := draftBody
-	if prefix := strings.TrimSpace(e.cfg.Identity.ReplyPrefix); prefix != "" && !strings.HasPrefix(finalText, prefix) {
-		finalText = prefix + "\n" + finalText
+	if cfg := e.currentConfig(); cfg != nil {
+		if prefix := strings.TrimSpace(cfg.Identity.ReplyPrefix); prefix != "" && !strings.HasPrefix(finalText, prefix) {
+			finalText = prefix + "\n" + finalText
+		}
 	}
 
 	ch := e.Radar().ResolveChannelWithContext(ctx, guard.NonEmpty(apr.Channel, act.Channel))
@@ -556,7 +559,12 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 	if title == "" {
 		title = fmt.Sprintf("Task from %s", apr.ID)
 	}
-	agent := guard.NonEmpty(apr.TargetAgent, guard.NonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default))
+	cfg := e.currentConfig()
+	defaultAgent := ""
+	if cfg != nil {
+		defaultAgent = guard.NonEmpty(cfg.Roles.Coordinator, cfg.Roles.Default)
+	}
+	agent := guard.NonEmpty(apr.TargetAgent, defaultAgent)
 	reqID := logger.RequestIDFromContext(ctx)
 
 	task, err := e.store.CreateTask(ctx, title, agent, store.TaskStatusPending, apr.Channel, "", reqID)
@@ -649,11 +657,12 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		gateExec = gs.ExecutorType
 	}
 	execName := e.resolveExecutorName(apr.TargetAgent, gateExec)
-	if e.plugins == nil {
+	plugins := e.currentPlugins()
+	if plugins == nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg("executor plugin host is not configured")
 	}
-	execImpl, ok := e.plugins.ResolveExecutor(execName)
+	execImpl, ok := plugins.ResolveExecutor(execName)
 	if !ok {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.
@@ -694,31 +703,29 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			}
 		}
 	}
-	if e.plugins != nil {
-		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
-			Stage:     sdk.HookStageBeforeDispatch,
-			RequestID: meta["request_id"],
-			Channel:   apr.Channel,
-			ActorID:   act.ActorID,
-			AgentName: apr.TargetAgent,
-			Text:      untrusted,
-			Metadata:  meta,
-		})
-		if err != nil {
-			_ = e.store.ReopenApproval(ctx, apr.ID)
-			return sdk.ActionOutcome{}, err
-		}
-		if !dec.Allow {
-			reason := guard.NonEmpty(dec.DenyReason, "blocked by hook after approval")
-			_ = e.store.ReopenApproval(ctx, apr.ID)
-			e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, "denied", reason, time.Since(start).Milliseconds())
-			return sdk.ActionOutcome{}, errcode.ErrHookDenied.WithMsg(reason)
-		}
-		if dec.MutatedText != "" {
-			untrusted = dec.MutatedText
-		}
-		mergeMap(meta, dec.ExtraMeta)
+	dec, err := plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
+		Stage:     sdk.HookStageBeforeDispatch,
+		RequestID: meta["request_id"],
+		Channel:   apr.Channel,
+		ActorID:   act.ActorID,
+		AgentName: apr.TargetAgent,
+		Text:      untrusted,
+		Metadata:  meta,
+	})
+	if err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
 	}
+	if !dec.Allow {
+		reason := guard.NonEmpty(dec.DenyReason, "blocked by hook after approval")
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, "denied", reason, time.Since(start).Milliseconds())
+		return sdk.ActionOutcome{}, errcode.ErrHookDenied.WithMsg(reason)
+	}
+	if dec.MutatedText != "" {
+		untrusted = dec.MutatedText
+	}
+	mergeMap(meta, dec.ExtraMeta)
 
 	instruction := fmt.Sprintf("Approved by operator %q (%s). Execute assigned work for agent %q following SOUL.md boundaries.", act.ActorID, apr.ID, apr.TargetAgent)
 	prompt := guard.PromptPayload{
@@ -738,6 +745,10 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 	defer releaseWT()
 
+	renderMode := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		renderMode = cfg.Executor.RenderMode
+	}
 	dispReq, instructionsHash := buildDispatchRequest(
 		execImpl,
 		agentCfg,
@@ -749,9 +760,9 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		sysPrompt,
 		instruction,
 		untrusted,
-		prompt.Render(e.cfg.Executor.RenderMode),
+		prompt.Render(renderMode),
 		meta,
-		e.cfg.Executor.RenderMode,
+		renderMode,
 	)
 	meta = dispReq.Metadata
 
@@ -912,7 +923,11 @@ func (e *Engine) executeDraftHandoff(ctx context.Context, apr store.Approval, pa
 
 	taskID := strings.TrimSpace(guard.NonEmpty(payload.TaskID, payload.Metadata["task_id"]))
 	externalID := strings.TrimSpace(payload.Metadata["external_id"])
-	toAgent := strings.TrimSpace(guard.NonEmpty(act.Metadata["to_agent"], guard.NonEmpty(payload.Metadata["handoff_target"], guard.NonEmpty(e.cfg.Roles.Coordinator, apr.TargetAgent))))
+	coordFallback := apr.TargetAgent
+	if cfg := e.currentConfig(); cfg != nil {
+		coordFallback = guard.NonEmpty(cfg.Roles.Coordinator, apr.TargetAgent)
+	}
+	toAgent := strings.TrimSpace(guard.NonEmpty(act.Metadata["to_agent"], guard.NonEmpty(payload.Metadata["handoff_target"], coordFallback)))
 	summary := strings.TrimSpace(guard.NonEmpty(act.EditedDraftReply, guard.NonEmpty(payload.DraftReply, apr.Subject)))
 
 	handoffIn := ExternalHandoffInput{

@@ -41,6 +41,10 @@ func (a *app) newServeCmd() *cobra.Command {
 			notifyMaintenanceSignal(maintSigCh)
 			defer stopMaintenanceSignal(maintSigCh)
 
+			reloadSigCh := make(chan os.Signal, 1)
+			notifyReloadSignal(reloadSigCh)
+			defer stopReloadSignal(reloadSigCh)
+
 			deps, err := a.loadRuntimeForDaemon(ctx)
 			if err != nil {
 				return err
@@ -52,6 +56,7 @@ func (a *app) newServeCmd() *cobra.Command {
 				WebAddr:          webAddr,
 				DrainTimeout:     drainTimeoutFlag,
 				MaintenanceSigCh: maintSigCh,
+				ReloadSigCh:      reloadSigCh,
 			})
 		},
 	}

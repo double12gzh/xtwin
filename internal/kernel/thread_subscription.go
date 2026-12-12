@@ -200,8 +200,10 @@ func (e *Engine) applySubscribedRouteAndClamp(ctx context.Context, p *dispatchPi
 
 	if route.Mode == intake.RouteModeIgnore || (route.Prefix == "" && route.MatchedLayer != intake.MatchedLayerMentionAlias) {
 		targetAgent := strings.TrimSpace(guard.NonEmpty(sub.AgentName, task.AgentName))
-		if targetAgent == "" && e.cfg != nil {
-			targetAgent = e.cfg.Roles.Default
+		if targetAgent == "" {
+			if cfg := e.currentConfig(); cfg != nil {
+				targetAgent = cfg.Roles.Default
+			}
 		}
 		label := targetAgent
 		if resolvedName, resolvedLabel, ok := e.resolveKnownAgent(targetAgent); ok {

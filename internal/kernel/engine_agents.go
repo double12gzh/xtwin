@@ -36,7 +36,7 @@ func (e *Engine) resolveKnownAgent(name string) (string, string, bool) {
 			return resolved, label, true
 		}
 	}
-	if dp, isDP := e.plugins.(intake.DeclarativeProvider); isDP && dp != nil {
+	if dp, isDP := e.currentPlugins().(intake.DeclarativeProvider); isDP && dp != nil {
 		decl := dp.DeclarativeAgents()
 		if ag, exists := decl[trimmed]; exists {
 			return trimmed, guard.NonEmpty(strings.TrimSpace(ag.RouteLabel), trimmed), true
@@ -74,7 +74,7 @@ func (e *Engine) resolveAgentAdmissionMode(agentName string) string {
 		}
 	}
 	var dp intake.DeclarativeProvider
-	if d, ok := e.plugins.(intake.DeclarativeProvider); ok {
+	if d, ok := e.currentPlugins().(intake.DeclarativeProvider); ok {
 		dp = d
 	}
 	return intake.ResolveAgentAdmissionMode(e.currentConfig(), dp, agentName)
@@ -104,7 +104,7 @@ func (e *Engine) lookupAgentConfig(name string) (string, config.AgentConfig) {
 			}
 		}
 	}
-	if dp, isDP := e.plugins.(intake.DeclarativeProvider); isDP && dp != nil {
+	if dp, isDP := e.currentPlugins().(intake.DeclarativeProvider); isDP && dp != nil {
 		decl := dp.DeclarativeAgents()
 		if ag, ok := decl[trimmed]; ok {
 			return trimmed, ag

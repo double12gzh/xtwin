@@ -109,7 +109,8 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 
 	var targetCh sdk.InteractiveChannel
 	targetThread := strings.TrimSpace(ev.ThreadID)
-	if cp, ok := e.plugins.(ChannelProvider); ok && cp != nil {
+	cfg := e.currentConfig()
+	if cp, ok := e.currentPlugins().(ChannelProvider); ok && cp != nil {
 		for _, ch := range cp.Channels() {
 			ic, isIC := channelAsInteractive(ch)
 			if !isIC {
@@ -140,8 +141,8 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			delete(cardMeta, "event_type")
 		} else if targetCh.Name() != ev.Channel || targetThread == "" {
 			targetThread = ""
-			if len(e.cfg.Gate.OwnerIDs) > 0 {
-				targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+			if cfg != nil && len(cfg.Gate.OwnerIDs) > 0 {
+				targetThread = strings.TrimSpace(cfg.Gate.OwnerIDs[0])
 			}
 		}
 		var metaArg map[string]string
@@ -181,8 +182,12 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	if plainThread == "" {
 		return
 	}
+	replyPrefix := ""
+	if cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+	}
 	lines := []string{
-		fmt.Sprintf("%s Approval Pending | %s", e.cfg.Identity.ReplyPrefix, apr.ID),
+		fmt.Sprintf("%s Approval Pending | %s", replyPrefix, apr.ID),
 		fmt.Sprintf("Subject: %s (%s)", apr.Subject, apr.TargetAgent),
 	}
 	if strings.TrimSpace(payload.Question) != "" {

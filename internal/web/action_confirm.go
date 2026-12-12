@@ -189,8 +189,8 @@ func (s *Server) MintActionConfirmPath(apr store.Approval, ttl time.Duration) st
 // binding `(approval_id, target_fingerprint, exp_unix)` with default TTL 24h when ttl == 0.
 func (s *Server) MintActionConfirmURL(apr store.Approval, ttl time.Duration) string {
 	var pubURL string
-	if s.opts.Config != nil {
-		pubURL = s.opts.Config.Web.PublicURL
+	if cfg := s.currentConfig(); cfg != nil {
+		pubURL = cfg.Web.PublicURL
 	}
 	return kernel.ResolveActionConfirmBaseURL(pubURL, s.addr) + s.MintActionConfirmPath(apr, ttl)
 }
@@ -370,8 +370,8 @@ func (s *Server) renderActConfirmHTML(w http.ResponseWriter, status int, rawToke
 		shortFP = shortFP[:12]
 	}
 	wsName := "XTwin"
-	if s.opts.Config != nil && strings.TrimSpace(s.opts.Config.Identity.DisplayName) != "" {
-		wsName = s.opts.Config.Identity.DisplayName
+	if cfg := s.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Identity.DisplayName) != "" {
+		wsName = cfg.Identity.DisplayName
 	}
 
 	data := actConfirmViewData{

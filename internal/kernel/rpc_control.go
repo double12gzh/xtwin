@@ -78,8 +78,8 @@ func getActiveRunsState(e *Engine) *activeRunsState {
 }
 
 func (e *Engine) replyPrefix() string {
-	if e != nil && e.cfg != nil {
-		return strings.TrimSpace(e.cfg.Identity.ReplyPrefix)
+	if cfg := e.currentConfig(); cfg != nil {
+		return strings.TrimSpace(cfg.Identity.ReplyPrefix)
 	}
 	return "[XTwin]"
 }
@@ -333,8 +333,8 @@ func (e *Engine) trySteerActiveRun(ctx context.Context, p *dispatchPipeline) (Ha
 	}
 
 	renderMode := ""
-	if e.cfg != nil {
-		renderMode = e.cfg.Executor.RenderMode
+	if cfg := e.currentConfig(); cfg != nil {
+		renderMode = cfg.Executor.RenderMode
 	}
 	steerContent := firstNonEmptyControl(p.untrusted, p.route.Body, p.ev.Text)
 	payload := guard.PromptPayload{

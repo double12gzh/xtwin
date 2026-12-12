@@ -96,6 +96,9 @@ func (e *Engine) currentConfig() *config.Config {
 	if e == nil {
 		return nil
 	}
+	if snap := e.snapshot.Load(); snap != nil && snap.cfg != nil {
+		return snap.cfg
+	}
 	if e.router != nil {
 		if cfg := e.router.Config(); cfg != nil {
 			return cfg
@@ -194,14 +197,28 @@ func (e *Engine) ReloadPolicy(ctx context.Context, newCfg *config.Config, reason
 	if e == nil {
 		return PolicyChangeReport{}, nil
 	}
-	if newCfg != nil && e.router != nil {
+	if newCfg != nil {
+		e.reloadMu.Lock()
 		var decl intake.DeclarativeProvider
-		if dp, ok := e.plugins.(intake.DeclarativeProvider); ok {
+		plugins := e.currentPlugins()
+		if dp, ok := plugins.(intake.DeclarativeProvider); ok {
 			decl = dp
 		}
-		if err := e.router.Reload(newCfg, decl); err != nil {
-			return PolicyChangeReport{}, err
+		if e.router != nil {
+			if err := e.router.Reload(newCfg, decl); err != nil {
+				e.reloadMu.Unlock()
+				return PolicyChangeReport{}, err
+			}
 		}
+		cur := e.currentSnapshot()
+		e.snapshot.Store(&engineSnapshot{
+			cfg:        newCfg,
+			plugins:    cur.plugins,
+			admission:  cur.admission,
+			vision:     cur.vision,
+			agentSouls: cur.agentSouls,
+		})
+		e.reloadMu.Unlock()
 	}
 	return e.NotifyPolicyChanged(ctx, guard.NonEmpty(strings.TrimSpace(reason), "config_reload")), nil
 }

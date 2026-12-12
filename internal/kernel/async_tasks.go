@@ -595,8 +595,9 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 		return sdk.FollowupResult{}, errcode.ErrParamMissing.WithMsg("external_id is required to append follow-up to external session")
 	}
 	agentName := strings.TrimSpace(guard.NonEmpty(in.AgentName, guard.NonEmpty(asyncCtx.AgentName, task.AgentName)))
-	if agentName == "" && e.cfg != nil {
-		agentName = e.cfg.Roles.Default
+	cfg := e.currentConfig()
+	if agentName == "" && cfg != nil {
+		agentName = cfg.Roles.Default
 	}
 	channel := strings.TrimSpace(guard.NonEmpty(in.Channel, guard.NonEmpty(asyncCtx.Channel, task.Channel)))
 	threadID := strings.TrimSpace(guard.NonEmpty(in.ThreadID, asyncCtx.ThreadID))
@@ -607,8 +608,8 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 	}
 
 	renderMode := ""
-	if e.cfg != nil {
-		renderMode = e.cfg.Executor.RenderMode
+	if cfg != nil {
+		renderMode = cfg.Executor.RenderMode
 	}
 	meta := cloneMap(in.Metadata)
 	delete(meta, guard.MetaTrustedControlPlane)
@@ -666,8 +667,10 @@ func (e *Engine) HandoffExternalTask(ctx context.Context, in ExternalHandoffInpu
 	}
 	fromAgent := strings.TrimSpace(guard.NonEmpty(in.FromAgent, guard.NonEmpty(asyncCtx.AgentName, task.AgentName)))
 	toAgent := strings.TrimSpace(guard.NonEmpty(in.ToAgent, guard.NonEmpty(in.Metadata["handoff_target"], asyncCtx.HandoffTarget)))
-	if toAgent == "" && e.cfg != nil {
-		toAgent = guard.NonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default)
+	if toAgent == "" {
+		if cfg := e.currentConfig(); cfg != nil {
+			toAgent = guard.NonEmpty(cfg.Roles.Coordinator, cfg.Roles.Default)
+		}
 	}
 	if toAgent == "" {
 		return sdk.HandoffResult{}, errcode.ErrParamMissing.WithMsg("to_agent is required to hand off external task")
@@ -772,7 +775,8 @@ func (e *Engine) ResolveTaskByOwner(ctx context.Context, taskID, actorID, reason
 }
 
 func (e *Engine) resolveOrchestrator(ctx context.Context, preferredExec, agentName string) (sdk.SessionOrchestrator, string, error) {
-	if e.plugins == nil {
+	plugins := e.currentPlugins()
+	if plugins == nil {
 		return nil, "", errcode.ErrExecutorFailed.WithMsg("executor plugin host is not configured")
 	}
 	execName := strings.ToLower(strings.TrimSpace(preferredExec))
@@ -785,7 +789,7 @@ func (e *Engine) resolveOrchestrator(ctx context.Context, preferredExec, agentNa
 		}
 		execName = e.resolveExecutorName(agentName, gateExec)
 	}
-	execImpl, ok := e.plugins.ResolveExecutor(execName)
+	execImpl, ok := plugins.ResolveExecutor(execName)
 	if !ok {
 		return nil, "", errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("executor %q is not registered", execName))
 	}
@@ -797,10 +801,10 @@ func (e *Engine) resolveOrchestrator(ctx context.Context, preferredExec, agentNa
 }
 
 func (e *Engine) resolveTrackers() []sdk.Tracker {
-	if e == nil || e.plugins == nil {
+	if e == nil {
 		return nil
 	}
-	if tp, ok := e.plugins.(TrackerProvider); ok && tp != nil {
+	if tp, ok := e.currentPlugins().(TrackerProvider); ok && tp != nil {
 		return tp.Trackers()
 	}
 	return nil
