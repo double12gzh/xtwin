@@ -122,6 +122,22 @@ func (r *PrettyRenderer) renderObject(w io.Writer, obj map[string]any) error {
 		out = renderServiceStatus(obj, r.opts.Detail, r.style)
 	case "xtwin workspace list":
 		out = renderWorkspaceList(obj, r.opts.Detail, r.style)
+	case "xtwin approval list":
+		out = renderApprovalList(obj, r.opts.Detail, r.style)
+	case "xtwin task list":
+		out = renderTaskList(obj, r.opts.Detail, r.style)
+	case "xtwin audit list":
+		out = renderAuditList(obj, r.opts.Detail, r.style)
+	case "xtwin usage summary":
+		out = renderUsageSummary(obj, r.opts.Detail, r.style)
+	case "xtwin why":
+		out = renderWhyTrace(obj, r.opts.Detail, r.style)
+	case "xtwin security scan":
+		out = renderSecurityScan(obj, r.opts.Detail, r.style)
+	case "xtwin kb search":
+		out = renderKBSearch(obj, r.opts.Detail, r.style)
+	case "xtwin kb lint":
+		out = renderKBLint(obj, r.opts.Detail, r.style)
 	default:
 		if hasExplicitFailError(obj) {
 			out = renderFailObject(obj, r.opts.Detail, r.style)
