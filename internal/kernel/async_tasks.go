@@ -312,6 +312,15 @@ func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, thre
 	return store.Task{}, asyncDispatchContext{}, false
 }
 
+// HasActiveThreadTask reports whether a non-terminal async task is currently bound to (channel, threadID).
+func (e *Engine) HasActiveThreadTask(ctx context.Context, channel, threadID string) bool {
+	if e == nil || e.store == nil {
+		return false
+	}
+	_, _, found := e.findActiveThreadExternalTask(ctx, channel, threadID, "")
+	return found
+}
+
 // IngestTrackerRecord ingests a structured WatchableTracker completion record directly into
 // the kernel approval pipeline, emitting an owner DM draft_reply approval card.
 func (e *Engine) IngestTrackerRecord(ctx context.Context, trackerName string, rec sdk.TrackerRecord) (HandleResult, error) {

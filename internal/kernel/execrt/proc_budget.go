@@ -19,8 +19,22 @@ const (
 	DefaultSubprocessTotal = 6
 	// DefaultSubprocessReservedInteractive is the default number of subprocess slots reserved for interactive callers.
 	DefaultSubprocessReservedInteractive = 2
+	// DefaultAgentExpressSlots is the default +1 human-priority express slot above regular agent concurrency caps.
+	DefaultAgentExpressSlots = config.DefaultHumanExpressSlots
 
-	eventKindAction = "action"
+	eventKindAction       = "action"
+	eventKindTrigger      = "trigger"
+	eventKindTrackerRow   = "tracker_row"
+	metaKeyHumanPriority  = "human_priority"
+	metaKeyFollowupTaskID = "followup_task_id"
+	metaKeyFollowupExtID  = "followup_external_id"
+	metaKeyForceNewTask   = "force_new_task"
+	metaKeyBackground     = "background"
+	metaKeyWebhookSource  = "webhook_source"
+	metaKeySchedActionID  = "scheduled_action_id"
+	actorTrackerWatcher   = "tracker_watcher"
+	channelWebhook        = "webhook"
+	actorPrefixWebhook    = "webhook:"
 )
 
 // WithInteractiveExecution marks ctx as an interactive or background execution path for SubprocessBudget scheduling.
@@ -31,6 +45,69 @@ func WithInteractiveExecution(ctx context.Context, interactive bool) context.Con
 // IsInteractiveExecution reports whether ctx is marked as an interactive execution path.
 func IsInteractiveExecution(ctx context.Context) bool {
 	return sdk.IsInteractiveExecution(ctx)
+}
+
+// WithHumanPriority marks ctx as carrying human-interactive priority (or explicitly background
+// when priority is false) for +1 express slot scheduling.
+func WithHumanPriority(ctx context.Context, priority bool) context.Context {
+	return config.WithHumanPriority(ctx, priority)
+}
+
+// IsHumanPriorityContext reports whether ctx is eligible for human-priority express slots
+// (always false for deferred background replays).
+func IsHumanPriorityContext(ctx context.Context) bool {
+	if ctx == nil || guard.IsDeferredReplayContext(ctx) {
+		return false
+	}
+	return config.IsHumanPriority(ctx)
+}
+
+// IsAutomatedBackgroundEvent reports whether ev originates from an automated background trigger
+// (such as CI webhooks, tracker polling, or scheduled actions) rather than an interactive human.
+func IsAutomatedBackgroundEvent(ev sdk.Event) bool {
+	switch strings.ToLower(strings.TrimSpace(ev.Kind)) {
+	case eventKindTrigger, eventKindTrackerRow, sdk.EventKindTrackerReport:
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(ev.Channel), channelWebhook) {
+		return true
+	}
+	actor := strings.ToLower(strings.TrimSpace(ev.ActorID))
+	if actor == actorTrackerWatcher || strings.HasPrefix(actor, actorPrefixWebhook) {
+		return true
+	}
+	if ev.Metadata != nil {
+		if strings.TrimSpace(ev.Metadata[metaKeyWebhookSource]) != "" ||
+			strings.TrimSpace(ev.Metadata[metaKeySchedActionID]) != "" ||
+			strings.EqualFold(strings.TrimSpace(ev.Metadata[metaKeyBackground]), guard.MetaFlagTrue) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsHumanPriorityEvent reports whether ev represents an interactive user request or a
+// human-originated follow-up wakeup (card action, DM, CLI/Web control, or thread/task followup).
+func IsHumanPriorityEvent(ev sdk.Event) bool {
+	if IsAutomatedBackgroundEvent(ev) {
+		return false
+	}
+	if IsInteractiveEvent(ev) {
+		return true
+	}
+	if ev.Metadata != nil {
+		if strings.EqualFold(strings.TrimSpace(ev.Metadata[metaKeyForceNewTask]), guard.MetaFlagTrue) {
+			return false
+		}
+		if strings.TrimSpace(ev.Metadata[metaKeyFollowupTaskID]) != "" ||
+			strings.TrimSpace(ev.Metadata[metaKeyFollowupExtID]) != "" ||
+			strings.TrimSpace(ev.Metadata[sdk.MetaKeyReplyTo]) != "" ||
+			strings.TrimSpace(ev.Metadata[sdk.MetaKeyRootMessageID]) != "" ||
+			strings.TrimSpace(ev.Metadata[sdk.MetaKeyQuotedText]) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // IsInteractiveEvent reports whether ev represents an interactive user/card/DM/control path
@@ -148,12 +225,19 @@ func (b *SubprocessBudget) BackgroundPollLimit() int {
 
 // Acquire claims one subprocess slot, respecting ctx cancellation.
 // Non-interactive callers can hold at most Total - ReservedInteractive slots simultaneously.
+// Callers marked with human priority (via WithHumanPriority or interactive execution) are promoted
+// to reserved interactive capacity unless running under deferred background replay.
 func (b *SubprocessBudget) Acquire(ctx context.Context, interactive bool) (func(), error) {
 	if b == nil {
 		return func() {}, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !interactive && IsHumanPriorityContext(ctx) {
+		interactive = true
 	}
 
 	b.mu.Lock()
@@ -399,26 +483,47 @@ func sanitizeLockPrefix(prefix string) string {
 }
 
 type agentConcurrencyBucket struct {
-	mu     sync.Mutex
-	limit  int
-	inUse  int
-	notify chan struct{}
+	mu             sync.Mutex
+	limit          int
+	expressLimit   int
+	inUse          int
+	waitingExpress int
+	notify         chan struct{}
+}
+
+func (b *agentConcurrencyBucket) canAcquireLocked(humanPriority bool) bool {
+	if humanPriority {
+		return b.inUse < b.limit+b.expressLimit
+	}
+	return b.inUse < b.limit && b.waitingExpress == 0
 }
 
 // AgentConcurrencyLimiter bounds concurrent long-running agent sessions (such as pi or omp)
-// independently of short-lived leaf SubprocessBudget slots, honoring per-agent max_concurrent limits.
+// independently of short-lived leaf SubprocessBudget slots, honoring per-agent max_concurrent limits
+// while reserving a +1 human-priority express slot above regular background limits when enabled.
 type AgentConcurrencyLimiter struct {
-	mu           sync.Mutex
-	defaultLimit int
-	perAgent     map[string]int
-	buckets      map[string]*agentConcurrencyBucket
+	mu              sync.Mutex
+	defaultLimit    int
+	defaultExpress  int
+	perAgent        map[string]int
+	perAgentExpress map[string]int
+	buckets         map[string]*agentConcurrencyBucket
 }
 
 // NewAgentConcurrencyLimiter creates a per-agent concurrency limiter with defaultMax fallback
-// (defaulting to config.DefaultAgentMaxConcurrent when <= 0).
+// (defaulting to config.DefaultAgentMaxConcurrent when <= 0) and the default +1 human express slot.
 func NewAgentConcurrencyLimiter(defaultMax int, perAgent map[string]int) *AgentConcurrencyLimiter {
+	return NewAgentConcurrencyLimiterWithExpress(defaultMax, DefaultAgentExpressSlots, perAgent)
+}
+
+// NewAgentConcurrencyLimiterWithExpress creates a per-agent concurrency limiter with explicit
+// regular concurrency fallback (defaultMax) and reserved human express slot count (expressSlots >= 0).
+func NewAgentConcurrencyLimiterWithExpress(defaultMax, expressSlots int, perAgent map[string]int) *AgentConcurrencyLimiter {
 	if defaultMax <= 0 {
 		defaultMax = config.DefaultAgentMaxConcurrent
+	}
+	if expressSlots < 0 {
+		expressSlots = 0
 	}
 	limits := make(map[string]int, len(perAgent))
 	for k, v := range perAgent {
@@ -428,28 +533,45 @@ func NewAgentConcurrencyLimiter(defaultMax int, perAgent map[string]int) *AgentC
 		}
 	}
 	return &AgentConcurrencyLimiter{
-		defaultLimit: defaultMax,
-		perAgent:     limits,
-		buckets:      make(map[string]*agentConcurrencyBucket),
+		defaultLimit:    defaultMax,
+		defaultExpress:  expressSlots,
+		perAgent:        limits,
+		perAgentExpress: make(map[string]int),
+		buckets:         make(map[string]*agentConcurrencyBucket),
 	}
 }
 
 // NewAgentConcurrencyLimiterFromConfig constructs an AgentConcurrencyLimiter using
-// agents.<name>.max_concurrent from cfg and config.DefaultAgentMaxConcurrent as fallback.
+// agents.<name>.max_concurrent and human_express_slot overrides from cfg.
 func NewAgentConcurrencyLimiterFromConfig(cfg *config.Config) *AgentConcurrencyLimiter {
-	var perAgent map[string]int
-	if cfg != nil && len(cfg.Agents) > 0 {
-		perAgent = make(map[string]int, len(cfg.Agents))
-		for name, ag := range cfg.Agents {
-			if ag.MaxConcurrent > 0 {
-				perAgent[name] = ag.MaxConcurrent
+	defaultExpress := DefaultAgentExpressSlots
+	var (
+		perAgent        map[string]int
+		perAgentExpress map[string]int
+	)
+	if cfg != nil {
+		globalExpress := cfg.Admission.HumanExpressSlotEnabled()
+		defaultExpress = cfg.Admission.HumanExpressSlotsValue()
+		if len(cfg.Agents) > 0 {
+			perAgent = make(map[string]int, len(cfg.Agents))
+			perAgentExpress = make(map[string]int, len(cfg.Agents))
+			for name, ag := range cfg.Agents {
+				norm := normalizeAgentKey(name)
+				if ag.MaxConcurrent > 0 {
+					perAgent[norm] = ag.MaxConcurrent
+				}
+				perAgentExpress[norm] = ag.EffectiveHumanExpressSlots(globalExpress)
 			}
 		}
 	}
-	return NewAgentConcurrencyLimiter(config.DefaultAgentMaxConcurrent, perAgent)
+	lim := NewAgentConcurrencyLimiterWithExpress(config.DefaultAgentMaxConcurrent, defaultExpress, perAgent)
+	if len(perAgentExpress) > 0 {
+		lim.perAgentExpress = perAgentExpress
+	}
+	return lim
 }
 
-// LimitFor returns the effective concurrency cap for agentName.
+// LimitFor returns the regular concurrency cap for agentName.
 func (l *AgentConcurrencyLimiter) LimitFor(agentName string) int {
 	if l == nil {
 		return config.DefaultAgentMaxConcurrent
@@ -463,7 +585,28 @@ func (l *AgentConcurrencyLimiter) LimitFor(agentName string) int {
 	return l.defaultLimit
 }
 
+// ExpressSlotsFor returns the reserved human-priority express slot count for agentName.
+func (l *AgentConcurrencyLimiter) ExpressSlotsFor(agentName string) int {
+	if l == nil {
+		return DefaultAgentExpressSlots
+	}
+	key := normalizeAgentKey(agentName)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if exp, ok := l.perAgentExpress[key]; ok {
+		return exp
+	}
+	return l.defaultExpress
+}
+
+// TotalLimitFor returns the strict upper bound (regular + express slots) for agentName.
+func (l *AgentConcurrencyLimiter) TotalLimitFor(agentName string) int {
+	return l.LimitFor(agentName) + l.ExpressSlotsFor(agentName)
+}
+
 // Acquire claims one concurrency slot for agentName, respecting ctx cancellation.
+// Human-priority contexts (WithHumanPriority or interactive execution) can claim the +1 express slot
+// when regular slots are saturated and take priority over waiting background callers.
 func (l *AgentConcurrencyLimiter) Acquire(ctx context.Context, agentName string) (func(), error) {
 	if l == nil {
 		return func() {}, nil
@@ -475,16 +618,32 @@ func (l *AgentConcurrencyLimiter) Acquire(ctx context.Context, agentName string)
 		}
 		doneCh = ctx.Done()
 	}
+	humanPriority := IsHumanPriorityContext(ctx)
 	bucket := l.bucketFor(agentName)
 	bucket.mu.Lock()
-	for bucket.inUse >= bucket.limit {
+	for !bucket.canAcquireLocked(humanPriority) {
 		waitCh := bucket.notify
+		if humanPriority {
+			bucket.waitingExpress++
+		}
 		bucket.mu.Unlock()
 		select {
 		case <-doneCh:
+			if humanPriority {
+				bucket.mu.Lock()
+				if bucket.waitingExpress > 0 {
+					bucket.waitingExpress--
+				}
+				close(bucket.notify)
+				bucket.notify = make(chan struct{})
+				bucket.mu.Unlock()
+			}
 			return nil, ctx.Err()
 		case <-waitCh:
 			bucket.mu.Lock()
+			if humanPriority && bucket.waitingExpress > 0 {
+				bucket.waitingExpress--
+			}
 		}
 	}
 	bucket.inUse++
@@ -501,7 +660,7 @@ func (l *AgentConcurrencyLimiter) Acquire(ctx context.Context, agentName string)
 	}), nil
 }
 
-// Stats returns a point-in-time snapshot of active and maximum concurrent sessions for agentName.
+// Stats returns a point-in-time snapshot of active and regular maximum concurrent sessions for agentName.
 func (l *AgentConcurrencyLimiter) Stats(agentName string) (inUse, limit int) {
 	if l == nil {
 		return 0, config.DefaultAgentMaxConcurrent
@@ -510,6 +669,17 @@ func (l *AgentConcurrencyLimiter) Stats(agentName string) (inUse, limit int) {
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
 	return bucket.inUse, bucket.limit
+}
+
+// ExpressStats returns active, regular limit, express limit, and waiting express caller counts for agentName.
+func (l *AgentConcurrencyLimiter) ExpressStats(agentName string) (inUse, regularLimit, expressLimit, waitingExpress int) {
+	if l == nil {
+		return 0, config.DefaultAgentMaxConcurrent, DefaultAgentExpressSlots, 0
+	}
+	bucket := l.bucketFor(agentName)
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	return bucket.inUse, bucket.limit, bucket.expressLimit, bucket.waitingExpress
 }
 
 func (l *AgentConcurrencyLimiter) bucketFor(agentName string) *agentConcurrencyBucket {
@@ -523,9 +693,14 @@ func (l *AgentConcurrencyLimiter) bucketFor(agentName string) *agentConcurrencyB
 	if custom, ok := l.perAgent[key]; ok && custom > 0 {
 		lim = custom
 	}
+	exp := l.defaultExpress
+	if customExp, ok := l.perAgentExpress[key]; ok {
+		exp = customExp
+	}
 	b := &agentConcurrencyBucket{
-		limit:  lim,
-		notify: make(chan struct{}),
+		limit:        lim,
+		expressLimit: exp,
+		notify:       make(chan struct{}),
 	}
 	l.buckets[key] = b
 	return b

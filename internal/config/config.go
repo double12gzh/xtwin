@@ -169,6 +169,7 @@ type AgentConfig struct {
 	Model              string            `json:"model,omitempty" yaml:"model,omitempty"`
 	Tools              []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
 	MaxConcurrent      int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
+	HumanExpressSlot   *bool             `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
 	CodeFixAllowlist   []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
 	AllowedOpsEnvs     []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
 	GroupEnvMap        map[string]string `json:"group_env_map,omitempty" yaml:"group_env_map,omitempty"`
@@ -672,6 +673,8 @@ type AdmissionConfig struct {
 	StormWindow            string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
 	ThreadBatchWindow      string                 `json:"thread_batch_window,omitempty" yaml:"thread_batch_window,omitempty"`
 	ThreadBatchMaxMessages int                    `json:"thread_batch_max_messages,omitempty" yaml:"thread_batch_max_messages,omitempty"`
+	WorkWorkers            int                    `json:"work_workers,omitempty" yaml:"work_workers,omitempty"`
+	HumanExpressSlot       *bool                  `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
 	IgnorePatterns         []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
 	Classifier             IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
 	Vision                 *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
@@ -717,6 +720,28 @@ func (a AdmissionConfig) ThreadBatchMaxMessagesValue() int {
 		return defaultThreadBatchMaxMessages
 	}
 	return a.ThreadBatchMaxMessages
+}
+
+// WorkWorkersValue returns the regular work-lane worker concurrency (defaults to DefaultWorkWorkers when <= 0).
+func (a AdmissionConfig) WorkWorkersValue() int {
+	if a.WorkWorkers <= 0 {
+		return DefaultWorkWorkers
+	}
+	return a.WorkWorkers
+}
+
+// HumanExpressSlotEnabled reports whether the +1 human-priority express slot is enabled
+// for ingress work scheduling and default agent concurrency (defaults to true when unset).
+func (a AdmissionConfig) HumanExpressSlotEnabled() bool {
+	return a.HumanExpressSlot == nil || *a.HumanExpressSlot
+}
+
+// HumanExpressSlotsValue returns DefaultHumanExpressSlots (1) when enabled, or 0 when disabled.
+func (a AdmissionConfig) HumanExpressSlotsValue() int {
+	if a.HumanExpressSlotEnabled() {
+		return DefaultHumanExpressSlots
+	}
+	return 0
 }
 
 // PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).

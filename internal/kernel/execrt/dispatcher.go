@@ -41,8 +41,10 @@ const (
 	DefaultInteractiveWorkers = 2
 	// DefaultInteractiveQueue is the default bounded queue capacity for the interactive lane.
 	DefaultInteractiveQueue = 64
-	// DefaultWorkWorkers is the default worker count for the work lane.
-	DefaultWorkWorkers = 4
+	// DefaultWorkWorkers is the default worker count for the regular work lane.
+	DefaultWorkWorkers = config.DefaultWorkWorkers
+	// DefaultWorkExpressSlots is the default +1 human-priority express slot for the work lane.
+	DefaultWorkExpressSlots = config.DefaultHumanExpressSlots
 	// DefaultWorkQueueSize is the default bounded queue capacity for the work lane.
 	DefaultWorkQueueSize = 64
 	// DefaultDispatcherSubmitTimeout is the fallback enqueue wait budget when no DeferredEventStore is configured.
@@ -72,14 +74,15 @@ func IsEventPreEnriched(ctx context.Context) bool {
 	return v
 }
 
-// SanitizeInboundMetadata returns a shallow copy of raw with MetaTrustedControlPlane stripped.
+// SanitizeInboundMetadata returns a shallow copy of raw with untrusted control-plane
+// and priority-spoofing markers stripped.
 func SanitizeInboundMetadata(raw map[string]string) map[string]string {
 	if len(raw) == 0 {
 		return nil
 	}
 	cp := make(map[string]string, len(raw))
 	for k, v := range raw {
-		if k == guard.MetaTrustedControlPlane {
+		if k == guard.MetaTrustedControlPlane || k == metaKeyHumanPriority {
 			continue
 		}
 		cp[k] = v
@@ -134,11 +137,13 @@ type IngressDispatcherOptions struct {
 	InteractiveWorkers     int
 	InteractiveQueue       int
 	WorkWorkers            int
+	WorkExpressSlots       *int
 	WorkQueueSize          int
 	SubmitTimeout          time.Duration
 	EventTimeout           time.Duration
 	ThreadBatchWindow      time.Duration
 	ThreadBatchMaxMessages int
+	HasActiveThreadTask    func(ctx context.Context, channel, threadID string) bool
 	Handler                IngressHandlerFunc
 }
 
@@ -150,15 +155,185 @@ type ingressLanePool struct {
 }
 
 type ingressTask struct {
-	ctx        context.Context
-	channel    sdk.ServeableChannel
-	ev         sdk.Event
-	lane       IngressLane
-	threadKey  string
-	seq        uint64
-	hasSeq     bool
-	dropped    bool
-	visionDone bool
+	ctx           context.Context
+	channel       sdk.ServeableChannel
+	ev            sdk.Event
+	lane          IngressLane
+	threadKey     string
+	seq           uint64
+	hasSeq        bool
+	humanPriority bool
+	queueSem      chan struct{}
+	dropped       bool
+	visionDone    bool
+}
+
+type workPool struct {
+	regularWorkers int
+	expressSlots   int
+	regularSem     chan struct{}
+	expressSem     chan struct{}
+
+	mu             sync.Mutex
+	expressQueue   []*ingressTask
+	regularQueue   []*ingressTask
+	inUse          int
+	waitingExpress int
+	draining       bool
+	notify         chan struct{}
+}
+
+func newWorkPool(regularWorkers, expressSlots, regularQueueSize int) *workPool {
+	expressQueueSize := regularQueueSize
+	if expressQueueSize < DefaultWorkQueueSize {
+		expressQueueSize = DefaultWorkQueueSize
+	}
+	return &workPool{
+		regularWorkers: regularWorkers,
+		expressSlots:   expressSlots,
+		regularSem:     make(chan struct{}, regularQueueSize),
+		expressSem:     make(chan struct{}, expressQueueSize),
+		notify:         make(chan struct{}),
+	}
+}
+
+func (wp *workPool) semFor(humanPriority bool) chan struct{} {
+	if humanPriority {
+		return wp.expressSem
+	}
+	return wp.regularSem
+}
+
+func (wp *workPool) push(task *ingressTask) {
+	wp.mu.Lock()
+	if task.humanPriority {
+		wp.expressQueue = append(wp.expressQueue, task)
+	} else {
+		wp.regularQueue = append(wp.regularQueue, task)
+	}
+	wp.broadcastLocked()
+	wp.mu.Unlock()
+}
+
+func (wp *workPool) closeDrain() {
+	wp.mu.Lock()
+	wp.draining = true
+	wp.broadcastLocked()
+	wp.mu.Unlock()
+}
+
+func (wp *workPool) pop(holdSlot bool) (*ingressTask, func()) {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+
+	for {
+		if holdSlot {
+			if len(wp.expressQueue) > 0 && wp.inUse < wp.regularWorkers+wp.expressSlots {
+				t := wp.expressQueue[0]
+				wp.expressQueue[0] = nil
+				wp.expressQueue = wp.expressQueue[1:]
+				wp.inUse++
+				return t, sync.OnceFunc(wp.releaseSlot)
+			}
+			if len(wp.regularQueue) > 0 && len(wp.expressQueue) == 0 && wp.inUse < wp.regularWorkers && wp.waitingExpress == 0 {
+				t := wp.regularQueue[0]
+				wp.regularQueue[0] = nil
+				wp.regularQueue = wp.regularQueue[1:]
+				wp.inUse++
+				return t, sync.OnceFunc(wp.releaseSlot)
+			}
+		} else {
+			if len(wp.expressQueue) > 0 {
+				t := wp.expressQueue[0]
+				wp.expressQueue[0] = nil
+				wp.expressQueue = wp.expressQueue[1:]
+				return t, nil
+			}
+			if len(wp.regularQueue) > 0 {
+				t := wp.regularQueue[0]
+				wp.regularQueue[0] = nil
+				wp.regularQueue = wp.regularQueue[1:]
+				return t, nil
+			}
+		}
+
+		if wp.draining && len(wp.expressQueue) == 0 && len(wp.regularQueue) == 0 {
+			return nil, nil
+		}
+
+		waitCh := wp.notify
+		wp.mu.Unlock()
+		<-waitCh
+		wp.mu.Lock()
+	}
+}
+
+func (wp *workPool) acquireExecSlot(ctx context.Context, humanPriority bool) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	wp.mu.Lock()
+	for !wp.canAcquireSlotLocked(humanPriority) {
+		waitCh := wp.notify
+		if humanPriority {
+			wp.waitingExpress++
+		}
+		wp.mu.Unlock()
+
+		var doneCh <-chan struct{}
+		if ctx != nil {
+			doneCh = ctx.Done()
+		}
+		select {
+		case <-doneCh:
+			if humanPriority {
+				wp.mu.Lock()
+				if wp.waitingExpress > 0 {
+					wp.waitingExpress--
+				}
+				wp.broadcastLocked()
+				wp.mu.Unlock()
+			}
+			return nil, ctx.Err()
+		case <-waitCh:
+			wp.mu.Lock()
+			if humanPriority && wp.waitingExpress > 0 {
+				wp.waitingExpress--
+			}
+		}
+	}
+	wp.inUse++
+	wp.mu.Unlock()
+	return sync.OnceFunc(wp.releaseSlot), nil
+}
+
+func (wp *workPool) canAcquireSlotLocked(humanPriority bool) bool {
+	if humanPriority {
+		return wp.inUse < wp.regularWorkers+wp.expressSlots
+	}
+	return wp.inUse < wp.regularWorkers && wp.waitingExpress == 0
+}
+
+func (wp *workPool) releaseSlot() {
+	wp.mu.Lock()
+	if wp.inUse > 0 {
+		wp.inUse--
+	}
+	wp.broadcastLocked()
+	wp.mu.Unlock()
+}
+
+func (wp *workPool) stats() (inUse, regularLimit, expressLimit, waitingExpress int) {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+	return wp.inUse, wp.regularWorkers, wp.expressSlots, wp.waitingExpress
+}
+
+func (wp *workPool) broadcastLocked() {
+	close(wp.notify)
+	wp.notify = make(chan struct{})
 }
 
 type threadMailbox struct {
@@ -183,24 +358,25 @@ func (mb *threadMailbox) stopTimerLocked() {
 }
 
 // IngressDispatcher schedules inbound channel events across bounded control_ro, interactive, and work lanes
-// with pre-lock enrichment, per-(channel, threadID) FIFO serialization, overflow deferral, and graceful shutdown drain.
+// with pre-lock enrichment, per-(channel, threadID) FIFO serialization, +1 human-priority express slots,
+// overflow deferral, and graceful shutdown drain.
 type IngressDispatcher struct {
-	router            *intake.Router
-	vision            *intake.VisionEnricher
-	subprocessLimiter sdk.SubprocessAcquireFunc
-	deferred          store.DeferredEventStore
-	deferredTTL       time.Duration
-	deferredMaxItems  int
-	submitTimeout     time.Duration
-	eventTimeout      time.Duration
-	threadBatchWindow time.Duration
-	threadBatchMax    int
-	handler           IngressHandlerFunc
+	router              *intake.Router
+	vision              *intake.VisionEnricher
+	subprocessLimiter   sdk.SubprocessAcquireFunc
+	deferred            store.DeferredEventStore
+	deferredTTL         time.Duration
+	deferredMaxItems    int
+	submitTimeout       time.Duration
+	eventTimeout        time.Duration
+	threadBatchWindow   time.Duration
+	threadBatchMax      int
+	hasActiveThreadTask func(ctx context.Context, channel, threadID string) bool
+	handler             IngressHandlerFunc
 
 	controlLane     *ingressLanePool
 	interactiveLane *ingressLanePool
-	workLane        *ingressLanePool
-	workExecSem     chan struct{}
+	work            *workPool
 
 	submitMu sync.Mutex
 	draining bool
@@ -224,6 +400,14 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 	intWorkers := positiveOr(opts.InteractiveWorkers, DefaultInteractiveWorkers)
 	intQueue := positiveOr(opts.InteractiveQueue, DefaultInteractiveQueue)
 	workWorkers := positiveOr(opts.WorkWorkers, DefaultWorkWorkers)
+	workExpressSlots := DefaultWorkExpressSlots
+	if opts.WorkExpressSlots != nil {
+		if *opts.WorkExpressSlots > 0 {
+			workExpressSlots = *opts.WorkExpressSlots
+		} else {
+			workExpressSlots = 0
+		}
+	}
 	workQueue := positiveOr(opts.WorkQueueSize, DefaultWorkQueueSize)
 
 	submitWait := opts.SubmitTimeout
@@ -255,31 +439,39 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 	abortCtx, abortCancel := context.WithCancel(context.Background())
 
 	d := &IngressDispatcher{
-		router:            opts.Router,
-		vision:            opts.VisionEnricher,
-		subprocessLimiter: opts.SubprocessLimiter,
-		deferred:          defStore,
-		deferredTTL:       defTTL,
-		deferredMaxItems:  defMax,
-		submitTimeout:     submitWait,
-		eventTimeout:      evTimeout,
-		threadBatchWindow: batchWindow,
-		threadBatchMax:    batchMax,
-		handler:           opts.Handler,
-		controlLane:       newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
-		interactiveLane:   newIngressLanePool(LaneInteractive, intWorkers, intQueue),
-		workLane:          newIngressLanePool(LaneWork, workWorkers, workQueue),
-		workExecSem:       make(chan struct{}, workWorkers),
-		drainCh:           make(chan struct{}),
-		threads:           make(map[string]*threadMailbox),
-		abortCtx:          abortCtx,
-		abortCancel:       abortCancel,
+		router:              opts.Router,
+		vision:              opts.VisionEnricher,
+		subprocessLimiter:   opts.SubprocessLimiter,
+		deferred:            defStore,
+		deferredTTL:         defTTL,
+		deferredMaxItems:    defMax,
+		submitTimeout:       submitWait,
+		eventTimeout:        evTimeout,
+		threadBatchWindow:   batchWindow,
+		threadBatchMax:      batchMax,
+		hasActiveThreadTask: opts.HasActiveThreadTask,
+		handler:             opts.Handler,
+		controlLane:         newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
+		interactiveLane:     newIngressLanePool(LaneInteractive, intWorkers, intQueue),
+		work:                newWorkPool(workWorkers, workExpressSlots, workQueue),
+		drainCh:             make(chan struct{}),
+		threads:             make(map[string]*threadMailbox),
+		abortCtx:            abortCtx,
+		abortCancel:         abortCancel,
 	}
 
 	d.startLane(d.controlLane)
 	d.startLane(d.interactiveLane)
-	d.startLane(d.workLane)
+	d.startWorkWorkers()
 	return d
+}
+
+// WorkSlotStats returns active, regular worker limit, +1 express slot limit, and waiting express task counts.
+func (d *IngressDispatcher) WorkSlotStats() (inUse, regularLimit, expressLimit, waitingExpress int) {
+	if d == nil || d.work == nil {
+		return 0, 0, 0, 0
+	}
+	return d.work.stats()
 }
 
 func newIngressLanePool(kind IngressLane, workers, queueSize int) *ingressLanePool {
@@ -297,7 +489,25 @@ func (d *IngressDispatcher) startLane(lp *ingressLanePool) {
 		go func() {
 			defer d.workerWG.Done()
 			for task := range lp.queue {
-				d.processTask(lp, task)
+				d.processTask(lp.kind, lp.sem, task, nil)
+			}
+		}()
+	}
+}
+
+func (d *IngressDispatcher) startWorkWorkers() {
+	totalWorkers := d.work.regularWorkers + d.work.expressSlots
+	holdSlot := d.threadBatchWindow == 0
+	for i := 0; i < totalWorkers; i++ {
+		d.workerWG.Add(1)
+		go func() {
+			defer d.workerWG.Done()
+			for {
+				task, releaseSlot := d.work.pop(holdSlot)
+				if task == nil {
+					return
+				}
+				d.processTask(LaneWork, task.queueSem, task, releaseSlot)
 			}
 		}()
 	}
@@ -324,10 +534,21 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 	}
 
 	laneKind := ClassifyEventLane(d.router, ev)
-	lp := d.selectLane(laneKind)
+	humanPriority := d.isHumanPrioritySubmission(ctx, laneKind, ev)
+
+	var (
+		lp       *ingressLanePool
+		queueSem chan struct{}
+	)
+	if laneKind == LaneWork {
+		queueSem = d.work.semFor(humanPriority)
+	} else {
+		lp = d.selectLane(laneKind)
+		queueSem = lp.sem
+	}
 
 	select {
-	case lp.sem <- struct{}{}:
+	case queueSem <- struct{}{}:
 	default:
 		if d.isDraining() {
 			return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
@@ -335,23 +556,25 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 		if d.deferred != nil {
 			return d.deferOverflowEvent(ctx, chName, ev)
 		}
-		if err := d.waitForQueueSlot(ctx, lp); err != nil {
+		if err := d.waitForQueueSlot(ctx, laneKind, queueSem); err != nil {
 			return err
 		}
 	}
 
 	d.submitMu.Lock()
 	if d.draining {
-		<-lp.sem
+		<-queueSem
 		d.submitMu.Unlock()
 		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
 	}
 
 	task := &ingressTask{
-		ctx:     ctx,
-		channel: channel,
-		ev:      ev,
-		lane:    laneKind,
+		ctx:           ctx,
+		channel:       channel,
+		ev:            ev,
+		lane:          laneKind,
+		humanPriority: humanPriority,
+		queueSem:      queueSem,
 	}
 	if (laneKind == LaneInteractive || laneKind == LaneWork) && strings.TrimSpace(ev.ThreadID) != "" {
 		tKey := makeEventMailboxKey(laneKind, chName, ev, d.threadBatchWindow > 0)
@@ -361,9 +584,45 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 	}
 
 	d.inFlight.Add(1)
-	lp.queue <- task
+	if laneKind == LaneWork {
+		d.work.push(task)
+	} else {
+		lp.queue <- task
+	}
 	d.submitMu.Unlock()
 	return nil
+}
+
+func (d *IngressDispatcher) isHumanPrioritySubmission(ctx context.Context, lane IngressLane, ev sdk.Event) bool {
+	if guard.IsDeferredReplayContext(ctx) {
+		return false
+	}
+	if lane != LaneWork {
+		return true
+	}
+	if IsAutomatedBackgroundEvent(ev) {
+		return false
+	}
+	if config.HasHumanPriority(ctx) {
+		return config.IsHumanPriority(ctx)
+	}
+	if sdk.HasInteractiveExecution(ctx) {
+		return sdk.IsInteractiveExecution(ctx)
+	}
+	if IsHumanPriorityEvent(ev) {
+		return true
+	}
+	if ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[metaKeyForceNewTask]), guard.MetaFlagTrue) {
+		return false
+	}
+	if d.hasActiveThreadTask != nil && strings.TrimSpace(ev.ThreadID) != "" {
+		chkCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		if d.hasActiveThreadTask(chkCtx, ev.Channel, ev.ThreadID) {
+			return true
+		}
+	}
+	return false
 }
 
 // Drain rejects new submissions, closes lane queues, and waits for all in-flight tasks to finish or ctx.Done().
@@ -378,7 +637,7 @@ func (d *IngressDispatcher) Drain(ctx context.Context) error {
 		close(d.drainCh)
 		close(d.controlLane.queue)
 		close(d.interactiveLane.queue)
-		close(d.workLane.queue)
+		d.work.closeDrain()
 	}
 	d.submitMu.Unlock()
 
@@ -423,26 +682,24 @@ func (d *IngressDispatcher) selectLane(kind IngressLane) *ingressLanePool {
 	switch kind {
 	case LaneControlRO:
 		return d.controlLane
-	case LaneInteractive:
-		return d.interactiveLane
 	default:
-		return d.workLane
+		return d.interactiveLane
 	}
 }
 
-func (d *IngressDispatcher) waitForQueueSlot(ctx context.Context, lp *ingressLanePool) error {
+func (d *IngressDispatcher) waitForQueueSlot(ctx context.Context, lane IngressLane, sem chan struct{}) error {
 	timer := time.NewTimer(d.submitTimeout)
 	defer timer.Stop()
 
 	select {
-	case lp.sem <- struct{}{}:
+	case sem <- struct{}{}:
 		return nil
 	case <-d.drainCh:
 		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
 	case <-ctx.Done():
 		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher submit canceled").Wrap(ctx.Err())
 	case <-timer.C:
-		return errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("ingress lane %s queue is full", lp.kind))
+		return errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("ingress lane %s queue is full", lane))
 	}
 }
 
@@ -497,32 +754,40 @@ func (d *IngressDispatcher) reserveThreadSeq(tKey string) uint64 {
 	return seq
 }
 
-func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) {
+func (d *IngressDispatcher) processTask(lane IngressLane, queueSem chan struct{}, task *ingressTask, releaseSlot func()) {
 	// Run sdk.EventEnricher BEFORE acquiring the per-(channel, threadID) write lock.
 	d.enrichTask(task)
 
-	if !task.hasSeq && (lp.kind == LaneInteractive || lp.kind == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
-		tKey := makeEventMailboxKey(lp.kind, task.ev.Channel, task.ev, d.threadBatchWindow > 0)
+	if !task.hasSeq && (lane == LaneInteractive || lane == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
+		tKey := makeEventMailboxKey(lane, task.ev.Channel, task.ev, d.threadBatchWindow > 0)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)
 		task.hasSeq = true
 	}
 
 	if !task.hasSeq {
-		<-lp.sem
+		if queueSem != nil {
+			<-queueSem
+		}
 		if !task.dropped {
-			d.invokeHandler(lp.kind, task)
+			d.invokeHandler(lane, task)
+		}
+		if releaseSlot != nil {
+			releaseSlot()
 		}
 		d.inFlight.Done()
 		return
 	}
 
-	if lp.kind == LaneWork && d.threadBatchWindow > 0 {
-		d.completeEnrichAndBatchThread(lp, task)
+	if lane == LaneWork && d.threadBatchWindow > 0 {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
+		d.completeEnrichAndBatchThread(task)
 		return
 	}
 
-	d.completeEnrichAndDrainThread(lp, task)
+	d.completeEnrichAndDrainThread(lane, task, releaseSlot)
 }
 
 func (d *IngressDispatcher) enrichTask(task *ingressTask) {
@@ -539,7 +804,7 @@ func (d *IngressDispatcher) enrichTask(task *ingressTask) {
 		return
 	}
 
-	hCtx, cleanup := d.newTaskContext(task.ctx, task.lane, task.ev)
+	hCtx, cleanup := d.newTaskContext(task.ctx, task.lane, task.ev, task.humanPriority)
 	defer cleanup()
 
 	if chEnricher != nil {
@@ -596,7 +861,10 @@ func (d *IngressDispatcher) runVisionEnricher(hCtx context.Context, task *ingres
 	task.visionDone = true
 }
 
-func (d *IngressDispatcher) completeEnrichAndDrainThread(lp *ingressLanePool, task *ingressTask) {
+func (d *IngressDispatcher) completeEnrichAndDrainThread(lane IngressLane, task *ingressTask, releaseSlot func()) {
+	if releaseSlot != nil {
+		defer releaseSlot()
+	}
 	d.threadMu.Lock()
 	mb := d.threads[task.threadKey]
 	mb.ready[task.seq] = task
@@ -627,15 +895,17 @@ func (d *IngressDispatcher) completeEnrichAndDrainThread(lp *ingressLanePool, ta
 		mb.pending--
 		d.threadMu.Unlock()
 
-		<-lp.sem
+		if next.queueSem != nil {
+			<-next.queueSem
+		}
 		if !next.dropped {
-			d.invokeHandler(lp.kind, next)
+			d.invokeHandler(lane, next)
 		}
 		d.inFlight.Done()
 	}
 }
 
-func (d *IngressDispatcher) completeEnrichAndBatchThread(lp *ingressLanePool, task *ingressTask) {
+func (d *IngressDispatcher) completeEnrichAndBatchThread(task *ingressTask) {
 	var startLoop bool
 
 	d.threadMu.Lock()
@@ -653,7 +923,9 @@ func (d *IngressDispatcher) completeEnrichAndBatchThread(lp *ingressLanePool, ta
 
 		// Release the queue capacity slot now that the enriched task is buffered
 		// inside the thread's debounce/execution queue.
-		<-lp.sem
+		if next.queueSem != nil {
+			<-next.queueSem
+		}
 
 		if next.dropped {
 			d.inFlight.Done()
@@ -775,14 +1047,13 @@ func (d *IngressDispatcher) executeBatch(batch []*ingressTask) {
 		}
 	}()
 
-	select {
-	case d.workExecSem <- struct{}{}:
-	case <-d.abortCtx.Done():
+	mergedTask := mergeIngressTaskBatch(batch)
+	releaseSlot, err := d.work.acquireExecSlot(d.abortCtx, mergedTask.humanPriority)
+	if err != nil {
 		return
 	}
-	defer func() { <-d.workExecSem }()
+	defer releaseSlot()
 
-	mergedTask := mergeIngressTaskBatch(batch)
 	d.invokeHandler(LaneWork, mergedTask)
 }
 
@@ -792,9 +1063,10 @@ func mergeIngressTaskBatch(batch []*ingressTask) *ingressTask {
 	}
 	events := make([]sdk.Event, len(batch))
 	var (
-		ch         sdk.ServeableChannel
-		bestIdx    = -1
-		visionDone bool
+		ch            sdk.ServeableChannel
+		bestIdx       = -1
+		visionDone    bool
+		humanPriority bool
 	)
 	for i, t := range batch {
 		events[i] = t.ev
@@ -807,18 +1079,26 @@ func mergeIngressTaskBatch(batch []*ingressTask) *ingressTask {
 		if t.visionDone {
 			visionDone = true
 		}
+		if t.humanPriority {
+			humanPriority = true
+		}
 	}
 	var baseCtx context.Context
 	if bestIdx >= 0 {
 		baseCtx = batch[bestIdx].ctx
 	}
+	mergedEv := intake.MergeThreadBatch(events)
+	if IsAutomatedBackgroundEvent(mergedEv) {
+		humanPriority = false
+	}
 	return &ingressTask{
-		ctx:        baseCtx,
-		channel:    ch,
-		ev:         intake.MergeThreadBatch(events),
-		lane:       LaneWork,
-		threadKey:  batch[0].threadKey,
-		visionDone: visionDone,
+		ctx:           baseCtx,
+		channel:       ch,
+		ev:            mergedEv,
+		lane:          LaneWork,
+		threadKey:     batch[0].threadKey,
+		humanPriority: humanPriority,
+		visionDone:    visionDone,
 	}
 }
 
@@ -835,7 +1115,7 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	if d.handler == nil {
 		return
 	}
-	hCtx, cleanup := d.newTaskContext(task.ctx, lane, task.ev)
+	hCtx, cleanup := d.newTaskContext(task.ctx, lane, task.ev, task.humanPriority)
 	defer cleanup()
 	hCtx = withPreEnriched(hCtx)
 	if task.visionDone {
@@ -861,13 +1141,16 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	}
 }
 
-func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane, ev sdk.Event) (context.Context, func()) {
+func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane, ev sdk.Event, humanPriority bool) (context.Context, func()) {
 	if parent == nil {
 		parent = d.abortCtx
 	}
 	base := context.WithoutCancel(parent)
-	interactive := (lane != LaneWork || IsInteractiveEvent(ev)) && !guard.IsDeferredReplayContext(parent)
+	deferred := guard.IsDeferredReplayContext(parent)
+	hp := (humanPriority || lane != LaneWork || IsHumanPriorityEvent(ev)) && !deferred && !IsAutomatedBackgroundEvent(ev)
+	interactive := (lane != LaneWork || IsInteractiveEvent(ev) || hp) && !deferred
 	base = WithInteractiveExecution(base, interactive)
+	base = WithHumanPriority(base, hp)
 	if d.subprocessLimiter != nil {
 		base = sdk.WithSubprocessLimiter(base, d.subprocessLimiter)
 	}

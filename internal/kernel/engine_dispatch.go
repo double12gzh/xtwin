@@ -364,8 +364,12 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 			}
 			if !splitHandled {
 				e.startDeferredProgress(ctx, p)
+				followupCtx := ctx
+				if !guard.IsDeferredReplayContext(ctx) && !execrt.IsAutomatedBackgroundEvent(ev) {
+					followupCtx = execrt.WithHumanPriority(sdk.WithInteractiveExecution(ctx, true), true)
+				}
 				wake := !strings.EqualFold(strings.TrimSpace(meta["wake"]), "false")
-				fRes, fErr := e.AppendTaskFollowup(ctx, FollowupTaskInput{
+				fRes, fErr := e.AppendTaskFollowup(followupCtx, FollowupTaskInput{
 					TaskID:     followupTaskID,
 					ExternalID: followupExtID,
 					Executor:   execImpl.Name(),
@@ -528,8 +532,12 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 		zap.String("channel", ev.Channel),
 	)
 
-	interactiveExec := execrt.IsInteractiveExecution(ctx) && !guard.IsDeferredReplayContext(ctx)
+	humanPriority := execrt.IsHumanPriorityContext(ctx)
+	interactiveExec := (execrt.IsInteractiveExecution(ctx) || humanPriority) && !guard.IsDeferredReplayContext(ctx)
 	execCtx := sdk.WithInstructionsHash(sdk.WithAgentName(ctx, route.AgentName), instructionsHash)
+	if humanPriority {
+		execCtx = execrt.WithHumanPriority(execCtx, true)
+	}
 	dispRes, err := e.executeWithSubprocessBudget(execCtx, execImpl, req, interactiveExec)
 	if err != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())

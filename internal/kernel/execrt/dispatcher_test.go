@@ -1071,3 +1071,363 @@ func TestIngressDispatcherThreadBatchMaxMessagesAndPerActorIsolation(t *testing.
 		t.Fatalf("unexpected batch 2: %+v", dispatched[2])
 	}
 }
+
+func TestIngressDispatcherHumanExpressSlotBypassesSaturatedBackgroundWorkers(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		started     = make([]string, 0, 8)
+		order       = make([]string, 0, 8)
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		priorityErr atomic.Bool
+	)
+	bg1Entered := make(chan struct{})
+	bg2Entered := make(chan struct{})
+	h1Entered := make(chan struct{})
+	h2Entered := make(chan struct{})
+	bg3Entered := make(chan struct{})
+	releaseBG1 := make(chan struct{})
+	releaseAll := make(chan struct{})
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:        newTestDispatcherRouter(),
+		WorkWorkers:   2,
+		WorkQueueSize: 2,
+		SubmitTimeout: 200 * time.Millisecond,
+		EventTimeout:  5 * time.Second,
+		Handler: func(ctx context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			isHuman := ev.ID == "human-1" || ev.ID == "human-2"
+			if IsHumanPriorityContext(ctx) != isHuman || IsInteractiveExecution(ctx) != isHuman {
+				priorityErr.Store(true)
+			}
+
+			mu.Lock()
+			started = append(started, ev.ID)
+			mu.Unlock()
+
+			switch ev.ID {
+			case "bg-1":
+				close(bg1Entered)
+				<-releaseBG1
+			case "bg-2":
+				close(bg2Entered)
+				<-releaseAll
+			case "human-1":
+				close(h1Entered)
+				<-releaseAll
+			case "human-2":
+				close(h2Entered)
+				<-releaseAll
+			case "bg-3":
+				close(bg3Entered)
+				<-releaseAll
+			default:
+				<-releaseAll
+			}
+
+			mu.Lock()
+			order = append(order, ev.ID)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// 1. Saturate both regular work slots with CI webhook and Tracker tasks.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "bg-1",
+		Channel:  "webhook",
+		ActorID:  "webhook:github",
+		ThreadID: "webhook:ci-1",
+		Kind:     "trigger",
+		Text:     "CI build failed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "bg-2",
+		Channel:  "feishu_base",
+		ActorID:  "tracker_watcher",
+		ThreadID: "tracker:row-2",
+		Kind:     "tracker_row",
+		Text:     "New tracker ticket",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1Entered
+	<-bg2Entered
+
+	// 2. Fill the regular queue (WorkQueueSize=2) with queued background/new-ticket tasks.
+	for _, ev := range []sdk.Event{
+		{ID: "bg-3", Channel: "webhook", ActorID: "webhook:gitlab", ThreadID: "webhook:ci-3", Kind: "trigger", Text: "CI 3"},
+		{ID: "bg-4", Channel: "feishu", ActorID: "u_new", ThreadID: "oc_new_ticket", Kind: "message", Text: "new group ticket", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup}},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s: %v", ev.ID, err)
+		}
+	}
+
+	select {
+	case <-bg3Entered:
+		t.Fatal("bg-3 should wait while regular work slots (2/2) are saturated")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// 3. Submit a human follow-up wakeup: must bypass the saturated regular queue and acquire the +1 express slot immediately!
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "human-1",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_task_42",
+		Kind:     "message",
+		Text:     "check staging logs instead",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"followup_task_id":  "T-42",
+		},
+	}); err != nil {
+		t.Fatalf("submit human-1: %v", err)
+	}
+
+	select {
+	case <-h1Entered:
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("human-1 failed to acquire +1 express slot while regular workers saturated")
+	}
+
+	// 4. Submit a 2nd concurrent human wakeup while 3/3 (2 regular + 1 express) slots are busy:
+	// strict boundedness must hold (max 3), and human-2 must preempt queued bg-3/bg-4 when bg-1 exits!
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "human-2",
+		Channel:  "feishu",
+		ActorID:  "ou_owner",
+		ThreadID: "dm:ou_owner",
+		Kind:     "message",
+		Text:     "status update?",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	}); err != nil {
+		t.Fatalf("submit human-2: %v", err)
+	}
+
+	select {
+	case <-h2Entered:
+		t.Fatal("human-2 exceeded strict maxWorkers+1 bound while 3/3 slots held")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Release bg-1: human-2 must preempt bg-3 and enter immediately, while bg-3 still waits!
+	close(releaseBG1)
+	select {
+	case <-h2Entered:
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("human-2 did not preempt queued background tasks after bg-1 released")
+	}
+	select {
+	case <-bg3Entered:
+		t.Fatal("bg-3 should not start while human-2 holds the freed slot")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseAll)
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	if priorityErr.Load() {
+		t.Fatal("context priority/interactive classification mismatch inside handler")
+	}
+	if got := maxInFlight.Load(); got != 3 {
+		t.Fatalf("expected strict peak concurrency of 3 (2 regular + 1 express), got %d", got)
+	}
+	if inUse, regLim, expLim, waitExp := disp.WorkSlotStats(); inUse != 0 || regLim != 2 || expLim != 1 || waitExp != 0 {
+		t.Fatalf("unexpected post-drain WorkSlotStats: inUse=%d reg=%d exp=%d wait=%d", inUse, regLim, expLim, waitExp)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(started) != 6 || len(order) != 6 {
+		t.Fatalf("expected all 6 tasks processed, started=%v finished=%v", started, order)
+	}
+}
+
+func TestIngressDispatcherHumanExpressSlotWithThreadBatchingAndActiveTaskLookup(t *testing.T) {
+	bg1Started := make(chan struct{})
+	releaseBG1 := make(chan struct{})
+	activeHumanStarted := make(chan struct{})
+	newTicketStarted := make(chan struct{})
+	releaseRest := make(chan struct{})
+	var spoofSawPriority atomic.Bool
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            1,
+		WorkQueueSize:          8,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      20 * time.Millisecond,
+		ThreadBatchMaxMessages: 4,
+		HasActiveThreadTask: func(_ context.Context, _ string, threadID string) bool {
+			return threadID == "oc_active_task"
+		},
+		Handler: func(ctx context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			switch ev.ID {
+			case "ci-1":
+				close(bg1Started)
+				<-releaseBG1
+			case "human-active":
+				close(activeHumanStarted)
+				<-releaseRest
+			case "new-ticket-spoof":
+				if IsHumanPriorityContext(ctx) || ev.Metadata["human_priority"] != "" {
+					spoofSawPriority.Store(true)
+				}
+				close(newTicketStarted)
+				<-releaseRest
+			default:
+				<-releaseRest
+			}
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// Saturate the single regular batch slot.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "ci-1",
+		Channel:  "webhook",
+		ActorID:  "webhook:github",
+		ThreadID: "wh-ci-1",
+		Kind:     "trigger",
+		Text:     "CI run",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1Started
+
+	// New ticket with spoofed metadata must NOT gain human priority or express slot.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "new-ticket-spoof",
+		Channel:  "feishu",
+		ActorID:  "u_new",
+		ThreadID: "oc_new_ticket",
+		Kind:     "message",
+		Text:     "new ticket",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"human_priority":    "true",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-newTicketStarted:
+		t.Fatal("new-ticket-spoof must wait behind saturated regular worker")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Plain human message on thread with active task (via HasActiveThreadTask) acquires +1 express slot after 20ms debounce.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "human-active",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_active_task",
+		Kind:     "message",
+		Text:     "please also check redis",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-activeHumanStarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("human message on active-task thread did not acquire +1 express slot in batched mode")
+	}
+
+	close(releaseBG1)
+	close(releaseRest)
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if spoofSawPriority.Load() {
+		t.Fatal("spoofed human_priority metadata must be stripped and never grant human priority")
+	}
+}
+
+func TestIngressDispatcherExpressSlotDisabledRespectsStrictRegularCap(t *testing.T) {
+	zeroExpress := 0
+	var (
+		mu          sync.Mutex
+		startOrder  []string
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	bg1Running := make(chan struct{})
+	releaseBG1 := make(chan struct{})
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:           newTestDispatcherRouter(),
+		WorkWorkers:      1,
+		WorkExpressSlots: &zeroExpress,
+		WorkQueueSize:    4,
+		EventTimeout:     5 * time.Second,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			mu.Lock()
+			startOrder = append(startOrder, ev.ID)
+			mu.Unlock()
+
+			if ev.ID == "bg-1" {
+				close(bg1Running)
+				<-releaseBG1
+			}
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	if err := disp.Submit(ctx, ch, sdk.Event{ID: "bg-1", Channel: "webhook", ActorID: "webhook:ci", ThreadID: "t1", Kind: "trigger", Text: "ci 1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1Running
+	if err := disp.Submit(ctx, ch, sdk.Event{ID: "bg-2", Channel: "webhook", ActorID: "webhook:ci", ThreadID: "t2", Kind: "trigger", Text: "ci 2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := disp.Submit(ctx, ch, sdk.Event{ID: "human-1", Channel: "feishu", ActorID: "ou_1", ThreadID: "dm:ou_1", Kind: "message", Text: "hi", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect}}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	close(releaseBG1)
+
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("expected strict concurrency=1 when express slots disabled, got %d", maxInFlight.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(startOrder) != 3 || startOrder[0] != "bg-1" || startOrder[1] != "human-1" || startOrder[2] != "bg-2" {
+		t.Fatalf("expected human-1 to preempt bg-2 once bg-1 freed, got %v", startOrder)
+	}
+}

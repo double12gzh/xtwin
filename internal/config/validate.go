@@ -173,6 +173,9 @@ func (c *Config) validateAdmission() error {
 	if c.Admission.ThreadBatchMaxMessages < 0 {
 		return errcode.ErrConfigInvalid.WithMsg("admission.thread_batch_max_messages must be >= 0")
 	}
+	if c.Admission.WorkWorkers < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.work_workers must be >= 0")
+	}
 	for i, pat := range c.Admission.IgnorePatterns {
 		if _, err := regexp.Compile(pat); err != nil {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)

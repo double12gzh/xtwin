@@ -160,6 +160,7 @@ func (e *Engine) AttachSubprocessContext(ctx context.Context, ev sdk.Event) cont
 		ctx = sdk.WithSubprocessLimiter(ctx, b.Acquire)
 	}
 	if guard.IsDeferredReplayContext(ctx) {
+		ctx = execrt.WithHumanPriority(ctx, false)
 		return sdk.WithInteractiveExecution(ctx, false)
 	}
 	if !sdk.HasInteractiveExecution(ctx) {
@@ -167,8 +168,17 @@ func (e *Engine) AttachSubprocessContext(ctx context.Context, ev sdk.Event) cont
 		if e != nil {
 			r = e.router
 		}
-		interactive := execrt.IsInteractiveEvent(ev) || execrt.ClassifyEventLane(r, ev) != execrt.LaneWork
+		humanPriority := execrt.IsHumanPriorityEvent(ev) || execrt.ClassifyEventLane(r, ev) != execrt.LaneWork
+		if !humanPriority && !execrt.IsAutomatedBackgroundEvent(ev) && e != nil && e.HasActiveThreadTask(ctx, ev.Channel, ev.ThreadID) {
+			humanPriority = true
+		}
+		interactive := execrt.IsInteractiveEvent(ev) || humanPriority || execrt.ClassifyEventLane(r, ev) != execrt.LaneWork
 		ctx = sdk.WithInteractiveExecution(ctx, interactive)
+		if !config.HasHumanPriority(ctx) {
+			ctx = execrt.WithHumanPriority(ctx, humanPriority)
+		}
+	} else if !config.HasHumanPriority(ctx) {
+		ctx = execrt.WithHumanPriority(ctx, sdk.IsInteractiveExecution(ctx))
 	}
 	return ctx
 }

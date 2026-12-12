@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func TestLoadSoloWorkspaceConfig(t *testing.T) {
@@ -1029,5 +1031,84 @@ executor:
 	}
 	if !cfg3.Security.EnforceOnLoad {
 		t.Fatal("expected XTWIN_SECURITY_ENFORCE_ON_LOAD=true to enable enforce_on_load")
+	}
+}
+
+func TestHumanExpressSlotConfigDefaultsAndValidation(t *testing.T) {
+	adm := AdmissionConfig{}
+	if got := adm.WorkWorkersValue(); got != DefaultWorkWorkers {
+		t.Fatalf("expected default WorkWorkersValue=%d, got %d", DefaultWorkWorkers, got)
+	}
+	if !adm.HumanExpressSlotEnabled() {
+		t.Fatal("expected AdmissionConfig.HumanExpressSlotEnabled to default to true")
+	}
+	if got := adm.HumanExpressSlotsValue(); got != DefaultHumanExpressSlots {
+		t.Fatalf("expected default HumanExpressSlotsValue=%d, got %d", DefaultHumanExpressSlots, got)
+	}
+
+	ag := AgentConfig{}
+	if got := ag.EffectiveMaxConcurrent(); got != DefaultAgentMaxConcurrent {
+		t.Fatalf("expected default EffectiveMaxConcurrent=%d, got %d", DefaultAgentMaxConcurrent, got)
+	}
+	if !ag.HumanExpressSlotEnabled() {
+		t.Fatal("expected AgentConfig.HumanExpressSlotEnabled to default to true")
+	}
+	if got := ag.EffectiveHumanExpressSlots(true); got != DefaultHumanExpressSlots {
+		t.Fatalf("expected EffectiveHumanExpressSlots(true)=%d, got %d", DefaultHumanExpressSlots, got)
+	}
+	if got := ag.EffectiveHumanExpressSlots(false); got != 0 {
+		t.Fatalf("expected EffectiveHumanExpressSlots(false)=0 when unset, got %d", got)
+	}
+	if got := ag.EffectiveMaxConcurrentWithExpress(); got != DefaultAgentMaxConcurrent+DefaultHumanExpressSlots {
+		t.Fatalf("expected EffectiveMaxConcurrentWithExpress=%d, got %d", DefaultAgentMaxConcurrent+DefaultHumanExpressSlots, got)
+	}
+
+	agDisabled := AgentConfig{MaxConcurrent: 2, HumanExpressSlot: boolPtr(false)}
+	if got := agDisabled.EffectiveHumanExpressSlots(true); got != 0 {
+		t.Fatalf("expected per-agent false override to yield 0 express slots, got %d", got)
+	}
+	agEnabled := AgentConfig{MaxConcurrent: 2, HumanExpressSlot: boolPtr(true)}
+	if got := agEnabled.EffectiveHumanExpressSlots(false); got != DefaultHumanExpressSlots {
+		t.Fatalf("expected per-agent true override to yield %d express slots, got %d", DefaultHumanExpressSlots, got)
+	}
+
+	cfg := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": agDisabled},
+		Executor: ExecutorConfig{RenderMode: "markdown"},
+		Admission: AdmissionConfig{
+			WorkWorkers:      6,
+			HumanExpressSlot: boolPtr(false),
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid express slot config, got %v", err)
+	}
+	if cfg.Admission.WorkWorkersValue() != 6 || cfg.Admission.HumanExpressSlotsValue() != 0 {
+		t.Fatalf("unexpected resolved admission work settings: workers=%d express=%d", cfg.Admission.WorkWorkersValue(), cfg.Admission.HumanExpressSlotsValue())
+	}
+
+	badWorkers := *cfg
+	badWorkers.Admission.WorkWorkers = -1
+	if err := badWorkers.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative admission.work_workers, got %v", err)
+	}
+
+	base := context.Background()
+	if HasHumanPriority(base) || IsHumanPriority(base) {
+		t.Fatal("expected bare context to have HasHumanPriority=false and IsHumanPriority=false")
+	}
+	intCtx := sdk.WithInteractiveExecution(base, true)
+	if !IsHumanPriority(intCtx) {
+		t.Fatal("expected interactive execution context to inherit IsHumanPriority=true")
+	}
+	overrideFalse := WithHumanPriority(intCtx, false)
+	if !HasHumanPriority(overrideFalse) || IsHumanPriority(overrideFalse) {
+		t.Fatal("expected explicit WithHumanPriority(false) to override interactive flag")
+	}
+	overrideTrue := WithHumanPriority(sdk.WithInteractiveExecution(base, false), true)
+	if !HasHumanPriority(overrideTrue) || !IsHumanPriority(overrideTrue) {
+		t.Fatal("expected explicit WithHumanPriority(true) to override non-interactive flag")
 	}
 }
