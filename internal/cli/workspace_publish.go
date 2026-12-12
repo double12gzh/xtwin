@@ -116,6 +116,7 @@ func publishWorkspaceSnapshot(
 	// Stage updated release manifest with fsync before atomic commit phase.
 	manifestObj := releaseManifest{
 		WorkspaceName: cfg.Workspace.Name,
+		SourceRoot:    cfg.WorkspaceRoot,
 		PublishedAt:   time.Now().UTC().Format(time.RFC3339),
 		Files:         newFiles,
 	}

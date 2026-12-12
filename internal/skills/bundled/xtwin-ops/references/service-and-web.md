@@ -1,5 +1,21 @@
 # OS Daemons (`launchd` / `systemd`), Web Console & Multi-Workspace Ops
 
+## 0. Multi-Workspace Fleet Control & `@alias` Addressing
+
+```bash
+# Discover all workspaces, running PIDs, loopback Web /healthz, binary staleness & host conflicts
+xtwin workspace list
+xtwin workspace list --deep      # + SQLite gate pause, pending approvals, outbox, deferred, KB & spend
+
+# Service-focused fleet view and rolling restarts
+xtwin service ps
+xtwin service restart --all      # or service stop --all / service start --all
+
+# Target any workspace by @alias across all CLI subcommands
+xtwin -w @<alias> doctor
+xtwin -w @<alias> web login-url
+```
+
 ## 1. Managing Per-Workspace Background Services
 
 XTwin binds one OS service unit per workspace (`workspace.service_label`, defaulting to `io.xtwin.<workspace.name>`):
@@ -51,6 +67,17 @@ xtwin web token --workspace "$WS"
 
 # Reveal raw Bearer token only when the user explicitly requests it for API calls/login
 xtwin web token --reveal --workspace "$WS"
+```
+
+### Multi-Workspace Web Overview (Peer Switcher & Read-Only Hub)
+
+- **Single-workspace Peer Switcher**: Each workspace's Web Console automatically shows a non-secret topbar workspace switcher when `web.discover_peers` is enabled (default `true`), jumping between local loopback consoles without sharing tokens or DBs.
+- **Standalone Read-Only Hub (`xtwin hub`)**: Aggregates all local workspaces on one read-only screen (`127.0.0.1:8070`) and mints 30s single-use login URLs into individual workspace consoles:
+
+```bash
+xtwin hub serve                  # Starts read-only Hub on 127.0.0.1:8070
+xtwin hub login-url              # Mint 30s single-use Hub login ticket
+xtwin hub token                  # Inspect Hub token (pass --reveal for raw secret)
 ```
 
 ### Remote Control via `--server-url`

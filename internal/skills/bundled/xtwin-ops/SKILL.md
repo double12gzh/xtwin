@@ -29,8 +29,8 @@ Read **only** the reference file matching the user's task:
 
 | Scenario / User Intent | Primary Commands | Reference |
 | :--- | :--- | :--- |
-| Upgrade SSOT workspace -> runtime snapshot, relocate out of macOS TCC, rename/migrate runtime/vault, upgrade `xtwin` binary & skills | `workspace verify`, `workspace publish`, `skill install` | [`references/upgrade-and-tcc.md`](references/upgrade-and-tcc.md) |
-| Start/stop/install/status OS daemon, check launchd/systemd, Web Console login link or Bearer token, multi-workspace ports | `service install/start/stop/status`, `web login-url/token`, `--server-url` | [`references/service-and-web.md`](references/service-and-web.md) |
+| Upgrade SSOT workspace -> runtime snapshot, relocate out of macOS TCC, rename/migrate runtime/vault, upgrade `xtwin` binary & skills | `workspace list`, `workspace upgrade`, `workspace verify/publish`, `skill install` | [`references/upgrade-and-tcc.md`](references/upgrade-and-tcc.md) |
+| Start/stop/restart/install/status OS daemon, multi-workspace fleet & Hub overview, Web Console login link or Bearer token | `service ps/restart/install/start/stop/status`, `web login-url/token`, `hub serve/login-url/token`, `-w @<alias>` | [`references/service-and-web.md`](references/service-and-web.md) |
 | Knowledge base indexing, wikilink lint, search, drafts/promotion, human approvals, gate switches, tasks, jobs, security/usage | `kb sync/lint/search/drafts/promote`, `gate`, `approval`, `task`, `job`, `usage`, `security` | [`references/kb-and-governance.md`](references/kb-and-governance.md) |
 | Health diagnostics, tracing causal chains, inspecting uncertain outbox effects/deferred events/routes, logs, SQLite backup & restore | `doctor`, `why`, `audit`, `effect`, `deferred`, `route`, `admission`, `store backup/restore` | [`references/troubleshoot-and-store.md`](references/troubleshoot-and-store.md) |
 
@@ -44,7 +44,8 @@ When the user does not specify `--workspace`, discover active workspaces and ins
 which xtwin
 xtwin version
 xtwin skill status
-ls -1 ~/Library/LaunchAgents/io.xtwin.*.plist ~/.config/systemd/user/io.xtwin.*.service 2>/dev/null || true
+xtwin workspace list --deep
+xtwin service ps
 ```
 
-Inspect any `.plist` / `.service` file for `--workspace <path>` so every command targets the exact runtime workspace.
+Any workspace alias discovered by `xtwin workspace list` (e.g. `@<alias>`) can be passed directly with `-w @<alias>` on any subcommand (`xtwin -w @<alias> doctor`, `xtwin -w @<alias> web login-url`, etc.).
