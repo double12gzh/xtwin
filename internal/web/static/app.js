@@ -29,6 +29,7 @@
       btn_save: "保存并刷新",
       label_gate: "闸门",
       label_executor: "执行器",
+      label_workspace_switcher: "工作区",
       kpi_agents: "智能体角色",
       kpi_pending: "待处理审批",
       kpi_plugins: "插件 / MCP",
@@ -95,6 +96,7 @@
       btn_save: "Save & Reload",
       label_gate: "Gate",
       label_executor: "Executor",
+      label_workspace_switcher: "Workspace",
       kpi_agents: "Agents",
       kpi_pending: "Pending Approvals",
       kpi_plugins: "Plugins / MCP",
@@ -297,6 +299,41 @@
       pill.className = "pill pill-ok";
     }
     textEl.textContent = `Gate=${mode} · Executor=${execType} · Agents=${agents} · Budget=${latestBudgetText} · ${sseLabel}`;
+  }
+
+  async function loadHostWorkspaces() {
+    const switcher = $("peer-switcher");
+    const sel = $("peer-select");
+    if (!switcher || !sel) return;
+    try {
+      const data = await api("/api/v1/host/workspaces");
+      if (!data.enabled || !Array.isArray(data.workspaces)) {
+        switcher.classList.add("hidden");
+        return;
+      }
+      const navigable = data.workspaces.filter((w) => w.web_url);
+      if (navigable.length < 2) {
+        switcher.classList.add("hidden");
+        return;
+      }
+      clearEl(sel);
+      let currentUrl = "";
+      navigable.forEach((w) => {
+        const dot = w.healthz_ok ? "●" : (w.running ? "◐" : "○");
+        const label = `${dot} ${w.alias || w.name}${w.web_addr ? ` (${w.web_addr})` : ""}`;
+        const opt = el("option", "", label);
+        opt.value = w.web_url;
+        if (w.current) {
+          opt.selected = true;
+          currentUrl = w.web_url;
+        }
+        sel.appendChild(opt);
+      });
+      sel.dataset.currentUrl = currentUrl;
+      switcher.classList.remove("hidden");
+    } catch (_) {
+      switcher.classList.add("hidden");
+    }
   }
 
   async function loadOverview() {
@@ -1486,7 +1523,7 @@
   async function refreshAll() {
     showError("");
     try {
-      await Promise.all([loadOverview(), loadUsage(), loadAttentionInbox()]);
+      await Promise.all([loadOverview(), loadHostWorkspaces(), loadUsage(), loadAttentionInbox()]);
       if (activeTab === "tasks") await loadTasksAndScheduled();
       if (activeTab === "approvals") await loadApprovals();
       if (activeTab === "why") await loadAudit();
@@ -1555,6 +1592,18 @@
   };
 
   $("top-channels").onclick = () => switchTab("doctor");
+
+  const peerSelect = $("peer-select");
+  if (peerSelect) {
+    peerSelect.onchange = (ev) => {
+      const targetUrl = ev.target.value;
+      const curUrl = peerSelect.dataset.currentUrl || "";
+      if (targetUrl && targetUrl !== curUrl && /^https?:\/\//i.test(targetUrl)) {
+        window.open(targetUrl, "_blank", "noopener,noreferrer");
+      }
+      if (curUrl) peerSelect.value = curUrl;
+    };
+  }
 
   $("executor-select").onchange = async (ev) => {
     try {
