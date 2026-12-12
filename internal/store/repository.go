@@ -164,6 +164,13 @@ type DeferredEventStore interface {
 	PruneExpiredDeferredEvents(ctx context.Context) (int64, error)
 }
 
+// DeferredBackoffStore is an optional capability implemented by stores supporting
+// per-event not_before_at rate-limit backoff scheduling on deferred_events.
+type DeferredBackoffStore interface {
+	ScheduleDeferredRetry(ctx context.Context, id, reason string, notBeforeAt time.Time) error
+	SetDeferredNotBefore(ctx context.Context, id string, notBeforeAt time.Time) error
+}
+
 // WebControlStore manages one-time Web Console login tickets and aggregated runtime metrics.
 type WebControlStore interface {
 	CreateWebLoginTicket(ctx context.Context, ttl time.Duration) (rawTicket, expiresAt string, err error)
@@ -485,4 +492,5 @@ var (
 	_ TaskAuditSearchStore = (*Store)(nil)
 	_ PauseLifecycleStore  = (*Store)(nil)
 	_ DeadlineExpiryStore  = (*Store)(nil)
+	_ DeferredBackoffStore = (*Store)(nil)
 )

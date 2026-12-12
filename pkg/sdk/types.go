@@ -148,6 +148,8 @@ type DispatchRequest struct {
 
 // UsageMetrics records token consumption when reported by an Executor.
 type UsageMetrics struct {
+	Model               string  `json:"model,omitempty"`
+	Provider            string  `json:"provider,omitempty"`
 	PromptTokens        int     `json:"prompt_tokens,omitempty"`
 	CompletionTokens    int     `json:"completion_tokens,omitempty"`
 	CacheReadTokens     int     `json:"cache_read_tokens,omitempty"`

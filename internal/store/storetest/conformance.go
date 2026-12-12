@@ -692,6 +692,34 @@ func testDeferredEventsAndLease(ctx context.Context, t *testing.T, repo store.Re
 	if err != nil || len(deadLetters) != 1 || deadLetters[0].ID != poison.ID || deadLetters[0].Status != store.DeferredStatusDeadLetter || deadLetters[0].Attempts != store.DefaultDeferredMaxAttempts {
 		t.Fatalf("expected 1 dead_letter deferred event with attempts=12, got %+v err=%v", deadLetters, err)
 	}
+
+	// Verify DeferredBackoffStore (not_before_at) excludes future-backed-off events until window elapses.
+	if backoffStore, ok := repo.(store.DeferredBackoffStore); ok {
+		rlEv, rlCreated, rlErr := repo.EnqueueDeferredEvent(ctx, "openai", "rl-conf-1", `{"text":"rate limited"}`, "HTTP 429", time.Hour, 10)
+		if rlErr != nil || !rlCreated {
+			t.Fatalf("EnqueueDeferredEvent(rl-conf-1) failed: %+v created=%v err=%v", rlEv, rlCreated, rlErr)
+		}
+		if err := backoffStore.ScheduleDeferredRetry(ctx, rlEv.ID, "HTTP 429 Retry-After=3600", time.Now().UTC().Add(time.Hour)); err != nil {
+			t.Fatalf("ScheduleDeferredRetry future failed: %v", err)
+		}
+		if pending, pErr := repo.ListPendingDeferredEvents(ctx, 10); pErr != nil || len(pending) != 0 {
+			t.Fatalf("expected future not_before_at excluded from ListPendingDeferredEvents, got %+v err=%v", pending, pErr)
+		}
+		if claimer, isClaimer := repo.(store.DistributedDeferredClaimer); isClaimer {
+			if claimed, cErr := claimer.ClaimPendingDeferredEvents(ctx, 10); cErr != nil || len(claimed) != 0 {
+				t.Fatalf("expected future not_before_at excluded from ClaimPendingDeferredEvents, got %+v err=%v", claimed, cErr)
+			}
+		}
+		if err := backoffStore.SetDeferredNotBefore(ctx, rlEv.ID, time.Now().UTC().Add(-time.Second)); err != nil {
+			t.Fatalf("SetDeferredNotBefore past failed: %v", err)
+		}
+		if pending, pErr := repo.ListPendingDeferredEvents(ctx, 10); pErr != nil || len(pending) != 1 || pending[0].ID != rlEv.ID {
+			t.Fatalf("expected elapsed not_before_at returned by ListPendingDeferredEvents, got %+v err=%v", pending, pErr)
+		}
+		if err := repo.MarkDeferredReplayed(ctx, rlEv.ID); err != nil {
+			t.Fatalf("MarkDeferredReplayed(rl-conf-1) failed: %v", err)
+		}
+	}
 }
 
 func testWebTicketsAndMetrics(ctx context.Context, t *testing.T, repo store.Repository) {

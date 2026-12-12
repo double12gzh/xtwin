@@ -73,15 +73,25 @@ func TestEmbeddedMigrationsAndOpenValidation(t *testing.T) {
 	if len(files) < 2 || files[0] != "001_schema.sql" || files[1] != "002_deferred_lease.sql" {
 		t.Fatalf("unexpected embedded postgres migrations: %v", files)
 	}
-	if files[len(files)-1] != "014_distributed_coordination.sql" {
-		t.Fatalf("expected latest postgres migration 014_distributed_coordination.sql, got %v", files)
+	if files[len(files)-2] != "014_distributed_coordination.sql" {
+		t.Fatalf("expected 014_distributed_coordination.sql before 015, got %v", files)
 	}
-	rawMig, readErr := embeddedMigrationsFS.ReadFile("sql/migrations/014_distributed_coordination.sql")
+	if files[len(files)-1] != "015_deferred_not_before.sql" {
+		t.Fatalf("expected latest postgres migration 015_deferred_not_before.sql, got %v", files)
+	}
+	rawCoordMig, coordErr := embeddedMigrationsFS.ReadFile("sql/migrations/014_distributed_coordination.sql")
+	if coordErr != nil {
+		t.Fatalf("read 014_distributed_coordination.sql: %v", coordErr)
+	}
+	if !strings.Contains(string(rawCoordMig), "coordination_leases") || !strings.Contains(string(rawCoordMig), "coordination_storm_flights") {
+		t.Fatalf("expected idempotent distributed coordination migration, got %q", string(rawCoordMig))
+	}
+	rawMig, readErr := embeddedMigrationsFS.ReadFile("sql/migrations/015_deferred_not_before.sql")
 	if readErr != nil {
-		t.Fatalf("read 014_distributed_coordination.sql: %v", readErr)
+		t.Fatalf("read 015_deferred_not_before.sql: %v", readErr)
 	}
-	if !strings.Contains(string(rawMig), "coordination_leases") || !strings.Contains(string(rawMig), "coordination_storm_flights") {
-		t.Fatalf("expected idempotent distributed coordination migration, got %q", string(rawMig))
+	if !strings.Contains(string(rawMig), "ADD COLUMN IF NOT EXISTS not_before_at") {
+		t.Fatalf("expected idempotent deferred not_before migration, got %q", string(rawMig))
 	}
 
 	ctx := context.Background()

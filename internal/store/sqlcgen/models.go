@@ -113,6 +113,7 @@ type DeferredEvent struct {
 	ExpiresAt       string
 	ReplayedAt      string
 	CreatedAt       string
+	NotBeforeAt     string
 }
 
 type Effect struct {

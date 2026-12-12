@@ -63,6 +63,8 @@ func (e *Engine) recordUsage(ctx context.Context, actor, agentName string, dispR
 	model := e.cfg.Executor.Model
 	if dispRes.Metadata != nil && strings.TrimSpace(dispRes.Metadata["model"]) != "" {
 		model = strings.TrimSpace(dispRes.Metadata["model"])
+	} else if strings.TrimSpace(dispRes.Usage.Model) != "" {
+		model = strings.TrimSpace(dispRes.Usage.Model)
 	}
 	costUSD := e.cfg.Budget.CalculateCost(model, dispRes.Usage)
 	if costUSD == 0 && dispRes.Usage.CostUSD > 0 {

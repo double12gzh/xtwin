@@ -25,6 +25,9 @@ func (c *Config) Validate() error {
 	default:
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.render_mode %q is invalid (expected markdown or compact)", c.Executor.RenderMode))
 	}
+	if err := c.validatePrimaryAndFallbackExecutors(); err != nil {
+		return err
+	}
 	if len(c.Agents) == 0 {
 		return errcode.ErrConfigInvalid.WithMsg("at least one agent must be configured under agents")
 	}
@@ -97,9 +100,8 @@ func (c *Config) Validate() error {
 		}
 	}
 	if pubURL := strings.TrimSpace(c.Web.PublicURL); pubURL != "" {
-		u, uErr := url.Parse(pubURL)
-		if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.public_url %q must be a valid http:// or https:// URL", c.Web.PublicURL))
+		if err := validateHTTPBaseURL("web.public_url", c.Web.PublicURL); err != nil {
+			return err
 		}
 	}
 	for i, h := range c.Web.ExpectedHosts {
@@ -137,6 +139,69 @@ func (c *Config) Validate() error {
 		return err
 	}
 	return c.validateKnowledge()
+}
+
+func validateHTTPBaseURL(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q must be a valid http:// or https:// URL", field, raw))
+	}
+	return nil
+}
+
+func (c *Config) validatePrimaryAndFallbackExecutors() error {
+	if err := validatePositiveDuration("executor.timeout", c.Executor.Timeout); err != nil {
+		return err
+	}
+	if c.Executor.FailureThreshold < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("executor.failure_threshold must be >= 0")
+	}
+	if err := validateOptionalStreamDuration("executor.cooldown", c.Executor.Cooldown); err != nil {
+		return err
+	}
+	if c.Executor.Cooldown != "" && !isDisabledDurationToken(strings.ToLower(strings.TrimSpace(c.Executor.Cooldown))) {
+		if err := validatePositiveDuration("executor.cooldown", c.Executor.Cooldown); err != nil {
+			return err
+		}
+	}
+	if envName := strings.TrimSpace(c.Executor.APIKeyEnv); envName != "" && strings.ContainsAny(envName, " \t\r\n=") {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.api_key_env %q must be a valid environment variable name", c.Executor.APIKeyEnv))
+	}
+	if base := strings.TrimSpace(c.Executor.BaseURL); base != "" && !strings.HasPrefix(base, "${") {
+		if err := validateHTTPBaseURL("executor.base_url", c.Executor.BaseURL); err != nil {
+			return err
+		}
+	}
+	for i, fb := range c.Executor.Fallbacks {
+		prefix := fmt.Sprintf("executor.fallbacks[%d]", i)
+		if strings.TrimSpace(fb.Model) == "" && strings.TrimSpace(fb.BaseURL) == "" {
+			return errcode.ErrConfigInvalid.WithMsg(prefix + " requires at least model or base_url")
+		}
+		if base := strings.TrimSpace(fb.BaseURL); base != "" && !strings.HasPrefix(base, "${") {
+			if err := validateHTTPBaseURL(prefix+".base_url", fb.BaseURL); err != nil {
+				return err
+			}
+		}
+		if envName := strings.TrimSpace(fb.APIKeyEnv); envName != "" && strings.ContainsAny(envName, " \t\r\n=") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s.api_key_env %q must be a valid environment variable name", prefix, fb.APIKeyEnv))
+		}
+		if err := validatePositiveDuration(prefix+".timeout", fb.Timeout); err != nil {
+			return err
+		}
+		if fb.FailureThreshold < 0 {
+			return errcode.ErrConfigInvalid.WithMsg(prefix + ".failure_threshold must be >= 0")
+		}
+		if err := validateOptionalStreamDuration(prefix+".cooldown", fb.Cooldown); err != nil {
+			return err
+		}
+		if fb.Cooldown != "" && !isDisabledDurationToken(strings.ToLower(strings.TrimSpace(fb.Cooldown))) {
+			if err := validatePositiveDuration(prefix+".cooldown", fb.Cooldown); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Config) validateExecutors() error {

@@ -1108,3 +1108,211 @@ func TestSchedulerRunsL2JobPlugin(t *testing.T) {
 		t.Fatalf("expected sync cursor advanced for job:l2-sync-job, got %+v", cursors)
 	}
 }
+
+func TestDeferredReplayerJob_RateLimitNotBeforeBackoffAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "RL", config.GateAuto, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var aiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := aiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "cmpl-rl-ok",
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "rate limit cleared"}}},
+			"usage":   map[string]any{"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+		})
+	}))
+	defer srv.Close()
+
+	streamFalse := false
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{
+			Type:    "openai",
+			Model:   "gpt-4o-mini",
+			BaseURL: srv.URL,
+			Timeout: "5s",
+			Stream:  &streamFalse,
+		},
+		Outbox: config.OutboxConfig{DedupTTL: "24h", DeferredMaxItems: 200},
+	}
+
+	reg := sdk.NewRegistry()
+	reg.RegisterExecutor(builtin.NewOpenAIExecutor(cfg))
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	evJSON, _ := json.Marshal(sdk.Event{
+		ID:      "ev-rl-1",
+		Channel: "cli",
+		ActorID: "user-1",
+		Kind:    "message",
+		Text:    "retry after rate limit",
+	})
+	def, _, err := st.EnqueueDeferredEvent(ctx, "cli", "ext-rl-1", string(evJSON), "HTTP 429", time.Hour, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		replyMu   sync.Mutex
+		lastReply string
+	)
+	job := NewDeferredReplayerJob(cfg, st, host, func(runCtx context.Context, ev sdk.Event) error {
+		res, hErr := eng.HandleEvent(runCtx, ev)
+		if hErr == nil {
+			replyMu.Lock()
+			lastReply = res.Reply
+			replyMu.Unlock()
+		}
+		return hErr
+	})
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.Register(job)
+
+	// Attempt 1: 429 with Retry-After: 1 -> sets not_before_at in the future.
+	res1, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce attempt 1 failed: %v", err)
+	}
+	if res1.Checked != 1 || res1.Changed != 0 || aiCalls.Load() != 1 {
+		t.Fatalf("expected 1 checked, 0 changed, 1 AI call on rate limit, got res=%+v calls=%d", res1, aiCalls.Load())
+	}
+
+	// Immediate second run MUST NOT replay early while not_before_at is in the future!
+	resEarly, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce early check failed: %v", err)
+	}
+	if resEarly.Checked != 0 || resEarly.Changed != 0 || aiCalls.Load() != 1 {
+		t.Fatalf("expected future not_before_at event NOT replayed early, got res=%+v calls=%d", resEarly, aiCalls.Load())
+	}
+
+	trace, traceErr := st.TraceWhy(ctx, def.ID)
+	if traceErr != nil || len(trace.DeferredEvents) != 1 {
+		t.Fatalf("TraceWhy(%s) failed: trace=%+v err=%v", def.ID, trace, traceErr)
+	}
+	storedNotBefore := trace.DeferredEvents[0].NotBeforeAt
+	nbTime, parseErr := time.Parse(time.RFC3339, storedNotBefore)
+	if parseErr != nil {
+		t.Fatalf("expected valid RFC3339 not_before_at, got %q err=%v", storedNotBefore, parseErr)
+	}
+
+	// Wait until wall clock reaches stored not_before_at, then replay succeeds.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().UTC().Before(nbTime) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for not_before_at=%s", storedNotBefore)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	resRecover, err := runner.RunOnce(ctx, JobDeferredReplayer, false)
+	if err != nil {
+		t.Fatalf("RunOnce recovery failed: %v", err)
+	}
+	replyMu.Lock()
+	gotReply := lastReply
+	replyMu.Unlock()
+	if resRecover.Checked != 1 || resRecover.Changed != 1 || aiCalls.Load() != 2 || gotReply != "rate limit cleared" {
+		t.Fatalf("expected replay after not_before_at elapsed, got res=%+v calls=%d reply=%q", resRecover, aiCalls.Load(), gotReply)
+	}
+	pendingAfter, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pendingAfter) != 0 {
+		t.Fatalf("expected 0 pending deferred events after recovery, got %+v err=%v", pendingAfter, err)
+	}
+}
+
+func TestEngineOpenAIFallbackUsageLogsAttribution(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "FB", config.GateAuto, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"primary down"}}`))
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "cmpl-fb-usage",
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "answered by fallback"}}},
+			"usage":   map[string]any{"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500},
+		})
+	}))
+	defer fallbackSrv.Close()
+
+	streamFalse := false
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+		Executor: config.ExecutorConfig{
+			Type:    "openai",
+			Model:   "expensive-primary",
+			BaseURL: primarySrv.URL,
+			Stream:  &streamFalse,
+			Fallbacks: []config.ExecutorFallbackConfig{
+				{Name: "cheap-backup", BaseURL: fallbackSrv.URL, Model: "cheap-fallback"},
+			},
+		},
+		Budget: config.BudgetConfig{
+			Pricing: map[string]config.ModelPricing{
+				"expensive-primary": {InputPer1M: 100.0, OutputPer1M: 200.0},
+				"cheap-fallback":    {InputPer1M: 1.0, OutputPer1M: 2.0},
+			},
+		},
+		Outbox: config.OutboxConfig{DedupTTL: "24h", DeferredMaxItems: 200},
+	}
+
+	reg := sdk.NewRegistry()
+	reg.RegisterExecutor(builtin.NewOpenAIExecutorWithSessions(cfg, nil, st))
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := kernel.NewEngine(cfg, st, host)
+
+	res, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-usage-fb-1",
+		Channel: "cli",
+		ActorID: "owner-1",
+		Kind:    "message",
+		Text:    "hello fallback",
+	})
+	if err != nil || res.Reply != "answered by fallback" {
+		t.Fatalf("HandleEvent failed: res=%+v err=%v", res, err)
+	}
+
+	profiles, err := st.AgentUsageProfiles(ctx, "")
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("expected 1 agent usage profile, got %+v err=%v", profiles, err)
+	}
+	// 1000 input @ $1/1M ($0.001) + 500 output @ $2/1M ($0.001) = $0.002 (NOT expensive-primary's $0.20).
+	if profiles[0].PrimaryModel != "cheap-fallback" || profiles[0].ActualCostUSD != 0.002 {
+		t.Fatalf("expected usage_logs attributed to cheap-fallback ($0.002), got %+v", profiles[0])
+	}
+}

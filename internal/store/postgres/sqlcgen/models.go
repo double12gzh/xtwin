@@ -4,6 +4,10 @@
 
 package sqlcgen
 
+import (
+	"time"
+)
+
 type AgentSession struct {
 	SessionKey       string
 	Executor         string
@@ -102,6 +106,29 @@ type AwaitingClue struct {
 	UpdatedAt        string
 }
 
+type CoordinationLease struct {
+	Scope     string
+	LeaseKey  string
+	HolderID  string
+	Tier      string
+	ExpiresAt time.Time
+	CreatedAt time.Time
+}
+
+type CoordinationStormFlight struct {
+	FlightID         string
+	BucketKey        string
+	LeaderJson       string
+	SigJson          string
+	ParticipantsJson string
+	Completed        bool
+	ResultJson       string
+	Reply            string
+	ErrorText        string
+	StartedAt        time.Time
+	ExpiresAt        time.Time
+}
+
 type DeferredEvent struct {
 	ID              string
 	Source          string
@@ -115,6 +142,7 @@ type DeferredEvent struct {
 	LeaseUntil      string
 	MaxAttempts     int32
 	Status          string
+	NotBeforeAt     string
 }
 
 type Effect struct {

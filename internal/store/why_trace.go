@@ -614,7 +614,7 @@ func queryTraceDeferred(ctx context.Context, db *sql.DB, isPG bool, reqIDs []str
 		var d DeferredEvent
 		if scanErr := rows.Scan(
 			&d.ID, &d.Source, &d.ExternalEventID, &d.EventJSON, &d.DeferReason,
-			&d.Status, &d.MaxAttempts, &d.Attempts, &d.ExpiresAt, &d.ReplayedAt, &d.CreatedAt,
+			&d.Status, &d.MaxAttempts, &d.Attempts, &d.ExpiresAt, &d.NotBeforeAt, &d.ReplayedAt, &d.CreatedAt,
 		); scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)
 		}

@@ -231,17 +231,24 @@ func (t *streamProgressThrottle) EmitFinal(status string) {
 	t.fn(trimmed)
 }
 
-func (o *OpenAIExecutor) callCompletionWithStream(
+func (o *OpenAIExecutor) callCompletionWithStreamTimeout(
 	ctx context.Context,
 	baseURL string,
 	apiKey string,
+	timeout time.Duration,
 	reqBody chatCompletionReq,
 	onProgress func(string),
 ) (chatCompletionResp, error) {
+	if timeout <= 0 {
+		timeout = o.cfg.TimeoutDuration()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	reqBody.Stream = true
 	reqBody.StreamOptions = &streamOptions{IncludeUsage: true}
 
-	resp, err := o.sendCompletionRequest(ctx, baseURL, apiKey, reqBody, true)
+	resp, err := o.sendCompletionRequest(reqCtx, baseURL, apiKey, reqBody, true)
 	if err != nil {
 		return chatCompletionResp{}, err
 	}
@@ -250,12 +257,15 @@ func (o *OpenAIExecutor) callCompletionWithStream(
 		raw, readErr := readLimitedBody(resp.Body, 4<<20)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(readErr)
+			return chatCompletionResp{}, &upstreamCallError{
+				err:       errcode.ErrExecutorFailed.Wrap(readErr),
+				transient: isTransientTransportError(ctx, readErr),
+			}
 		}
 		switch {
 		case isUnsupportedStreamOptionsError(raw):
 			reqBody.StreamOptions = nil
-			resp, err = o.sendCompletionRequest(ctx, baseURL, apiKey, reqBody, true)
+			resp, err = o.sendCompletionRequest(reqCtx, baseURL, apiKey, reqBody, true)
 			if err != nil {
 				return chatCompletionResp{}, err
 			}
@@ -263,21 +273,24 @@ func (o *OpenAIExecutor) callCompletionWithStream(
 				raw2, readErr2 := readLimitedBody(resp.Body, 4<<20)
 				_ = resp.Body.Close()
 				if readErr2 != nil {
-					return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(readErr2)
+					return chatCompletionResp{}, &upstreamCallError{
+						err:       errcode.ErrExecutorFailed.Wrap(readErr2),
+						transient: isTransientTransportError(ctx, readErr2),
+					}
 				}
 				if isUnsupportedStreamError(raw2) {
 					reqBody.Stream = false
 					reqBody.StreamOptions = nil
-					return o.callCompletion(ctx, baseURL, apiKey, reqBody)
+					return o.callCompletionWithTimeout(ctx, baseURL, apiKey, timeout, reqBody)
 				}
-				return chatCompletionResp{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw2))
+				return chatCompletionResp{}, mapUpstreamHTTPErrorWithRetry(resp.StatusCode, baseURL, string(raw2), resp.Header.Get("Retry-After"), o.now())
 			}
 		case isUnsupportedStreamError(raw):
 			reqBody.Stream = false
 			reqBody.StreamOptions = nil
-			return o.callCompletion(ctx, baseURL, apiKey, reqBody)
+			return o.callCompletionWithTimeout(ctx, baseURL, apiKey, timeout, reqBody)
 		default:
-			return chatCompletionResp{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw))
+			return chatCompletionResp{}, mapUpstreamHTTPErrorWithRetry(resp.StatusCode, baseURL, string(raw), resp.Header.Get("Retry-After"), o.now())
 		}
 	}
 
@@ -286,9 +299,12 @@ func (o *OpenAIExecutor) callCompletionWithStream(
 	if resp.StatusCode >= http.StatusBadRequest {
 		raw, readErr := readLimitedBody(resp.Body, 4<<20)
 		if readErr != nil {
-			return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(readErr)
+			return chatCompletionResp{}, &upstreamCallError{
+				err:       errcode.ErrExecutorFailed.Wrap(readErr),
+				transient: isTransientTransportError(ctx, readErr),
+			}
 		}
-		return chatCompletionResp{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw))
+		return chatCompletionResp{}, mapUpstreamHTTPErrorWithRetry(resp.StatusCode, baseURL, string(raw), resp.Header.Get("Retry-After"), o.now())
 	}
 
 	ct := resp.Header.Get("Content-Type")
@@ -300,14 +316,24 @@ func (o *OpenAIExecutor) callCompletionWithStream(
 	if !isEventStreamContentType(ct) {
 		isJSON, pErr := peekIsJSONObject(br)
 		if pErr != nil && !errors.Is(pErr, io.EOF) {
-			return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(pErr)
+			return chatCompletionResp{}, &upstreamCallError{
+				err:       errcode.ErrExecutorFailed.Wrap(pErr),
+				transient: isTransientTransportError(ctx, pErr),
+			}
 		}
 		if isJSON {
 			return decodeJSONCompletionBody(br)
 		}
 	}
 
-	return parseOpenAISSEStream(br, o.cfg.ShouldStripThinkTags(), o.effectiveStreamThrottle(), onProgress)
+	parsed, streamErr := parseOpenAISSEStream(br, o.cfg.ShouldStripThinkTags(), o.effectiveStreamThrottle(), onProgress)
+	if streamErr != nil && ctx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		return chatCompletionResp{}, &upstreamCallError{
+			err:       streamErr,
+			transient: true,
+		}
+	}
+	return parsed, streamErr
 }
 
 func (o *OpenAIExecutor) sendCompletionRequest(
@@ -340,10 +366,14 @@ func (o *OpenAIExecutor) sendCompletionRequest(
 
 	resp, err := o.client.Do(httpReq)
 	if err != nil {
-		return nil, errcode.ErrExecutorFailed.
+		wrapped := errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("upstream request to %s failed: %s", baseURL, logger.RedactSecrets(err.Error()))).
 			WithHint("verify executor.base_url and network reachability").
 			Wrap(err)
+		return nil, &upstreamCallError{
+			err:       wrapped,
+			transient: isTransportFailure(err),
+		}
 	}
 	return resp, nil
 }
@@ -484,7 +514,10 @@ func parseOpenAISSEStream(
 	}
 
 	if chunksSeen == 0 {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.WithMsg("upstream SSE stream produced no completion chunks")
+		return chatCompletionResp{}, &upstreamCallError{
+			err:       errcode.ErrExecutorFailed.WithMsg("upstream SSE stream produced no completion chunks"),
+			transient: true,
+		}
 	}
 
 	if tail := thinkFilter.Flush(); tail != "" {

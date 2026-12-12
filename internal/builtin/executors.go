@@ -101,16 +101,21 @@ const (
 )
 
 // OpenAIExecutor calls any OpenAI-compatible /chat/completions endpoint
-// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling
-// and per-thread multi-turn session memory with rolling compaction.
+// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling,
+// per-thread multi-turn session memory with rolling compaction, and ordered multi-provider failover.
 type OpenAIExecutor struct {
 	cfg            config.ExecutorConfig
 	client         *http.Client
 	tools          sdk.ToolProvider
 	sessionsMu     sync.RWMutex
 	sessions       SessionStore
+	auditMu        sync.RWMutex
+	auditStore     store.AuditStore
 	keyLocksMu     sync.Mutex
 	keyLocks       map[string]*sessionKeyLock
+	breakersMu     sync.Mutex
+	breakers       map[string]*providerBreakerState
+	nowFunc        func() time.Time
 	streamThrottle time.Duration
 }
 
@@ -135,10 +140,11 @@ func NewOpenAIExecutorWithSessions(cfg *config.Config, tools sdk.ToolProvider, s
 	}
 	return &OpenAIExecutor{
 		cfg:      ec,
-		client:   &http.Client{Timeout: ec.TimeoutDuration()},
+		client:   &http.Client{},
 		tools:    tools,
 		sessions: sessions,
 		keyLocks: make(map[string]*sessionKeyLock),
+		breakers: make(map[string]*providerBreakerState),
 	}
 }
 
@@ -216,27 +222,19 @@ type chatCompletionResp struct {
 }
 
 // Execute invokes the configured OpenAI-compatible Chat Completions endpoint,
-// automatically executing any MCP tool calls in a bounded multi-turn loop.
+// automatically failing over across configured fallback providers on transient errors
+// and executing any MCP tool calls in a bounded multi-turn loop.
 func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
 	start := time.Now()
-	baseURL := strings.TrimRight(strings.TrimSpace(o.cfg.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = "https://api.openai.com/v1"
-	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = strings.TrimSpace(o.cfg.Model)
-	}
-	if model == "" {
+	providers := o.resolveProviderChain(req)
+	primary := providers[0]
+	if primary.Model == "" {
 		return sdk.DispatchResult{}, errcode.ErrConfigInvalid.WithMsg("executor.model is required when executor.type is openai")
 	}
-
-	apiKey := o.resolveAPIKey()
-	if apiKey == "" && !isLocalEndpoint(baseURL) {
-		envName := o.apiKeyEnvName()
+	if len(providers) == 1 && primary.APIKey == "" && !isLocalEndpoint(primary.BaseURL) {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
-			WithMsg(fmt.Sprintf("missing API key in env %s", envName)).
-			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", envName))
+			WithMsg(fmt.Sprintf("missing API key in env %s", primary.APIKeyEnv)).
+			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", primary.APIKeyEnv))
 	}
 
 	ctx = sdk.WithAgentName(ctx, req.AgentName)
@@ -253,40 +251,46 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		defer unlock()
 	}
 
-	totalUsage := &sdk.UsageMetrics{}
+	totalUsage := &sdk.UsageMetrics{
+		Model:    primary.Model,
+		Provider: primary.Name,
+	}
 	instructionsHash := resolveInstructionsHash(ctx, req)
-	prep, prepErr := o.prepareSessionMemory(ctx, sessions, sessionKey, req.AgentName, req.RequestID, instructionsHash, baseURL, apiKey, model, totalUsage)
+	prep, prepErr := o.prepareSessionMemory(ctx, sessions, sessionKey, req.AgentName, req.RequestID, instructionsHash, primary.BaseURL, primary.APIKey, primary.Model, totalUsage)
 	if prepErr != nil {
 		return sdk.DispatchResult{}, prepErr
 	}
 	msgs := o.buildMessagesWithSession(req, prep.memory)
 	var (
-		lastID    string
-		toolsUsed []string
-		toolCount int
+		lastID      string
+		toolsUsed   []string
+		toolCount   int
+		activeIdx   int
+		winning     = primary
+		allAttempts []providerAttempt
 	)
 
 	for round := 0; round < maxToolCallRounds; round++ {
 		reqBody := chatCompletionReq{
-			Model:    model,
+			Model:    winning.Model,
 			Messages: msgs,
 			Tools:    toolSpecs,
 		}
-		var (
-			parsed chatCompletionResp
-			err    error
-		)
-		if o.cfg.ShouldStream() {
-			parsed, err = o.callCompletionWithStream(ctx, baseURL, apiKey, reqBody, func(status string) {
-				sdk.ReportProgress(ctx, status)
-			})
-		} else {
-			parsed, err = o.callCompletion(ctx, baseURL, apiKey, reqBody)
-		}
+		parsed, winIdx, attempts, err := o.callCompletionWithFailover(ctx, providers, activeIdx, reqBody, func(status string) {
+			sdk.ReportProgress(ctx, status)
+		})
+		allAttempts = append(allAttempts, attempts...)
 		if err != nil {
+			if len(o.cfg.Fallbacks) > 0 && len(allAttempts) > 0 {
+				o.recordFallbackAudit(ctx, req, primary, providers[winIdx], allAttempts, false, start)
+			}
 			return sdk.DispatchResult{}, err
 		}
+		activeIdx = winIdx
+		winning = providers[winIdx]
 		lastID = parsed.ID
+		totalUsage.Model = winning.Model
+		totalUsage.Provider = winning.Name
 		totalUsage.PromptTokens += parsed.Usage.PromptTokens
 		totalUsage.CompletionTokens += parsed.Usage.CompletionTokens
 		cacheRead := parsed.Usage.PromptTokensDetails.CachedTokens
@@ -310,13 +314,29 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			if sessionKey != "" && sessions != nil {
 				var persistErr error
 				compacted, persistErr = o.persistAndCompactSession(
-					ctx, sessions, sessionKey, req, finalOutput, lastID, instructionsHash, baseURL, apiKey, model, totalUsage,
+					ctx, sessions, sessionKey, req, finalOutput, lastID, instructionsHash, winning.BaseURL, winning.APIKey, winning.Model, totalUsage,
 				)
 				if persistErr != nil {
 					return sdk.DispatchResult{}, persistErr
 				}
 			}
-			meta := map[string]string{"model": model}
+			meta := map[string]string{
+				"model":    winning.Model,
+				"provider": winning.Name,
+			}
+			if activeIdx != 0 || len(allAttempts) > 1 {
+				meta["fallback_used"] = guard.MetaFlagTrue
+				meta["primary_model"] = primary.Model
+				meta["primary_provider"] = primary.Name
+				meta["fallback_attempts"] = fmt.Sprintf("%d", len(allAttempts))
+				if trace := formatFallbackTrace(allAttempts); trace != "" {
+					meta["fallback_trace"] = trace
+				}
+				if reason := lastFailureReason(allAttempts); reason != "" {
+					meta["fallback_reason"] = reason
+				}
+				o.recordFallbackAudit(ctx, req, primary, winning, allAttempts, true, start)
+			}
 			if sessionKey != "" {
 				meta["session_key"] = sessionKey
 				if instructionsHash != "" {
@@ -409,7 +429,14 @@ func discoverToolSpecs(ctx context.Context, tools sdk.ToolProvider, preloaded []
 }
 
 func (o *OpenAIExecutor) callCompletion(ctx context.Context, baseURL, apiKey string, reqBody chatCompletionReq) (chatCompletionResp, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, o.cfg.TimeoutDuration())
+	return o.callCompletionWithTimeout(ctx, baseURL, apiKey, o.cfg.TimeoutDuration(), reqBody)
+}
+
+func (o *OpenAIExecutor) callCompletionWithTimeout(ctx context.Context, baseURL, apiKey string, timeout time.Duration, reqBody chatCompletionReq) (chatCompletionResp, error) {
+	if timeout <= 0 {
+		timeout = o.cfg.TimeoutDuration()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	resp, err := o.sendCompletionRequest(reqCtx, baseURL, apiKey, reqBody, false)
@@ -420,10 +447,13 @@ func (o *OpenAIExecutor) callCompletion(ctx context.Context, baseURL, apiKey str
 
 	raw, err := readLimitedBody(resp.Body, 4<<20)
 	if err != nil {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
+		return chatCompletionResp{}, &upstreamCallError{
+			err:       errcode.ErrExecutorFailed.Wrap(err),
+			transient: isTransientTransportError(ctx, err),
+		}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return chatCompletionResp{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw))
+		return chatCompletionResp{}, mapUpstreamHTTPErrorWithRetry(resp.StatusCode, baseURL, string(raw), resp.Header.Get("Retry-After"), o.now())
 	}
 
 	var parsed chatCompletionResp
@@ -458,11 +488,15 @@ func (o *OpenAIExecutor) Health(_ context.Context) sdk.HealthReport {
 			ActionHint: fmt.Sprintf("set %s in your workspace .env before using executor.type: openai", envName),
 		}
 	}
+	detail := fmt.Sprintf("configured for model=%s base_url=%s", o.cfg.Model, baseURL)
+	if len(o.cfg.Fallbacks) > 0 {
+		detail = fmt.Sprintf("%s (%d fallback(s))", detail, len(o.cfg.Fallbacks))
+	}
 	return sdk.HealthReport{
 		Name:   o.Name(),
 		Kind:   string(sdk.PluginKindExecutor),
 		State:  sdk.HealthHealthy,
-		Detail: fmt.Sprintf("configured for model=%s base_url=%s", o.cfg.Model, baseURL),
+		Detail: detail,
 	}
 }
 

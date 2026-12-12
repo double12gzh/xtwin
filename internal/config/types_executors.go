@@ -5,25 +5,78 @@ import (
 	"time"
 )
 
+// ExecutorFallbackConfig configures an ordered fallback provider/model entry for OpenAI-compatible execution.
+type ExecutorFallbackConfig struct {
+	Name             string `json:"name,omitempty" yaml:"name,omitempty"`
+	BaseURL          string `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv        string `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Model            string `json:"model" yaml:"model"`
+	Timeout          string `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	FailureThreshold int    `json:"failure_threshold,omitempty" yaml:"failure_threshold,omitempty"`
+	Cooldown         string `json:"cooldown,omitempty" yaml:"cooldown,omitempty"`
+}
+
+// TimeoutDuration parses ExecutorFallbackConfig.Timeout, returning fallback when unset.
+func (f ExecutorFallbackConfig) TimeoutDuration(fallback time.Duration) time.Duration {
+	if s := strings.TrimSpace(f.Timeout); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 60 * time.Second
+}
+
+// EffectiveFailureThreshold returns FailureThreshold, returning fallback when unset.
+func (f ExecutorFallbackConfig) EffectiveFailureThreshold(fallback int) int {
+	if f.FailureThreshold > 0 {
+		return f.FailureThreshold
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return defaultExecutorFailureThreshold
+}
+
+// CooldownDuration parses ExecutorFallbackConfig.Cooldown, returning fallback when unset.
+func (f ExecutorFallbackConfig) CooldownDuration(fallback time.Duration) time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(f.Cooldown))
+	if raw == "" {
+		if fallback > 0 {
+			return fallback
+		}
+		return defaultExecutorCooldown
+	}
+	if isDisabledDurationToken(raw) {
+		return 0
+	}
+	return ParseDurationOr(f.Cooldown, fallback)
+}
+
 // ExecutorConfig configures the active execution backend.
 type ExecutorConfig struct {
-	Type                      string            `json:"type" yaml:"type"`
-	Model                     string            `json:"model,omitempty" yaml:"model,omitempty"`
-	BaseURL                   string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	APIKeyEnv                 string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	Command                   []string          `json:"command,omitempty" yaml:"command,omitempty"`
-	Timeout                   string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	RenderMode                string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
-	Stream                    *bool             `json:"stream,omitempty" yaml:"stream,omitempty"`
-	StripThinkTags            *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
-	MaxSystemPromptChars      int               `json:"max_system_prompt_chars,omitempty" yaml:"max_system_prompt_chars,omitempty"`
-	SessionTTL                string            `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty"`
-	SessionMaxMessages        int               `json:"session_max_messages,omitempty" yaml:"session_max_messages,omitempty"`
-	SessionKeepRecentMessages int               `json:"session_keep_recent_messages,omitempty" yaml:"session_keep_recent_messages,omitempty"`
-	SessionHistoryTokenBudget int               `json:"session_history_token_budget,omitempty" yaml:"session_history_token_budget,omitempty"`
-	SessionHistoryCharBudget  int               `json:"session_history_char_budget,omitempty" yaml:"session_history_char_budget,omitempty"`
-	SessionCompactionMode     string            `json:"session_compaction_mode,omitempty" yaml:"session_compaction_mode,omitempty"` // auto | deterministic | llm
-	Env                       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Type                      string                   `json:"type" yaml:"type"`
+	Model                     string                   `json:"model,omitempty" yaml:"model,omitempty"`
+	BaseURL                   string                   `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv                 string                   `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Command                   []string                 `json:"command,omitempty" yaml:"command,omitempty"`
+	Timeout                   string                   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	RenderMode                string                   `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
+	Stream                    *bool                    `json:"stream,omitempty" yaml:"stream,omitempty"`
+	StripThinkTags            *bool                    `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
+	MaxSystemPromptChars      int                      `json:"max_system_prompt_chars,omitempty" yaml:"max_system_prompt_chars,omitempty"`
+	SessionTTL                string                   `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty"`
+	SessionMaxMessages        int                      `json:"session_max_messages,omitempty" yaml:"session_max_messages,omitempty"`
+	SessionKeepRecentMessages int                      `json:"session_keep_recent_messages,omitempty" yaml:"session_keep_recent_messages,omitempty"`
+	SessionHistoryTokenBudget int                      `json:"session_history_token_budget,omitempty" yaml:"session_history_token_budget,omitempty"`
+	SessionHistoryCharBudget  int                      `json:"session_history_char_budget,omitempty" yaml:"session_history_char_budget,omitempty"`
+	SessionCompactionMode     string                   `json:"session_compaction_mode,omitempty" yaml:"session_compaction_mode,omitempty"` // auto | deterministic | llm
+	FailureThreshold          int                      `json:"failure_threshold,omitempty" yaml:"failure_threshold,omitempty"`
+	Cooldown                  string                   `json:"cooldown,omitempty" yaml:"cooldown,omitempty"`
+	Fallbacks                 []ExecutorFallbackConfig `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
+	Env                       map[string]string        `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 const (
@@ -32,7 +85,29 @@ const (
 	defaultExecutorSessionKeepRecentMessages = 6
 	defaultExecutorSessionHistoryTokenBudget = 6000
 	defaultExecutorSessionHistoryCharBudget  = 24000
+	defaultExecutorFailureThreshold          = 3
+	defaultExecutorCooldown                  = 30 * time.Second
 )
+
+// EffectiveFailureThreshold returns the transient failure count required to trip a provider circuit breaker (default 3).
+func (e ExecutorConfig) EffectiveFailureThreshold() int {
+	if e.FailureThreshold <= 0 {
+		return defaultExecutorFailureThreshold
+	}
+	return e.FailureThreshold
+}
+
+// CooldownDuration parses ExecutorConfig.Cooldown with a 30s default (0/off disables circuit-breaker cooldown).
+func (e ExecutorConfig) CooldownDuration() time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(e.Cooldown))
+	if raw == "" {
+		return defaultExecutorCooldown
+	}
+	if isDisabledDurationToken(raw) {
+		return 0
+	}
+	return ParseDurationOr(e.Cooldown, defaultExecutorCooldown)
+}
 
 // SessionTTLDuration parses ExecutorConfig.SessionTTL with a 24h default (0/off disables expiry).
 func (e ExecutorConfig) SessionTTLDuration() time.Duration {

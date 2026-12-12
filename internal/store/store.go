@@ -435,6 +435,9 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 	if err := migrateMandatePauseTx(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateDeferredNotBeforeTx(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}

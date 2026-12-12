@@ -1226,3 +1226,113 @@ executors:
 		t.Fatalf("expected ErrConfigInvalid for invalid acp approval_mode, got %v", err)
 	}
 }
+
+func TestExecutorFallbacksConfigAndValidation(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+executor:
+  type: openai
+  model: gpt-4o
+  base_url: https://primary.example.com/v1
+  api_key_env: PRIMARY_API_KEY
+  timeout: 15s
+  failure_threshold: 2
+  cooldown: 45s
+  fallbacks:
+    - name: deepseek
+      base_url: https://api.deepseek.com/v1
+      api_key_env: DEEPSEEK_API_KEY
+      model: deepseek-chat
+      timeout: 25s
+      failure_threshold: 4
+      cooldown: 60s
+    - model: gpt-4o-mini
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Executor.EffectiveFailureThreshold() != 2 || cfg.Executor.CooldownDuration() != 45*time.Second {
+		t.Fatalf("unexpected primary circuit settings: thresh=%d cooldown=%s",
+			cfg.Executor.EffectiveFailureThreshold(), cfg.Executor.CooldownDuration())
+	}
+	if len(cfg.Executor.Fallbacks) != 2 {
+		t.Fatalf("expected 2 fallbacks, got %d", len(cfg.Executor.Fallbacks))
+	}
+	fb0 := cfg.Executor.Fallbacks[0]
+	if fb0.Name != "deepseek" || fb0.Model != "deepseek-chat" ||
+		fb0.TimeoutDuration(cfg.Executor.TimeoutDuration()) != 25*time.Second ||
+		fb0.EffectiveFailureThreshold(cfg.Executor.EffectiveFailureThreshold()) != 4 ||
+		fb0.CooldownDuration(cfg.Executor.CooldownDuration()) != 60*time.Second {
+		t.Fatalf("unexpected fallback[0]: %+v", fb0)
+	}
+	fb1 := cfg.Executor.Fallbacks[1]
+	if fb1.TimeoutDuration(cfg.Executor.TimeoutDuration()) != 15*time.Second ||
+		fb1.EffectiveFailureThreshold(cfg.Executor.EffectiveFailureThreshold()) != 2 ||
+		fb1.CooldownDuration(cfg.Executor.CooldownDuration()) != 45*time.Second {
+		t.Fatalf("expected fallback[1] to inherit primary defaults, got %+v", fb1)
+	}
+
+	// Validation error cases.
+	badCases := []struct {
+		name   string
+		mutate func(c *Config)
+	}{
+		{
+			name: "empty fallback model and base_url",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Name: "empty"}}
+			},
+		},
+		{
+			name: "invalid fallback base_url",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", BaseURL: "ftp://bad.example.com"}}
+			},
+		},
+		{
+			name: "invalid fallback api_key_env",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", APIKeyEnv: "BAD KEY=1"}}
+			},
+		},
+		{
+			name: "invalid fallback timeout",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", Timeout: "-5s"}}
+			},
+		},
+		{
+			name: "negative fallback failure_threshold",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", FailureThreshold: -1}}
+			},
+		},
+		{
+			name: "invalid fallback cooldown",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", Cooldown: "not-a-duration"}}
+			},
+		},
+		{
+			name: "negative primary failure_threshold",
+			mutate: func(c *Config) {
+				c.Executor.FailureThreshold = -2
+			},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloned := *cfg
+			cloned.Executor.Fallbacks = append([]ExecutorFallbackConfig(nil), cfg.Executor.Fallbacks...)
+			tc.mutate(&cloned)
+			if err := cloned.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+				t.Fatalf("expected ErrConfigInvalid for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}

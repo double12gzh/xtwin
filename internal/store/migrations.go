@@ -29,6 +29,7 @@ const (
 	migrationThreadSubscriptions      = "012_thread_subscriptions.sql"
 	migrationSessionMemory            = "013_session_memory.sql"
 	migrationMandatePause             = "014_mandate_pause.sql"
+	migrationDeferredNotBefore        = "015_deferred_not_before.sql"
 )
 
 const schemaMigrationsDDL = `

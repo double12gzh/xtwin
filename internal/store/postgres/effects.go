@@ -28,7 +28,7 @@ const (
 	defaultWebTicketTTL   = 30 * time.Second
 	defaultDeferredCap    = 200
 	effectSelectColumns   = `id, effect_kind, idempotency_key, status, max_attempts, attempt_count, payload_json, result_json, prior_dropped_audit, reconcile_evidence, reconciled_by, request_id, created_at, updated_at`
-	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at`
+	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at`
 )
 
 // RecordInboundDedup atomically records an inbound event ID for ttl and reports whether it was already active.
@@ -630,8 +630,8 @@ func (s *Store) EnqueueDeferredEvent(ctx context.Context, source, externalEventI
 	}
 	if _, insErr := tx.ExecContext(
 		ctx,
-		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, '', $9)`,
+		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, '', '', $9)`,
 		ev.ID, ev.Source, ev.ExternalEventID, ev.EventJSON, ev.DeferReason, ev.Status, ev.MaxAttempts, ev.ExpiresAt, ev.CreatedAt,
 	); insErr != nil {
 		return store.DeferredEvent{}, false, errcode.ErrInternal.Wrap(insErr)
@@ -682,6 +682,7 @@ func (s *Store) ListDeadLetterDeferredEvents(ctx context.Context, limit int) ([]
 			MaxAttempts:     int(r.MaxAttempts),
 			Attempts:        int(r.Attempts),
 			ExpiresAt:       r.ExpiresAt,
+			NotBeforeAt:     r.NotBeforeAt,
 			ReplayedAt:      r.ReplayedAt,
 			CreatedAt:       r.CreatedAt,
 		})
@@ -721,6 +722,7 @@ func (s *Store) ClaimPendingDeferredEvents(ctx context.Context, limit int) ([]st
 			MaxAttempts:     int(r.MaxAttempts),
 			Attempts:        int(r.Attempts),
 			ExpiresAt:       r.ExpiresAt,
+			NotBeforeAt:     r.NotBeforeAt,
 			ReplayedAt:      r.ReplayedAt,
 			CreatedAt:       r.CreatedAt,
 		})
@@ -742,7 +744,7 @@ func (s *Store) MarkDeferredReplayed(ctx context.Context, id string) error {
 	}
 	res, err := s.db.ExecContext(
 		ctx,
-		`UPDATE deferred_events SET replayed_at = $1, status = $2, attempts = attempts + 1, lease_until = '' WHERE id = $3 AND replayed_at = ''`,
+		`UPDATE deferred_events SET replayed_at = $1, status = $2, attempts = attempts + 1, lease_until = '', not_before_at = '' WHERE id = $3 AND replayed_at = ''`,
 		nowRFC3339(), store.DeferredStatusReplayed, defID,
 	)
 	if err != nil {
@@ -764,6 +766,12 @@ func (s *Store) MarkDeferredReplayed(ctx context.Context, id string) error {
 // IncrementDeferredAttempt records a failed replay attempt, transitioning to dead_letter when
 // attempts >= max_attempts (default 12), and releases its lease.
 func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string) error {
+	return s.ScheduleDeferredRetry(ctx, id, reason, time.Time{})
+}
+
+// ScheduleDeferredRetry records a failed replay attempt, sets an optional not_before_at backoff
+// timestamp, transitions to dead_letter when attempts >= max_attempts, and releases its lease.
+func (s *Store) ScheduleDeferredRetry(ctx context.Context, id, reason string, notBeforeAt time.Time) error {
 	defID := strings.TrimSpace(id)
 	if defID == "" {
 		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
@@ -774,13 +782,15 @@ func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string)
 		 SET attempts = attempts + 1,
 		     defer_reason = $1,
 		     lease_until = '',
+		     not_before_at = $2,
 		     status = CASE
-		         WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN $2 ELSE max_attempts END)
-		         THEN $3
+		         WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN $3 ELSE max_attempts END)
+		         THEN $4
 		         ELSE status
 		     END
-		 WHERE id = $4 AND replayed_at = ''`,
+		 WHERE id = $5 AND replayed_at = ''`,
 		logger.RedactSecrets(strings.TrimSpace(reason)),
+		formatPGDeferredNotBefore(notBeforeAt),
 		store.DefaultDeferredMaxAttempts,
 		store.DeferredStatusDeadLetter,
 		defID,
@@ -799,6 +809,45 @@ func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string)
 		}
 	}
 	return nil
+}
+
+// SetDeferredNotBefore updates not_before_at on a pending deferred event without altering attempts.
+func (s *Store) SetDeferredNotBefore(ctx context.Context, id string, notBeforeAt time.Time) error {
+	defID := strings.TrimSpace(id)
+	if defID == "" {
+		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE deferred_events SET not_before_at = $1 WHERE id = $2 AND replayed_at = ''`,
+		formatPGDeferredNotBefore(notBeforeAt),
+		defID,
+	)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var marker int
+		chkErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = $1`, defID).Scan(&marker)
+		if errors.Is(chkErr, sql.ErrNoRows) {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		}
+		if chkErr != nil {
+			return errcode.ErrInternal.Wrap(chkErr)
+		}
+	}
+	return nil
+}
+
+func formatPGDeferredNotBefore(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	u := t.UTC()
+	if u.Nanosecond() > 0 {
+		u = u.Truncate(time.Second).Add(time.Second)
+	}
+	return u.Format(time.RFC3339)
 }
 
 // PruneExpiredDeferredEvents removes expired or already-replayed deferred events.
@@ -958,7 +1007,7 @@ func scanDeferredRow(sc rowScanner) (store.DeferredEvent, error) {
 	var d store.DeferredEvent
 	err := sc.Scan(
 		&d.ID, &d.Source, &d.ExternalEventID, &d.EventJSON, &d.DeferReason,
-		&d.Status, &d.MaxAttempts, &d.Attempts, &d.ExpiresAt, &d.ReplayedAt, &d.CreatedAt,
+		&d.Status, &d.MaxAttempts, &d.Attempts, &d.ExpiresAt, &d.NotBeforeAt, &d.ReplayedAt, &d.CreatedAt,
 	)
 	return d, err
 }
@@ -976,6 +1025,7 @@ func deferredFromSQLC(rows []sqlcgen.ListPendingDeferredEventsRow) []store.Defer
 			MaxAttempts:     int(r.MaxAttempts),
 			Attempts:        int(r.Attempts),
 			ExpiresAt:       r.ExpiresAt,
+			NotBeforeAt:     r.NotBeforeAt,
 			ReplayedAt:      r.ReplayedAt,
 			CreatedAt:       r.CreatedAt,
 		})
