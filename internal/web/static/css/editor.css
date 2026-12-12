@@ -1,0 +1,179 @@
+/* Shared Pooled VS Code-Style Editor Component (.xce-*) & Dark+ Syntax Tokens */
+.xce-editor {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--editor-bg);
+  overflow: hidden;
+}
+.xce-editor-fill {
+  flex: 1 1 0;
+  height: 100%;
+}
+.xce-editor-compact {
+  border-radius: 8px;
+}
+.xce-editor:focus-within {
+  border-color: var(--accent);
+}
+.xce-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+.xce-editor-compact .xce-body {
+  min-height: 58px;
+  max-height: 160px;
+}
+.xce-gutter {
+  flex: 0 0 46px;
+  width: 46px;
+  padding: 10px 8px 32px 4px;
+  background: var(--editor-gutter);
+  border-right: 1px solid var(--border);
+  color: #5c677d;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 20px;
+  text-align: right;
+  user-select: none;
+  overflow: hidden;
+}
+.xce-editor-compact .xce-gutter {
+  flex-basis: 38px;
+  width: 38px;
+  padding: 8px 6px 8px 2px;
+}
+.xce-ln {
+  height: 20px;
+  line-height: 20px;
+}
+.xce-ln-active {
+  color: #e6edf7;
+  font-weight: 600;
+}
+.xce-stage {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.xce-highlight,
+.xce-textarea {
+  margin: 0;
+  padding: 10px 12px;
+  border: none;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 20px;
+  tab-size: 2;
+  letter-spacing: 0;
+  word-spacing: 0;
+}
+.xce-editor-compact .xce-highlight,
+.xce-editor-compact .xce-textarea {
+  padding: 8px 10px;
+}
+.xce-wrap .xce-highlight,
+.xce-wrap .xce-textarea {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
+}
+.xce-nowrap .xce-highlight,
+.xce-nowrap .xce-textarea {
+  white-space: pre;
+  overflow-x: auto;
+}
+.xce-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow-y: scroll;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  color: var(--text);
+  padding-bottom: 32px;
+}
+.xce-highlight::-webkit-scrollbar { display: none; }
+.xce-hl-line {
+  min-height: 20px;
+}
+.xce-hl-line-active {
+  background: var(--editor-line);
+}
+.xce-textarea {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  resize: none;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: #ffffff;
+  overflow-y: scroll;
+  padding-bottom: 32px;
+}
+.xce-nowrap .xce-textarea,
+.xce-nowrap .xce-highlight {
+  overflow-x: auto;
+}
+.xce-textarea.xce-plain-fallback {
+  color: var(--text);
+}
+.xce-textarea::placeholder {
+  color: #6b7b95;
+}
+.xce-textarea::selection {
+  background: rgba(79, 140, 255, 0.35);
+}
+
+.xce-statusbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 10px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.xce-status-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.xce-status-btn:hover { color: var(--text); border-color: var(--border); }
+
+/* VS Code Dark+ Syntax Tokens */
+.tok-h { color: #569cd6; font-weight: 700; }
+.tok-bold { color: #dcdcaa; font-weight: 700; }
+.tok-italic { color: #c586c0; font-style: italic; }
+.tok-code { color: #ce9178; }
+.tok-link { color: #4fc1ff; text-decoration: underline; }
+.tok-list { color: #4ec9b0; font-weight: 600; }
+.tok-quote { color: #6a9955; font-style: italic; }
+.tok-hr { color: #808080; }
+.tok-kw { color: #c586c0; font-weight: 600; }
+.tok-str { color: #ce9178; }
+.tok-num { color: #b5cea8; }
+.tok-comment { color: #6a9955; font-style: italic; }
+.tok-key { color: #9cdcfe; }

@@ -774,8 +774,24 @@
     </div>
   </div>
 
+  <!-- Detail Inspection Modal -->
+  <div class="modal-backdrop hidden" id="detail-modal">
+    <div class="modal detail-modal card">
+      <div class="detail-modal-head">
+        <h3 id="detail-modal-title" class="mono"></h3>
+        <span class="pill" id="detail-modal-status"></span>
+      </div>
+      <pre class="detail-modal-body" id="detail-modal-body"></pre>
+      <div class="detail-modal-hint hidden" id="detail-modal-hint"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="detail-modal-copy" data-i18n="btn_copy">复制</button>
+        <button type="button" class="btn btn-primary" id="detail-modal-close" data-i18n="btn_close">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

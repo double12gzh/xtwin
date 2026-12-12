@@ -245,13 +245,8 @@ func TestWebAttentionInboxAndStrictCSPConsoleViews(t *testing.T) {
 		}
 	}
 
-	// 4. Verify app.js wires all surfaced backend APIs.
-	jsRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil))
-	if jsRec.Code != http.StatusOK {
-		t.Fatalf("GET /app.js failed: status=%d", jsRec.Code)
-	}
-	js := jsRec.Body.String()
+	// 4. Verify modular app.js ES module graph wires all surfaced backend APIs.
+	js := readEmbeddedStaticGraph(t, srv.Handler(), "/app.js")
 	for _, want := range []string{
 		"/api/v1/attention",
 		"/api/v1/why/",
@@ -261,7 +256,7 @@ func TestWebAttentionInboxAndStrictCSPConsoleViews(t *testing.T) {
 		"/api/v1/events/stream",
 	} {
 		if !strings.Contains(js, want) {
-			t.Fatalf("app.js missing endpoint wiring %q", want)
+			t.Fatalf("modular app.js graph missing endpoint wiring %q", want)
 		}
 	}
 }
