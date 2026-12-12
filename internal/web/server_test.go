@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1063,6 +1064,42 @@ func TestV1KBEndpointsAuthCSRFAndWorkflow(t *testing.T) {
 		t.Fatalf("unexpected drafts response: %d %s", recDrafts.Code, recDrafts.Body.String())
 	}
 
+	// GET /api/v1/kb/notes validation, filtering, and pagination.
+	if rec := doBearer(http.MethodGet, "/api/v1/kb/notes?vault=missing", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown vault on notes, got %d", rec.Code)
+	}
+	recNotesAll := doBearer(http.MethodGet, "/api/v1/kb/notes?vault_id=default&limit=10", "")
+	var notesResp struct {
+		OK      bool         `json:"ok"`
+		Count   int          `json:"count"`
+		Total   int          `json:"total"`
+		HasMore bool         `json:"has_more"`
+		Items   []kbNoteView `json:"items"`
+	}
+	if recNotesAll.Code != http.StatusOK || json.Unmarshal(recNotesAll.Body.Bytes(), &notesResp) != nil || !notesResp.OK || notesResp.Total < 2 || notesResp.Count < 2 {
+		t.Fatalf("unexpected notes response: %d %s", recNotesAll.Code, recNotesAll.Body.String())
+	}
+	recNotesPage := doBearer(http.MethodGet, "/api/v1/kb/notes?vault_id=default&limit=1&offset=1", "")
+	var notesPageResp struct {
+		OK      bool         `json:"ok"`
+		Count   int          `json:"count"`
+		Total   int          `json:"total"`
+		HasMore bool         `json:"has_more"`
+		Items   []kbNoteView `json:"items"`
+	}
+	if recNotesPage.Code != http.StatusOK || json.Unmarshal(recNotesPage.Body.Bytes(), &notesPageResp) != nil || notesPageResp.Count != 1 || notesPageResp.Items[0].ID != notesResp.Items[1].ID {
+		t.Fatalf("unexpected paginated notes response: %d %s", recNotesPage.Code, recNotesPage.Body.String())
+	}
+	recNotesSearch := doBearer(http.MethodGet, "/api/v1/kb/notes?q=WebKBMarker", "")
+	var notesSearchResp struct {
+		OK    bool         `json:"ok"`
+		Total int          `json:"total"`
+		Items []kbNoteView `json:"items"`
+	}
+	if recNotesSearch.Code != http.StatusOK || json.Unmarshal(recNotesSearch.Body.Bytes(), &notesSearchResp) != nil || notesSearchResp.Total == 0 {
+		t.Fatalf("expected q=WebKBMarker notes hit, got %d %s", recNotesSearch.Code, recNotesSearch.Body.String())
+	}
+
 	// Metrics classify new KB routes with zero PII.
 	recMetrics := doBearer(http.MethodGet, "/metrics", "")
 	if recMetrics.Code != http.StatusOK {
@@ -1268,7 +1305,7 @@ func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
 		t.Fatalf("GET / failed: status=%d", recHTML.Code)
 	}
 	html := recHTML.Body.String()
-	for _, want := range []string{`data-tab="reliability"`, `id="tab-reliability"`, `data-tab="knowledge"`, `id="tab-knowledge"`, `id="reconcile-modal"`} {
+	for _, want := range []string{`data-tab="reliability"`, `id="tab-reliability"`, `data-tab="knowledge"`, `id="tab-knowledge"`, `id="reconcile-modal"`, `class="main-body"`, `id="chat-editor-host"`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("index.html missing %q", want)
 		}
@@ -1284,7 +1321,7 @@ func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
 		t.Fatalf("GET /app.js failed: status=%d", recJS.Code)
 	}
 	js := recJS.Body.String()
-	for _, want := range []string{"/api/v1/effects", "/api/v1/deferred/replay", "/api/v1/kb/search", "/api/v1/kb/sync", "/api/v1/kb/lint", "/api/v1/kb/drafts"} {
+	for _, want := range []string{"/api/v1/effects", "/api/v1/deferred/replay", "/api/v1/kb/search", "/api/v1/kb/sync", "/api/v1/kb/lint", "/api/v1/kb/drafts", "/api/v1/kb/notes", "XTwinUI", "EditorPool", "mountCodeEditor", "mountMarkdownPreview"} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("app.js missing endpoint wiring %q", want)
 		}
@@ -1377,5 +1414,74 @@ func TestNewAcceptsStubControlPlaneEngineAndRejectsTypedNil(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "xtwin_admission_observe_shadow_total 3") {
 		t.Fatalf("expected metrics endpoint to read from stubControlPlaneEngine, status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAuditPaginationAndFiltering(t *testing.T) {
+	t.Setenv("XTWIN_TEST_AUDIT_TOKEN", "audit-page-secret")
+	srv, st, _, _ := setupTestServer(t, "127.0.0.1:0", "XTWIN_TEST_AUDIT_TOKEN")
+	ctx := context.Background()
+	for i := 1; i <= 5; i++ {
+		stStatus := "ok"
+		if i%2 == 0 {
+			stStatus = "error"
+		}
+		if err := st.RecordAudit(ctx, store.AuditEntry{
+			RequestID: fmt.Sprintf("req-page-%d", i),
+			Actor:     "alice",
+			Action:    "audit.test",
+			Target:    fmt.Sprintf("item-%d", i),
+			Status:    stStatus,
+			Summary:   fmt.Sprintf("summary keyword-%d", i),
+		}); err != nil {
+			t.Fatalf("RecordAudit failed: %v", err)
+		}
+	}
+
+	doAuth := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, http.NoBody)
+		req.Header.Set("Authorization", "Bearer audit-page-secret")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	recPage1 := doAuth("/api/audit?actor=alice&action=audit.test&limit=2&offset=0")
+	var page1 struct {
+		OK      bool               `json:"ok"`
+		Count   int                `json:"count"`
+		Total   int                `json:"total"`
+		Offset  int                `json:"offset"`
+		HasMore bool               `json:"has_more"`
+		Items   []store.AuditEntry `json:"items"`
+	}
+	if recPage1.Code != http.StatusOK || json.Unmarshal(recPage1.Body.Bytes(), &page1) != nil || !page1.OK {
+		t.Fatalf("page1 failed: %d %s", recPage1.Code, recPage1.Body.String())
+	}
+	if page1.Count != 2 || page1.Total != 5 || !page1.HasMore || page1.Offset != 0 {
+		t.Fatalf("unexpected page1 metadata: %+v", page1)
+	}
+
+	recPage2 := doAuth("/api/audit?actor=alice&action=audit.test&limit=2&offset=4")
+	var page2 struct {
+		OK      bool               `json:"ok"`
+		Count   int                `json:"count"`
+		Total   int                `json:"total"`
+		Offset  int                `json:"offset"`
+		HasMore bool               `json:"has_more"`
+		Items   []store.AuditEntry `json:"items"`
+	}
+	if recPage2.Code != http.StatusOK || json.Unmarshal(recPage2.Body.Bytes(), &page2) != nil || page2.Count != 1 || page2.HasMore || page2.Total != 5 {
+		t.Fatalf("unexpected page2 metadata: %+v", page2)
+	}
+
+	recErr := doAuth("/api/audit?actor=alice&status=error&q=keyword-4")
+	var errResp struct {
+		OK    bool               `json:"ok"`
+		Total int                `json:"total"`
+		Items []store.AuditEntry `json:"items"`
+	}
+	if recErr.Code != http.StatusOK || json.Unmarshal(recErr.Body.Bytes(), &errResp) != nil || errResp.Total != 1 || len(errResp.Items) != 1 || errResp.Items[0].Target != "item-4" {
+		t.Fatalf("unexpected status+q filtered audit response: %d %s", recErr.Code, recErr.Body.String())
 	}
 }

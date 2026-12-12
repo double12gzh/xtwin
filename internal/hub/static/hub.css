@@ -28,9 +28,9 @@ body {
 .mono { font-family: var(--mono); font-size: 12px; }
 
 .hub-shell {
-  max-width: 1320px;
+  max-width: 1680px;
   margin: 0 auto;
-  padding: 20px 24px 40px;
+  padding: 20px 28px 40px;
   display: flex;
   flex-direction: column;
   gap: 18px;
