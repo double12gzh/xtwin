@@ -1418,3 +1418,112 @@ func TestExecutorNodeHostValidation(t *testing.T) {
 		t.Fatalf("expected ErrConfigInvalid for unknown executor.node_host, got %v", err)
 	}
 }
+
+func TestLoadLocalOverlayYAMLAndEnvOverrides(t *testing.T) {
+	ws := t.TempDir()
+	baseYAML := `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    description: Triage
+    route_prefix: /triage
+    auto_reply: false
+executor:
+  type: echo
+  render_mode: markdown
+executors:
+  multica:
+    enabled: false
+    cli_bin: multica
+    workspace_slug: demo
+channels:
+  dingtalk:
+    enabled: false
+    cli_bin: dws
+    listen_kind: at-me
+  dingtalk_broadcast:
+    enabled: false
+web:
+  enabled: false
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_LOCAL_WEB_ADDR", "127.0.0.1:8090")
+	localYAML := `executor:
+  type: multica
+executors:
+  multica:
+    enabled: true
+channels:
+  dingtalk:
+    enabled: true
+web:
+  enabled: true
+  addr: "${TEST_LOCAL_WEB_ADDR}"
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte(localYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load with config.local.yaml failed: %v", err)
+	}
+	if cfg.Executor.Type != "multica" || cfg.Executor.RenderMode != "markdown" {
+		t.Fatalf("unexpected executor after overlay merge: %+v", cfg.Executor)
+	}
+	if cfg.Executors.Multica == nil || !cfg.Executors.Multica.Enabled || cfg.Executors.Multica.WorkspaceSlug != "demo" {
+		t.Fatalf("unexpected multica config after overlay merge: %+v", cfg.Executors.Multica)
+	}
+	if cfg.Channels.DingTalk == nil || !cfg.Channels.DingTalk.Enabled || cfg.Channels.DingTalk.CLIBin != "dws" || cfg.Channels.DingTalk.ListenKind != "at-me" {
+		t.Fatalf("unexpected dingtalk config after overlay merge: %+v", cfg.Channels.DingTalk)
+	}
+	if !cfg.Web.Enabled || cfg.Web.Addr != "127.0.0.1:8090" {
+		t.Fatalf("unexpected web config after overlay merge: %+v", cfg.Web)
+	}
+	if cfg.Agents["triage"].IsAutoReplyEnabled() {
+		t.Fatal("expected base agents.triage.auto_reply=false preserved")
+	}
+
+	// Comment-only config.local.yaml is ignored cleanly.
+	if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte("# comment only\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgEmptyOverlay, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load with comment-only config.local.yaml failed: %v", err)
+	}
+	if cfgEmptyOverlay.Executor.Type != "echo" || cfgEmptyOverlay.Web.Enabled {
+		t.Fatalf("expected base config values with empty overlay, got exec=%s web=%v", cfgEmptyOverlay.Executor.Type, cfgEmptyOverlay.Web.Enabled)
+	}
+
+	// Env overrides for dingtalk/broadcast/web work cleanly.
+	t.Setenv("XTWIN_CHANNEL_DINGTALK_ENABLED", "true")
+	t.Setenv("XTWIN_CHANNEL_DINGTALK_BROADCAST_ENABLED", "true")
+	t.Setenv("XTWIN_WEB_ENABLED", "true")
+	t.Setenv("XTWIN_WEB_ADDR", "127.0.0.1:9099")
+	cfgEnv, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load with channel/web env overrides failed: %v", err)
+	}
+	if !cfgEnv.Channels.DingTalk.Enabled || !cfgEnv.Channels.DingTalkBroadcast.Enabled || !cfgEnv.Web.Enabled || cfgEnv.Web.Addr != "127.0.0.1:9099" {
+		t.Fatalf("env overrides not applied: dt=%v dtb=%v web=%+v", cfgEnv.Channels.DingTalk.Enabled, cfgEnv.Channels.DingTalkBroadcast.Enabled, cfgEnv.Web)
+	}
+
+	// Symlinked config.local.yaml must be rejected.
+	_ = os.Remove(filepath.Join(ws, "config.local.yaml"))
+	targetDummy := filepath.Join(ws, "dummy.yaml")
+	if err := os.WriteFile(targetDummy, []byte("web:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetDummy, filepath.Join(ws, "config.local.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(ws, ""); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for symlinked config.local.yaml, got %v", err)
+	}
+}

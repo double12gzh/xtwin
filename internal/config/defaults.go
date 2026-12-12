@@ -7,8 +7,10 @@ import (
 )
 
 const (
-	defaultVaultID    = "default"
-	defaultMainBranch = "main"
+	defaultVaultID      = "default"
+	defaultMainBranch   = "main"
+	defaultExecutorType = "echo"
+	defaultRenderMode   = "markdown"
 )
 
 func boolPtr(v bool) *bool {
@@ -81,11 +83,11 @@ func applyDefaults(cfg *Config) {
 	cfg.Gate.Mode = strings.ToUpper(strings.TrimSpace(cfg.Gate.Mode))
 
 	if cfg.Executor.Type == "" {
-		cfg.Executor.Type = "echo"
+		cfg.Executor.Type = defaultExecutorType
 	}
 	cfg.Executor.Type = strings.ToLower(strings.TrimSpace(cfg.Executor.Type))
 	if cfg.Executor.RenderMode == "" {
-		cfg.Executor.RenderMode = "markdown"
+		cfg.Executor.RenderMode = defaultRenderMode
 	}
 	if cfg.Executor.StripThinkTags == nil {
 		cfg.Executor.StripThinkTags = boolPtr(true)

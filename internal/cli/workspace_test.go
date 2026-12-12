@@ -228,6 +228,7 @@ attach_to:
 	// Pre-populate runtime data/ and logs/ plus a shared hardlink that publish must break.
 	mustWriteWSFile(t, filepath.Join(target, "data", "xtwin.db"), "RUNTIME_DB_KEEP")
 	mustWriteWSFile(t, filepath.Join(target, "logs", "daemon.log"), "RUNTIME_LOG_KEEP")
+	mustWriteWSFile(t, filepath.Join(target, "config.local.yaml"), "web:\n  enabled: true\n")
 	soulDst := filepath.Join(target, "agents", "assistant", "SOUL.md")
 	if err := os.MkdirAll(filepath.Dir(soulDst), 0o750); err != nil {
 		t.Fatal(err)
@@ -265,6 +266,9 @@ attach_to:
 	}
 	if gotDB, _ := os.ReadFile(filepath.Join(target, "data", "xtwin.db")); string(gotDB) != "RUNTIME_DB_KEEP" {
 		t.Fatalf("expected runtime data/xtwin.db preserved, got %q", string(gotDB))
+	}
+	if gotLocal, _ := os.ReadFile(filepath.Join(target, "config.local.yaml")); string(gotLocal) != "web:\n  enabled: true\n" {
+		t.Fatalf("expected runtime config.local.yaml preserved, got %q", string(gotLocal))
 	}
 
 	// 2. Second publish with no changes reports unchanged > 0, published == 0.
