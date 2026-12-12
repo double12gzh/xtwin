@@ -150,33 +150,34 @@ type RolesConfig struct {
 
 // AgentConfig defines one specialist or personal twin persona.
 type AgentConfig struct {
-	Description        string            `json:"description,omitempty" yaml:"description,omitempty"`
-	SoulFile           string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
-	MemoryFile         string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
-	RoutePrefix        string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
-	RouteLabel         string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
-	MentionAliases     []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
-	MatchChannels      []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
-	MatchThreads       []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
-	MatchThreadNames   []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
-	MatchKeywords      []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
-	ExclusiveThread    bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
-	Executor           string            `json:"executor,omitempty" yaml:"executor,omitempty"`
-	OrchestratorTarget map[string]string `json:"orchestrator_target,omitempty" yaml:"orchestrator_target,omitempty"`
-	AdmissionMode      string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
-	IsolateWorktree    bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
-	CWD                string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
-	Model              string            `json:"model,omitempty" yaml:"model,omitempty"`
-	Tools              []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
-	MaxConcurrent      int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
-	HumanExpressSlot   *bool             `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
-	CodeFixAllowlist   []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
-	AllowedOpsEnvs     []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
-	GroupEnvMap        map[string]string `json:"group_env_map,omitempty" yaml:"group_env_map,omitempty"`
-	MissingCluePrompt  string            `json:"missing_clue_prompt,omitempty" yaml:"missing_clue_prompt,omitempty"`
-	StormKeywords      []string          `json:"storm_keywords,omitempty" yaml:"storm_keywords,omitempty"`
-	AutoReply          *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
-	Env                map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Description          string            `json:"description,omitempty" yaml:"description,omitempty"`
+	SoulFile             string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	MemoryFile           string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
+	RoutePrefix          string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel           string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	MentionAliases       []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
+	MatchChannels        []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
+	MatchThreads         []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
+	MatchThreadNames     []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
+	MatchKeywords        []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
+	ExclusiveThread      bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
+	Executor             string            `json:"executor,omitempty" yaml:"executor,omitempty"`
+	OrchestratorTarget   map[string]string `json:"orchestrator_target,omitempty" yaml:"orchestrator_target,omitempty"`
+	AdmissionMode        string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	IsolateWorktree      bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
+	CWD                  string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	Model                string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools                []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	RequireApprovalTools []string          `json:"require_approval_tools,omitempty" yaml:"require_approval_tools,omitempty"`
+	MaxConcurrent        int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
+	HumanExpressSlot     *bool             `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
+	CodeFixAllowlist     []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
+	AllowedOpsEnvs       []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
+	GroupEnvMap          map[string]string `json:"group_env_map,omitempty" yaml:"group_env_map,omitempty"`
+	MissingCluePrompt    string            `json:"missing_clue_prompt,omitempty" yaml:"missing_clue_prompt,omitempty"`
+	StormKeywords        []string          `json:"storm_keywords,omitempty" yaml:"storm_keywords,omitempty"`
+	AutoReply            *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
+	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // IsAutoReplyEnabled reports whether automatic reply is permitted for this route (defaults to true when unset).

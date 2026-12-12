@@ -59,17 +59,24 @@ const (
 
 // Canonical ApprovalPayload.Metadata keys shared across kernel, knowledge, store, and CLI.
 const (
-	ApprovalMetaVaultID       = "vault_id"
-	ApprovalMetaDraftID       = "draft_id"
-	ApprovalMetaDraftRelPath  = "draft_rel_path"
-	ApprovalMetaTargetRelPath = "target_rel_path"
-	ApprovalMetaDraftSHA256   = "draft_sha256"
-	ApprovalMetaNoteID        = "note_id"
-	ApprovalMetaNoteRelPath   = "note_rel_path"
-	ApprovalMetaNoteSHA256    = "note_sha256"
-	ApprovalMetaPackSlug      = "pack_slug"
-	ApprovalMetaRepo          = "repo"
-	ApprovalMetaBranch        = "branch"
+	ApprovalMetaVaultID              = "vault_id"
+	ApprovalMetaDraftID              = "draft_id"
+	ApprovalMetaDraftRelPath         = "draft_rel_path"
+	ApprovalMetaTargetRelPath        = "target_rel_path"
+	ApprovalMetaDraftSHA256          = "draft_sha256"
+	ApprovalMetaNoteID               = "note_id"
+	ApprovalMetaNoteRelPath          = "note_rel_path"
+	ApprovalMetaNoteSHA256           = "note_sha256"
+	ApprovalMetaPackSlug             = "pack_slug"
+	ApprovalMetaRepo                 = "repo"
+	ApprovalMetaBranch               = "branch"
+	ApprovalMetaToolName             = "tool_name"
+	ApprovalMetaToolArgsJSON         = "tool_args_json"
+	ApprovalMetaToolCallID           = "tool_call_id"
+	ApprovalMetaToolChannel          = "tool_channel"
+	ApprovalMetaToolThreadID         = "tool_thread_id"
+	ApprovalMetaToolExecutor         = "tool_executor"
+	ApprovalMetaToolContinuationJSON = "tool_continuation_json"
 )
 
 var reApprovalNum = regexp.MustCompile(`^APR-(\d+)$`)
@@ -123,11 +130,56 @@ type ApprovalPayload struct {
 	DraftReply      string            `json:"draft_reply,omitempty"`
 }
 
+// CanonicalToolArgsJSON normalizes raw JSON tool arguments into a deterministic compact JSON representation
+// (or trimmed raw text when non-JSON) for fingerprint stability.
+func CanonicalToolArgsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	if json.Valid([]byte(trimmed)) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err == nil {
+			if norm, mErr := json.Marshal(v); mErr == nil {
+				return string(norm)
+			}
+		}
+	}
+	return trimmed
+}
+
+// ComputeToolApprovalTargetFingerprint computes the deterministic 32-char lowercase hex SHA-256
+// target fingerprint for a tool_approval request over tool, args, agent, channel, and thread.
+func ComputeToolApprovalTargetFingerprint(targetAgent, channel, threadID, toolName, argsJSON string) string {
+	return ComputeApprovalTargetFingerprint(ApprovalKindToolApproval, targetAgent, ApprovalPayload{
+		Metadata: map[string]string{
+			ApprovalMetaToolChannel:  strings.TrimSpace(channel),
+			ApprovalMetaToolThreadID: strings.TrimSpace(threadID),
+			ApprovalMetaToolName:     strings.TrimSpace(toolName),
+			ApprovalMetaToolArgsJSON: argsJSON,
+		},
+	})
+}
+
 // ComputeApprovalTargetFingerprint computes a deterministic 32-char lowercase hex SHA-256 digest
 // over the canonical approval target fields (excluding volatile metadata like request_id).
 func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload ApprovalPayload) string {
 	normKind := strings.ToLower(strings.TrimSpace(firstNonEmpty(kind, defaultApprovalKind)))
 	normAgent := strings.TrimSpace(targetAgent)
+	if normKind == ApprovalKindToolApproval {
+		parts := []string{
+			normKind,
+			normAgent,
+			strings.TrimSpace(firstNonEmpty(payload.Metadata[ApprovalMetaToolChannel], payload.SourceKind)),
+			strings.TrimSpace(firstNonEmpty(payload.Metadata[ApprovalMetaToolThreadID], payload.SourceChatID)),
+			strings.TrimSpace(payload.Metadata[ApprovalMetaToolName]),
+			CanonicalToolArgsJSON(payload.Metadata[ApprovalMetaToolArgsJSON]),
+		}
+		sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+		return hex.EncodeToString(sum[:16])
+	}
 	normRepo := strings.TrimSpace(firstNonEmpty(payload.Repo, payload.Metadata[ApprovalMetaRepo]))
 	normBranch := strings.TrimSpace(firstNonEmpty(payload.Branch, payload.Metadata[ApprovalMetaBranch]))
 	normDraftPath := strings.TrimSpace(payload.Metadata[ApprovalMetaDraftRelPath])

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -105,6 +106,7 @@ const (
 // per-thread multi-turn session memory with rolling compaction, and ordered multi-provider failover.
 type OpenAIExecutor struct {
 	cfg            config.ExecutorConfig
+	fullCfg        *config.Config
 	client         *http.Client
 	tools          sdk.ToolProvider
 	sessionsMu     sync.RWMutex
@@ -140,6 +142,7 @@ func NewOpenAIExecutorWithSessions(cfg *config.Config, tools sdk.ToolProvider, s
 	}
 	return &OpenAIExecutor{
 		cfg:      ec,
+		fullCfg:  cfg,
 		client:   &http.Client{},
 		tools:    tools,
 		sessions: sessions,
@@ -238,7 +241,12 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 	}
 
 	ctx = sdk.WithAgentName(ctx, req.AgentName)
-	scopedTools := ScopeToolProvider(o.tools, req.ToolsAllowlist)
+	approvalPatterns := o.resolveRequireApprovalTools(ctx, req.AgentName)
+	scopedTools := ScopeToolProviderWithApproval(o.tools, req.ToolsAllowlist, approvalPatterns, guard.ToolApprovalScopeMeta{
+		AgentName: req.AgentName,
+		Channel:   req.Channel,
+		ThreadID:  req.ThreadID,
+	})
 	toolSpecs := discoverToolSpecs(ctx, scopedTools, req.Tools, req.ToolsAllowlist)
 
 	sessions := o.getSessionStore()
@@ -261,16 +269,53 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		return sdk.DispatchResult{}, prepErr
 	}
 	msgs := o.buildMessagesWithSession(req, prep.memory)
+	return o.runToolLoop(
+		ctx,
+		req,
+		providers,
+		0,
+		primary,
+		scopedTools,
+		toolSpecs,
+		sessions,
+		sessionKey,
+		prep,
+		instructionsHash,
+		msgs,
+		0,
+		nil,
+		0,
+		totalUsage,
+		start,
+	)
+}
+
+func (o *OpenAIExecutor) runToolLoop(
+	ctx context.Context,
+	req sdk.DispatchRequest,
+	providers []resolvedProvider,
+	activeIdx int,
+	winning resolvedProvider,
+	scopedTools sdk.ToolProvider,
+	toolSpecs []openAIToolSpec,
+	sessions SessionStore,
+	sessionKey string,
+	prep preparedSessionState,
+	instructionsHash string,
+	msgs []chatMessage,
+	startRound int,
+	toolsUsed []string,
+	toolCount int,
+	totalUsage *sdk.UsageMetrics,
+	start time.Time,
+) (sdk.DispatchResult, error) {
+	primary := providers[0]
 	var (
-		lastID      string
-		toolsUsed   []string
-		toolCount   int
-		activeIdx   int
-		winning     = primary
 		allAttempts []providerAttempt
+		lastID      string
 	)
 
-	for round := 0; round < maxToolCallRounds; round++ {
+	for round := startRound; round < maxToolCallRounds; round++ {
 		reqBody := chatCompletionReq{
 			Model:    winning.Model,
 			Messages: msgs,
@@ -370,20 +415,30 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 		assistantMsg.Role = roleAssistant
 		msgs = append(msgs, assistantMsg)
 
-		for _, tc := range assistantMsg.ToolCalls {
+		for idx, tc := range assistantMsg.ToolCalls {
 			toolCount++
-			toolsUsed = append(toolsUsed, tc.Function.Name)
 			sdk.ReportProgress(ctx, fmt.Sprintf("Round %d: running tool %s", round+1, tc.Function.Name))
 			callRes, callErr := scopedTools.CallTool(ctx, tc.Function.Name, tc.Function.Arguments)
-			toolOut := callRes.Content
-			if callErr != nil {
-				toolOut = "tool error: " + logger.RedactSecrets(callErr.Error())
-			} else if callRes.IsError {
-				toolOut = "tool returned error: " + logger.RedactSecrets(toolOut)
+			var aprErr *guard.ToolApprovalRequiredError
+			if errors.As(callErr, &aprErr) {
+				return o.buildPendingToolApprovalResult(
+					req,
+					msgs,
+					tc,
+					assistantMsg.ToolCalls[idx+1:],
+					round,
+					toolsUsed,
+					toolCount-1,
+					instructionsHash,
+					lastID,
+					winning,
+					totalUsage,
+					aprErr,
+					start,
+				)
 			}
-			if len(toolOut) > maxToolOutputLen {
-				toolOut = truncateUTF8Bytes(toolOut, maxToolOutputLen, "\n...[truncated]")
-			}
+			toolsUsed = append(toolsUsed, tc.Function.Name)
+			toolOut := formatToolCallOutput(callRes, callErr)
 			msgs = append(msgs, chatMessage{
 				Role:       "tool",
 				Name:       tc.Function.Name,

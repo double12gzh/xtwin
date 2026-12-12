@@ -33,6 +33,8 @@ const (
 	metaAllowOverwrite             = "allow_overwrite"
 	approvalAuditDenied            = "denied"
 	approvalAuditError             = "error"
+	auditActionToolApproval        = "event.tool_approval"
+	effectKindToolApproval         = "approval." + store.ApprovalKindToolApproval
 	actionSendDraftReply           = "send_draft_reply"
 	actionConvertDraftToTask       = "convert_draft_to_task"
 	actionHandoffTask              = "handoff_task"
@@ -346,6 +348,9 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 				return e.executeDraftHandoff(ctx, apr, payload, act, start)
 			}
 			return e.executeDraftReply(ctx, apr, payload, act, start)
+		}
+		if strings.EqualFold(apr.Kind, store.ApprovalKindToolApproval) {
+			return e.executeToolApproval(ctx, apr, payload, act, start)
 		}
 		return e.executeApprovedAction(ctx, apr, payload, act, start)
 	}
@@ -859,6 +864,187 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		Title:      fmt.Sprintf("Approved & Dispatched | %s", apr.ID),
 		Theme:      "green",
 		Body:       fmt.Sprintf("Approval **%s** (%s) approved by `%s` and dispatched via `%s` to `%s`.%s", apr.ID, apr.Subject, act.ActorID, dispRes.Executor, apr.TargetAgent, refLine),
+	}, nil
+}
+
+func (e *Engine) resolveToolApprovalResumer(ctx context.Context, apr store.Approval, payload ApprovalPayload) (guard.ToolApprovalResumer, error) {
+	plugins := e.currentPlugins()
+	if plugins == nil {
+		return nil, errcode.ErrExecutorFailed.WithMsg("executor plugin host is not configured")
+	}
+	var gateExec string
+	if e.store != nil {
+		if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+			gateExec = gs.ExecutorType
+		}
+	}
+	execName := guard.NonEmpty(
+		strings.TrimSpace(payload.Metadata[store.ApprovalMetaToolExecutor]),
+		e.resolveExecutorName(apr.TargetAgent, gateExec),
+	)
+	if execImpl, ok := plugins.ResolveExecutor(execName); ok {
+		if resumer, canResume := execImpl.(guard.ToolApprovalResumer); canResume {
+			return resumer, nil
+		}
+	}
+	if execName != "openai" {
+		if oa, ok := plugins.ResolveExecutor("openai"); ok {
+			if resumer, canResume := oa.(guard.ToolApprovalResumer); canResume {
+				return resumer, nil
+			}
+		}
+	}
+	return nil, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("executor %q does not support tool_approval resume", execName))
+}
+
+func (e *Engine) executeToolApproval(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
+	if err := e.checkBudget(ctx, act.ActorID, apr.TargetAgent, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
+
+	toolName := strings.TrimSpace(payload.Metadata[store.ApprovalMetaToolName])
+	if toolName == "" {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, errcode.ErrParamMissing.WithMsg(fmt.Sprintf("tool_approval %s is missing %s", apr.ID, store.ApprovalMetaToolName))
+	}
+
+	resumer, resErr := e.resolveToolApprovalResumer(ctx, apr, payload)
+	if resErr != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, resErr
+	}
+
+	channel := guard.NonEmpty(payload.Metadata[store.ApprovalMetaToolChannel], apr.Channel)
+	threadID := guard.NonEmpty(payload.Metadata[store.ApprovalMetaToolThreadID], apr.ThreadID)
+	resumeReq := guard.ToolApprovalResumeRequest{
+		ApprovalID:        apr.ID,
+		TargetFingerprint: apr.TargetFingerprint,
+		AgentName:         apr.TargetAgent,
+		Channel:           channel,
+		ThreadID:          threadID,
+		ToolName:          toolName,
+		ArgsJSON:          payload.Metadata[store.ApprovalMetaToolArgsJSON],
+		ToolCallID:        strings.TrimSpace(payload.Metadata[store.ApprovalMetaToolCallID]),
+		ContinuationJSON:  payload.Metadata[store.ApprovalMetaToolContinuationJSON],
+		ActorID:           act.ActorID,
+		RequestID:         logger.RequestIDFromContext(ctx),
+	}
+
+	execCtx := ctx
+	if cfg := e.currentConfig(); cfg != nil {
+		if reqTools := cfg.EffectiveRequireApprovalTools(apr.TargetAgent); len(reqTools) > 0 {
+			execCtx = guard.WithRequireApprovalTools(execCtx, reqTools)
+		}
+	}
+
+	var resumeRes guard.ToolApprovalResumeResult
+	if e.outbox != nil {
+		idemKey := approvalKeyPrefix + apr.ID + ":" + apr.TargetFingerprint
+		effPayload := map[string]string{
+			sdk.MetaKeyApprovalID:      apr.ID,
+			"kind":                     apr.Kind,
+			"target_agent":             apr.TargetAgent,
+			store.ApprovalMetaToolName: toolName,
+			"target_fingerprint":       apr.TargetFingerprint,
+		}
+		out, execErr := e.outbox.RunWithOptions(execCtx, effectKindToolApproval, idemKey, effPayload, execrt.EffectRunOptions{
+			MaxAttempts:       3,
+			AllowRetryDropped: true,
+		}, func(runCtx context.Context) (string, error) {
+			res, callErr := resumer.ResumeApprovedTool(runCtx, resumeReq)
+			if callErr != nil {
+				return "", callErr
+			}
+			resumeRes = res
+			raw, mErr := json.Marshal(res)
+			if mErr != nil {
+				return "", errcode.ErrInternal.Wrap(mErr)
+			}
+			return string(raw), nil
+		})
+		if execErr != nil {
+			if errors.Is(execErr, errcode.ErrEffectUncertain) {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+			} else {
+				_ = e.store.ReopenApproval(ctx, apr.ID)
+			}
+			e.recordAudit(ctx, act.ActorID, effectKindToolApproval, apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, execErr
+		}
+		if out.Cached && out.ResultJSON != "" {
+			if decodeErr := json.Unmarshal([]byte(out.ResultJSON), &resumeRes); decodeErr != nil {
+				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
+				return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+					fmt.Sprintf("cached effect result for approval %s is corrupt: %v", apr.ID, decodeErr),
+				)
+			}
+		} else if !out.Cached && resumeRes.Dispatch.Usage != nil {
+			e.recordUsage(ctx, act.ActorID, apr.TargetAgent, resumeRes.Dispatch)
+		}
+	} else {
+		var execErr error
+		resumeRes, execErr = resumer.ResumeApprovedTool(execCtx, resumeReq)
+		if execErr != nil {
+			_ = e.store.ReopenApproval(ctx, apr.ID)
+			e.recordAudit(ctx, act.ActorID, effectKindToolApproval, apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, execErr
+		}
+		if resumeRes.Dispatch.Usage != nil {
+			e.recordUsage(ctx, act.ActorID, apr.TargetAgent, resumeRes.Dispatch)
+		}
+	}
+
+	var followAprID string
+	if next := resumeRes.NextApprovalRequired; next != nil && strings.TrimSpace(next.ToolName) != "" {
+		nextPayload, nextSummary := buildToolApprovalPayloadAndSummary(
+			channel,
+			threadID,
+			apr.TargetAgent,
+			payload.Prompt,
+			payload.OriginalText,
+			payload.Metadata,
+			next.ToolName,
+			next.ArgsJSON,
+			next.ToolCallID,
+			strings.TrimSpace(payload.Metadata[store.ApprovalMetaToolExecutor]),
+			next.ContinuationJSON,
+			resumeRes.Dispatch.Attention,
+		)
+		followSubject := fmt.Sprintf("Tool approval: %s", next.ToolName)
+		if followApr, followErr := e.RequestApproval(ctx, store.ApprovalKindToolApproval, apr.TargetAgent, followSubject, nextPayload, channel, threadID); followErr == nil {
+			followAprID = followApr.ID
+			e.deliverApprovalCard(ctx, followApr, sdk.Event{
+				Channel:  channel,
+				ThreadID: threadID,
+				ActorID:  act.ActorID,
+				Metadata: payload.Metadata,
+			}, nextSummary)
+		}
+	}
+
+	e.recordAudit(ctx, act.ActorID, "approval.approve", apr.ID, "ok", fmt.Sprintf("executed tool %s for %s", toolName, apr.TargetAgent), time.Since(start).Milliseconds())
+	var bodyLines []string
+	bodyLines = append(bodyLines, fmt.Sprintf("Tool approval **%s** (`%s`) approved by `%s` for `%s`.", apr.ID, toolName, act.ActorID, apr.TargetAgent))
+	if outPreview := strings.TrimSpace(logger.RedactSecrets(resumeRes.ToolOutput)); outPreview != "" {
+		bodyLines = append(bodyLines, "", "**Tool Output**:", guard.TruncateRunes(outPreview, 600))
+	}
+	if resumeRes.Resumed && strings.TrimSpace(resumeRes.Dispatch.Output) != "" {
+		bodyLines = append(bodyLines, "", "**Resumed Response**:", guard.TruncateRunes(logger.RedactSecrets(strings.TrimSpace(resumeRes.Dispatch.Output)), 800))
+	}
+	if followAprID != "" {
+		bodyLines = append(bodyLines, "", fmt.Sprintf("- **Follow-up Tool Approval**: `%s`", followAprID))
+	}
+	return sdk.ActionOutcome{
+		ApprovalID: apr.ID,
+		Status:     store.ApprovalApproved,
+		Title:      fmt.Sprintf("Tool Executed | %s", apr.ID),
+		Theme:      "green",
+		Body:       strings.Join(bodyLines, "\n"),
 	}, nil
 }
 

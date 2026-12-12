@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -731,6 +732,11 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	humanPriority := execrt.IsHumanPriorityContext(ctx)
 	interactiveExec := (execrt.IsInteractiveExecution(ctx) || humanPriority) && !guard.IsDeferredReplayContext(ctx)
 	execCtx := sdk.WithInstructionsHash(sdk.WithAgentName(ctx, route.AgentName), instructionsHash)
+	if cfg := e.currentConfig(); cfg != nil {
+		if reqTools := cfg.EffectiveRequireApprovalTools(route.AgentName); len(reqTools) > 0 {
+			execCtx = guard.WithRequireApprovalTools(execCtx, reqTools)
+		}
+	}
 	if humanPriority {
 		execCtx = execrt.WithHumanPriority(execCtx, true)
 	}
@@ -740,12 +746,191 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	defer unregRun()
 	dispRes, err := e.executeWithSubprocessBudget(runCtx, execImpl, req, interactiveExec)
 	if err != nil {
+		if exit := e.handleToolApprovalInterception(ctx, p, execImpl, dispRes, err); exit != nil {
+			return sdk.DispatchResult{}, exit
+		}
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)}
 	}
 	p.executed = true
 	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
 	return dispRes, nil
+}
+
+func (e *Engine) handleToolApprovalInterception(
+	ctx context.Context,
+	p *dispatchPipeline,
+	execImpl sdk.Executor,
+	dispRes sdk.DispatchResult,
+	execErr error,
+) *stageExit {
+	var toolAprErr *guard.ToolApprovalRequiredError
+	isToolApproval := errors.As(execErr, &toolAprErr) ||
+		(dispRes.Metadata != nil && dispRes.Metadata[guard.MetaKeyToolApprovalRequired] == guard.MetaFlagTrue)
+	if !isToolApproval {
+		return nil
+	}
+
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	if e.store == nil {
+		return &stageExit{err: errcode.ErrGateBlocked.WithMsg(execErr.Error()).Wrap(execErr)}
+	}
+
+	p.executed = true
+	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
+
+	var (
+		toolName         string
+		argsJSON         string
+		toolCallID       string
+		executorName     string
+		continuationJSON string
+	)
+	if toolAprErr != nil {
+		toolName = strings.TrimSpace(toolAprErr.ToolName)
+		argsJSON = toolAprErr.ArgsJSON
+		toolCallID = strings.TrimSpace(toolAprErr.ToolCallID)
+		executorName = strings.TrimSpace(toolAprErr.Executor)
+		continuationJSON = toolAprErr.ContinuationJSON
+	}
+	if dispRes.Metadata != nil {
+		if toolName == "" {
+			toolName = strings.TrimSpace(dispRes.Metadata[store.ApprovalMetaToolName])
+		}
+		if argsJSON == "" {
+			argsJSON = dispRes.Metadata[store.ApprovalMetaToolArgsJSON]
+		}
+		if toolCallID == "" {
+			toolCallID = strings.TrimSpace(dispRes.Metadata[store.ApprovalMetaToolCallID])
+		}
+		if executorName == "" {
+			executorName = strings.TrimSpace(dispRes.Metadata[store.ApprovalMetaToolExecutor])
+		}
+		if continuationJSON == "" {
+			continuationJSON = dispRes.Metadata[store.ApprovalMetaToolContinuationJSON]
+		}
+	}
+	if executorName == "" && execImpl != nil {
+		executorName = execImpl.Name()
+	}
+
+	payload, summary := buildToolApprovalPayloadAndSummary(
+		ev.Channel,
+		ev.ThreadID,
+		route.AgentName,
+		guard.TruncateRunes(p.untrusted, 1000),
+		ev.Text,
+		meta,
+		toolName,
+		argsJSON,
+		toolCallID,
+		executorName,
+		continuationJSON,
+		dispRes.Attention,
+	)
+	subject := fmt.Sprintf("Tool approval: %s", guard.NonEmpty(toolName, "unknown_tool"))
+	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindToolApproval, route.AgentName, subject, payload, ev.Channel, ev.ThreadID)
+	if aprErr != nil {
+		e.recordAudit(ctx, ev.ActorID, auditActionToolApproval, route.AgentName, approvalAuditError, logger.RedactSecrets(aprErr.Error()), time.Since(start).Milliseconds())
+		return &stageExit{err: aprErr}
+	}
+
+	e.deliverApprovalCard(ctx, apr, ev, summary)
+	att := AttentionFromApproval(apr, e.MintActionConfirmURL(apr))
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(ctx, ev.ActorID, auditActionToolApproval, apr.ID, metricStatusPendingApproval,
+		fmt.Sprintf("tool=%s agent=%s fp=%s", toolName, route.AgentName, apr.TargetFingerprint), durationMS)
+
+	replyPrefix := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		replyPrefix = strings.TrimSpace(cfg.Identity.ReplyPrefix)
+	}
+	reply := fmt.Sprintf("Tool %q requires approval (%s).", toolName, apr.ID)
+	if replyPrefix != "" {
+		reply = replyPrefix + " " + reply
+	}
+	return &stageExit{
+		result: HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              metricStatusPendingApproval,
+			Route:               route,
+			Reply:               reply,
+			SuppressSourceReply: true,
+			Dispatch:            &dispRes,
+			Attention:           att,
+			GateState:           &p.gate,
+			Approval:            &apr,
+			DurationMS:          durationMS,
+		},
+	}
+}
+
+func buildToolApprovalPayloadAndSummary(
+	channel string,
+	threadID string,
+	agentName string,
+	prompt string,
+	originalText string,
+	srcMeta map[string]string,
+	toolName string,
+	argsJSON string,
+	toolCallID string,
+	executorName string,
+	continuationJSON string,
+	attHint *sdk.Attention,
+) (ApprovalPayload, string) {
+	aprMeta := cloneMap(srcMeta)
+	delete(aprMeta, guard.MetaTrustedControlPlane)
+	delete(aprMeta, config.MetaKeyOutboxAuthToken)
+	delete(aprMeta, config.MetaKeyWorkerBinDir)
+
+	aprMeta[store.ApprovalMetaToolName] = strings.TrimSpace(toolName)
+	aprMeta[store.ApprovalMetaToolArgsJSON] = argsJSON
+	if strings.TrimSpace(toolCallID) != "" {
+		aprMeta[store.ApprovalMetaToolCallID] = strings.TrimSpace(toolCallID)
+	}
+	aprMeta[store.ApprovalMetaToolChannel] = strings.TrimSpace(channel)
+	aprMeta[store.ApprovalMetaToolThreadID] = strings.TrimSpace(threadID)
+	if strings.TrimSpace(executorName) != "" {
+		aprMeta[store.ApprovalMetaToolExecutor] = strings.TrimSpace(executorName)
+	}
+	if strings.TrimSpace(continuationJSON) != "" {
+		aprMeta[store.ApprovalMetaToolContinuationJSON] = continuationJSON
+	}
+
+	redactedArgs := logger.RedactSecrets(guard.NonEmpty(strings.TrimSpace(argsJSON), "{}"))
+	if len(redactedArgs) > 320 {
+		redactedArgs = guard.TruncateRunes(redactedArgs, 320)
+	}
+	question := fmt.Sprintf("Approve sensitive tool %q for agent %q?", toolName, agentName)
+	detail := fmt.Sprintf("Tool: %s\nAgent: %s\nArgs: %s", toolName, agentName, redactedArgs)
+	if attHint != nil && strings.TrimSpace(attHint.Question) != "" {
+		question = strings.TrimSpace(attHint.Question)
+	}
+	att := sdk.Attention{
+		Kind:     sdk.AttentionKindApproval,
+		Question: question,
+		Detail:   detail,
+		Urgency:  "high",
+	}
+	if rawAtt, mErr := json.Marshal(att); mErr == nil {
+		aprMeta["attention_json"] = string(rawAtt)
+	}
+
+	summaryLines := []string{
+		fmt.Sprintf("Tool: `%s`", toolName),
+		fmt.Sprintf("Agent: `%s`", agentName),
+		fmt.Sprintf("Thread: `%s` (%s)", guard.NonEmpty(threadID, "-"), guard.NonEmpty(channel, "-")),
+		fmt.Sprintf("Args: `%s`", redactedArgs),
+	}
+	payload := ApprovalPayload{
+		TaskID:       strings.TrimSpace(aprMeta["task_id"]),
+		Prompt:       prompt,
+		OriginalText: originalText,
+		Question:     question,
+		Metadata:     aprMeta,
+	}
+	return payload, strings.Join(summaryLines, "\n")
 }
 
 // applyAfterResultHooks runs after_result hooks and returns the (possibly mutated) DispatchResult.

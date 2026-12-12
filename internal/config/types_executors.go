@@ -76,6 +76,7 @@ type ExecutorConfig struct {
 	FailureThreshold          int                      `json:"failure_threshold,omitempty" yaml:"failure_threshold,omitempty"`
 	Cooldown                  string                   `json:"cooldown,omitempty" yaml:"cooldown,omitempty"`
 	Fallbacks                 []ExecutorFallbackConfig `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
+	RequireApprovalTools      []string                 `json:"require_approval_tools,omitempty" yaml:"require_approval_tools,omitempty"`
 	Env                       map[string]string        `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
@@ -195,11 +196,12 @@ func (e ExecutorConfig) TimeoutDuration() time.Duration {
 
 // MCPServerConfig declares a Model Context Protocol tool server attached to the workspace.
 type MCPServerConfig struct {
-	Name      string            `json:"name" yaml:"name"`
-	Transport string            `json:"transport" yaml:"transport"` // stdio | http
-	Command   []string          `json:"command,omitempty" yaml:"command,omitempty"`
-	URL       string            `json:"url,omitempty" yaml:"url,omitempty"`
-	Env       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Name                 string            `json:"name" yaml:"name"`
+	Transport            string            `json:"transport" yaml:"transport"` // stdio | http
+	Command              []string          `json:"command,omitempty" yaml:"command,omitempty"`
+	URL                  string            `json:"url,omitempty" yaml:"url,omitempty"`
+	RequireApprovalTools []string          `json:"require_approval_tools,omitempty" yaml:"require_approval_tools,omitempty"`
+	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // MulticaExecutorConfig configures the optional Multica CLI execution backend.
