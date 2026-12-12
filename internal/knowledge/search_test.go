@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -27,6 +28,7 @@ type kbRetrievalConformanceSuite struct {
 	SearchCases          []searchConformance      `json:"search_cases"`
 	FailOpenCases        []failOpenConformance    `json:"fail_open_cases"`
 	FrontmatterWikiCases []frontmatterWikiConform `json:"frontmatter_wikilink_cases"`
+	UnicodeSanitizeCases []unicodeSanitizeConform `json:"unicode_sanitization_cases"`
 }
 
 type tokenizerConformance struct {
@@ -71,6 +73,15 @@ type frontmatterWikiConform struct {
 	RewriteNew             string         `json:"rewrite_new"`
 	ExpectExtractedTargets []string       `json:"expect_extracted_targets"`
 	ExpectOutputContains   []string       `json:"expect_output_contains"`
+}
+
+type unicodeSanitizeConform struct {
+	Name                string   `json:"name"`
+	Query               string   `json:"query"`
+	Markdown            string   `json:"markdown"`
+	ExpectRelPath       string   `json:"expect_rel_path"`
+	ExpectCleanContains []string `json:"expect_clean_contains"`
+	ExpectCleanExcludes []string `json:"expect_clean_excludes"`
 }
 
 func TestKBRetrievalConformance(t *testing.T) {
@@ -269,6 +280,60 @@ func TestKBRetrievalConformance(t *testing.T) {
 			}
 		})
 	}
+
+	retriever := NewPreDispatchRetriever(searcher, st)
+	for _, tc := range suite.UnicodeSanitizeCases {
+		t.Run("unicode_sanitization/"+tc.Name, func(t *testing.T) {
+			doc, parseErr := ParseDocument([]byte(tc.Markdown))
+			if parseErr != nil {
+				t.Fatalf("ParseDocument failed: %v", parseErr)
+			}
+			rendered, renderErr := doc.Render()
+			if renderErr != nil {
+				t.Fatalf("Render failed: %v", renderErr)
+			}
+			res, searchErr := searcher.Search(ctx, SearchRequest{
+				Query:   tc.Query,
+				VaultID: vault.ID(),
+				TopK:    5,
+			})
+			if searchErr != nil {
+				t.Fatalf("Search failed: %v", searchErr)
+			}
+			if len(res.Hits) == 0 || res.Hits[0].RelPath != tc.ExpectRelPath {
+				t.Fatalf("expected top hit %q, got %+v", tc.ExpectRelPath, res.Hits)
+			}
+			dispatched, dispErr := retriever.RetrieveForDispatch(ctx, tc.Query, 3, 2400, true)
+			if dispErr != nil {
+				t.Fatalf("RetrieveForDispatch failed: %v", dispErr)
+			}
+			surfaces := []string{
+				doc.Frontmatter.Title,
+				doc.Frontmatter.Summary,
+				doc.Body,
+				string(rendered),
+				res.Hits[0].Title,
+				res.Hits[0].Summary,
+				res.Hits[0].Snippet,
+				dispatched,
+			}
+			for _, s := range surfaces {
+				if guard.ContainsInvisibleUnicode(s) {
+					t.Fatalf("expected all invisible Unicode stripped, got %q", s)
+				}
+				for _, bad := range tc.ExpectCleanExcludes {
+					if strings.Contains(s, bad) {
+						t.Fatalf("expected %q stripped from %q", bad, s)
+					}
+				}
+			}
+			for _, want := range tc.ExpectCleanContains {
+				if !strings.Contains(dispatched, want) {
+					t.Fatalf("expected pre-dispatch output to contain %q, got:\n%s", want, dispatched)
+				}
+			}
+		})
+	}
 }
 
 func setupConformanceFixtureStore(ctx context.Context, t *testing.T) (*store.Store, *LocalVault, *Searcher) {
@@ -399,6 +464,7 @@ valid_until: 2026-05-31
 
 FilterAuditMarker expired note.
 `,
+		"01-Notes/trojan-unicode.md": "---\ntitle: Safe\u200bOps\u202eRunbook\U000E0001\U000E0041\U000E007F\nstatus: published\ncuration_tier: published\ntags: [ops\u200d, sec\uFEFF]\nsummary: TrojanUnicodeAuditMarker\u2060 summary\u2066\u2069\u061C\n---\n\nRun `systemctl status app`\u200E for TrojanUnicodeAuditMarker verification.\n",
 	}
 
 	for rel, content := range fixtures {

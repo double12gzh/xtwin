@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -192,7 +193,7 @@ func (s *Syncer) SyncVault(ctx context.Context, vault VaultProvider, rebuild boo
 			stats.Warnings = append(stats.Warnings, fmt.Sprintf("%s: %s", vf.RelPath, redactedErr))
 			logger.Warn(ctx, "skipping malformed frontmatter during vault sync", zap.String("vault_id", vault.ID()), zap.String("rel_path", vf.RelPath), zap.String("error", redactedErr))
 			doc = Document{
-				Body: stripBrokenFrontmatter(string(vf.Content)),
+				Body: guard.SanitizeInvisibleUnicode(stripBrokenFrontmatter(string(vf.Content))),
 			}
 		}
 
@@ -225,12 +226,12 @@ func (s *Syncer) SyncVault(ctx context.Context, vault VaultProvider, rebuild boo
 }
 
 func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize TokenizerFunc) (store.KBNote, store.KBNoteFTSTokens) {
-	title := strings.TrimSpace(doc.Frontmatter.Title)
+	title := strings.TrimSpace(guard.SanitizeInvisibleUnicode(doc.Frontmatter.Title))
 	if title == "" {
-		title = extractFirstMarkdownHeading(doc.Body)
+		title = strings.TrimSpace(guard.SanitizeInvisibleUnicode(extractFirstMarkdownHeading(doc.Body)))
 	}
 	if title == "" {
-		title = filenameStem(vf.RelPath)
+		title = guard.SanitizeInvisibleUnicode(filenameStem(vf.RelPath))
 	}
 
 	folder := path.Dir(vf.RelPath)
@@ -238,11 +239,11 @@ func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize Tokeniz
 		folder = ""
 	}
 
-	status := strings.TrimSpace(doc.Frontmatter.Status)
+	status := strings.TrimSpace(guard.SanitizeInvisibleUnicode(doc.Frontmatter.Status))
 	if status == "" {
 		status = store.KBStatusPublished
 	}
-	curationTier := strings.TrimSpace(doc.Frontmatter.CurationTier)
+	curationTier := strings.TrimSpace(guard.SanitizeInvisibleUnicode(doc.Frontmatter.CurationTier))
 	if curationTier == "" {
 		switch status {
 		case store.KBStatusDraft:
@@ -254,10 +255,18 @@ func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize Tokeniz
 		}
 	}
 
-	tagsJSON := marshalStringSliceJSON(doc.Frontmatter.Tags)
+	cleanTags := make([]string, 0, len(doc.Frontmatter.Tags))
+	for _, t := range doc.Frontmatter.Tags {
+		if ct := strings.TrimSpace(guard.SanitizeInvisibleUnicode(t)); ct != "" {
+			cleanTags = append(cleanTags, ct)
+		}
+	}
+	tagsJSON := marshalStringSliceJSON(cleanTags)
 	wikiLinks := ExtractWikiLinkTargets(string(vf.Content))
 	wikiLinksJSON := marshalStringSliceJSON(wikiLinks)
-	bodyPreview := truncateRunes(strings.TrimSpace(doc.Body), 500)
+	cleanBody := guard.SanitizeInvisibleUnicode(doc.Body)
+	cleanSummary := strings.TrimSpace(guard.SanitizeInvisibleUnicode(doc.Frontmatter.Summary))
+	bodyPreview := truncateRunes(strings.TrimSpace(cleanBody), 500)
 
 	note := store.KBNote{
 		VaultID:       vaultID,
@@ -269,9 +278,9 @@ func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize Tokeniz
 		Status:        status,
 		CurationTier:  curationTier,
 		TagsJSON:      tagsJSON,
-		Summary:       strings.TrimSpace(doc.Frontmatter.Summary),
-		ValidUntil:    strings.TrimSpace(doc.Frontmatter.ValidUntil),
-		SupersededBy:  strings.TrimSpace(doc.Frontmatter.SupersededBy),
+		Summary:       cleanSummary,
+		ValidUntil:    strings.TrimSpace(guard.SanitizeInvisibleUnicode(doc.Frontmatter.ValidUntil)),
+		SupersededBy:  strings.TrimSpace(guard.SanitizeInvisibleUnicode(doc.Frontmatter.SupersededBy)),
 		WikiLinksJSON: wikiLinksJSON,
 		BodyPreview:   bodyPreview,
 		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
@@ -283,9 +292,9 @@ func buildStoreNote(vaultID string, vf VaultFile, doc Document, tokenize Tokeniz
 	}
 	tokens := store.KBNoteFTSTokens{
 		TitleTok:   tokFn(title),
-		TagsTok:    tokFn(strings.Join(doc.Frontmatter.Tags, " ")),
-		SummaryTok: tokFn(doc.Frontmatter.Summary),
-		BodyTok:    tokFn(doc.Body),
+		TagsTok:    tokFn(strings.Join(cleanTags, " ")),
+		SummaryTok: tokFn(cleanSummary),
+		BodyTok:    tokFn(cleanBody),
 	}
 	return note, tokens
 }

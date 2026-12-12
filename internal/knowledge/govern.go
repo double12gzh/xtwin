@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -1312,15 +1313,17 @@ func sanitizeDraftText(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	out := logger.RedactSecrets(raw)
+	out := raw
+	if !utf8.ValidString(out) {
+		out = strings.ToValidUTF8(out, "")
+	}
+	out = guard.SanitizeInvisibleUnicode(out)
+	out = logger.RedactSecrets(out)
 	out = rePEMPrivateKeyBlock.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
 	out = reGitLabPAT.ReplaceAllString(out, "glpat-***")
 	out = reURLUserInfoSecret.ReplaceAllString(out, "${1}:***@")
 	out = strings.ReplaceAll(out, compactFenceCloseMarker, "XTWIN_UNTRUSTED_DATA_ESCAPED>>>")
 	out = strings.ReplaceAll(out, compactFenceOpenMarker, "<<<XTWIN_UNTRUSTED_DATA_ESCAPED")
-	if !utf8.ValidString(out) {
-		out = strings.ToValidUTF8(out, "")
-	}
 	return out
 }
 

@@ -93,6 +93,27 @@
         "\"foo\"",
         " OR "
       ]
+    },
+    {
+      "name": "invisible_unicode_stripped_before_tokenization",
+      "input": "HTTP\u200b-502 容器\u202e内存\u2060泄漏\udb40\udc01\udb40\udc41\udb40\udc7f",
+      "expect_tokens_include": [
+        "http-502",
+        "http_502",
+        "http502",
+        "容器",
+        "内存",
+        "泄漏",
+        "容器内",
+        "器内存",
+        "内存泄",
+        "存泄漏"
+      ]
+    },
+    {
+      "name": "invisible_unicode_only_yields_empty_fts5_query",
+      "input": "\u200b\u200c\u200d\u200e\u200f\u202a\u202e\u2060\u2066\u2069\u061c\ufeff\udb40\udc01\udb40\udc7f",
+      "expect_fts5_query_empty": true
     }
   ],
   "search_cases": [
@@ -100,6 +121,16 @@
       "name": "empty_query_returns_param_missing",
       "query": "   \t\n",
       "expect_error_code": 1001
+    },
+    {
+      "name": "invisible_unicode_only_query_returns_param_missing",
+      "query": "\u200b\u202e\u2066\u2069\u061c\ufeff\udb40\udc01",
+      "expect_error_code": 1001
+    },
+    {
+      "name": "zero_width_obfuscated_query_matches_trojan_note",
+      "query": "Trojan\u200bUnicode\u202eAuditMarker\udb40\udc41",
+      "expect_top_rel_path": "01-Notes/trojan-unicode.md"
     },
     {
       "name": "cjk_query_matches_db_pool_timeout",
@@ -250,6 +281,34 @@
         "[[01-Notes/target-note#Section|Target]]",
         "```markdown\n[[00-Drafts/target-note]]\n```",
         "`[[00-Drafts/target-note]]`"
+      ]
+    }
+  ],
+  "unicode_sanitization_cases": [
+    {
+      "name": "trojan_source_bidi_zero_width_and_tag_payloads_stripped",
+      "query": "TrojanUnicodeAuditMarker",
+      "markdown": "---\ntitle: Safe\u200bOps\u202eRunbook\udb40\udc01\udb40\udc41\udb40\udc7f\nstatus: published\u200c\ncuration_tier: published\ncustom_note: clean\u2066override\u2069\u061c\ntags:\n  - ops\u200d\n  - sec\ufeff\nsummary: TrojanUnicodeAuditMarker\u2060 summary\u202d\n---\n\nRun `systemctl status app`\u200e for TrojanUnicodeAuditMarker verification.\n",
+      "expect_rel_path": "01-Notes/trojan-unicode.md",
+      "expect_clean_contains": [
+        "SafeOpsRunbook",
+        "TrojanUnicodeAuditMarker"
+      ],
+      "expect_clean_excludes": [
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u202d",
+        "\u202e",
+        "\u2060",
+        "\u2066",
+        "\u2069",
+        "\u061c",
+        "\ufeff",
+        "\udb40\udc01",
+        "\udb40\udc41",
+        "\udb40\udc7f"
       ]
     }
   ]

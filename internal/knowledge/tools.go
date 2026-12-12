@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -365,7 +366,7 @@ func (p *ToolProvider) callSearch(ctx context.Context, argsJSON string) (sdk.Too
 	if err := decodeToolArgs(argsJSON, &args); err != nil {
 		return sdk.ToolCallResult{}, err
 	}
-	if strings.TrimSpace(args.Query) == "" {
+	if strings.TrimSpace(guard.SanitizeInvisibleUnicode(args.Query)) == "" {
 		return sdk.ToolCallResult{}, errcode.ErrParamMissing.WithMsg("query is required")
 	}
 	if vID := strings.TrimSpace(args.VaultID); vID != "" {
@@ -450,7 +451,7 @@ func (p *ToolProvider) callRead(ctx context.Context, argsJSON string) (sdk.ToolC
 		hasMore = endIdx < totalLines
 	}
 
-	body := strings.Join(sliced, "\n")
+	body := guard.SanitizeInvisibleUnicode(strings.Join(sliced, "\n"))
 	truncated := false
 	if utf8.RuneCountInString(body) > maxReadOutputRunes {
 		body = truncateRunes(body, maxReadOutputRunes) + "\n...[truncated]"
@@ -657,7 +658,7 @@ func (r *PreDispatchRetriever) RetrieveForDispatch(ctx context.Context, query st
 	if r == nil || r.searcher == nil {
 		return "", nil
 	}
-	trimmed := strings.TrimSpace(query)
+	trimmed := strings.TrimSpace(guard.SanitizeInvisibleUnicode(query))
 	if trimmed == "" || !hasLetterOrDigit(trimmed) {
 		return "", nil
 	}
@@ -780,7 +781,7 @@ func formatInjectHit(rank int, h SearchHit) string {
 			b.WriteString(snip)
 		}
 	}
-	return b.String()
+	return guard.SanitizeInvisibleUnicode(b.String())
 }
 
 func decodeToolArgs(raw string, dst any) error {

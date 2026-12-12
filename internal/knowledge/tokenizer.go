@@ -4,6 +4,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 )
 
 const maxFTSQueryTerms = 48
@@ -94,6 +96,7 @@ func BuildFTS5Query(query string) string {
 // ExtractQueryIdentifiers extracts normalized ASCII/symbol identifiers (including '-' <-> '_'
 // and fused variants) plus non-stopword CJK runs for exact identifier/path/tag matching.
 func ExtractQueryIdentifiers(query string) []string {
+	query = guard.SanitizeInvisibleUnicode(query)
 	if strings.TrimSpace(query) == "" {
 		return nil
 	}
@@ -213,6 +216,7 @@ func ExtractQueryIdentifiers(query string) []string {
 }
 
 func tokenizeText(text string, queryMode bool) []string {
+	text = guard.SanitizeInvisibleUnicode(text)
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
