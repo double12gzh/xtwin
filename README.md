@@ -46,6 +46,14 @@
 
 ## 5-Minute Quickstart
 
+### 0. One-Paste Setup via AI Coding Agent
+
+Clone the repository and paste this prompt to your AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.):
+
+```text
+Read .agents/skills/xtwin-setup/SKILL.md in this repository. First probe my machine for installed tools, environment variable names, and any existing XTwin workspaces/ports. Then walk me through choosing solo vs team/rd-team, the executor, and channels (keeping missing optional CLIs like multica/dws/lark-cli disabled unless I choose to set them up), build xtwin, configure or incrementally update my target workspace, and verify everything end-to-end with xtwin doctor and a live chat smoke test.
+```
+
 ### 1. Build (or run via Docker)
 
 ```bash

@@ -46,6 +46,14 @@
 
 ## 5 分钟快速上手
 
+### 0. AI Agent 一键引导配置（推荐）
+
+克隆仓库后，直接复制下面这段提示词发给你的 AI 编程助手（Antigravity、Claude Code、Codex、Cursor 等）：
+
+```text
+请阅读本仓库的 .agents/skills/xtwin-setup/SKILL.md。先只读探测我本机已安装的 CLI、环境变量名以及现有 XTwin 工作区/端口占用情况，再分步引导我选择 solo 或 team/rd-team 模式、执行器与接入渠道（本机未安装的 multica/dws/lark-cli 等可选外设默认保持关闭或提供替代方案），完成 xtwin 构建及新建或增量更新指定 workspace 的配置，最后执行 xtwin doctor 与对话冒烟测试直到完全可用。
+```
+
 ### 1. 构建单二进制（或使用 Docker）
 
 ```bash
