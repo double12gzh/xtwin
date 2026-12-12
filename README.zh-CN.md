@@ -58,6 +58,7 @@
 
 ```bash
 make build
+./bin/xtwin skill install   # 可选：将内置 xtwin-setup / xtwin-ops skills 同步安装到 ~/.agents/skills
 ```
 
 也可直接构建多阶段精简容器镜像：

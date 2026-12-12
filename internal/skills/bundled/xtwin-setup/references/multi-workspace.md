@@ -28,8 +28,12 @@ Inspect any discovered `.plist` / `.service` files for `--workspace <path>` and 
 3. **Separate IM Bot credentials per independent SQLite workspace**:
    - Never share the same Telegram bot token, Feishu app, or DingTalk stream consumer across two independent local SQLite workspaces (they will steal or conflict on inbound updates).
    - Multi-instance HA sharing a single channel requires a shared PostgreSQL store (`store.driver: postgres`), not separate SQLite directories.
-4. **Separate host-local paths**:
-   - Keep `remote_nodes.<name>.unix_socket` and writable `knowledge.vaults` / repository worktree roots disjoint across workspaces.
+4. **Separate host-local paths & macOS TCC isolation**:
+   - Keep `remote_nodes.<name>.unix_socket`, writable `knowledge.vaults`, and repository worktree roots disjoint across workspaces.
+   - On macOS, if your Git SSOT workspace repo lives inside a TCC-protected folder (`~/Documents`, `~/Desktop`, `~/Downloads`), do **not** run `launchd` directly from that directory. Publish a non-TCC runtime snapshot and place the live vault alongside it:
+     - Snapshot: `~/.xtwin/xtwin-workspace-<name>` (published via `xtwin workspace publish --workspace <src> --target ~/.xtwin/xtwin-workspace-<name>`)
+     - Vault: `~/.xtwin/xtwin-vault-<name>` (referenced via `XTWIN_KB_VAULT_PATH` in `.env` or `config.local.yaml`)
+     - Put machine-local runtime switches (`executor.type`, `channels.<name>.enabled`, `web.addr`, `knowledge.vaults`) in `<runtime>/config.local.yaml` (`chmod 600`) so future `xtwin workspace publish` upgrades preserve them.
 
 ## 3. Incremental Update Rules for Existing Workspaces
 

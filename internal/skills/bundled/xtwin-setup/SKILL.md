@@ -120,3 +120,4 @@ Present a concise handover summary:
 1. Binary & workspace paths (`<target>/config.yaml`, `<target>/.env`).
 2. Active preset, executor/model, enabled channels, and safety gate (`mode`, `owner_ids`).
 3. Ready-to-run commands for daily use (`chat`, `serve --web`, `web login-url`, `doctor`, `usage summary`, `why`), plus any deferred optional adapters and how to enable them later.
+4. Recommend running `"$BIN" skill install` (if not already installed globally) so `xtwin-setup` and `xtwin-ops` are available across sessions for upgrades, service control, KB governance, and troubleshooting.
