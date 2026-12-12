@@ -58,6 +58,7 @@ Read .agents/skills/xtwin-setup/SKILL.md in this repository. First probe my mach
 
 ```bash
 make build
+./bin/xtwin skill install   # optional: install built-in xtwin-setup & xtwin-ops skills into ~/.agents/skills
 ```
 
 Or build the multi-stage container image:
