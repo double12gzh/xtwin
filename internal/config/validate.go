@@ -116,8 +116,12 @@ func (c *Config) Validate() error {
 	}
 	for nodeName, rn := range c.RemoteNodes {
 		hasRoots := strings.TrimSpace(rn.AllowedRoot) != "" || rn.HasDualRoots()
-		if !hasRoots && len(rn.Command) == 0 {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root or allowed_repo_roots/allowed_worktree_roots", nodeName))
+		hasUnixSocket := strings.TrimSpace(rn.UnixSocket) != ""
+		if !hasRoots && len(rn.Command) == 0 && !hasUnixSocket {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root, allowed_repo_roots/allowed_worktree_roots, or unix_socket", nodeName))
+		}
+		if hasUnixSocket && (strings.HasPrefix(strings.TrimSpace(rn.UnixSocket), "-") || strings.ContainsAny(rn.UnixSocket, "\x00\r\n")) {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.unix_socket must be a valid local socket path", nodeName))
 		}
 		if strings.HasPrefix(strings.TrimSpace(rn.Host), "-") || strings.HasPrefix(strings.TrimSpace(rn.User), "-") {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not start with '-'", nodeName))

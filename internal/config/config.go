@@ -333,12 +333,14 @@ type WebhookSourceConfig struct {
 	ChannelLabel  string `json:"channel_label,omitempty" yaml:"channel_label,omitempty"`
 }
 
-// RemoteNodeConfig configures a controlled SSH or subprocess `xtwin node --stdio` remote node.
+// RemoteNodeConfig configures a controlled SSH, subprocess `xtwin node --stdio`,
+// or local Unix domain socket `xtwin node --unix-socket` execution host.
 type RemoteNodeConfig struct {
 	Host                 string   `json:"host,omitempty" yaml:"host,omitempty"`
 	User                 string   `json:"user,omitempty" yaml:"user,omitempty"`
 	Port                 int      `json:"port,omitempty" yaml:"port,omitempty"`
 	IdentityFile         string   `json:"identity_file,omitempty" yaml:"identity_file,omitempty"`
+	UnixSocket           string   `json:"unix_socket,omitempty" yaml:"unix_socket,omitempty"`
 	AllowedRoot          string   `json:"allowed_root,omitempty" yaml:"allowed_root,omitempty"`
 	AllowedRepoRoots     []string `json:"allowed_repo_roots,omitempty" yaml:"allowed_repo_roots,omitempty"`
 	AllowedWorktreeRoots []string `json:"allowed_worktree_roots,omitempty" yaml:"allowed_worktree_roots,omitempty"`

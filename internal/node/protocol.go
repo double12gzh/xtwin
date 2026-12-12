@@ -1,11 +1,15 @@
-// Package node implements XTwin's controlled pure-Go NDJSON-RPC remote node server (`xtwin node --stdio`)
-// and split read/write SSH/subprocess client (`RemoteNodeClient`) + MCP-compatible `sdk.ToolProvider`
-// with dual-root symlink-safe path confinement.
+// Package node implements XTwin's controlled pure-Go NDJSON-RPC execution host
+// (`xtwin node --stdio` and `xtwin node --unix-socket`) and split read/write
+// SSH/subprocess/Unix-socket client (`RemoteNodeClient`) + MCP-compatible `sdk.ToolProvider`
+// with dual-root symlink-safe path confinement and reconnectable detached task buffering.
 package node
 
 import (
 	"encoding/json"
 	"regexp"
+	"time"
+
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const (
@@ -36,6 +40,23 @@ const (
 	MethodGitPush = "git.push"
 	// MethodRepoInventory builds a cross-machine repository file & config-key inventory for `kb lint`.
 	MethodRepoInventory = "repo.inventory"
+	// MethodTaskStart launches a detached subprocess on the node host and returns a task handle.
+	MethodTaskStart = "node.task_start"
+	// MethodTaskAttach drains buffered output from a detached task handle and reports completion/usage.
+	MethodTaskAttach = "node.task_attach"
+	// MethodTaskStatus queries current status, buffer cursors, and usage for a detached task handle.
+	MethodTaskStatus = "node.task_status"
+	// MethodTaskCancel terminates a running detached task handle.
+	MethodTaskCancel = "node.task_cancel"
+
+	// TaskStateRunning indicates the hosted subprocess is currently executing.
+	TaskStateRunning = "running"
+	// TaskStateSucceeded indicates the hosted subprocess exited cleanly with status 0.
+	TaskStateSucceeded = "succeeded"
+	// TaskStateFailed indicates the hosted subprocess exited with a non-zero status or start/wait error.
+	TaskStateFailed = "failed"
+	// TaskStateCanceled indicates the hosted subprocess was canceled via node.task_cancel or host shutdown.
+	TaskStateCanceled = "canceled"
 
 	// ToolNodeReadFile reads a file from a configured remote node.
 	ToolNodeReadFile = "node__read_file"
@@ -52,15 +73,24 @@ const (
 	// ToolNodeSwitchOrWorktree switches branches or creates a worktree on a non-readonly configured remote node.
 	ToolNodeSwitchOrWorktree = "node__switch_or_worktree"
 
-	defaultReadLimitBytes = 64 * 1024
-	maxReadLimitBytes     = 256 * 1024
-	maxRPCLineBytes       = 2 * 1024 * 1024
-	defaultGitLogLimit    = 20
-	maxGitLogLimit        = 100
-	defaultRemoteName     = "origin"
-	defaultControlPath    = "~/.xtwin/ssh-ctl/%C"
-	maxUnixSocketPathLen  = 103
-	expandedCTokenLen     = 40
+	defaultReadLimitBytes      = 64 * 1024
+	maxReadLimitBytes          = 256 * 1024
+	maxRPCLineBytes            = 2 * 1024 * 1024
+	defaultGitLogLimit         = 20
+	maxGitLogLimit             = 100
+	defaultRemoteName          = "origin"
+	defaultControlPath         = "~/.xtwin/ssh-ctl/%C"
+	maxUnixSocketPathLen       = 103
+	expandedCTokenLen          = 40
+	defaultTaskBufferBytes     = 1024 * 1024
+	maxTaskBufferBytes         = 16 * 1024 * 1024
+	defaultTaskChunkBytes      = 32 * 1024
+	defaultTaskRetention       = time.Hour
+	defaultMaxRetainedTasks    = 128
+	defaultTaskAttachWaitMS    = 5000
+	maxTaskAttachWaitMS        = 30000
+	defaultTaskAttachMaxChunks = 256
+	taskCancelGracePeriod      = 2 * time.Second
 
 	rpcErrParse          = -32700
 	rpcErrMethodNotFound = -32601
@@ -74,6 +104,7 @@ const (
 	catParamInvalid     = "param_invalid"
 	catParamMissing     = "param_missing"
 	catConfigInvalid    = "config_invalid"
+	catTaskNotFound     = "task_not_found"
 )
 
 var (
@@ -87,12 +118,17 @@ var (
 	defaultPreferredInventoryRefs = []string{"origin/main", "origin/master", "HEAD"}
 )
 
-// ServerOptions configures an `xtwin node --stdio` NDJSON-RPC server loop.
+// ServerOptions configures an `xtwin node --stdio` or `xtwin node --unix-socket` NDJSON-RPC server loop.
 type ServerOptions struct {
 	AllowedRoot          string
 	AllowedRepoRoots     []string
 	AllowedWorktreeRoots []string
 	Readonly             bool
+	UnixSocket           string
+	AllowedTaskCommands  []string
+	TaskBufferBytes      int
+	TaskRetention        time.Duration
+	MaxRetainedTasks     int
 }
 
 type rpcRequest struct {
@@ -118,6 +154,7 @@ type rpcResponse struct {
 // PingResult reports node readiness and active confinement settings.
 type PingResult struct {
 	OK                   bool     `json:"ok"`
+	Transport            string   `json:"transport,omitempty"`
 	AllowedRoot          string   `json:"allowed_root,omitempty"`
 	AllowedRepoRoots     []string `json:"allowed_repo_roots,omitempty"`
 	AllowedWorktreeRoots []string `json:"allowed_worktree_roots,omitempty"`
@@ -288,4 +325,105 @@ type RepoInventoryResult struct {
 
 type textOutputResult struct {
 	Output string `json:"output"`
+}
+
+// TaskStartParams specifies parameters for `node.task_start`.
+type TaskStartParams struct {
+	Handle     string            `json:"handle,omitempty"`
+	Command    string            `json:"command"`
+	Args       []string          `json:"args,omitempty"`
+	CWD        string            `json:"cwd,omitempty"`
+	Stdin      string            `json:"stdin,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+}
+
+// TaskStartResult summarizes a launched (or idempotently matched) detached task handle.
+type TaskStartResult struct {
+	Handle    string `json:"handle"`
+	Status    string `json:"status"`
+	PID       int    `json:"pid,omitempty"`
+	CWD       string `json:"cwd,omitempty"`
+	StartedAt string `json:"started_at"`
+	Reused    bool   `json:"reused,omitempty"`
+}
+
+// TaskOutputChunk represents one sequenced stdout/stderr chunk in a hosted task's ring buffer.
+type TaskOutputChunk struct {
+	Seq       int64  `json:"seq"`
+	Stream    string `json:"stream"` // stdout | stderr
+	Data      string `json:"data"`
+	Timestamp string `json:"timestamp"`
+}
+
+// TaskAttachParams specifies parameters for `node.task_attach`.
+type TaskAttachParams struct {
+	Handle    string `json:"handle"`
+	AfterSeq  int64  `json:"after_seq,omitempty"`
+	WaitMS    int    `json:"wait_ms,omitempty"`
+	MaxChunks int    `json:"max_chunks,omitempty"`
+}
+
+// TaskAttachResult returns buffered output chunks since `after_seq` plus current task state and usage.
+type TaskAttachResult struct {
+	Handle        string            `json:"handle"`
+	Status        string            `json:"status"`
+	Completed     bool              `json:"completed"`
+	ExitCode      int               `json:"exit_code"`
+	Error         string            `json:"error,omitempty"`
+	Model         string            `json:"model,omitempty"`
+	Chunks        []TaskOutputChunk `json:"chunks,omitempty"`
+	NextSeq       int64             `json:"next_seq"`
+	EarliestSeq   int64             `json:"earliest_seq"`
+	Truncated     bool              `json:"truncated,omitempty"`
+	DroppedBytes  int64             `json:"dropped_bytes,omitempty"`
+	BufferedBytes int64             `json:"buffered_bytes"`
+	TotalBytes    int64             `json:"total_bytes"`
+	StartedAt     string            `json:"started_at"`
+	FinishedAt    string            `json:"finished_at,omitempty"`
+	DurationMS    int64             `json:"duration_ms,omitempty"`
+	Usage         *sdk.UsageMetrics `json:"usage,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+}
+
+// TaskStatusParams specifies parameters for `node.task_status`.
+type TaskStatusParams struct {
+	Handle string `json:"handle"`
+}
+
+// TaskStatusResult reports current execution status, ring-buffer watermarks, and usage for a detached task.
+type TaskStatusResult struct {
+	Handle        string            `json:"handle"`
+	Status        string            `json:"status"`
+	Completed     bool              `json:"completed"`
+	PID           int               `json:"pid,omitempty"`
+	CWD           string            `json:"cwd,omitempty"`
+	ExitCode      int               `json:"exit_code"`
+	Error         string            `json:"error,omitempty"`
+	Model         string            `json:"model,omitempty"`
+	NextSeq       int64             `json:"next_seq"`
+	EarliestSeq   int64             `json:"earliest_seq"`
+	DroppedBytes  int64             `json:"dropped_bytes,omitempty"`
+	BufferedBytes int64             `json:"buffered_bytes"`
+	TotalBytes    int64             `json:"total_bytes"`
+	StartedAt     string            `json:"started_at"`
+	FinishedAt    string            `json:"finished_at,omitempty"`
+	DurationMS    int64             `json:"duration_ms,omitempty"`
+	Usage         *sdk.UsageMetrics `json:"usage,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+}
+
+// TaskCancelParams specifies parameters for `node.task_cancel`.
+type TaskCancelParams struct {
+	Handle string `json:"handle"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// TaskCancelResult reports the outcome of `node.task_cancel`.
+type TaskCancelResult struct {
+	Handle      string `json:"handle"`
+	Status      string `json:"status"`
+	Canceled    bool   `json:"canceled"`
+	AlreadyDone bool   `json:"already_done,omitempty"`
 }

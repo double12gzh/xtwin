@@ -149,6 +149,9 @@ func applyEnvOverrides(cfg *Config) {
 		if v := strings.TrimSpace(os.Getenv(prefix + "XTWIN_BIN")); v != "" {
 			rn.XTwinBin = v
 		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "UNIX_SOCKET")); v != "" {
+			rn.UnixSocket = v
+		}
 		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
 			rn.AllowedRepoRoots = ParseCSV(v)
 		}
