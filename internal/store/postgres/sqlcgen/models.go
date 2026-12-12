@@ -5,13 +5,14 @@
 package sqlcgen
 
 type AgentSession struct {
-	SessionKey string
-	Executor   string
-	AgentName  string
-	SessionID  string
-	Cwd        string
-	TurnCount  int32
-	UpdatedAt  string
+	SessionKey       string
+	Executor         string
+	AgentName        string
+	SessionID        string
+	Cwd              string
+	TurnCount        int32
+	UpdatedAt        string
+	InstructionsHash string
 }
 
 type AlertCooldown struct {

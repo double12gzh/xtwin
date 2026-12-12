@@ -713,6 +713,8 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	defer releaseWT()
 
 	meta = applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
+	instructionsHash := sdk.ComputeInstructionsHash(sysPrompt)
+	meta[sdk.MetaKeyInstructionsHash] = instructionsHash
 	dispReq := sdk.DispatchRequest{
 		RequestID:        meta["request_id"],
 		AgentName:        apr.TargetAgent,
@@ -729,6 +731,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		Metadata:         meta,
 	}
 
+	execCtx := sdk.WithInstructionsHash(ctx, instructionsHash)
 	var dispRes sdk.DispatchResult
 	if e.outbox != nil {
 		effKind := "approval." + guard.NonEmpty(apr.Kind, defaultApprovalKind)
@@ -740,7 +743,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 			"executor":            execImpl.Name(),
 			"target_fingerprint":  apr.TargetFingerprint,
 		}
-		out, execErr := e.outbox.RunWithOptions(ctx, effKind, idemKey, effPayload, execrt.EffectRunOptions{
+		out, execErr := e.outbox.RunWithOptions(execCtx, effKind, idemKey, effPayload, execrt.EffectRunOptions{
 			MaxAttempts:       3,
 			AllowRetryDropped: true,
 		}, func(runCtx context.Context) (string, error) {
@@ -782,7 +785,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		}
 	} else {
 		var execErr error
-		dispRes, execErr = e.executeWithSubprocessBudget(ctx, execImpl, dispReq, true)
+		dispRes, execErr = e.executeWithSubprocessBudget(execCtx, execImpl, dispReq, true)
 		if execErr != nil {
 			_ = e.store.ReopenApproval(ctx, apr.ID)
 			e.recordAudit(ctx, act.ActorID, "approval.dispatch", apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())

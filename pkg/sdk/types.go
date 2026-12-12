@@ -17,16 +17,17 @@ const (
 
 // Shared channel event and outbound message metadata keys.
 const (
-	MetaKeyReplyTo        = "reply_to"
-	MetaKeyRootMessageID  = "root_message_id"
-	MetaKeySourceURL      = "source_url"
-	MetaKeyChatType       = "chat_type"
-	MetaKeyBotAddressed   = "bot_addressed"
-	MetaKeyQuotedText     = "quoted_text"
-	MetaKeyThreadName     = "thread_name"
-	MetaKeyMentionedNames = "mentioned_names"
-	MetaKeyContextWindow  = "context_window"
-	MetaKeyMessageID      = "message_id"
+	MetaKeyReplyTo          = "reply_to"
+	MetaKeyRootMessageID    = "root_message_id"
+	MetaKeySourceURL        = "source_url"
+	MetaKeyChatType         = "chat_type"
+	MetaKeyBotAddressed     = "bot_addressed"
+	MetaKeyQuotedText       = "quoted_text"
+	MetaKeyThreadName       = "thread_name"
+	MetaKeyMentionedNames   = "mentioned_names"
+	MetaKeyContextWindow    = "context_window"
+	MetaKeyMessageID        = "message_id"
+	MetaKeyInstructionsHash = "instructions_hash"
 
 	// Approval-card contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
 	MetaKeyApprovalID          = "approval_id"

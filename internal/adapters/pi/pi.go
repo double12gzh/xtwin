@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -55,6 +57,7 @@ const (
 	callerTokenDomain = "caller-v1:"
 	defaultTokenTTL   = time.Hour
 	metaKeyTaskID     = "task_id"
+	metaFlagTrue      = "true"
 )
 
 // CallerTokenMinter mints a short-lived HMAC-signed caller identity token for (agentName, taskID).
@@ -179,7 +182,8 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		defer unlock()
 	}
 
-	resumeID, sessionDir, migratedLegacyKey, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, cwd)
+	instructionsHash := resolveInstructionsHash(ctx, req)
+	prep, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, cwd, instructionsHash, req.RequestID)
 	if err != nil {
 		return sdk.DispatchResult{}, err
 	}
@@ -207,7 +211,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		}
 	}
 
-	args := e.buildArgs(dialect, req, cwd, sessionDir, resumeID, sysPromptPath)
+	args := e.buildArgs(dialect, req, cwd, prep.sessionDir, prep.resumeID, sysPromptPath)
 	runCtx, cancel := e.withTimeout(ctx)
 	defer cancel()
 
@@ -280,17 +284,18 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 
 	activeSessionID := parsed.SessionID
 	if activeSessionID == "" {
-		activeSessionID = resumeID
+		activeSessionID = prep.resumeID
 	}
 	if sessionKey != "" && activeSessionID != "" && e.sessions != nil {
 		if upErr := e.sessions.UpsertSession(ctx, store.AgentSession{
-			SessionKey: sessionKey,
-			Executor:   e.Name(),
-			AgentName:  req.AgentName,
-			SessionID:  activeSessionID,
-			CWD:        cwd,
-		}); upErr == nil && migratedLegacyKey != "" && migratedLegacyKey != sessionKey {
-			_ = e.sessions.DeleteSession(ctx, migratedLegacyKey)
+			SessionKey:       sessionKey,
+			Executor:         e.Name(),
+			AgentName:        req.AgentName,
+			SessionID:        activeSessionID,
+			CWD:              cwd,
+			InstructionsHash: instructionsHash,
+		}); upErr == nil && prep.migratedLegacyKey != "" && prep.migratedLegacyKey != sessionKey {
+			_ = e.sessions.DeleteSession(ctx, prep.migratedLegacyKey)
 		}
 	}
 
@@ -306,6 +311,13 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	}
 	if activeSessionID != "" {
 		meta["session_id"] = activeSessionID
+	}
+	if instructionsHash != "" {
+		meta[sdk.MetaKeyInstructionsHash] = instructionsHash
+	}
+	if prep.rotatedFromID != "" {
+		meta["session_rotated"] = metaFlagTrue
+		meta["previous_session_id"] = prep.rotatedFromID
 	}
 	if parsed.ToolCount > 0 {
 		meta["tool_calls_count"] = strconv.Itoa(parsed.ToolCount)
@@ -442,37 +454,90 @@ func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessi
 	return args
 }
 
-func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, agentName, cwd string) (resumeID, sessionDir, migratedLegacyKey string, err error) {
+type preparedSession struct {
+	resumeID          string
+	sessionDir        string
+	migratedLegacyKey string
+	rotatedFromID     string
+}
+
+func resolveInstructionsHash(ctx context.Context, req sdk.DispatchRequest) string {
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		return sdk.ComputeInstructionsHash(req.SystemPrompt)
+	}
+	if req.Metadata != nil {
+		if h := strings.TrimSpace(req.Metadata[sdk.MetaKeyInstructionsHash]); h != "" {
+			return h
+		}
+	}
+	if h := sdk.InstructionsHashFromContext(ctx); h != "" {
+		return h
+	}
+	return sdk.ComputeInstructionsHash("")
+}
+
+func shortHash(h string) string {
+	if len(h) <= 12 {
+		return h
+	}
+	return h[:12]
+}
+
+func (e *Executor) recordSessionRotation(ctx context.Context, sessionKey, agentName, requestID, oldSessionID, oldHash, newHash string) {
+	logger.Info(ctx, "invalidating stale pi session after instructions hash change",
+		zap.String("session_key", sessionKey),
+		zap.String("agent", agentName),
+		zap.String("old_session_id", oldSessionID),
+		zap.String("old_instructions_hash", shortHash(oldHash)),
+		zap.String("new_instructions_hash", shortHash(newHash)),
+	)
+	if as, ok := e.sessions.(store.AuditStore); ok && !store.IsNil(as) {
+		reqID := firstNonEmpty(logger.RequestIDFromContext(ctx), requestID)
+		if err := as.RecordAudit(ctx, store.AuditEntry{
+			RequestID: reqID,
+			Actor:     firstNonEmpty(agentName, "system"),
+			Action:    "session.rotate",
+			Target:    sessionKey,
+			Status:    "rotated",
+			Summary: fmt.Sprintf("rotated session_id=%s on instructions_hash change (%s -> %s)",
+				oldSessionID, shortHash(oldHash), shortHash(newHash)),
+		}); err != nil {
+			logger.Warn(ctx, "failed recording session rotation audit entry", zap.Error(err))
+		}
+	}
+}
+
+func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, agentName, cwd, instructionsHash, requestID string) (preparedSession, error) {
 	if sessionKey == "" {
-		return "", "", "", nil
+		return preparedSession{}, nil
 	}
 	baseDir := strings.TrimSpace(e.cfg.SessionDir)
 	if baseDir == "" {
 		baseDir = filepath.Join(e.workspaceRoot, "data", "pi-sessions")
 	}
-	sessionDir = filepath.Join(baseDir, sanitizeDirSegment(agentName))
+	sessionDir := filepath.Join(baseDir, sanitizeDirSegment(agentName))
 	if mkErr := os.MkdirAll(sessionDir, 0o750); mkErr != nil {
-		return "", "", "", errcode.ErrInternal.WithMsg("failed creating pi session directory").Wrap(mkErr)
+		return preparedSession{}, errcode.ErrInternal.WithMsg("failed creating pi session directory").Wrap(mkErr)
 	}
 	if e.sessions == nil {
-		return "", sessionDir, "", nil
+		return preparedSession{sessionDir: sessionDir}, nil
 	}
 	lookupKey := sessionKey
 	existing, found, getErr := e.sessions.GetSession(ctx, sessionKey)
 	if getErr != nil {
-		return "", "", "", getErr
+		return preparedSession{}, getErr
 	}
 	if !found && legacyKey != "" && legacyKey != sessionKey {
 		existing, found, getErr = e.sessions.GetSession(ctx, legacyKey)
 		if getErr != nil {
-			return "", "", "", getErr
+			return preparedSession{}, getErr
 		}
 		if found {
 			lookupKey = legacyKey
 		}
 	}
 	if !found {
-		return "", sessionDir, "", nil
+		return preparedSession{sessionDir: sessionDir}, nil
 	}
 	ttl := e.cfg.SessionTTLDuration()
 	expired := false
@@ -481,14 +546,29 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, ag
 			expired = true
 		}
 	}
-	if expired || (existing.CWD != "" && cwd != "" && existing.CWD != cwd) {
+	cwdChanged := existing.CWD != "" && cwd != "" && existing.CWD != cwd
+	instructionsChanged := existing.InstructionsHash != "" && instructionsHash != "" && existing.InstructionsHash != instructionsHash
+	if expired || cwdChanged || instructionsChanged {
 		_ = e.sessions.DeleteSession(ctx, lookupKey)
-		return "", sessionDir, "", nil
+		var rotatedFromID string
+		if !expired && !cwdChanged && instructionsChanged {
+			rotatedFromID = existing.SessionID
+			e.recordSessionRotation(ctx, lookupKey, agentName, requestID, existing.SessionID, existing.InstructionsHash, instructionsHash)
+		}
+		return preparedSession{
+			sessionDir:    sessionDir,
+			rotatedFromID: rotatedFromID,
+		}, nil
 	}
+	var migratedLegacyKey string
 	if lookupKey != sessionKey {
 		migratedLegacyKey = lookupKey
 	}
-	return existing.SessionID, sessionDir, migratedLegacyKey, nil
+	return preparedSession{
+		resumeID:          existing.SessionID,
+		sessionDir:        sessionDir,
+		migratedLegacyKey: migratedLegacyKey,
+	}, nil
 }
 
 func (e *Executor) resolveCWD(reqCWD string) string {

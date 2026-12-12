@@ -70,8 +70,15 @@ func TestEmbeddedMigrationsAndOpenValidation(t *testing.T) {
 	if len(files) < 2 || files[0] != "001_schema.sql" || files[1] != "002_deferred_lease.sql" {
 		t.Fatalf("unexpected embedded postgres migrations: %v", files)
 	}
-	if files[len(files)-1] != "009_tasks_audit_fts.sql" {
-		t.Fatalf("expected latest postgres migration 009_tasks_audit_fts.sql, got %v", files)
+	if files[len(files)-1] != "010_sessions_instructions_hash.sql" {
+		t.Fatalf("expected latest postgres migration 010_sessions_instructions_hash.sql, got %v", files)
+	}
+	rawMig, readErr := embeddedMigrationsFS.ReadFile("sql/migrations/010_sessions_instructions_hash.sql")
+	if readErr != nil {
+		t.Fatalf("read 010_sessions_instructions_hash.sql: %v", readErr)
+	}
+	if !strings.Contains(string(rawMig), "ADD COLUMN IF NOT EXISTS instructions_hash TEXT NOT NULL DEFAULT ''") {
+		t.Fatalf("expected idempotent instructions_hash migration, got %q", string(rawMig))
 	}
 
 	ctx := context.Background()

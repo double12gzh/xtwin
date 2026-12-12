@@ -12,13 +12,14 @@ import (
 
 // AgentSession persists the mapping between an IM/CLI conversation thread and a stateful executor session.
 type AgentSession struct {
-	SessionKey string `json:"session_key"`
-	Executor   string `json:"executor"`
-	AgentName  string `json:"agent_name"`
-	SessionID  string `json:"session_id"`
-	CWD        string `json:"cwd"`
-	TurnCount  int    `json:"turn_count"`
-	UpdatedAt  string `json:"updated_at"`
+	SessionKey       string `json:"session_key"`
+	Executor         string `json:"executor"`
+	AgentName        string `json:"agent_name"`
+	SessionID        string `json:"session_id"`
+	CWD              string `json:"cwd"`
+	InstructionsHash string `json:"instructions_hash,omitempty"`
+	TurnCount        int    `json:"turn_count"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 const sessionsMigrationErrMsg = "agent_sessions migration failed"
@@ -39,18 +40,25 @@ func (s *Store) migrateSessions(ctx context.Context) error {
 }
 
 func migrateSessionsTx(ctx context.Context, tx *sql.Tx) error {
-	return execEmbeddedMigrationTx(ctx, tx, migrationSessions, sessionsMigrationErrMsg)
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationSessions, sessionsMigrationErrMsg); err != nil {
+		return err
+	}
+	if err := execEmbeddedMigrationTx(ctx, tx, migrationSessionsInstructionsHash, sessionsMigrationErrMsg); err != nil {
+		return err
+	}
+	return ensureColumnTx(ctx, tx, "agent_sessions", "instructions_hash", "TEXT NOT NULL DEFAULT ''")
 }
 
 func agentSessionFromSQLC(row sqlcgen.AgentSession) AgentSession {
 	return AgentSession{
-		SessionKey: row.SessionKey,
-		Executor:   row.Executor,
-		AgentName:  row.AgentName,
-		SessionID:  row.SessionID,
-		CWD:        row.Cwd,
-		TurnCount:  int(row.TurnCount),
-		UpdatedAt:  row.UpdatedAt,
+		SessionKey:       row.SessionKey,
+		Executor:         row.Executor,
+		AgentName:        row.AgentName,
+		SessionID:        row.SessionID,
+		CWD:              row.Cwd,
+		InstructionsHash: row.InstructionsHash,
+		TurnCount:        int(row.TurnCount),
+		UpdatedAt:        row.UpdatedAt,
 	}
 }
 
@@ -73,12 +81,13 @@ func (s *Store) UpsertSession(ctx context.Context, sess AgentSession) error {
 		now = sess.UpdatedAt
 	}
 	err := s.q().UpsertAgentSession(ctx, sqlcgen.UpsertAgentSessionParams{
-		SessionKey: strings.TrimSpace(sess.SessionKey),
-		Executor:   strings.TrimSpace(sess.Executor),
-		AgentName:  strings.TrimSpace(sess.AgentName),
-		SessionID:  strings.TrimSpace(sess.SessionID),
-		Cwd:        strings.TrimSpace(sess.CWD),
-		UpdatedAt:  now,
+		SessionKey:       strings.TrimSpace(sess.SessionKey),
+		Executor:         strings.TrimSpace(sess.Executor),
+		AgentName:        strings.TrimSpace(sess.AgentName),
+		SessionID:        strings.TrimSpace(sess.SessionID),
+		Cwd:              strings.TrimSpace(sess.CWD),
+		InstructionsHash: strings.TrimSpace(sess.InstructionsHash),
+		UpdatedAt:        now,
 	})
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)

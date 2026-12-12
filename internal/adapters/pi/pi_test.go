@@ -704,3 +704,207 @@ func TestPiIsolatesMCPToolsAndBindsTaskWithHMACToken(t *testing.T) {
 		t.Fatalf("expected freshly minted %s starting with %q, got %q", envCallerToken, callerTokenPrefix, tok)
 	}
 }
+
+func TestPiInstructionsHashReuseAndRotation(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	runner := &stubRunner{}
+	ex := New(config.PiExecutorConfig{
+		Enabled:    true,
+		CLIBin:     "pi",
+		SessionDir: filepath.Join(wsDir, "data", "pi-sessions"),
+	}, wsDir, st)
+	ex.runner = runner
+
+	runWithStream := func(req sdk.DispatchRequest, sessionID string) sdk.DispatchResult {
+		runner.mu.Lock()
+		runner.stream = strings.Join([]string{
+			`{"type":"session","version":3,"id":"` + sessionID + `","cwd":"` + wsDir + `"}`,
+			`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}]}}`,
+			`{"type":"agent_settled","aborted":false}`,
+		}, "\n") + "\n"
+		runner.mu.Unlock()
+		res, execErr := ex.Execute(ctx, req)
+		if execErr != nil {
+			t.Fatalf("Execute(%s) failed: %v", req.RequestID, execErr)
+		}
+		return res
+	}
+
+	// Turn 1: initial instructions persist sess-v1 and normalized hash.
+	soulV1 := "You are Dev Agent.\nVerify all tests."
+	wantHashV1 := sdk.ComputeInstructionsHash(soulV1)
+	res1 := runWithStream(sdk.DispatchRequest{
+		RequestID:      "req-ih-1",
+		AgentName:      "dev",
+		Channel:        "feishu",
+		ThreadID:       "th-ih-1",
+		CWD:            wsDir,
+		SystemPrompt:   soulV1,
+		RenderedPrompt: "check 1",
+	}, "sess-v1")
+	if res1.ExternalID != "sess-v1" || res1.Metadata[sdk.MetaKeyInstructionsHash] != wantHashV1 {
+		t.Fatalf("unexpected Turn 1 result: %+v", res1)
+	}
+	if res1.Metadata["session_rotated"] != "" {
+		t.Fatalf("did not expect session_rotated on Turn 1, got %+v", res1.Metadata)
+	}
+
+	// Turn 2: CRLF/whitespace-equivalent instructions reuse sess-v1.
+	res2 := runWithStream(sdk.DispatchRequest{
+		RequestID:      "req-ih-2",
+		AgentName:      "dev",
+		Channel:        "feishu",
+		ThreadID:       "th-ih-1",
+		CWD:            wsDir,
+		SystemPrompt:   "  You are Dev Agent.\r\nVerify all tests.  \n",
+		RenderedPrompt: "check 2",
+	}, "sess-v1")
+	if res2.ExternalID != "sess-v1" || res2.Metadata["session_rotated"] != "" {
+		t.Fatalf("expected sess-v1 reuse on equivalent instructions, got %+v", res2)
+	}
+	if !slices.Contains(runner.calls[1].Args, "--session-id") || !slices.Contains(runner.calls[1].Args, "sess-v1") {
+		t.Fatalf("expected --session-id sess-v1 on Turn 2, got %v", runner.calls[1].Args)
+	}
+
+	// Turn 3: modified instructions invalidate sess-v1, rotate to sess-v2, and record audit.
+	soulV2 := "You are Dev Agent.\nVerify all tests and lint."
+	wantHashV2 := sdk.ComputeInstructionsHash(soulV2)
+	res3 := runWithStream(sdk.DispatchRequest{
+		RequestID:      "req-ih-3",
+		AgentName:      "dev",
+		Channel:        "feishu",
+		ThreadID:       "th-ih-1",
+		CWD:            wsDir,
+		SystemPrompt:   soulV2,
+		RenderedPrompt: "check 3",
+	}, "sess-v2")
+	if res3.ExternalID != "sess-v2" {
+		t.Fatalf("expected new session sess-v2 after rotation, got %q", res3.ExternalID)
+	}
+	if res3.Metadata["session_rotated"] != "true" || res3.Metadata["previous_session_id"] != "sess-v1" {
+		t.Fatalf("expected rotation metadata on Turn 3, got %+v", res3.Metadata)
+	}
+	if slices.Contains(runner.calls[2].Args, "sess-v1") || slices.Contains(runner.calls[2].Args, "--session-id") {
+		t.Fatalf("stale sess-v1 must not be resumed on Turn 3: %v", runner.calls[2].Args)
+	}
+	sessKey := BuildSessionKey(sdk.DispatchRequest{Channel: "feishu", ThreadID: "th-ih-1", AgentName: "dev"})
+	stored, found, err := st.GetSession(ctx, sessKey)
+	if err != nil || !found || stored.SessionID != "sess-v2" || stored.InstructionsHash != wantHashV2 {
+		t.Fatalf("unexpected persisted session after rotation: %+v found=%v err=%v", stored, found, err)
+	}
+	audits, err := st.QueryAudits(ctx, store.AuditFilter{Action: "session.rotate", Target: sessKey, Limit: 10})
+	if err != nil || len(audits) != 1 || audits[0].Status != "rotated" || !strings.Contains(audits[0].Summary, "sess-v1") {
+		t.Fatalf("expected 1 session.rotate audit entry referencing sess-v1, got %+v err=%v", audits, err)
+	}
+
+	// Turn 4: unchanged v2 instructions reuse sess-v2.
+	res4 := runWithStream(sdk.DispatchRequest{
+		RequestID:      "req-ih-4",
+		AgentName:      "dev",
+		Channel:        "feishu",
+		ThreadID:       "th-ih-1",
+		CWD:            wsDir,
+		SystemPrompt:   soulV2,
+		RenderedPrompt: "check 4",
+	}, "sess-v2")
+	if res4.ExternalID != "sess-v2" || res4.Metadata["session_rotated"] != "" {
+		t.Fatalf("expected sess-v2 reuse on Turn 4, got %+v", res4)
+	}
+	if !slices.Contains(runner.calls[3].Args, "--session-id") || !slices.Contains(runner.calls[3].Args, "sess-v2") {
+		t.Fatalf("expected --session-id sess-v2 on Turn 4, got %v", runner.calls[3].Args)
+	}
+}
+
+func TestPiLegacyEmptyInstructionsHashBackwardCompatible(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sessKey := "pi:cli:th-legacy:dev"
+	if err := st.UpsertSession(ctx, store.AgentSession{
+		SessionKey:       sessKey,
+		Executor:         "pi",
+		AgentName:        "dev",
+		SessionID:        "sess-legacy-1",
+		CWD:              wsDir,
+		InstructionsHash: "",
+	}); err != nil {
+		t.Fatalf("seed legacy session: %v", err)
+	}
+
+	runner := &stubRunner{
+		stream: strings.Join([]string{
+			`{"type":"session","version":3,"id":"sess-legacy-1","cwd":"` + wsDir + `"}`,
+			`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}]}}`,
+			`{"type":"agent_settled","aborted":false}`,
+		}, "\n") + "\n",
+	}
+	ex := New(config.PiExecutorConfig{
+		Enabled:    true,
+		CLIBin:     "pi",
+		SessionDir: filepath.Join(wsDir, "data", "pi-sessions"),
+	}, wsDir, st)
+	ex.runner = runner
+
+	// Turn 1 against legacy empty instructions_hash row must reuse sess-legacy-1 and backfill hash.
+	res1, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-leg-1",
+		AgentName:      "dev",
+		Channel:        "cli",
+		ThreadID:       "th-legacy",
+		CWD:            wsDir,
+		SystemPrompt:   "Legacy SOUL v1",
+		RenderedPrompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 Execute failed: %v", err)
+	}
+	if res1.Metadata["session_rotated"] != "" {
+		t.Fatalf("legacy empty hash must not spuriously rotate, got %+v", res1.Metadata)
+	}
+	if !slices.Contains(runner.calls[0].Args, "--session-id") || !slices.Contains(runner.calls[0].Args, "sess-legacy-1") {
+		t.Fatalf("expected legacy session sess-legacy-1 reused, got %v", runner.calls[0].Args)
+	}
+	stored, found, err := st.GetSession(ctx, sessKey)
+	if err != nil || !found || stored.InstructionsHash != sdk.ComputeInstructionsHash("Legacy SOUL v1") {
+		t.Fatalf("expected instructions_hash backfilled on legacy session, got %+v found=%v err=%v", stored, found, err)
+	}
+
+	// Turn 2 with changed instructions now invalidates sess-legacy-1.
+	runner.mu.Lock()
+	runner.stream = strings.Join([]string{
+		`{"type":"session","version":3,"id":"sess-new-2","cwd":"` + wsDir + `"}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok2"}]}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+	runner.mu.Unlock()
+	res2, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-leg-2",
+		AgentName:      "dev",
+		Channel:        "cli",
+		ThreadID:       "th-legacy",
+		CWD:            wsDir,
+		SystemPrompt:   "Updated SOUL v2",
+		RenderedPrompt: "hi again",
+	})
+	if err != nil {
+		t.Fatalf("Turn 2 Execute failed: %v", err)
+	}
+	if res2.ExternalID != "sess-new-2" || res2.Metadata["session_rotated"] != "true" {
+		t.Fatalf("expected rotation after backfilled hash changed, got %+v", res2)
+	}
+	if slices.Contains(runner.calls[1].Args, "sess-legacy-1") {
+		t.Fatalf("expected stale sess-legacy-1 dropped on Turn 2, got %v", runner.calls[1].Args)
+	}
+}

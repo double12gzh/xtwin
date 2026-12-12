@@ -33,7 +33,7 @@ func (q *Queries) DeleteAgentSessionsByPrefix(ctx context.Context, length interf
 }
 
 const getAgentSession = `-- name: GetAgentSession :one
-SELECT session_key, executor, agent_name, session_id, cwd, turn_count, updated_at
+SELECT session_key, executor, agent_name, session_id, cwd, turn_count, updated_at, instructions_hash
 FROM agent_sessions
 WHERE session_key = ?
 `
@@ -49,12 +49,13 @@ func (q *Queries) GetAgentSession(ctx context.Context, sessionKey string) (Agent
 		&i.Cwd,
 		&i.TurnCount,
 		&i.UpdatedAt,
+		&i.InstructionsHash,
 	)
 	return i, err
 }
 
 const listAgentSessions = `-- name: ListAgentSessions :many
-SELECT session_key, executor, agent_name, session_id, cwd, turn_count, updated_at
+SELECT session_key, executor, agent_name, session_id, cwd, turn_count, updated_at, instructions_hash
 FROM agent_sessions
 ORDER BY updated_at DESC
 LIMIT ?
@@ -77,6 +78,7 @@ func (q *Queries) ListAgentSessions(ctx context.Context, limit int64) ([]AgentSe
 			&i.Cwd,
 			&i.TurnCount,
 			&i.UpdatedAt,
+			&i.InstructionsHash,
 		); err != nil {
 			return nil, err
 		}
@@ -92,24 +94,26 @@ func (q *Queries) ListAgentSessions(ctx context.Context, limit int64) ([]AgentSe
 }
 
 const upsertAgentSession = `-- name: UpsertAgentSession :exec
-INSERT INTO agent_sessions (session_key, executor, agent_name, session_id, cwd, turn_count, updated_at)
-VALUES (?, ?, ?, ?, ?, 1, ?)
+INSERT INTO agent_sessions (session_key, executor, agent_name, session_id, cwd, instructions_hash, turn_count, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, 1, ?)
 ON CONFLICT(session_key) DO UPDATE SET
 	executor = excluded.executor,
 	agent_name = excluded.agent_name,
 	session_id = excluded.session_id,
 	cwd = excluded.cwd,
+	instructions_hash = excluded.instructions_hash,
 	turn_count = agent_sessions.turn_count + 1,
 	updated_at = excluded.updated_at
 `
 
 type UpsertAgentSessionParams struct {
-	SessionKey string
-	Executor   string
-	AgentName  string
-	SessionID  string
-	Cwd        string
-	UpdatedAt  string
+	SessionKey       string
+	Executor         string
+	AgentName        string
+	SessionID        string
+	Cwd              string
+	InstructionsHash string
+	UpdatedAt        string
 }
 
 func (q *Queries) UpsertAgentSession(ctx context.Context, arg UpsertAgentSessionParams) error {
@@ -119,6 +123,7 @@ func (q *Queries) UpsertAgentSession(ctx context.Context, arg UpsertAgentSession
 		arg.AgentName,
 		arg.SessionID,
 		arg.Cwd,
+		arg.InstructionsHash,
 		arg.UpdatedAt,
 	)
 	return err

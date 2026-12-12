@@ -13,13 +13,14 @@ import (
 
 func agentSessionFromSQLC(row sqlcgen.AgentSession) store.AgentSession {
 	return store.AgentSession{
-		SessionKey: row.SessionKey,
-		Executor:   row.Executor,
-		AgentName:  row.AgentName,
-		SessionID:  row.SessionID,
-		CWD:        row.Cwd,
-		TurnCount:  int(row.TurnCount),
-		UpdatedAt:  row.UpdatedAt,
+		SessionKey:       row.SessionKey,
+		Executor:         row.Executor,
+		AgentName:        row.AgentName,
+		SessionID:        row.SessionID,
+		CWD:              row.Cwd,
+		InstructionsHash: row.InstructionsHash,
+		TurnCount:        int(row.TurnCount),
+		UpdatedAt:        row.UpdatedAt,
 	}
 }
 
@@ -42,12 +43,13 @@ func (s *Store) UpsertSession(ctx context.Context, sess store.AgentSession) erro
 		now = sess.UpdatedAt
 	}
 	if err := s.queries.UpsertAgentSession(ctx, sqlcgen.UpsertAgentSessionParams{
-		SessionKey: strings.TrimSpace(sess.SessionKey),
-		Executor:   strings.TrimSpace(sess.Executor),
-		AgentName:  strings.TrimSpace(sess.AgentName),
-		SessionID:  strings.TrimSpace(sess.SessionID),
-		Cwd:        strings.TrimSpace(sess.CWD),
-		UpdatedAt:  now,
+		SessionKey:       strings.TrimSpace(sess.SessionKey),
+		Executor:         strings.TrimSpace(sess.Executor),
+		AgentName:        strings.TrimSpace(sess.AgentName),
+		SessionID:        strings.TrimSpace(sess.SessionID),
+		Cwd:              strings.TrimSpace(sess.CWD),
+		InstructionsHash: strings.TrimSpace(sess.InstructionsHash),
+		UpdatedAt:        now,
 	}); err != nil {
 		return errcode.ErrInternal.Wrap(err)
 	}

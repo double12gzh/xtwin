@@ -287,28 +287,30 @@ func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Reposito
 	}
 
 	if err := repo.UpsertSession(ctx, store.AgentSession{
-		SessionKey: "feishu:thread-1:dev",
-		Executor:   "pi",
-		AgentName:  "dev",
-		SessionID:  "sess-1",
-		CWD:        "/tmp",
+		SessionKey:       "feishu:thread-1:dev",
+		Executor:         "pi",
+		AgentName:        "dev",
+		SessionID:        "sess-1",
+		CWD:              "/tmp",
+		InstructionsHash: "hash-v1",
 	}); err != nil {
 		t.Fatalf("UpsertSession 1 failed: %v", err)
 	}
 	if err := repo.UpsertSession(ctx, store.AgentSession{
-		SessionKey: "feishu:thread-1:dev",
-		Executor:   "pi",
-		AgentName:  "dev",
-		SessionID:  "sess-2",
-		CWD:        "/tmp",
+		SessionKey:       "feishu:thread-1:dev",
+		Executor:         "pi",
+		AgentName:        "dev",
+		SessionID:        "sess-2",
+		CWD:              "/tmp",
+		InstructionsHash: "hash-v2",
 	}); err != nil {
 		t.Fatalf("UpsertSession 2 failed: %v", err)
 	}
 	sess, found, err := repo.GetSession(ctx, "feishu:thread-1:dev")
-	if err != nil || !found || sess.TurnCount != 2 || sess.SessionID != "sess-2" {
+	if err != nil || !found || sess.TurnCount != 2 || sess.SessionID != "sess-2" || sess.InstructionsHash != "hash-v2" {
 		t.Fatalf("unexpected session: %+v found=%v err=%v", sess, found, err)
 	}
-	if list, err := repo.ListSessions(ctx, 10); err != nil || len(list) == 0 {
+	if list, err := repo.ListSessions(ctx, 10); err != nil || len(list) == 0 || list[0].InstructionsHash != "hash-v2" {
 		t.Fatalf("ListSessions failed: %+v err=%v", list, err)
 	}
 	deleted, err := repo.DeleteSessionsByThread(ctx, "feishu", "thread-1")

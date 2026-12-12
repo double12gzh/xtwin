@@ -504,6 +504,8 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	}
 
 	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
+	instructionsHash := sdk.ComputeInstructionsHash(systemPrompt)
+	reqMeta[sdk.MetaKeyInstructionsHash] = instructionsHash
 	req := sdk.DispatchRequest{
 		RequestID:        ev.RequestID,
 		AgentName:        route.AgentName,
@@ -527,7 +529,8 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	)
 
 	interactiveExec := execrt.IsInteractiveExecution(ctx) && !guard.IsDeferredReplayContext(ctx)
-	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
+	execCtx := sdk.WithInstructionsHash(sdk.WithAgentName(ctx, route.AgentName), instructionsHash)
+	dispRes, err := e.executeWithSubprocessBudget(execCtx, execImpl, req, interactiveExec)
 	if err != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)}
