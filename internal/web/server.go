@@ -59,6 +59,7 @@ const (
 	routeV1KBSync           = "/api/v1/kb/sync"
 	routeV1KBLint           = "/api/v1/kb/lint"
 	routeV1KBDrafts         = "/api/v1/kb/drafts"
+	routeV1RuntimeDrain     = "/api/v1/runtime/drain"
 	jsonKeyVaultID          = "vault_id"
 	queryParamVault         = "vault"
 
@@ -96,17 +97,26 @@ type ServerStore interface {
 	store.CausalTraceStore
 }
 
+// DrainTriggerRequest carries parsed parameters from POST /api/v1/runtime/drain.
+type DrainTriggerRequest struct {
+	Reason         string
+	DrainTimeout   time.Duration
+	ExitOnComplete bool
+	Actor          string
+}
+
 // Options bundles runtime dependencies injected into the embedded Web Console server.
 type Options struct {
-	Addr         string
-	AuthTokenEnv string
-	Config       *config.Config
-	Store        ServerStore
-	Host         *pluginhost.Host
-	Engine       *kernel.Engine
-	Dispatcher   *execrt.IngressDispatcher
-	Tools        sdk.ToolProvider
-	Scheduler    *scheduler.Runner
+	Addr           string
+	AuthTokenEnv   string
+	Config         *config.Config
+	Store          ServerStore
+	Host           *pluginhost.Host
+	Engine         *kernel.Engine
+	Dispatcher     *execrt.IngressDispatcher
+	Tools          sdk.ToolProvider
+	Scheduler      *scheduler.Runner
+	OnDrainTrigger func(req DrainTriggerRequest)
 }
 
 // Server exposes the embedded Web UI and structured JSON control-plane API.
@@ -319,6 +329,8 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/why/{ref}", s.handleWhyTrace)
 	apiMux.HandleFunc("POST /api/v1/route/dry-run", s.handleRouteDryRun)
 	apiMux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
+	apiMux.HandleFunc("GET "+routeV1RuntimeDrain, s.handleRuntimeDrainGet)
+	apiMux.HandleFunc("POST "+routeV1RuntimeDrain, s.handleRuntimeDrainPost)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 

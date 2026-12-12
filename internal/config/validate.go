@@ -84,6 +84,9 @@ func (c *Config) Validate() error {
 	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
 		return err
 	}
+	if err := validatePositiveDuration("serve.drain_timeout", c.Serve.DrainTimeout); err != nil {
+		return err
+	}
 	for i, raw := range c.Scheduler.SLAReminderIntervals {
 		field := fmt.Sprintf("scheduler.sla_reminder_intervals[%d]", i)
 		if strings.TrimSpace(raw) == "" {

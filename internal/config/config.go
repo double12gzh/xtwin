@@ -512,7 +512,20 @@ const (
 	defaultVisionMaxImages               = 3
 	defaultVisionMaxImageBytes           = int64(6 * 1024 * 1024)
 	defaultVisionTimeout                 = 15 * time.Second
+	// DefaultServeDrainTimeout is the default graceful maintenance/shutdown drain window for `xtwin serve`.
+	DefaultServeDrainTimeout = 20 * time.Second
 )
+
+// ServeConfig configures `xtwin serve` daemon lifecycle and maintenance draining behavior.
+type ServeConfig struct {
+	DrainTimeout      string `json:"drain_timeout,omitempty" yaml:"drain_timeout,omitempty"`
+	MaintenanceNotice string `json:"maintenance_notice,omitempty" yaml:"maintenance_notice,omitempty"`
+}
+
+// DrainTimeoutDuration parses ServeConfig.DrainTimeout with a 20s fallback.
+func (s ServeConfig) DrainTimeoutDuration() time.Duration {
+	return ParseDurationOr(s.DrainTimeout, DefaultServeDrainTimeout)
+}
 
 // Stage-2 IntentClassifier HTTP protocol constants.
 const (
@@ -802,6 +815,7 @@ type Config struct {
 	Outbox        OutboxConfig                `json:"outbox,omitempty" yaml:"outbox,omitempty"`
 	Knowledge     KnowledgeConfig             `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
 	Security      SecurityConfig              `json:"security,omitempty" yaml:"security,omitempty"`
+	Serve         ServeConfig                 `json:"serve,omitempty" yaml:"serve,omitempty"`
 	Web           WebConfig                   `json:"web,omitempty" yaml:"web,omitempty"`
 	Budget        BudgetConfig                `json:"budget,omitempty" yaml:"budget,omitempty"`
 	Repos         map[string]RepoConfig       `json:"repos,omitempty" yaml:"repos,omitempty"`

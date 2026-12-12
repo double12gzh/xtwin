@@ -12,6 +12,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/doctor"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -107,7 +108,112 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"realtime_events":              s.eventsHub != nil,
 		"http_request_duration_p50_ms": p50MS,
 		"http_request_duration_p95_ms": p95MS,
+		"drain":                        s.currentDrainStatus(),
 		"version":                      version.Get(),
+	})
+}
+
+func (s *Server) currentDrainStatus() execrt.DrainStatus {
+	if s.opts.Dispatcher == nil {
+		return execrt.DrainStatus{}
+	}
+	return s.opts.Dispatcher.DrainStatus()
+}
+
+func (s *Server) handleRuntimeDrainGet(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"dispatcher_attached":      s.opts.Dispatcher != nil,
+		"drain":                    s.currentDrainStatus(),
+		"configured_drain_timeout": s.opts.Config.Serve.DrainTimeoutDuration().String(),
+	})
+}
+
+func (s *Server) handleRuntimeDrainPost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.opts.Dispatcher == nil {
+		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrConfigInvalid.WithMsg("ingress dispatcher is not initialized"))
+		return
+	}
+	var req struct {
+		Draining       *bool  `json:"draining"`
+		Reason         string `json:"reason"`
+		DrainTimeout   string `json:"drain_timeout"`
+		ExitOnComplete *bool  `json:"exit_on_complete"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeFail(ctx, w, http.StatusBadRequest, err)
+		return
+	}
+
+	actor := s.principalFromRequest(r)
+	draining := true
+	if req.Draining != nil {
+		draining = *req.Draining
+	}
+	if !draining {
+		cur := s.opts.Dispatcher.DrainStatus()
+		if cur.QueuesClosed {
+			writeFail(ctx, w, http.StatusConflict, errcode.ErrGateBlocked.WithMsg("cannot resume from terminal shutdown drain"))
+			return
+		}
+		s.opts.Dispatcher.SetDraining(false)
+		_ = s.opts.Store.RecordAudit(ctx, store.AuditEntry{
+			RequestID: logger.RequestIDFromContext(ctx),
+			Actor:     actor,
+			Action:    "runtime.drain_cancel",
+			Target:    "serve",
+			Status:    "ok",
+			Summary:   "cancelled maintenance drain mode via web console",
+		})
+		writeJSON(ctx, w, http.StatusOK, map[string]any{
+			"status": "active",
+			"drain":  s.opts.Dispatcher.DrainStatus(),
+		})
+		return
+	}
+
+	timeout := s.opts.Config.Serve.DrainTimeoutDuration()
+	if rawTimeout := strings.TrimSpace(req.DrainTimeout); rawTimeout != "" {
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			writeFail(ctx, w, http.StatusBadRequest, errcode.ErrParamInvalid.WithMsg("drain_timeout must be a positive duration"))
+			return
+		}
+		timeout = d
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "web:" + actor
+	}
+	exitOnComplete := true
+	if req.ExitOnComplete != nil {
+		exitOnComplete = *req.ExitOnComplete
+	}
+
+	s.opts.Dispatcher.EnterMaintenance(reason, time.Now().UTC().Add(timeout))
+	st := s.opts.Dispatcher.DrainStatus()
+	_ = s.opts.Store.RecordAudit(ctx, store.AuditEntry{
+		RequestID: logger.RequestIDFromContext(ctx),
+		Actor:     actor,
+		Action:    "runtime.drain",
+		Target:    "serve",
+		Status:    "ok",
+		Summary:   fmt.Sprintf("reason=%s drain_timeout=%s exit_on_complete=%v in_flight=%d", logger.RedactSecrets(reason), timeout, exitOnComplete, st.InFlight),
+	})
+	if s.opts.OnDrainTrigger != nil && exitOnComplete {
+		s.opts.OnDrainTrigger(DrainTriggerRequest{
+			Reason:         reason,
+			DrainTimeout:   timeout,
+			ExitOnComplete: exitOnComplete,
+			Actor:          actor,
+		})
+	}
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"status":                   "draining",
+		"drain":                    st,
+		"configured_drain_timeout": timeout.String(),
+		"exit_on_complete":         exitOnComplete,
 	})
 }
 
@@ -133,6 +239,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := s.principalFromRequest(r)
+	if s.opts.Dispatcher != nil && s.opts.Dispatcher.IsDraining() {
+		lane := execrt.ClassifyEventLane(s.opts.Engine.Router(), sdk.Event{
+			Channel: "web",
+			ActorID: actor,
+			Kind:    "message",
+			Text:    req.Text,
+		})
+		if lane == execrt.LaneWork {
+			writeFail(ctx, w, httpStatusForError(errcode.ErrGateBlocked), errcode.ErrGateBlocked.WithMsg(s.opts.Dispatcher.MaintenanceMessage()))
+			return
+		}
+	}
 	if s.isTrustedControlPlane(actor) {
 		ctx = kernel.WithTrustedControlPlane(ctx)
 	}

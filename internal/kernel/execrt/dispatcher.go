@@ -3,6 +3,7 @@ package execrt
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -57,7 +58,13 @@ const (
 	defaultDeferredOverflowTTL      = 24 * time.Hour
 	defaultDeferredOverflowMaxItems = 200
 	deferReasonDispatcherQueueFull  = "dispatcher_queue_full"
+	deferReasonMaintenanceDrain     = "maintenance_drain"
+	defaultMaintenanceNotifyTimeout = 3 * time.Second
+	defaultMaintenanceRejectMessage = "XTwin is currently upgrading/draining for maintenance and cannot accept new work right now; please retry shortly."
+	defaultMaintenanceDeferMessage  = "XTwin is currently upgrading/draining for maintenance; your request has been queued and will resume automatically after restart."
 )
+
+var errQueueWaitMaintenance = errors.New("ingress queue wait interrupted by maintenance draining")
 
 type preEnrichedContextKey struct{}
 
@@ -144,7 +151,25 @@ type IngressDispatcherOptions struct {
 	ThreadBatchWindow      time.Duration
 	ThreadBatchMaxMessages int
 	HasActiveThreadTask    func(ctx context.Context, channel, threadID string) bool
+	MaintenanceMessage     string
+	OnDrainReject          func(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, deferred bool, message string)
 	Handler                IngressHandlerFunc
+}
+
+// DrainStatus describes the maintenance/draining state and in-flight progress of an IngressDispatcher.
+type DrainStatus struct {
+	Draining            bool      `json:"draining"`
+	QueuesClosed        bool      `json:"queues_closed"`
+	Reason              string    `json:"reason,omitempty"`
+	StartedAt           time.Time `json:"started_at,omitzero"`
+	Deadline            time.Time `json:"deadline,omitzero"`
+	InFlight            int       `json:"in_flight"`
+	WorkInUse           int       `json:"work_in_use"`
+	WorkRegularLimit    int       `json:"work_regular_limit"`
+	WorkExpressLimit    int       `json:"work_express_limit"`
+	WorkWaitingExpress  int       `json:"work_waiting_express"`
+	RejectedDuringDrain int64     `json:"rejected_during_drain"`
+	DeferredDuringDrain int64     `json:"deferred_during_drain"`
 }
 
 type ingressLanePool struct {
@@ -372,15 +397,26 @@ type IngressDispatcher struct {
 	threadBatchWindow   time.Duration
 	threadBatchMax      int
 	hasActiveThreadTask func(ctx context.Context, channel, threadID string) bool
+	maintenanceMessage  string
+	onDrainReject       func(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, deferred bool, message string)
 	handler             IngressHandlerFunc
 
 	controlLane     *ingressLanePool
 	interactiveLane *ingressLanePool
 	work            *workPool
 
-	submitMu sync.Mutex
-	draining bool
-	drainCh  chan struct{}
+	submitMu            sync.Mutex
+	draining            bool
+	queuesClosed        bool
+	drainReason         string
+	drainStartedAt      time.Time
+	drainDeadline       time.Time
+	drainNotifyCh       chan struct{}
+	queuesClosedCh      chan struct{}
+	drainingFlag        atomic.Bool
+	queuesClosedFlag    atomic.Bool
+	rejectedDuringDrain atomic.Int64
+	deferredDuringDrain atomic.Int64
 
 	threadMu sync.Mutex
 	threads  map[string]*threadMailbox
@@ -388,9 +424,10 @@ type IngressDispatcher struct {
 	abortCtx    context.Context
 	abortCancel context.CancelFunc
 
-	workerWG   sync.WaitGroup
-	inFlight   sync.WaitGroup
-	fallbackID atomic.Uint64
+	workerWG      sync.WaitGroup
+	inFlight      sync.WaitGroup
+	inFlightCount atomic.Int64
+	fallbackID    atomic.Uint64
 }
 
 // NewIngressDispatcher constructs and starts worker pools for all three ingress lanes.
@@ -450,11 +487,14 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 		threadBatchWindow:   batchWindow,
 		threadBatchMax:      batchMax,
 		hasActiveThreadTask: opts.HasActiveThreadTask,
+		maintenanceMessage:  strings.TrimSpace(opts.MaintenanceMessage),
+		onDrainReject:       opts.OnDrainReject,
 		handler:             opts.Handler,
 		controlLane:         newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
 		interactiveLane:     newIngressLanePool(LaneInteractive, intWorkers, intQueue),
 		work:                newWorkPool(workWorkers, workExpressSlots, workQueue),
-		drainCh:             make(chan struct{}),
+		drainNotifyCh:       make(chan struct{}),
+		queuesClosedCh:      make(chan struct{}),
 		threads:             make(map[string]*threadMailbox),
 		abortCtx:            abortCtx,
 		abortCancel:         abortCancel,
@@ -529,11 +569,10 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 	}
 	ev.Channel = chName
 
-	if d.isDraining() {
-		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
-	}
-
 	laneKind := ClassifyEventLane(d.router, ev)
+	if handled, err := d.checkDrainBeforeEnqueue(ctx, channel, ev, laneKind); handled {
+		return err
+	}
 	humanPriority := d.isHumanPrioritySubmission(ctx, laneKind, ev)
 
 	var (
@@ -550,22 +589,33 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 	select {
 	case queueSem <- struct{}{}:
 	default:
-		if d.isDraining() {
-			return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+		if handled, err := d.checkDrainBeforeEnqueue(ctx, channel, ev, laneKind); handled {
+			return err
 		}
 		if d.deferred != nil {
 			return d.deferOverflowEvent(ctx, chName, ev)
 		}
 		if err := d.waitForQueueSlot(ctx, laneKind, queueSem); err != nil {
+			if errors.Is(err, errQueueWaitMaintenance) {
+				return d.handleDrainingWork(ctx, channel, ev)
+			}
 			return err
 		}
 	}
 
 	d.submitMu.Lock()
-	if d.draining {
+	if d.queuesClosed {
 		<-queueSem
 		d.submitMu.Unlock()
-		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+		if laneKind == LaneWork {
+			d.rejectedDuringDrain.Add(1)
+		}
+		return errcode.ErrGateBlocked.WithMsg(d.maintenanceRejectMessage())
+	}
+	if d.draining && laneKind == LaneWork {
+		<-queueSem
+		d.submitMu.Unlock()
+		return d.handleDrainingWork(ctx, channel, ev)
 	}
 
 	task := &ingressTask{
@@ -583,7 +633,7 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 		task.hasSeq = true
 	}
 
-	d.inFlight.Add(1)
+	d.addInFlight(1)
 	if laneKind == LaneWork {
 		d.work.push(task)
 	} else {
@@ -625,16 +675,117 @@ func (d *IngressDispatcher) isHumanPrioritySubmission(ctx context.Context, lane 
 	return false
 }
 
+// SetDraining toggles maintenance draining mode on the dispatcher without closing lane queues.
+// While draining is enabled, new LaneWork submissions are deferred or rejected with a maintenance
+// notice while already in-flight tasks complete and LaneControlRO/LaneInteractive remain responsive.
+// Calling SetDraining(false) has no effect after Drain() has permanently closed the lane queues.
+func (d *IngressDispatcher) SetDraining(draining bool) {
+	if d == nil {
+		return
+	}
+	var nudge bool
+	d.submitMu.Lock()
+	if draining {
+		d.enterDrainingLocked("maintenance", time.Time{})
+		nudge = !d.queuesClosed
+	} else if !d.queuesClosed && d.draining {
+		d.draining = false
+		d.drainingFlag.Store(false)
+		d.drainReason = ""
+		d.drainStartedAt = time.Time{}
+		d.drainDeadline = time.Time{}
+		d.drainNotifyCh = make(chan struct{})
+	}
+	d.submitMu.Unlock()
+	if nudge {
+		d.nudgeBatchTimers()
+	}
+}
+
+// EnterMaintenance enables maintenance draining mode with a human/system reason and optional deadline.
+func (d *IngressDispatcher) EnterMaintenance(reason string, deadline time.Time) {
+	if d == nil {
+		return
+	}
+	d.submitMu.Lock()
+	d.enterDrainingLocked(strings.TrimSpace(reason), deadline)
+	nudge := !d.queuesClosed
+	d.submitMu.Unlock()
+	if nudge {
+		d.nudgeBatchTimers()
+	}
+}
+
+func (d *IngressDispatcher) nudgeBatchTimers() {
+	d.threadMu.Lock()
+	for _, mb := range d.threads {
+		if mb.timer != nil {
+			mb.timer.Reset(0)
+		}
+	}
+	d.threadMu.Unlock()
+}
+
+// SetDrainDeadline updates the advertised drain deadline while draining is active.
+func (d *IngressDispatcher) SetDrainDeadline(deadline time.Time) {
+	if d == nil || deadline.IsZero() {
+		return
+	}
+	d.submitMu.Lock()
+	if d.draining {
+		d.drainDeadline = deadline.UTC()
+	}
+	d.submitMu.Unlock()
+}
+
+func (d *IngressDispatcher) enterDrainingLocked(reason string, deadline time.Time) {
+	if !d.draining {
+		d.draining = true
+		d.drainingFlag.Store(true)
+		d.drainStartedAt = time.Now().UTC()
+		if reason != "" {
+			d.drainReason = reason
+		}
+		if !deadline.IsZero() {
+			d.drainDeadline = deadline.UTC()
+		}
+		close(d.drainNotifyCh)
+		return
+	}
+	if reason != "" && d.drainReason == "" {
+		d.drainReason = reason
+	}
+	if !deadline.IsZero() {
+		d.drainDeadline = deadline.UTC()
+	}
+}
+
 // Drain rejects new submissions, closes lane queues, and waits for all in-flight tasks to finish or ctx.Done().
 func (d *IngressDispatcher) Drain(ctx context.Context) error {
 	if d == nil {
 		return nil
 	}
 
+	var (
+		deadline time.Time
+		doneCh   <-chan struct{}
+	)
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			deadline = dl
+		}
+		doneCh = ctx.Done()
+	}
+
 	d.submitMu.Lock()
-	if !d.draining {
-		d.draining = true
-		close(d.drainCh)
+	d.enterDrainingLocked("shutdown", time.Time{})
+	if d.drainDeadline.IsZero() && !deadline.IsZero() {
+		d.drainDeadline = deadline.UTC()
+	}
+	if !d.queuesClosed {
+		d.queuesClosed = true
+		d.queuesClosedFlag.Store(true)
+		close(d.queuesClosedCh)
 		close(d.controlLane.queue)
 		close(d.interactiveLane.queue)
 		d.work.closeDrain()
@@ -648,7 +799,7 @@ func (d *IngressDispatcher) Drain(ctx context.Context) error {
 	case <-done:
 		d.abortCancel()
 		return nil
-	case <-ctx.Done():
+	case <-doneCh:
 		d.abortCancel()
 		return ctx.Err()
 	}
@@ -661,7 +812,7 @@ func (d *IngressDispatcher) waitAndFlush(done chan struct{}) {
 	close(done)
 }
 
-// IsDraining reports whether Drain has been initiated on the dispatcher.
+// IsDraining reports whether maintenance draining or terminal Drain has been initiated on the dispatcher.
 func (d *IngressDispatcher) IsDraining() bool {
 	if d == nil {
 		return true
@@ -669,12 +820,133 @@ func (d *IngressDispatcher) IsDraining() bool {
 	return d.isDraining()
 }
 
+// InFlightCount returns the current number of queued, batching, or actively executing tasks.
+func (d *IngressDispatcher) InFlightCount() int {
+	if d == nil {
+		return 0
+	}
+	n := d.inFlightCount.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
+}
+
+// DrainStatus returns a point-in-time snapshot of maintenance draining state and in-flight work.
+func (d *IngressDispatcher) DrainStatus() DrainStatus {
+	if d == nil {
+		return DrainStatus{Draining: true, QueuesClosed: true}
+	}
+	d.submitMu.Lock()
+	st := DrainStatus{
+		Draining:            d.draining,
+		QueuesClosed:        d.queuesClosed,
+		Reason:              d.drainReason,
+		StartedAt:           d.drainStartedAt,
+		Deadline:            d.drainDeadline,
+		InFlight:            d.InFlightCount(),
+		RejectedDuringDrain: d.rejectedDuringDrain.Load(),
+		DeferredDuringDrain: d.deferredDuringDrain.Load(),
+	}
+	d.submitMu.Unlock()
+	st.WorkInUse, st.WorkRegularLimit, st.WorkExpressLimit, st.WorkWaitingExpress = d.WorkSlotStats()
+	return st
+}
+
+// MaintenanceMessage returns the configured or default maintenance notice text.
+func (d *IngressDispatcher) MaintenanceMessage() string {
+	if d == nil {
+		return defaultMaintenanceRejectMessage
+	}
+	return d.maintenanceRejectMessage()
+}
+
+func (d *IngressDispatcher) addInFlight(delta int) {
+	d.inFlight.Add(delta)
+	d.inFlightCount.Add(int64(delta))
+}
+
+func (d *IngressDispatcher) doneInFlight() {
+	d.inFlightCount.Add(-1)
+	d.inFlight.Done()
+}
+
 func (d *IngressDispatcher) isDraining() bool {
-	select {
-	case <-d.drainCh:
-		return true
-	default:
-		return false
+	return d.drainingFlag.Load()
+}
+
+func (d *IngressDispatcher) isQueuesClosed() bool {
+	return d.queuesClosedFlag.Load()
+}
+
+func (d *IngressDispatcher) drainWaitCh() <-chan struct{} {
+	d.submitMu.Lock()
+	ch := d.drainNotifyCh
+	d.submitMu.Unlock()
+	return ch
+}
+
+func (d *IngressDispatcher) maintenanceRejectMessage() string {
+	if d != nil && d.maintenanceMessage != "" {
+		return d.maintenanceMessage
+	}
+	return defaultMaintenanceRejectMessage
+}
+
+func (d *IngressDispatcher) maintenanceDeferMessage() string {
+	if d != nil && d.maintenanceMessage != "" {
+		return d.maintenanceMessage
+	}
+	return defaultMaintenanceDeferMessage
+}
+
+func (d *IngressDispatcher) checkDrainBeforeEnqueue(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, laneKind IngressLane) (bool, error) {
+	if !d.isDraining() {
+		return false, nil
+	}
+	if d.isQueuesClosed() {
+		if laneKind == LaneWork {
+			d.rejectedDuringDrain.Add(1)
+		}
+		return true, errcode.ErrGateBlocked.WithMsg(d.maintenanceRejectMessage())
+	}
+	if laneKind != LaneWork {
+		return false, nil
+	}
+	return true, d.handleDrainingWork(ctx, channel, ev)
+}
+
+func (d *IngressDispatcher) handleDrainingWork(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
+	if d.deferred != nil && !guard.IsDeferredReplayContext(ctx) && !d.isQueuesClosed() {
+		if defErr := d.deferEventWithReason(ctx, ev.Channel, ev, deferReasonMaintenanceDrain); defErr == nil {
+			d.deferredDuringDrain.Add(1)
+			msg := d.maintenanceDeferMessage()
+			d.notifyDrainReject(ctx, channel, ev, true, msg)
+			return nil
+		}
+	}
+	d.rejectedDuringDrain.Add(1)
+	msg := d.maintenanceRejectMessage()
+	d.notifyDrainReject(ctx, channel, ev, false, msg)
+	return errcode.ErrGateBlocked.WithMsg(msg)
+}
+
+func (d *IngressDispatcher) notifyDrainReject(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, deferred bool, msg string) {
+	if channel == nil || strings.TrimSpace(ev.ThreadID) == "" || ctx == nil {
+		return
+	}
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMaintenanceNotifyTimeout)
+	defer cancel()
+	if d.onDrainReject != nil {
+		d.onDrainReject(notifyCtx, channel, ev, deferred, msg)
+		return
+	}
+	if sendErr := channel.Send(notifyCtx, ev.ThreadID, msg, nil); sendErr != nil {
+		logger.Warn(notifyCtx, "failed sending maintenance notice to channel",
+			zap.String("channel", ev.Channel),
+			zap.Bool("deferred", deferred),
+			zap.Error(sendErr),
+		)
 	}
 }
 
@@ -691,11 +963,30 @@ func (d *IngressDispatcher) waitForQueueSlot(ctx context.Context, lane IngressLa
 	timer := time.NewTimer(d.submitTimeout)
 	defer timer.Stop()
 
+	drainCh := d.drainWaitCh()
 	select {
 	case sem <- struct{}{}:
 		return nil
-	case <-d.drainCh:
-		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher is draining")
+	case <-drainCh:
+		if d.isQueuesClosed() {
+			if lane == LaneWork {
+				d.rejectedDuringDrain.Add(1)
+			}
+			return errcode.ErrGateBlocked.WithMsg(d.maintenanceRejectMessage())
+		}
+		if lane == LaneWork {
+			return errQueueWaitMaintenance
+		}
+		select {
+		case sem <- struct{}{}:
+			return nil
+		case <-d.queuesClosedCh:
+			return errcode.ErrGateBlocked.WithMsg(d.maintenanceRejectMessage())
+		case <-ctx.Done():
+			return errcode.ErrGateBlocked.WithMsg("ingress dispatcher submit canceled").Wrap(ctx.Err())
+		case <-timer.C:
+			return errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("ingress lane %s queue is full", lane))
+		}
 	case <-ctx.Done():
 		return errcode.ErrGateBlocked.WithMsg("ingress dispatcher submit canceled").Wrap(ctx.Err())
 	case <-timer.C:
@@ -704,6 +995,14 @@ func (d *IngressDispatcher) waitForQueueSlot(ctx context.Context, lane IngressLa
 }
 
 func (d *IngressDispatcher) deferOverflowEvent(ctx context.Context, chName string, ev sdk.Event) error {
+	return d.deferEventWithReason(ctx, chName, ev, deferReasonDispatcherQueueFull)
+}
+
+func (d *IngressDispatcher) deferEventWithReason(ctx context.Context, chName string, ev sdk.Event, reason string) error {
+	storeCtx := ctx
+	if storeCtx != nil {
+		storeCtx = context.WithoutCancel(storeCtx)
+	}
 	extID := strings.TrimSpace(ev.ID)
 	if extID == "" {
 		extID = strings.TrimSpace(ev.RequestID)
@@ -719,20 +1018,21 @@ func (d *IngressDispatcher) deferOverflowEvent(ctx context.Context, chName strin
 		return errcode.ErrInternal.Wrap(err)
 	}
 	_, _, err = d.deferred.EnqueueDeferredEvent(
-		ctx,
+		storeCtx,
 		chName,
 		extID,
 		string(raw),
-		deferReasonDispatcherQueueFull,
+		reason,
 		d.deferredTTL,
 		d.deferredMaxItems,
 	)
 	if err != nil {
 		return err
 	}
-	logger.Warn(ctx, "ingress lane full; persisted inbound event to deferred queue",
+	logger.Warn(storeCtx, "persisted inbound event to deferred queue",
 		zap.String("channel", chName),
 		zap.String("event_id", extID),
+		zap.String("defer_reason", reason),
 	)
 	return nil
 }
@@ -775,7 +1075,7 @@ func (d *IngressDispatcher) processTask(lane IngressLane, queueSem chan struct{}
 		if releaseSlot != nil {
 			releaseSlot()
 		}
-		d.inFlight.Done()
+		d.doneInFlight()
 		return
 	}
 
@@ -901,7 +1201,7 @@ func (d *IngressDispatcher) completeEnrichAndDrainThread(lane IngressLane, task 
 		if !next.dropped {
 			d.invokeHandler(lane, next)
 		}
-		d.inFlight.Done()
+		d.doneInFlight()
 	}
 }
 
@@ -928,7 +1228,7 @@ func (d *IngressDispatcher) completeEnrichAndBatchThread(task *ingressTask) {
 		}
 
 		if next.dropped {
-			d.inFlight.Done()
+			d.doneInFlight()
 			continue
 		}
 
@@ -950,7 +1250,7 @@ func (d *IngressDispatcher) completeEnrichAndBatchThread(task *ingressTask) {
 		}
 	}
 
-	if len(mb.batch) > 0 && !d.isDraining() {
+	if len(mb.batch) > 0 && !d.isQueuesClosed() {
 		mb.stopTimerLocked()
 		mb.timerGen++
 		gen := mb.timerGen
@@ -1043,7 +1343,7 @@ func (d *IngressDispatcher) executeBatch(batch []*ingressTask) {
 	}
 	defer func() {
 		for range batch {
-			d.inFlight.Done()
+			d.doneInFlight()
 		}
 	}()
 

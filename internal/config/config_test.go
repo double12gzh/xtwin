@@ -1112,3 +1112,31 @@ func TestHumanExpressSlotConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatal("expected explicit WithHumanPriority(true) to override non-interactive flag")
 	}
 }
+
+func TestServeConfigDrainTimeoutDefaultsAndValidation(t *testing.T) {
+	if got := (ServeConfig{}).DrainTimeoutDuration(); got != DefaultServeDrainTimeout {
+		t.Fatalf("expected default ServeConfig.DrainTimeoutDuration()=%s, got %s", DefaultServeDrainTimeout, got)
+	}
+	if got := (ServeConfig{DrainTimeout: "45s"}).DrainTimeoutDuration(); got != 45*time.Second {
+		t.Fatalf("expected parsed ServeConfig.DrainTimeoutDuration()=45s, got %s", got)
+	}
+
+	valid := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": {}},
+		Executor: ExecutorConfig{RenderMode: "markdown"},
+		Serve:    ServeConfig{DrainTimeout: "30s"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid serve.drain_timeout, got %v", err)
+	}
+
+	for _, bad := range []string{"not-a-duration", "0s", "-5s"} {
+		cfg := *valid
+		cfg.Serve.DrainTimeout = bad
+		if err := cfg.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+			t.Fatalf("expected ErrConfigInvalid for serve.drain_timeout=%q, got %v", bad, err)
+		}
+	}
+}

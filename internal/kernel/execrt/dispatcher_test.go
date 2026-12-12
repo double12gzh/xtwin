@@ -1431,3 +1431,265 @@ func TestIngressDispatcherExpressSlotDisabledRespectsStrictRegularCap(t *testing
 		t.Fatalf("expected human-1 to preempt bg-2 once bg-1 freed, got %v", startOrder)
 	}
 }
+
+type recordingServeChannel struct {
+	name string
+	mu   sync.Mutex
+	sent []string
+}
+
+func (r *recordingServeChannel) Name() string { return r.name }
+func (r *recordingServeChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
+	r.mu.Lock()
+	r.sent = append(r.sent, threadID+":"+text)
+	r.mu.Unlock()
+	return nil
+}
+func (r *recordingServeChannel) Health(context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: r.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+func (r *recordingServeChannel) Listen(context.Context, func(context.Context, sdk.Event)) error {
+	return nil
+}
+func (r *recordingServeChannel) Sent() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.sent))
+	copy(out, r.sent)
+	return out
+}
+
+func TestIngressDispatcherMaintenanceDrainRejectsAndPreservesControlWhileInFlightCompletes(t *testing.T) {
+	workStarted := make(chan struct{}, 2)
+	releaseWork := make(chan struct{})
+	completed := make(chan string, 4)
+	controlDone := make(chan string, 4)
+	interactiveDone := make(chan string, 4)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:             newTestDispatcherRouter(),
+		ControlWorkers:     2,
+		ControlQueueSize:   8,
+		InteractiveWorkers: 2,
+		InteractiveQueue:   8,
+		WorkWorkers:        2,
+		WorkQueueSize:      8,
+		EventTimeout:       5 * time.Second,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			switch {
+			case ev.Text == "/status":
+				controlDone <- ev.ID
+			case ev.Kind == "action":
+				interactiveDone <- ev.ID
+			default:
+				workStarted <- struct{}{}
+				<-releaseWork
+				completed <- ev.ID
+			}
+			return nil
+		},
+	})
+
+	ch := &recordingServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	for _, id := range []string{"w-1", "w-2"} {
+		if err := disp.Submit(ctx, ch, sdk.Event{
+			ID:       id,
+			Channel:  "feishu",
+			ThreadID: "th-" + id,
+			Kind:     "message",
+			Text:     "long running job",
+		}); err != nil {
+			t.Fatalf("submit %s: %v", id, err)
+		}
+		<-workStarted
+	}
+
+	if got := disp.InFlightCount(); got != 2 {
+		t.Fatalf("expected InFlightCount=2, got %d", got)
+	}
+
+	deadline := time.Now().UTC().Add(5 * time.Second)
+	disp.EnterMaintenance("rolling upgrade", deadline)
+	if !disp.IsDraining() {
+		t.Fatal("expected IsDraining=true after EnterMaintenance")
+	}
+	st := disp.DrainStatus()
+	if !st.Draining || st.QueuesClosed || st.Reason != "rolling upgrade" || st.InFlight != 2 {
+		t.Fatalf("unexpected DrainStatus: %+v", st)
+	}
+
+	// New LaneWork must be rejected with a clear maintenance notice and notify the channel.
+	err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "w-rejected",
+		Channel:  "feishu",
+		ThreadID: "th-new",
+		Kind:     "message",
+		Text:     "new request during maintenance",
+	})
+	if !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for new LaneWork during maintenance, got %v", err)
+	}
+	if len(ch.Sent()) != 1 {
+		t.Fatalf("expected maintenance notice sent to channel, got %v", ch.Sent())
+	}
+
+	// LaneControlRO (/status) and LaneInteractive (approval card callback) remain responsive.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "ctrl-status",
+		Channel:  "feishu",
+		ThreadID: "th-ctrl",
+		Kind:     "message",
+		Text:     "/status",
+	}); err != nil {
+		t.Fatalf("expected /status to remain allowed during maintenance, got %v", err)
+	}
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "act-approve",
+		Channel:  "feishu",
+		ThreadID: "th-w-1",
+		Kind:     "action",
+		Metadata: map[string]string{sdk.MetaKeyApprovalID: "APR-1", "action": "approve"},
+	}); err != nil {
+		t.Fatalf("expected LaneInteractive action to remain allowed during maintenance, got %v", err)
+	}
+
+	for _, chDone := range []struct {
+		name string
+		ch   chan string
+	}{
+		{"control_ro", controlDone},
+		{"interactive", interactiveDone},
+	} {
+		select {
+		case <-chDone.ch:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s during maintenance", chDone.name)
+		}
+	}
+
+	// Reversible before Drain() closes queues.
+	disp.SetDraining(false)
+	if disp.IsDraining() {
+		t.Fatal("expected IsDraining=false after SetDraining(false)")
+	}
+	disp.SetDraining(true)
+
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- disp.Drain(context.Background())
+	}()
+
+	// Give Drain a moment to enter terminal queue-closed state; in-flight tasks must still be running.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseWork)
+
+	if err := <-drainDone; err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if len(completed) != 2 {
+		t.Fatalf("expected both in-flight tasks to finish before Drain returned, got %d", len(completed))
+	}
+	if got := disp.InFlightCount(); got != 0 {
+		t.Fatalf("expected InFlightCount=0 after Drain, got %d", got)
+	}
+	// Terminal Drain cannot be undone by SetDraining(false).
+	disp.SetDraining(false)
+	if !disp.IsDraining() || !disp.DrainStatus().QueuesClosed {
+		t.Fatalf("expected terminal Drain state to remain immutable, got %+v", disp.DrainStatus())
+	}
+	if got := disp.DrainStatus().RejectedDuringDrain; got < 1 {
+		t.Fatalf("expected RejectedDuringDrain >= 1, got %d", got)
+	}
+}
+
+func TestIngressDispatcherMaintenanceDrainDefersWithoutSilentDrops(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "maint.db"), "XT", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	workStarted := make(chan struct{})
+	releaseWork := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		executed []string
+	)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		DeferredStore:          st,
+		DeferredTTL:            time.Hour,
+		DeferredMaxItems:       20,
+		WorkWorkers:            1,
+		WorkQueueSize:          4,
+		ThreadBatchWindow:      50 * time.Millisecond,
+		ThreadBatchMaxMessages: 4,
+		EventTimeout:           5 * time.Second,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			if ev.ID == "in-flight-1" {
+				close(workStarted)
+				<-releaseWork
+			}
+			mu.Lock()
+			executed = append(executed, ev.ID)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &recordingServeChannel{name: "dingtalk"}
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "in-flight-1",
+		Channel:  "dingtalk",
+		ActorID:  "u1",
+		ThreadID: "conv-1",
+		Kind:     "message",
+		Text:     "in flight batched task",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger maintenance before the 2s debounce timer expires; buffered batch must flush immediately!
+	disp.SetDraining(true)
+	<-workStarted
+
+	// New work submitted during maintenance must be persisted to DeferredStore + notified on channel (no silent drop).
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "during-maint-1",
+		Channel:  "dingtalk",
+		ActorID:  "u2",
+		ThreadID: "conv-2",
+		Kind:     "message",
+		Text:     "please run after upgrade",
+	}); err != nil {
+		t.Fatalf("expected Submit with DeferredStore during maintenance to defer cleanly (nil err), got %v", err)
+	}
+
+	pending, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected 1 deferred event, got %+v err=%v", pending, err)
+	}
+	if pending[0].DeferReason != deferReasonMaintenanceDrain || pending[0].ExternalEventID != "during-maint-1" {
+		t.Fatalf("unexpected deferred event: %+v", pending[0])
+	}
+	if len(ch.Sent()) != 1 {
+		t.Fatalf("expected maintenance defer notice sent to channel, got %v", ch.Sent())
+	}
+	if got := disp.DrainStatus().DeferredDuringDrain; got != 1 {
+		t.Fatalf("expected DeferredDuringDrain=1, got %d", got)
+	}
+
+	close(releaseWork)
+	if err := disp.Drain(ctx); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(executed) != 1 || executed[0] != "in-flight-1" {
+		t.Fatalf("expected only in-flight-1 executed before exit, got %v", executed)
+	}
+}
