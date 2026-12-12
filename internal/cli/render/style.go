@@ -4,29 +4,41 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
 const (
 	dashPlaceholder = "-"
 
-	stateHealthy = "healthy"
-	stateWarning = "warning"
-	stateWarn    = "warn"
-	stateDanger  = "danger"
-	stateError   = "error"
-	stateOK      = "ok"
-	stateFailed  = "failed"
-	stateStopped = "stopped"
-	stateRunning = "running"
+	stateHealthy  = "healthy"
+	stateWarning  = "warning"
+	stateWarn     = "warn"
+	stateDanger   = "danger"
+	stateError    = "error"
+	stateCritical = "critical"
+	stateOK       = "ok"
+	stateFailed   = "failed"
+	stateStopped  = "stopped"
+	stateRunning  = "running"
 
 	keyRequestID = "request_id"
 	keyActionHnt = "action_hint"
 	keyDetail    = "detail"
 	keyError     = "error"
 	keyStatus    = "status"
+	keyCreatedAt = "created_at"
+	keyUpdatedAt = "updated_at"
+	keySummary   = "summary"
+	keyTitle     = "title"
+	keyChannel   = "channel"
+	keyVaultID   = "vault_id"
+	keyRelPath   = "rel_path"
+	keyMessage   = "message"
+	keyPending   = "pending"
 
 	detailTip = "Tip: pass --detail for full paths & metadata, or -o json for raw JSON"
 )
@@ -51,11 +63,22 @@ func (s styler) yellow(text string) string { return s.wrap("33", text) }
 func (s styler) stateText(state string) string {
 	lower := strings.ToLower(strings.TrimSpace(state))
 	switch {
-	case lower == stateHealthy || lower == stateOK || lower == stateRunning || lower == "succeeded" || lower == "active" || lower == "published" || lower == "approved" || lower == "done" || lower == "true":
+	case lower == stateHealthy || lower == stateOK || lower == stateRunning ||
+		lower == "succeeded" || lower == "active" || lower == "published" ||
+		lower == "approved" || lower == "done" || lower == "true" ||
+		lower == "safe" || lower == "passed" || lower == "allow" ||
+		lower == "resolved_by_owner" || lower == "low":
 		return s.green(state)
-	case strings.Contains(lower, "stale") || lower == stateWarning || lower == stateWarn || strings.Contains(lower, "pending") || lower == stateStopped || lower == "deferred" || lower == "uncertain":
+	case strings.Contains(lower, "stale") || lower == stateWarning || lower == stateWarn ||
+		strings.Contains(lower, keyPending) || lower == stateStopped ||
+		lower == "deferred" || lower == "uncertain" || lower == "medium" ||
+		lower == "in_progress" || lower == "draft" || lower == "closed":
 		return s.yellow(state)
-	case lower == stateDanger || lower == stateError || lower == stateFailed || lower == "critical" || lower == "blocked" || lower == "denied" || strings.Contains(lower, "unhealthy") || lower == "false":
+	case lower == stateDanger || lower == stateError || lower == stateFailed ||
+		lower == stateCritical || lower == "blocked" || lower == "denied" ||
+		strings.Contains(lower, "unhealthy") || lower == "false" ||
+		lower == "high_risk" || lower == "high" || lower == "rejected" ||
+		lower == "cancelled" || lower == "dropped" || lower == "dead_letter":
 		return s.red(state)
 	default:
 		return state
@@ -376,4 +399,58 @@ func fallbackDash(s string) string {
 		return dashPlaceholder
 	}
 	return s
+}
+
+func shortTimestamp(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return dashPlaceholder
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts.Local().Format("2006-01-02 15:04:05")
+		}
+	}
+	return s
+}
+
+func shortAgentID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return dashPlaceholder
+	}
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		return s[:8]
+	}
+	return s
+}
+
+func renderProgressBar(pct float64, width int, risk string, st styler) string {
+	if width <= 0 {
+		width = 24
+	}
+	clamped := pct
+	if clamped < 0 {
+		clamped = 0
+	}
+	if clamped > 100 {
+		clamped = 100
+	}
+	filled := int(math.Round((clamped / 100.0) * float64(width)))
+	if filled > width {
+		filled = width
+	}
+	if filled < 0 {
+		filled = 0
+	}
+	bar := "[" + strings.Repeat("█", filled) + strings.Repeat("░", width-filled) + "]"
+	label := fmt.Sprintf(" %5.1f%%", pct)
+	switch strings.ToLower(strings.TrimSpace(risk)) {
+	case stateDanger, stateError, "high_risk", stateCritical:
+		return st.red(bar) + label
+	case stateWarning, stateWarn:
+		return st.yellow(bar) + label
+	default:
+		return st.green(bar) + label
+	}
 }

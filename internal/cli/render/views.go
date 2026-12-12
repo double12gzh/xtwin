@@ -620,7 +620,7 @@ func writeConflictsSection(b *strings.Builder, conflicts []map[string]any, st st
 
 func checkSeverityRank(state string) int {
 	switch strings.ToLower(strings.TrimSpace(state)) {
-	case stateDanger, stateError, "critical", stateFailed:
+	case stateDanger, stateError, stateCritical, stateFailed:
 		return 0
 	case stateWarning, stateWarn, "stale":
 		return 1
