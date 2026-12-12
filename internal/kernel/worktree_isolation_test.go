@@ -19,8 +19,9 @@ import (
 )
 
 type wtCaptureExecutor struct {
-	mu   sync.Mutex
-	cwds []string
+	mu    sync.Mutex
+	cwds  []string
+	metas []map[string]string
 }
 
 func (w *wtCaptureExecutor) Name() string { return "wt-exec" }
@@ -30,8 +31,13 @@ func (w *wtCaptureExecutor) Health(_ context.Context) sdk.HealthReport {
 }
 
 func (w *wtCaptureExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	clonedMeta := make(map[string]string, len(req.Metadata))
+	for k, v := range req.Metadata {
+		clonedMeta[k] = v
+	}
 	w.mu.Lock()
 	w.cwds = append(w.cwds, req.CWD)
+	w.metas = append(w.metas, clonedMeta)
 	w.mu.Unlock()
 	return sdk.DispatchResult{Executor: "wt-exec", AgentName: req.AgentName, Output: "cwd=" + req.CWD}, nil
 }
@@ -527,5 +533,122 @@ func TestAgentIsolateWorktreeRemoteNodeDualRootHooks(t *testing.T) {
 	}
 	if len(wtExec.cwds) != 1 {
 		t.Fatalf("expected executor NOT to run on dirty remote repo, got %v", wtExec.cwds)
+	}
+}
+
+func TestAgentIsolateWorktreeNormalizesMainCheckoutAcrossWorktrees(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	mainRepo := filepath.Join(wsRoot, "repos", "billing-api")
+	initCleanGitRepoForTest(t, mainRepo)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", mainRepo}, args...)...)
+		cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("checkout", "-b", "develop")
+	if err := os.WriteFile(filepath.Join(mainRepo, "develop_only.txt"), []byte("from develop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "develop_only.txt")
+	runGit("commit", "-m", "feat: develop base commit")
+	runGit("checkout", "main")
+
+	linkedWT := filepath.Join(t.TempDir(), "existing-linked-wt")
+	runGit("worktree", "add", "-b", "feat/base-wt", linkedWT, "main")
+
+	wantMainCheckout := gitutil.ResolveMainCheckout(ctx, mainRepo)
+	if gotWT := gitutil.ResolveMainCheckout(ctx, linkedWT); gotWT != wantMainCheckout {
+		t.Fatalf("expected linked worktree %q to resolve to %q, got %q", linkedWT, wantMainCheckout, gotWT)
+	}
+
+	dataDir := filepath.Join(wsRoot, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "wt-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wtExec := &wtCaptureExecutor{}
+	cfg := &config.Config{
+		WorkspaceRoot: wsRoot,
+		Workspace:     config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:      config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Roles:         config.RolesConfig{Default: "dev-bot"},
+		Repos: map[string]config.RepoConfig{
+			"billing": {
+				Path:          mainRepo,
+				DefaultBranch: "develop",
+				BranchPrefix:  "bot",
+				IssuePrefix:   "XT",
+			},
+		},
+		Agents: map[string]config.AgentConfig{
+			"dev-bot": {
+				RoutePrefix:     "/dev",
+				Executor:        "wt-exec",
+				CWD:             linkedWT,
+				IsolateWorktree: true,
+			},
+			"direct-wt": {
+				RoutePrefix:     "/direct",
+				Executor:        "wt-exec",
+				CWD:             linkedWT,
+				IsolateWorktree: false,
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "wt-exec", RenderMode: "markdown"},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: wtExec})
+
+	// 1. Isolated dispatch from a linked worktree must preserve isolated runtime CWD,
+	// match Repos["billing"] via mainCheckout, and stamp MetaKeyMainCheckout.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-wt-norm-1",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/dev fix retry jitter",
+	}); err != nil {
+		t.Fatalf("HandleEvent with IsolateWorktree on linked worktree failed: %v", err)
+	}
+	if len(wtExec.cwds) != 1 {
+		t.Fatalf("expected 1 execution, got %v", wtExec.cwds)
+	}
+	isolatedWT := wtExec.cwds[0]
+	if !strings.HasPrefix(isolatedWT, filepath.Join(wsRoot, ".worktrees")+string(filepath.Separator)) {
+		t.Fatalf("expected isolated runtime CWD under .worktrees, got %q", isolatedWT)
+	}
+	if _, statErr := os.Stat(filepath.Join(isolatedWT, "develop_only.txt")); statErr != nil {
+		t.Fatalf("expected repo config matched via mainCheckout (branching from develop), got statErr=%v", statErr)
+	}
+	if gotMC := wtExec.metas[0][sdk.MetaKeyMainCheckout]; gotMC != wantMainCheckout {
+		t.Fatalf("expected MetaKeyMainCheckout=%q, got %q", wantMainCheckout, gotMC)
+	}
+
+	// 2. Non-isolated dispatch pointing to a linked worktree keeps runtime CWD=linkedWT
+	// while still attributing MetaKeyMainCheckout to mainRepo.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:      "ev-wt-norm-2",
+		Channel: "cli",
+		ActorID: "u_dev",
+		Text:    "/direct inspect status",
+	}); err != nil {
+		t.Fatalf("HandleEvent without IsolateWorktree failed: %v", err)
+	}
+	if len(wtExec.cwds) != 2 || wtExec.cwds[1] != linkedWT {
+		t.Fatalf("expected runtime CWD preserved as %q, got %v", linkedWT, wtExec.cwds)
+	}
+	if gotMC := wtExec.metas[1][sdk.MetaKeyMainCheckout]; gotMC != wantMainCheckout {
+		t.Fatalf("expected MetaKeyMainCheckout=%q for direct-wt, got %q", wantMainCheckout, gotMC)
 	}
 }

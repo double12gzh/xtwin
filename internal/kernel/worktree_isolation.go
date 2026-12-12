@@ -48,6 +48,11 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	noop := func() {}
 	baseCWD := strings.TrimSpace(agentCfg.CWD)
 	if !agentCfg.IsolateWorktree {
+		if baseCWD != "" && meta != nil && strings.TrimSpace(meta[sdk.MetaKeyMainCheckout]) == "" {
+			if mainCheckout := gitutil.ResolveMainCheckout(ctx, baseCWD); mainCheckout != "" {
+				meta[sdk.MetaKeyMainCheckout] = mainCheckout
+			}
+		}
 		return baseCWD, noop, nil
 	}
 	if remoteNodeName := resolveRemoteNodeTarget(agentCfg, meta); remoteNodeName != "" {
@@ -72,7 +77,15 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		return "", noop, err
 	}
 	if !isGitRepo {
+		if meta != nil && strings.TrimSpace(meta[sdk.MetaKeyMainCheckout]) == "" {
+			meta[sdk.MetaKeyMainCheckout] = absRepo
+		}
 		return absRepo, noop, nil
+	}
+
+	mainCheckout := gitutil.ResolveMainCheckout(ctx, absRepo)
+	if mainCheckout == "" {
+		mainCheckout = absRepo
 	}
 
 	wsRoot := ""
@@ -83,7 +96,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		}
 	}
 	if wsRoot == "" {
-		wsRoot = filepath.Dir(absRepo)
+		wsRoot = filepath.Dir(mainCheckout)
 	}
 
 	wtBaseDir := filepath.Join(wsRoot, ".worktrees")
@@ -107,7 +120,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		}
 	}
 
-	initSlotKey := "repo-wt-init:" + absRepo
+	initSlotKey := "repo-wt-init:" + mainCheckout
 	if slotter != nil {
 		if acqErr := slotter.AcquireSlot(ctx, initSlotKey, holder, agentName, "worktree_init"); acqErr != nil {
 			return "", noop, acqErr
@@ -175,20 +188,20 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 			return "", noop, errcode.ErrSecurityHighRisk.WithMsg("confined worktree directory escaped .worktrees")
 		}
 	case os.IsNotExist(existsErr):
-		repoCfg := resolveRepoConfigForWorktree(e.cfg, absRepo, meta)
-		baseRef, baseErr := resolveWorktreeBaseRef(ctx, cleanEnv, absRepo, repoCfg.DefaultBranch)
+		repoCfg := resolveRepoConfigForWorktree(e.cfg, absRepo, mainCheckout, meta)
+		baseRef, baseErr := resolveWorktreeBaseRef(ctx, cleanEnv, mainCheckout, repoCfg.DefaultBranch)
 		if baseErr != nil {
 			releaseInitSlot()
 			return "", noop, baseErr
 		}
 		branchName = BuildWorktreeBranchName(repoCfg, guard.NonEmpty(taskID, holder), title)
-		_, _ = runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "worktree", "prune")
+		_, _ = runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", mainCheckout, "worktree", "prune")
 
 		var addArgs []string
-		if _, refErr := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", absRepo, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); refErr == nil {
-			addArgs = []string{"-C", absRepo, "worktree", "add", wtPath, branchName}
+		if _, refErr := runIsolatedWorktreeGit(ctx, cleanEnv, false, "-C", mainCheckout, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName); refErr == nil {
+			addArgs = []string{"-C", mainCheckout, "worktree", "add", wtPath, branchName}
 		} else {
-			addArgs = []string{"-C", absRepo, "worktree", "add", "-b", branchName, wtPath, baseRef}
+			addArgs = []string{"-C", mainCheckout, "worktree", "add", "-b", branchName, wtPath, baseRef}
 		}
 		if out, addErr := runIsolatedWorktreeGit(ctx, cleanEnv, true, addArgs...); addErr != nil {
 			releaseInitSlot()
@@ -207,6 +220,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 	}
 	if meta != nil {
 		meta["worktree"] = wtPath
+		meta[sdk.MetaKeyMainCheckout] = mainCheckout
 		if branchName != "" {
 			meta["worktree_branch"] = branchName
 		}
@@ -272,7 +286,7 @@ func BuildWorktreeBranchName(repoCfg config.RepoConfig, taskRef, title string) s
 	return pfx + "/" + changeType + "/" + leaf
 }
 
-func resolveRepoConfigForWorktree(cfg *config.Config, absRepo string, meta map[string]string) config.RepoConfig {
+func resolveRepoConfigForWorktree(cfg *config.Config, absRepo, mainCheckout string, meta map[string]string) config.RepoConfig {
 	if cfg == nil {
 		return config.RepoConfig{DefaultBranch: defaultWorktreeBaseBranch, BranchPrefix: defaultWorktreeBranchPrefix}
 	}
@@ -288,6 +302,11 @@ func resolveRepoConfigForWorktree(cfg *config.Config, absRepo string, meta map[s
 	evalAbs := absRepo
 	if resolved, err := filepath.EvalSymlinks(absRepo); err == nil {
 		evalAbs = filepath.Clean(resolved)
+	}
+	cleanMain := filepath.Clean(guard.NonEmpty(strings.TrimSpace(mainCheckout), absRepo))
+	evalMain := cleanMain
+	if resolved, err := filepath.EvalSymlinks(cleanMain); err == nil {
+		evalMain = filepath.Clean(resolved)
 	}
 	names := make([]string, 0, len(cfg.Repos))
 	for name := range cfg.Repos {
@@ -305,11 +324,14 @@ func resolveRepoConfigForWorktree(cfg *config.Config, absRepo string, meta map[s
 			continue
 		}
 		candAbs = filepath.Clean(candAbs)
-		if candAbs == absRepo || candAbs == evalAbs {
+		if candAbs == absRepo || candAbs == evalAbs || candAbs == cleanMain || candAbs == evalMain {
 			return rc
 		}
-		if candEval, evalErr := filepath.EvalSymlinks(candAbs); evalErr == nil && filepath.Clean(candEval) == evalAbs {
-			return rc
+		if candEval, evalErr := filepath.EvalSymlinks(candAbs); evalErr == nil {
+			cleanCandEval := filepath.Clean(candEval)
+			if cleanCandEval == evalAbs || cleanCandEval == evalMain {
+				return rc
+			}
 		}
 	}
 	return config.RepoConfig{DefaultBranch: defaultWorktreeBaseBranch, BranchPrefix: defaultWorktreeBranchPrefix}
@@ -573,7 +595,7 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 		}
 	}
 
-	repoCfg := resolveRepoConfigForWorktree(e.cfg, remoteRepo, meta)
+	repoCfg := resolveRepoConfigForWorktree(e.cfg, remoteRepo, remoteRepo, meta)
 	branchName := BuildWorktreeBranchName(repoCfg, guard.NonEmpty(taskID, holder), title)
 	baseRef := strings.TrimSpace(repoCfg.DefaultBranch)
 	if baseRef == "" {
@@ -601,6 +623,9 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 		meta["worktree"] = wtRes.WorktreePath
 		meta["worktree_branch"] = wtRes.Branch
 		meta["remote_node"] = remoteNodeName
+		if remoteRepo != "" {
+			meta[sdk.MetaKeyMainCheckout] = remoteRepo
+		}
 		if taskID != "" && meta["task_id"] == "" {
 			meta["task_id"] = taskID
 		}

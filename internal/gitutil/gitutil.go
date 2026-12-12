@@ -3,19 +3,24 @@
 package gitutil
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
 const (
-	gitTerminalPromptZero = "GIT_TERMINAL_PROMPT=0"
-	maxGitConfigBytes     = 1024 * 1024
-	maxGitIncludeDepth    = 4
+	gitTerminalPromptZero      = "GIT_TERMINAL_PROMPT=0"
+	maxGitConfigBytes          = 1024 * 1024
+	maxGitIncludeDepth         = 4
+	resolveMainCheckoutTimeout = 5 * time.Second
 )
 
 var strippedGitEnvKeys = map[string]struct{}{
@@ -56,6 +61,123 @@ func CleanGitEnv(base []string) []string {
 	}
 	out = append(out, gitTerminalPromptZero)
 	return out
+}
+
+// ResolveMainCheckout normalizes repoPath (main checkout, subdirectory, or linked git worktree)
+// to its canonical main repository root via `git rev-parse --path-format=absolute --git-common-dir`.
+// For bare repositories it returns the bare repository root itself rather than its parent directory.
+// When repoPath is empty, non-existent, or not inside a Git repository, it safely falls back to the
+// cleaned absolute path (or empty string if repoPath is blank).
+func ResolveMainCheckout(ctx context.Context, repoPath string) string {
+	return resolveMainCheckout(ctx, repoPath, true)
+}
+
+func resolveMainCheckout(ctx context.Context, repoPath string, allowPathFormat bool) string {
+	trimmed := strings.TrimSpace(repoPath)
+	if trimmed == "" {
+		return ""
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return filepath.Clean(trimmed)
+	}
+	cleanAbs := filepath.Clean(absPath)
+
+	info, statErr := os.Stat(cleanAbs)
+	if statErr != nil || !info.IsDir() {
+		return cleanAbs
+	}
+
+	if ctx == nil || ctx.Err() != nil {
+		return cleanAbs
+	}
+
+	runCtx, cancel := withBoundedTimeout(ctx, resolveMainCheckoutTimeout)
+	defer cancel()
+
+	cleanEnv := CleanGitEnv(os.Environ())
+	var (
+		commonDir string
+		isBare    bool
+		ok        bool
+		notRepo   bool
+	)
+	if allowPathFormat {
+		commonDir, isBare, ok, notRepo = runRevParseCommonDir(runCtx, cleanEnv, cleanAbs, true)
+	}
+	if !ok && !notRepo {
+		// Fallback for git builds without --path-format=absolute.
+		commonDir, isBare, ok, _ = runRevParseCommonDir(runCtx, cleanEnv, cleanAbs, false)
+	}
+	if !ok || commonDir == "" {
+		return cleanAbs
+	}
+
+	return normalizeCommonDirToMainCheckout(cleanAbs, commonDir, isBare)
+}
+
+func withBoundedTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func runRevParseCommonDir(ctx context.Context, cleanEnv []string, dir string, withPathFormat bool) (commonDir string, isBare, ok, notRepo bool) {
+	args := []string{"-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse"}
+	if withPathFormat {
+		args = append(args, "--path-format=absolute")
+	}
+	args = append(args, "--git-common-dir", "--is-bare-repository")
+
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- sanitized local git rev-parse with stripped git env and disabled hooks
+	cmd.Env = cleanEnv
+	cmd.Stdin = nil
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		errLower := strings.ToLower(stderr.String())
+		return "", false, false, strings.Contains(errLower, "not a git repository")
+	}
+
+	raw := strings.ReplaceAll(strings.TrimSpace(stdout.String()), "\r\n", "\n")
+	if raw == "" {
+		return "", false, false, false
+	}
+	lines := strings.Split(raw, "\n")
+	commonDir = strings.TrimSpace(lines[0])
+	if commonDir == "" {
+		return "", false, false, false
+	}
+	if len(lines) >= 2 {
+		isBare = strings.EqualFold(strings.TrimSpace(lines[1]), "true")
+	}
+	return commonDir, isBare, true, false
+}
+
+func normalizeCommonDirToMainCheckout(baseDir, rawCommonDir string, isBare bool) string {
+	commonDir := strings.TrimSpace(rawCommonDir)
+	if commonDir == "" {
+		return baseDir
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(baseDir, commonDir)
+	}
+	commonDir = filepath.Clean(commonDir)
+	if resolved, err := filepath.EvalSymlinks(commonDir); err == nil && strings.TrimSpace(resolved) != "" {
+		commonDir = filepath.Clean(resolved)
+	}
+	if !isBare && filepath.Base(commonDir) == ".git" {
+		parent := filepath.Dir(commonDir)
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil && strings.TrimSpace(resolvedParent) != "" {
+			return filepath.Clean(resolvedParent)
+		}
+		return parent
+	}
+	return commonDir
 }
 
 // ScanDangerousRepoConfig inspects the enclosing Git repository's .git/config (including linked worktree

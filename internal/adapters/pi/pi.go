@@ -52,6 +52,7 @@ const (
 	envCallerToken    = "XTWIN_CALLER_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
 	envMCPTools       = "XTWIN_MCP_TOOLS"
 	envWorkspace      = "XTWIN_WORKSPACE"
+	envMainCheckout   = "XTWIN_MAIN_CHECKOUT"
 	callerHMACKeyFile = ".caller-hmac-key"
 	callerTokenPrefix = "xtc1."
 	callerTokenDomain = "caller-v1:"
@@ -170,6 +171,8 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	if err := gitutil.ScanDangerousRepoConfig(cwd); err != nil {
 		return sdk.DispatchResult{}, err
 	}
+	mainCheckout := resolveMainCheckout(ctx, cwd, req.Metadata)
+	sessionCWD := firstNonEmpty(mainCheckout, cwd)
 	sessionKey := BuildSessionKey(req)
 	isGroupTopic := strings.EqualFold(strings.TrimSpace(req.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup)
 	legacyKey := ""
@@ -183,7 +186,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	}
 
 	instructionsHash := resolveInstructionsHash(ctx, req)
-	prep, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, cwd, instructionsHash, req.RequestID)
+	prep, err := e.prepareSession(ctx, sessionKey, legacyKey, req.AgentName, sessionCWD, instructionsHash, req.RequestID)
 	if err != nil {
 		return sdk.DispatchResult{}, err
 	}
@@ -219,7 +222,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		Bin:   e.cfg.CLIBin,
 		Args:  args,
 		CWD:   cwd,
-		Env:   e.buildEnv(req),
+		Env:   e.buildEnvWithMainCheckout(req, mainCheckout),
 		Stdin: req.RenderedPrompt,
 	}
 
@@ -292,7 +295,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			Executor:         e.Name(),
 			AgentName:        req.AgentName,
 			SessionID:        activeSessionID,
-			CWD:              cwd,
+			CWD:              sessionCWD,
 			InstructionsHash: instructionsHash,
 		}); upErr == nil && prep.migratedLegacyKey != "" && prep.migratedLegacyKey != sessionKey {
 			_ = e.sessions.DeleteSession(ctx, prep.migratedLegacyKey)
@@ -302,6 +305,9 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	meta := map[string]string{
 		"dialect": dialect,
 		"cwd":     cwd,
+	}
+	if mainCheckout != "" {
+		meta[sdk.MetaKeyMainCheckout] = mainCheckout
 	}
 	if taskID != "" {
 		meta[metaKeyTaskID] = taskID
@@ -546,7 +552,7 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, ag
 			expired = true
 		}
 	}
-	cwdChanged := existing.CWD != "" && cwd != "" && existing.CWD != cwd
+	cwdChanged := !sessionMatchesRepo(ctx, existing.CWD, cwd)
 	instructionsChanged := existing.InstructionsHash != "" && instructionsHash != "" && existing.InstructionsHash != instructionsHash
 	if expired || cwdChanged || instructionsChanged {
 		_ = e.sessions.DeleteSession(ctx, lookupKey)
@@ -569,6 +575,34 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, legacyKey, ag
 		sessionDir:        sessionDir,
 		migratedLegacyKey: migratedLegacyKey,
 	}, nil
+}
+
+func resolveMainCheckout(ctx context.Context, cwd string, meta map[string]string) string {
+	if meta != nil {
+		if mc := strings.TrimSpace(meta[sdk.MetaKeyMainCheckout]); mc != "" {
+			if strings.TrimSpace(meta["remote_node"]) != "" {
+				return mc
+			}
+			if resolved := gitutil.ResolveMainCheckout(ctx, mc); resolved != "" {
+				return resolved
+			}
+			return mc
+		}
+	}
+	return gitutil.ResolveMainCheckout(ctx, cwd)
+}
+
+func sessionMatchesRepo(ctx context.Context, existingCWD, currentRepo string) bool {
+	prev := strings.TrimSpace(existingCWD)
+	curr := strings.TrimSpace(currentRepo)
+	if prev == "" || curr == "" {
+		return true
+	}
+	if prev == curr {
+		return true
+	}
+	resolvedPrev := gitutil.ResolveMainCheckout(ctx, prev)
+	return resolvedPrev != "" && resolvedPrev == curr
 }
 
 func (e *Executor) resolveCWD(reqCWD string) string {
@@ -644,6 +678,14 @@ func deriveTaskTitle(req sdk.DispatchRequest) string {
 }
 
 func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
+	mc := ""
+	if req.Metadata != nil {
+		mc = strings.TrimSpace(req.Metadata[sdk.MetaKeyMainCheckout])
+	}
+	return e.buildEnvWithMainCheckout(req, mc)
+}
+
+func (e *Executor) buildEnvWithMainCheckout(req sdk.DispatchRequest, mainCheckout string) []string {
 	env := config.StripEnvVars(
 		gitutil.CleanGitEnv(os.Environ()),
 		config.EnvOutboxAuthToken,
@@ -651,6 +693,7 @@ func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
 		envCallerAgent,
 		envTaskID,
 		envMCPTools,
+		envMainCheckout,
 	)
 	agentName := strings.TrimSpace(req.AgentName)
 	env = append(env,
@@ -670,6 +713,9 @@ func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
 	}
 	if ws := strings.TrimSpace(e.workspaceRoot); ws != "" {
 		env = append(env, envWorkspace+"="+ws)
+	}
+	if mc := strings.TrimSpace(mainCheckout); mc != "" {
+		env = append(env, envMainCheckout+"="+mc)
 	}
 
 	tools := req.ToolsAllowlist

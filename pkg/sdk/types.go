@@ -28,6 +28,7 @@ const (
 	MetaKeyContextWindow    = "context_window"
 	MetaKeyMessageID        = "message_id"
 	MetaKeyInstructionsHash = "instructions_hash"
+	MetaKeyMainCheckout     = "main_checkout"
 
 	// Approval-card contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
 	MetaKeyApprovalID          = "approval_id"

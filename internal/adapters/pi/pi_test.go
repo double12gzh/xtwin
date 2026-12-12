@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -906,5 +908,175 @@ func TestPiLegacyEmptyInstructionsHashBackwardCompatible(t *testing.T) {
 	}
 	if slices.Contains(runner.calls[1].Args, "sess-legacy-1") {
 		t.Fatalf("expected stale sess-legacy-1 dropped on Turn 2, got %v", runner.calls[1].Args)
+	}
+}
+
+func initTestGitRepoForPi(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
+			"GIT_AUTHOR_NAME=XTwin",
+			"GIT_AUTHOR_EMAIL=xtwin@local",
+			"GIT_COMMITTER_NAME=XTwin",
+			"GIT_COMMITTER_EMAIL=xtwin@local",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# repo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial commit")
+}
+
+func TestPiExecutorMainCheckoutAttributionAcrossWorktrees(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoA := filepath.Join(wsDir, "repos", "service-a")
+	initTestGitRepoForPi(t, repoA)
+	wt1 := filepath.Join(wsDir, "worktrees", "wt-1")
+	wt2 := filepath.Join(wsDir, "worktrees", "wt-2")
+	for _, pair := range [][2]string{{"feat/wt-1", wt1}, {"feat/wt-2", wt2}} {
+		cmd := exec.Command("git", "-C", repoA, "worktree", "add", "-b", pair[0], pair[1])
+		cmd.Env = gitutil.CleanGitEnv(os.Environ())
+		if out, wtErr := cmd.CombinedOutput(); wtErr != nil {
+			t.Fatalf("git worktree add %s failed: %v (%s)", pair[1], wtErr, string(out))
+		}
+	}
+	evalRepoA := gitutil.ResolveMainCheckout(ctx, repoA)
+
+	repoB := filepath.Join(wsDir, "repos", "service-b")
+	initTestGitRepoForPi(t, repoB)
+	evalRepoB := gitutil.ResolveMainCheckout(ctx, repoB)
+
+	runner := &stubRunner{
+		stream: strings.Join([]string{
+			`{"type":"session","version":3,"id":"sess-repoA-1","cwd":"` + wt1 + `"}`,
+			`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"ok"}]}}`,
+			`{"type":"agent_settled","aborted":false}`,
+		}, "\n") + "\n",
+	}
+	ex := New(config.PiExecutorConfig{
+		Enabled:    true,
+		CLIBin:     "pi",
+		SessionDir: filepath.Join(wsDir, "data", "pi-sessions"),
+	}, wsDir, st)
+	ex.runner = runner
+
+	// Turn 1 in wt1: preserves runtime CWD=wt1 while attributing session and metadata to mainCheckout=evalRepoA.
+	res1, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-wt-1",
+		AgentName:      "coder",
+		Channel:        "feishu",
+		ThreadID:       "th-wt-1",
+		CWD:            wt1,
+		RenderedPrompt: "check wt1",
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 Execute failed: %v", err)
+	}
+	if runner.calls[0].CWD != wt1 || res1.Metadata["cwd"] != wt1 {
+		t.Fatalf("expected isolated runtime CWD preserved as %q, got spec=%q meta=%q", wt1, runner.calls[0].CWD, res1.Metadata["cwd"])
+	}
+	if res1.Metadata[sdk.MetaKeyMainCheckout] != evalRepoA {
+		t.Fatalf("expected MetaKeyMainCheckout=%q, got %q", evalRepoA, res1.Metadata[sdk.MetaKeyMainCheckout])
+	}
+	if !slices.Contains(runner.calls[0].Env, envMainCheckout+"="+evalRepoA) {
+		t.Fatalf("expected %s=%q in child env", envMainCheckout, evalRepoA)
+	}
+	sessKey := BuildSessionKey(sdk.DispatchRequest{AgentName: "coder", Channel: "feishu", ThreadID: "th-wt-1"})
+	persisted, found, getErr := st.GetSession(ctx, sessKey)
+	if getErr != nil || !found || persisted.CWD != evalRepoA {
+		t.Fatalf("expected AgentSession.CWD=%q, got found=%v sess=%+v err=%v", evalRepoA, found, persisted, getErr)
+	}
+
+	// Remove wt1 completely, then run Turn 2 on the same thread inside wt2: session MUST still resume!
+	rmCmd := exec.Command("git", "-C", repoA, "worktree", "remove", "--force", wt1)
+	rmCmd.Env = gitutil.CleanGitEnv(os.Environ())
+	if out, rmErr := rmCmd.CombinedOutput(); rmErr != nil {
+		t.Fatalf("git worktree remove failed: %v (%s)", rmErr, string(out))
+	}
+
+	runner.mu.Lock()
+	runner.stream = strings.Join([]string{
+		`{"type":"session","version":3,"id":"sess-repoA-1","cwd":"` + wt2 + `"}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"resumed"}]}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+	runner.mu.Unlock()
+
+	res2, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-wt-2",
+		AgentName:      "coder",
+		Channel:        "feishu",
+		ThreadID:       "th-wt-1",
+		CWD:            wt2,
+		RenderedPrompt: "continue in wt2",
+	})
+	if err != nil {
+		t.Fatalf("Turn 2 Execute failed: %v", err)
+	}
+	if !slices.Contains(runner.calls[1].Args, "--session-id") || !slices.Contains(runner.calls[1].Args, "sess-repoA-1") {
+		t.Fatalf("expected Turn 2 in wt2 to resume sess-repoA-1, got args %v", runner.calls[1].Args)
+	}
+	if runner.calls[1].CWD != wt2 || res2.Metadata["cwd"] != wt2 || res2.Metadata[sdk.MetaKeyMainCheckout] != evalRepoA {
+		t.Fatalf("unexpected Turn 2 CWD/attribution: spec=%q meta=%+v", runner.calls[1].CWD, res2.Metadata)
+	}
+
+	// Turn 3 switches to a different repository (repoB): session MUST invalidate and start fresh.
+	runner.mu.Lock()
+	runner.stream = strings.Join([]string{
+		`{"type":"session","version":3,"id":"sess-repoB-1","cwd":"` + repoB + `"}`,
+		`{"type":"message_end","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"fresh"}]}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+	runner.mu.Unlock()
+
+	res3, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-wt-3",
+		AgentName:      "coder",
+		Channel:        "feishu",
+		ThreadID:       "th-wt-1",
+		CWD:            repoB,
+		RenderedPrompt: "switch to repoB",
+	})
+	if err != nil {
+		t.Fatalf("Turn 3 Execute failed: %v", err)
+	}
+	if slices.Contains(runner.calls[2].Args, "sess-repoA-1") {
+		t.Fatalf("expected repo switch to invalidate sess-repoA-1, got args %v", runner.calls[2].Args)
+	}
+	if res3.Metadata[sdk.MetaKeyMainCheckout] != evalRepoB {
+		t.Fatalf("expected Turn 3 MetaKeyMainCheckout=%q, got %q", evalRepoB, res3.Metadata[sdk.MetaKeyMainCheckout])
+	}
+
+	// Turn 4 in a plain non-git directory falls back cleanly.
+	plainDir := t.TempDir()
+	res4, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "req-wt-4",
+		AgentName:      "coder",
+		Channel:        "feishu",
+		ThreadID:       "th-plain-1",
+		CWD:            plainDir,
+		RenderedPrompt: "plain dir",
+	})
+	if err != nil {
+		t.Fatalf("Turn 4 Execute failed: %v", err)
+	}
+	if runner.calls[3].CWD != plainDir || res4.Metadata[sdk.MetaKeyMainCheckout] != filepath.Clean(plainDir) {
+		t.Fatalf("unexpected plain dir attribution: spec=%q meta=%+v", runner.calls[3].CWD, res4.Metadata)
 	}
 }
