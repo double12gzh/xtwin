@@ -1,0 +1,122 @@
+---
+name: xtwin-setup
+description: >-
+  Guided end-to-end setup for XTwin (`xtwin`): build or locate the binary,
+  probe installed CLIs and existing workspaces, configure a new or existing
+  `solo`, `team`, or `rd-team` workspace, resolve missing optional tools
+  (`multica`, `orca`, `omp`, `pi`, `dws`, `lark-cli`), keep multi-workspace
+  deployments isolated, and verify readiness with `xtwin doctor` and live smoke checks.
+---
+
+# XTwin Interactive Setup Guide
+
+Follow this 5-step sequence in order. Keep configuration grounded in what actually exists on the user's machine—never enable an optional adapter whose CLI or credentials are missing unless the user explicitly chooses to install and authenticate it first.
+
+## Hard Guardrails
+
+1. **Secrets belong only in `<workspace>/.env`**: Write API keys, bot tokens, and webhook secrets to `<workspace>/.env` (`chmod 600`), keeping `config.yaml` limited to env var *names* (such as `api_key_env: OPENAI_API_KEY`). If the user prefers not to paste a secret in chat, write a placeholder into `.env` and pause for them to fill it locally.
+2. **Preserve existing workspaces**: When a target workspace already has `config.yaml`, inspect it first and edit only the requested sections—preserve existing `SOUL.md`, `MEMORY.md`, `.env`, and `data/` without running `xtwin init --force`.
+3. **Treat `multica`, `orca`, `omp`, `pi`, `dws`, and `lark-cli` as strictly optional**: Keep unconfigured or absent adapters set to `enabled: false`.
+4. **Never claim success without live verification**: Every completed setup must pass Step 4 commands directly.
+
+---
+
+## Step 1: Preflight Host & Conflict Probe (Read-Only)
+
+Before asking any configuration questions, run a single read-only probe in the repository root to inspect the host environment:
+
+```bash
+OS="$(uname -s)"
+REPO_HAS_ACP=false; [ -d internal/adapters/acp ] && REPO_HAS_ACP=true
+which go make xtwin ollama claude codex gemini omp pi multica orca dws lark-cli 2>/dev/null || true
+ls -1 ~/Library/LaunchAgents/io.xtwin.*.plist ~/.config/systemd/user/io.xtwin.*.service 2>/dev/null || true
+lsof -iTCP:8080 -sTCP:LISTEN 2>/dev/null || ss -tlnp 2>/dev/null | grep ':8080 ' || true
+env | awk -F= '/^(OPENAI|DEEPSEEK|ANTHROPIC|GEMINI|TELEGRAM|FEISHU|DINGTALK|GITHUB|GITLAB|XTWIN).*=/ {print $1}'
+```
+
+If the user named a target workspace directory in their prompt, also check whether `<target>/config.yaml` already exists and read it.
+
+- **Completion criterion**: Present a concise host-capability summary table to the user (detected binary/repo capabilities, available LLM/coding CLIs, available IM CLIs, existing XTwin services/ports, and present env key *names* only) before moving to Step 2.
+
+---
+
+## Step 2: Scoped Decision Interview
+
+Ask one compact round of questions tailored to the user's goal and Step 1 findings. Do not ask about capabilities the user already specified.
+
+| Decision | `solo` Mode (Personal AI Twin) | `team` / `rd-team` Mode (Team Workforce) |
+| :--- | :--- | :--- |
+| **Workspace path** | Default outside repo (e.g. `~/my-twin`); confirm whether creating new or updating existing | Default outside repo (e.g. `~/xtwin-team`); confirm new vs incremental update |
+| **Preset** | `solo` (`AUTO` gate, direct chat, lightweight) | `team` (general agents) or `rd-team` (with Forge/tracker/scheduler layout; default `ALL_MANUAL`) |
+| **Executor** | Recommend built-in zero-CLI `openai` (OpenAI / DeepSeek / Ollama / vLLM / LiteLLM) or detected local `acp`/`cli`; offer `echo` only for dry smoke tests | Recommend detected local backend first (`acp` if repo supports it and `claude`/`codex`/`gemini` is installed, `pi` if `omp`/`pi` is installed, or `openai` / `cli`); keep `multica`/`orca` disabled unless installed or requested |
+| **Channel** | Recommend zero-dependency **CLI + embedded Web Console**, or zero-CLI **Telegram Bot** (`TELEGRAM_BOT_TOKEN`); enable Feishu/DingTalk only if requested | Recommend starting with **embedded Web Console** (Phase 1 loop) first, then adding **one** target IM channel (Telegram, Feishu via `lark-cli`, or DingTalk via `dws`) |
+| **Governance** | Optional monthly `budget.monthly_limit_usd` | Confirm `gate.owner_ids` (required for channel approvals under `ALL_MANUAL`) and whether to enable repos/knowledge now or later |
+
+When selecting or troubleshooting specific subsystems, load only the relevant reference file:
+- Executor selection, YAML schemas, or missing `multica`/`orca`/`omp`/`pi` -> read [`references/executors.md`](references/executors.md)
+- Channel selection (`web`, `telegram`, `feishu`, `dingtalk`) or missing `lark-cli`/`dws` -> read [`references/channels.md`](references/channels.md)
+- Existing XTwin services/ports detected, updating an existing workspace, or running multiple workspaces on one machine -> read [`references/multi-workspace.md`](references/multi-workspace.md)
+
+If the user asks for an adapter whose external CLI is missing (`multica`, `orca`, `omp`, `pi`, `lark-cli`, or `dws`), offer three clear options:
+1. Install the CLI now and pause for the user to complete interactive authentication/login.
+2. Skip that adapter for now and start with a zero-dependency alternative (`openai` + embedded Web Console or pure-Go Telegram), adding it later.
+3. Switch to another already-installed tool reported in Step 1.
+
+- **Completion criterion**: Workspace path, preset, active executor, active channel(s), and any missing-CLI resolution are confirmed by the user.
+
+---
+
+## Step 3: Build `xtwin` & Configure Workspace
+
+1. **Locate or build binary**:
+   - Prefer building from the repo root with `make build` (`./bin/xtwin`) unless a matching up-to-date `xtwin` is already on `PATH`. Verify with `./bin/xtwin version`.
+2. **Initialize or incrementally update workspace**:
+   - **New workspace**: Run `./bin/xtwin init --preset <solo|team|rd-team> --dir <target>`.
+   - **Existing workspace**: Read existing `<target>/config.yaml` and `<target>/.env` first; apply minimal targeted edits only.
+3. **Apply multi-workspace collision guards** (if other XTwin workspaces/services exist on this host, following [`references/multi-workspace.md`](references/multi-workspace.md)):
+   - Ensure `workspace.name` and `workspace.service_label` (`io.xtwin.<name>`) are unique.
+   - Ensure `web.addr` uses a free loopback port (e.g. `127.0.0.1:8081` if `8080` is taken).
+   - Keep IM bot tokens/apps separate per independent SQLite workspace.
+4. **Configure executor, channels, and `.env`**:
+   - Patch `<target>/config.yaml` using exact field schemas from `references/executors.md` and `references/channels.md`.
+   - For `team` / `rd-team`, confirm `gate.mode` and populate `gate.owner_ids` (or clearly inform the user that Web Console / CLI approvals remain active when `owner_ids` is empty).
+   - Write secrets to `<target>/.env` and set permissions `chmod 600 <target>/.env`. If external CLI login is required (`lark-cli` or `dws`), pause and ask the user to authenticate, then verify login status before proceeding.
+
+- **Completion criterion**: `<target>/config.yaml` and `<target>/.env` (`0600`) are saved with zero inline secrets and zero port/service-label collisions.
+
+---
+
+## Step 4: End-to-End Verification Gate
+
+Run live checks against the configured workspace (never rely on config inspection alone):
+
+```bash
+BIN=./bin/xtwin
+WS=<target>
+
+# 1. Config, SQLite, plugins, budget, and channel/MCP probes
+"$BIN" doctor --workspace "$WS"
+
+# 2. Full microkernel pipeline smoke test
+"$BIN" chat --workspace "$WS" "Reply with a short confirmation that you are ready and list any configured tools."
+```
+
+Additional checks by mode:
+- **If Web Console is configured (`web.enabled: true`)**: Start `"$BIN" serve --workspace "$WS" --web` briefly in a subshell or test harness, confirm `curl -fsS http://<web.addr>/healthz` returns OK and `"$BIN" web login-url --workspace "$WS"` generates a valid ticket URL, then stop the temporary foreground process cleanly before Step 5.
+- **If `team` / `rd-team`**: Run `"$BIN" job list --workspace "$WS"` and verify `gate.mode` / `owner_ids` match user intent.
+
+If any check reports errors or misconfigurations, fix the workspace config and re-run Step 4 until clean.
+
+- **Completion criterion**: `xtwin doctor` reports zero errors, `xtwin chat` returns `"ok": true` with an actual reply from the configured executor, and enabled Web/channel probes succeed.
+
+---
+
+## Step 5: Optional OS Daemon & Handover
+
+Ask explicitly before registering a background OS service:
+- If the user wants 24/7 background operation, run `"$BIN" service install --load --workspace <target>` and confirm via `"$BIN" service status --workspace <target>`.
+
+Present a concise handover summary:
+1. Binary & workspace paths (`<target>/config.yaml`, `<target>/.env`).
+2. Active preset, executor/model, enabled channels, and safety gate (`mode`, `owner_ids`).
+3. Ready-to-run commands for daily use (`chat`, `serve --web`, `web login-url`, `doctor`, `usage summary`, `why`), plus any deferred optional adapters and how to enable them later.

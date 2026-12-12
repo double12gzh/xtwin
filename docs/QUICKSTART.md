@@ -4,6 +4,16 @@ This guide walks you from a fresh binary to a working **personal AI twin (`solo`
 
 ---
 
+## 0. Automated Setup via Your AI Coding Agent
+
+Prefer guided setup? Clone the repo and paste this prompt into your AI coding agent so it probes installed CLIs (`ollama`, `claude`, `codex`, `gemini`, `omp`, `dws`, `lark-cli`, etc.), avoids multi-workspace port/label conflicts, configures `.env` + `config.yaml`, and verifies `xtwin doctor` + `xtwin chat`:
+
+```text
+Read .agents/skills/xtwin-setup/SKILL.md in this repository. Probe my local environment and existing XTwin workspaces first, guide me to choose between solo and team/rd-team (plus executor and channels without requiring missing optional CLIs like multica/dws/lark-cli), build xtwin, initialize or incrementally update my workspace, and verify readiness with xtwin doctor and a live chat smoke check.
+```
+
+---
+
 ## 1. Install or Build `xtwin`
 
 ### Option A: Build from Source (Go 1.26+)
