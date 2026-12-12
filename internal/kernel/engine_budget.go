@@ -126,20 +126,24 @@ func (e *Engine) executeWithSubprocessBudget(ctx context.Context, execImpl sdk.E
 		guardMgr *guard.CommandGuardManager
 		minted   string
 	)
-	if mgr := e.commandGuardManager(ctx); mgr != nil {
-		if err := mgr.EnsureShims(); err != nil {
-			return sdk.DispatchResult{}, err
-		}
-		guardMgr = mgr
-		req.Metadata = cloneMetadataMap(req.Metadata)
-		req.Metadata[config.MetaKeyWorkerBinDir] = mgr.WorkerBinDir()
-		if guard.IsOutboxCommandAuthorized(ctx) {
-			tok, err := mgr.MintOutboxAuthToken()
-			if err != nil {
+	_, hasDeclaredCaps := execImpl.(sdk.CapabilityExecutor)
+	caps := sdk.ResolveExecutorCapabilities(execImpl)
+	if !hasDeclaredCaps || caps.RequiresSubprocess {
+		if mgr := e.commandGuardManager(ctx); mgr != nil {
+			if err := mgr.EnsureShims(); err != nil {
 				return sdk.DispatchResult{}, err
 			}
-			minted = tok
-			req.Metadata[config.MetaKeyOutboxAuthToken] = tok
+			guardMgr = mgr
+			req.Metadata = cloneMetadataMap(req.Metadata)
+			req.Metadata[config.MetaKeyWorkerBinDir] = mgr.WorkerBinDir()
+			if guard.IsOutboxCommandAuthorized(ctx) {
+				tok, err := mgr.MintOutboxAuthToken()
+				if err != nil {
+					return sdk.DispatchResult{}, err
+				}
+				minted = tok
+				req.Metadata[config.MetaKeyOutboxAuthToken] = tok
+			}
 		}
 	}
 

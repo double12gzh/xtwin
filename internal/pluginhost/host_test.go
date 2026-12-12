@@ -459,3 +459,63 @@ func TestEvaluateHooksStdioShortCircuitAndOverride(t *testing.T) {
 		t.Fatalf("unexpected stdio short-circuit decision: %#v", dec)
 	}
 }
+
+type capTestExecutor struct {
+	name string
+	caps sdk.ExecutorCapabilities
+}
+
+func (c capTestExecutor) Name() string { return c.name }
+func (c capTestExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	return sdk.DispatchResult{Executor: c.name, AgentName: req.AgentName, Output: "ok"}, nil
+}
+func (c capTestExecutor) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: c.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+func (c capTestExecutor) Capabilities() sdk.ExecutorCapabilities { return c.caps }
+
+func TestHostExecutorCapabilitiesSurfacedAndConservativeDefaults(t *testing.T) {
+	host, err := Load(&config.Config{
+		Plugins: []sdk.PluginManifest{
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "l2-webhook-exec",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindExecutor,
+				Transport:  sdk.TransportWebhook,
+				Endpoint:   "http://127.0.0.1:9/exec",
+			},
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "l2-stdio-exec",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindExecutor,
+				Transport:  sdk.TransportStdio,
+				Command:    []string{"/bin/echo"},
+			},
+		},
+	}, sdk.NewRegistry(), capTestExecutor{
+		name: "cap-exec",
+		caps: sdk.ExecutorCapabilities{SupportsSessions: true, SupportsSystemPrompt: true},
+	})
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	byName := make(map[string]PluginInfo)
+	for _, info := range host.List() {
+		byName[info.Name] = info
+	}
+	if byName["cap-exec"].Capabilities == nil || !byName["cap-exec"].Capabilities.SupportsSessions || !byName["cap-exec"].Capabilities.SupportsSystemPrompt {
+		t.Fatalf("expected declared capabilities on cap-exec, got %#v", byName["cap-exec"])
+	}
+	for _, legacyName := range []string{"l2-webhook-exec", "l2-stdio-exec"} {
+		info, ok := byName[legacyName]
+		if !ok || info.Capabilities == nil {
+			t.Fatalf("expected PluginInfo capabilities for %q, got %#v", legacyName, info)
+		}
+		if *info.Capabilities != (sdk.ExecutorCapabilities{}) {
+			t.Fatalf("expected conservative zero defaults for legacy L2 executor %q, got %+v", legacyName, *info.Capabilities)
+		}
+	}
+}

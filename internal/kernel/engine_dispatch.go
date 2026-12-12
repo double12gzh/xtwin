@@ -19,8 +19,8 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-// composeDispatch builds the fenced payload, rendered prompt, agent config, and system prompt for the executor.
-func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string) (string, string, config.AgentConfig, string) {
+// composeDispatch builds the fenced payload, rendered prompt, agent config, and capability-gated system prompt for the executor.
+func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string, execImpl sdk.Executor) (string, string, config.AgentConfig, string) {
 	ev, meta, route := p.ev, p.meta, p.route
 	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
 	payload := guard.PromptPayload{
@@ -32,6 +32,16 @@ func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx st
 	}
 	rendered := payload.Render(e.cfg.Executor.RenderMode)
 	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
+	systemPrompt := e.resolveSystemPromptForExecutor(canonicalAgent, execImpl)
+	return rendered, instruction, agentCfg, systemPrompt
+}
+
+func (e *Engine) resolveSystemPromptForExecutor(canonicalAgent string, execImpl sdk.Executor) string {
+	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
+		if !capExec.Capabilities().SupportsSystemPrompt {
+			return ""
+		}
+	}
 	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
 	if dp, ok := e.plugins.(intake.DeclarativeProvider); ok && dp != nil {
 		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
@@ -42,7 +52,65 @@ func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx st
 			}
 		}
 	}
-	return rendered, instruction, agentCfg, systemPrompt
+	return systemPrompt
+}
+
+func (e *Engine) prepareExecutorCWD(
+	ctx context.Context,
+	execImpl sdk.Executor,
+	agentName string,
+	agentCfg config.AgentConfig,
+	title, channel, reqID string,
+	meta map[string]string,
+) (string, func(), error) {
+	noop := func() {}
+	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
+		if !capExec.Capabilities().SupportsCWD {
+			return "", noop, nil
+		}
+	}
+	return e.prepareAgentIsolatedWorktree(ctx, agentName, agentCfg, title, channel, reqID, meta)
+}
+
+func buildDispatchRequest(
+	execImpl sdk.Executor,
+	agentCfg config.AgentConfig,
+	reqID, agentName, channel, threadID, cwd, systemPrompt, instruction, untrusted, rendered string,
+	meta map[string]string,
+	renderMode string,
+) (sdk.DispatchRequest, string) {
+	toolsAllowlist := agentCfg.Tools
+	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
+		caps := capExec.Capabilities()
+		if !caps.SupportsToolsAllowlist {
+			toolsAllowlist = nil
+		}
+		if !caps.SupportsCWD {
+			cwd = ""
+		}
+		if !caps.SupportsSystemPrompt {
+			systemPrompt = ""
+		}
+	}
+	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
+	instructionsHash := sdk.ComputeInstructionsHash(systemPrompt)
+	reqMeta[sdk.MetaKeyInstructionsHash] = instructionsHash
+	req := sdk.DispatchRequest{
+		RequestID:        reqID,
+		AgentName:        agentName,
+		Channel:          channel,
+		ThreadID:         threadID,
+		CWD:              cwd,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   toolsAllowlist,
+		SystemPrompt:     systemPrompt,
+		Instruction:      instruction,
+		UntrustedContent: untrusted,
+		RenderedPrompt:   rendered,
+		RenderMode:       renderMode,
+		Metadata:         reqMeta,
+	}
+	return req, instructionsHash
 }
 
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
@@ -339,7 +407,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	untrusted := p.untrusted
 
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
-	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
+	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx, execImpl)
 
 	autoAttachedFollowup := false
 	isDirectDM := strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect)
@@ -488,15 +556,16 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor, agentCfg config.AgentConfig, rendered, instruction, systemPrompt string) (sdk.DispatchResult, *stageExit) {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 
-	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	resolvedCWD, releaseWT, wtErr := e.prepareExecutorCWD(ctx, execImpl, route.AgentName, agentCfg, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
 	if wtErr != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: wtErr}
 	}
 	defer releaseWT()
 
+	resolvedCaps := sdk.ResolveExecutorCapabilities(execImpl)
 	if !agentCfg.IsolateWorktree && e.store != nil && strings.TrimSpace(meta["task_id"]) == "" {
-		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && !strings.EqualFold(strings.TrimSpace(execImpl.Name()), "echo") {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && resolvedCaps.SupportsTaskBinding() {
 			if _, bindErr := execrt.EnsureDispatchTask(ctx, e.store, route.AgentName, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta); bindErr != nil {
 				logger.Warn(ctx, "failed ensuring dispatch task binding for solo executor",
 					zap.String("agent", route.AgentName),
@@ -507,24 +576,21 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 		}
 	}
 
-	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
-	instructionsHash := sdk.ComputeInstructionsHash(systemPrompt)
-	reqMeta[sdk.MetaKeyInstructionsHash] = instructionsHash
-	req := sdk.DispatchRequest{
-		RequestID:        ev.RequestID,
-		AgentName:        route.AgentName,
-		Channel:          ev.Channel,
-		ThreadID:         ev.ThreadID,
-		CWD:              resolvedCWD,
-		Model:            agentCfg.Model,
-		ToolsAllowlist:   agentCfg.Tools,
-		SystemPrompt:     systemPrompt,
-		Instruction:      instruction,
-		UntrustedContent: p.untrusted,
-		RenderedPrompt:   rendered,
-		RenderMode:       e.cfg.Executor.RenderMode,
-		Metadata:         reqMeta,
-	}
+	req, instructionsHash := buildDispatchRequest(
+		execImpl,
+		agentCfg,
+		ev.RequestID,
+		route.AgentName,
+		ev.Channel,
+		ev.ThreadID,
+		resolvedCWD,
+		systemPrompt,
+		instruction,
+		p.untrusted,
+		rendered,
+		meta,
+		e.cfg.Executor.RenderMode,
+	)
 
 	logger.Info(ctx, "dispatching event to executor",
 		zap.String("agent", route.AgentName),

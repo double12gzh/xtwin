@@ -182,9 +182,19 @@ func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route
 	if activeExec == "" && e != nil && e.cfg != nil {
 		activeExec = strings.TrimSpace(e.cfg.Executor.Type)
 	}
+	resolvedExec := guard.NonEmpty(activeExec, "echo")
 	radarMode := guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)
-	lines = append(lines, fmt.Sprintf("- Service Status: gate=%s paused=%v radar=%s executor=%s",
-		guard.NonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, guard.NonEmpty(activeExec, "echo")))
+	statusLine := fmt.Sprintf("- Service Status: gate=%s paused=%v radar=%s executor=%s",
+		guard.NonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, resolvedExec)
+	if e != nil && e.plugins != nil {
+		if ex, ok := e.plugins.ResolveExecutor(resolvedExec); ok {
+			caps := sdk.ResolveExecutorCapabilities(ex)
+			if enabled := caps.EnabledNames(); len(enabled) > 0 {
+				statusLine += fmt.Sprintf(" capabilities=[%s]", strings.Join(enabled, ","))
+			}
+		}
+	}
+	lines = append(lines, statusLine)
 
 	if e != nil && e.cfg != nil {
 		_, agentCfg := e.lookupAgentConfig(route.AgentName)

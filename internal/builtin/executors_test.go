@@ -684,3 +684,41 @@ func TestCLIExecutorWiresCommandGuardPathAndStripsAmbientToken(t *testing.T) {
 		t.Fatalf("expected explicit outbox token propagated, got %q", resAuth.Output)
 	}
 }
+
+func TestBuiltinExecutorsCapabilitiesContract(t *testing.T) {
+	echoExec := NewEchoExecutor(nil)
+	echoCaps := sdk.ResolveExecutorCapabilities(echoExec)
+	if echoCaps != (sdk.ExecutorCapabilities{}) {
+		t.Fatalf("expected EchoExecutor to declare zero capabilities, got %+v", echoCaps)
+	}
+	if echoCaps.SupportsTaskBinding() {
+		t.Fatalf("expected EchoExecutor SupportsTaskBinding=false")
+	}
+
+	openAIExec := NewOpenAIExecutor(nil)
+	openAICaps := sdk.ResolveExecutorCapabilities(openAIExec)
+	wantOpenAI := sdk.ExecutorCapabilities{
+		SupportsToolsAllowlist: true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+	}
+	if openAICaps != wantOpenAI {
+		t.Fatalf("OpenAIExecutor capabilities mismatch: got %+v want %+v", openAICaps, wantOpenAI)
+	}
+	if !openAICaps.SupportsTaskBinding() {
+		t.Fatalf("expected OpenAIExecutor SupportsTaskBinding=true")
+	}
+
+	cliExec := NewCLIExecutor(nil)
+	cliCaps := sdk.ResolveExecutorCapabilities(cliExec)
+	wantCLI := sdk.ExecutorCapabilities{
+		SupportsCWD:        true,
+		RequiresSubprocess: true,
+	}
+	if cliCaps != wantCLI {
+		t.Fatalf("CLIExecutor capabilities mismatch: got %+v want %+v", cliCaps, wantCLI)
+	}
+	if !cliCaps.SupportsTaskBinding() {
+		t.Fatalf("expected CLIExecutor SupportsTaskBinding=true")
+	}
+}

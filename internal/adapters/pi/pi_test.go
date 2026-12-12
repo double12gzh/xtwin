@@ -1080,3 +1080,23 @@ func TestPiExecutorMainCheckoutAttributionAcrossWorktrees(t *testing.T) {
 		t.Fatalf("unexpected plain dir attribution: spec=%q meta=%+v", runner.calls[3].CWD, res4.Metadata)
 	}
 }
+
+func TestPiExecutorCapabilitiesContract(t *testing.T) {
+	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
+	caps := sdk.ResolveExecutorCapabilities(ex)
+	want := sdk.ExecutorCapabilities{
+		SupportsSessions:       true,
+		SupportsStreaming:      true,
+		SupportsToolsAllowlist: true,
+		SupportsCWD:            true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+		RequiresSubprocess:     true,
+	}
+	if caps != want {
+		t.Fatalf("PiExecutor capabilities mismatch: got %+v want %+v", caps, want)
+	}
+	if !caps.SupportsTaskBinding() {
+		t.Fatalf("expected PiExecutor SupportsTaskBinding=true")
+	}
+}

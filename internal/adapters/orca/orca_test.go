@@ -56,3 +56,18 @@ func TestOrcaExecutor(t *testing.T) {
 		t.Fatalf("expected 1 subprocess acquire/release in OrcaExecutor, got acquires=%d releases=%d", acquires, releases)
 	}
 }
+
+func TestOrcaExecutorCapabilitiesContract(t *testing.T) {
+	ex := New(config.OrcaExecutorConfig{CLIBin: "orca"})
+	caps := sdk.ResolveExecutorCapabilities(ex)
+	want := sdk.ExecutorCapabilities{
+		RequiresSubprocess: true,
+		AsyncDispatch:      true,
+	}
+	if caps != want {
+		t.Fatalf("OrcaExecutor capabilities mismatch: got %+v want %+v", caps, want)
+	}
+	if caps.SupportsTaskBinding() {
+		t.Fatalf("expected async OrcaExecutor SupportsTaskBinding=false")
+	}
+}

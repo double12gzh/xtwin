@@ -125,8 +125,26 @@ func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStor
 	}
 }
 
+var (
+	_ sdk.Executor           = (*Executor)(nil)
+	_ sdk.CapabilityExecutor = (*Executor)(nil)
+)
+
 // Name returns "pi".
 func (e *Executor) Name() string { return defaultExecutorName }
+
+// Capabilities declares the runtime capabilities supported by the Pi/OMP Executor.
+func (e *Executor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		SupportsSessions:       true,
+		SupportsStreaming:      true,
+		SupportsToolsAllowlist: true,
+		SupportsCWD:            true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+		RequiresSubprocess:     true,
+	}
+}
 
 // SetRunner overrides the underlying subprocess stream Runner (primarily for testing or custom transports).
 func (e *Executor) SetRunner(r Runner) {

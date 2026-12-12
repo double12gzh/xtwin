@@ -240,3 +240,71 @@ func TestSessionOrchestratorAndAsyncDispatchContract(t *testing.T) {
 		t.Fatalf("unexpected draft_reply option actions: %#v", view.Actions)
 	}
 }
+
+type stubCapExecutor struct {
+	stubExecutor
+	caps ExecutorCapabilities
+}
+
+func (s stubCapExecutor) Capabilities() ExecutorCapabilities { return s.caps }
+
+func TestExecutorCapabilitiesContractAndConservativeDefaults(t *testing.T) {
+	// 1. Nil executor returns safe zero defaults.
+	if got := ResolveExecutorCapabilities(nil); !reflect.DeepEqual(got, ExecutorCapabilities{}) || got.SupportsTaskBinding() {
+		t.Fatalf("expected zero defaults for nil executor, got %#v", got)
+	}
+
+	// 2. Legacy 3-method Executor is not forced to implement CapabilityExecutor and gets conservative defaults.
+	var legacy Executor = stubExecutor{name: "legacy"}
+	if _, ok := any(legacy).(CapabilityExecutor); ok {
+		t.Fatal("legacy 3-method Executor must not be forced to implement CapabilityExecutor")
+	}
+	legacyCaps := ResolveExecutorCapabilities(legacy)
+	if !reflect.DeepEqual(legacyCaps, ExecutorCapabilities{}) || legacyCaps.SupportsTaskBinding() || len(legacyCaps.EnabledNames()) != 0 {
+		t.Fatalf("expected conservative zero defaults for legacy Executor, got %#v", legacyCaps)
+	}
+
+	// 3. Legacy SessionOrchestrator without CapabilityExecutor gets AsyncDispatch=true and zero other flags.
+	orchExec := &stubOrchestrator{stubExecutor: stubExecutor{name: "legacy-orch"}}
+	orchCaps := ResolveExecutorCapabilities(orchExec)
+	if !orchCaps.AsyncDispatch || orchCaps.SupportsSessions || orchCaps.SupportsTaskBinding() {
+		t.Fatalf("expected AsyncDispatch=true conservative defaults for legacy SessionOrchestrator, got %#v", orchCaps)
+	}
+
+	// 4. CapabilityExecutor returns declared capabilities verbatim and projects deterministic labels + JSON round-trip.
+	want := ExecutorCapabilities{
+		SupportsSessions:       true,
+		SupportsStreaming:      true,
+		SupportsSteer:          true,
+		SupportsAbort:          true,
+		SupportsToolsAllowlist: true,
+		SupportsCWD:            true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+		RequiresSubprocess:     true,
+	}
+	capExec := stubCapExecutor{stubExecutor: stubExecutor{name: "full-cap"}, caps: want}
+	got := ResolveExecutorCapabilities(capExec)
+	if !reflect.DeepEqual(got, want) || !got.SupportsTaskBinding() {
+		t.Fatalf("ResolveExecutorCapabilities mismatch: got %#v want %#v", got, want)
+	}
+	wantNames := []string{
+		"sessions", "streaming", "steer", "abort",
+		"tools_allowlist", "cwd", "system_prompt", "usage_metrics", "subprocess",
+	}
+	if !reflect.DeepEqual(got.EnabledNames(), wantNames) {
+		t.Fatalf("EnabledNames mismatch: got %#v want %#v", got.EnabledNames(), wantNames)
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal ExecutorCapabilities: %v", err)
+	}
+	var roundTrip ExecutorCapabilities
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatalf("unmarshal ExecutorCapabilities: %v", err)
+	}
+	if !reflect.DeepEqual(roundTrip, want) {
+		t.Fatalf("ExecutorCapabilities JSON round-trip mismatch: got %#v want %#v", roundTrip, want)
+	}
+}

@@ -150,6 +150,76 @@ type UsageMetrics struct {
 	CostUSD             float64 `json:"cost_usd,omitempty"`
 }
 
+// ExecutorCapabilities declares the runtime capabilities supported by an Executor
+// so the microkernel, scheduler, and diagnostics can adapt behavior declaratively
+// instead of hardcoding executor names.
+type ExecutorCapabilities struct {
+	SupportsSessions       bool `json:"supports_sessions"`
+	SupportsStreaming      bool `json:"supports_streaming"`
+	SupportsSteer          bool `json:"supports_steer"`
+	SupportsAbort          bool `json:"supports_abort"`
+	SupportsToolsAllowlist bool `json:"supports_tools_allowlist"`
+	SupportsCWD            bool `json:"supports_cwd"`
+	SupportsSystemPrompt   bool `json:"supports_system_prompt"`
+	SupportsUsageMetrics   bool `json:"supports_usage_metrics"`
+	RequiresSubprocess     bool `json:"requires_subprocess"`
+	AsyncDispatch          bool `json:"async_dispatch"`
+}
+
+// SupportsTaskBinding reports whether dispatches to an executor with these
+// capabilities represent active work that warrants binding a local store task
+// when isolated worktrees are not already creating one.
+func (c ExecutorCapabilities) SupportsTaskBinding() bool {
+	if c.AsyncDispatch {
+		return false
+	}
+	return c.SupportsSessions ||
+		c.SupportsStreaming ||
+		c.SupportsSteer ||
+		c.SupportsAbort ||
+		c.SupportsToolsAllowlist ||
+		c.SupportsCWD ||
+		c.SupportsSystemPrompt ||
+		c.SupportsUsageMetrics ||
+		c.RequiresSubprocess
+}
+
+// EnabledNames returns a deterministic slice of capability identifiers enabled on c.
+func (c ExecutorCapabilities) EnabledNames() []string {
+	var names []string
+	if c.SupportsSessions {
+		names = append(names, "sessions")
+	}
+	if c.SupportsStreaming {
+		names = append(names, "streaming")
+	}
+	if c.SupportsSteer {
+		names = append(names, "steer")
+	}
+	if c.SupportsAbort {
+		names = append(names, "abort")
+	}
+	if c.SupportsToolsAllowlist {
+		names = append(names, "tools_allowlist")
+	}
+	if c.SupportsCWD {
+		names = append(names, "cwd")
+	}
+	if c.SupportsSystemPrompt {
+		names = append(names, "system_prompt")
+	}
+	if c.SupportsUsageMetrics {
+		names = append(names, "usage_metrics")
+	}
+	if c.RequiresSubprocess {
+		names = append(names, "subprocess")
+	}
+	if c.AsyncDispatch {
+		names = append(names, "async_dispatch")
+	}
+	return names
+}
+
 // DispatchResult is returned by an Executor after handling a DispatchRequest.
 type DispatchResult struct {
 	Executor     string            `json:"executor"`

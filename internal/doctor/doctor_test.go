@@ -784,3 +784,84 @@ func TestDoctorModelRuntimeAbnormalTelemetryAndConfigOverride(t *testing.T) {
 		t.Fatalf("did not expect low-volume model (<10 calls) to trigger error rate alert: %#v", rep)
 	}
 }
+
+type legacyDoctorTestExecutor struct{ name string }
+
+func (l legacyDoctorTestExecutor) Name() string { return l.name }
+func (l legacyDoctorTestExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	return sdk.DispatchResult{Executor: l.name, AgentName: req.AgentName, Output: "ok"}, nil
+}
+func (l legacyDoctorTestExecutor) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: l.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy, Detail: "legacy ok"}
+}
+
+func TestDoctorSurfacesExecutorCapabilities(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Preset:     config.PresetTeam,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-caps-doc",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:  config.GateConfig{Mode: config.GateAuto},
+		Roles: config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {Executor: "openai"},
+			"runner":    {Executor: "cli"},
+			"legacy":    {Executor: "legacy-l3"},
+		},
+		Executor: config.ExecutorConfig{
+			Type:    "echo",
+			Model:   "gpt-4o-mini",
+			BaseURL: "http://127.0.0.1:11434/v1",
+			Command: []string{"sh"},
+		},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := sdk.NewRegistry()
+	if err := reg.RegisterExecutor(legacyDoctorTestExecutor{name: "legacy-l3"}); err != nil {
+		t.Fatal(err)
+	}
+	host, err := pluginhost.Load(cfg, reg, builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy summary, got %#v", sum)
+	}
+	if len(sum.ExecutorCapabilities) != 4 {
+		t.Fatalf("expected 4 active executor capabilities entries, got %#v", sum.ExecutorCapabilities)
+	}
+	if sum.ExecutorCapabilities["echo"] != (sdk.ExecutorCapabilities{}) {
+		t.Fatalf("unexpected echo capabilities: %+v", sum.ExecutorCapabilities["echo"])
+	}
+	if !sum.ExecutorCapabilities["openai"].SupportsSystemPrompt || !sum.ExecutorCapabilities["openai"].SupportsToolsAllowlist {
+		t.Fatalf("unexpected openai capabilities: %+v", sum.ExecutorCapabilities["openai"])
+	}
+	if !sum.ExecutorCapabilities["cli"].SupportsCWD || !sum.ExecutorCapabilities["cli"].RequiresSubprocess {
+		t.Fatalf("unexpected cli capabilities: %+v", sum.ExecutorCapabilities["cli"])
+	}
+	if sum.ExecutorCapabilities["legacy-l3"] != (sdk.ExecutorCapabilities{}) {
+		t.Fatalf("expected conservative zero defaults for legacy-l3, got %+v", sum.ExecutorCapabilities["legacy-l3"])
+	}
+
+	openaiChk := findDoctorCheck(t, sum, "openai")
+	if !strings.Contains(openaiChk.Detail, "[capabilities: tools_allowlist,system_prompt,usage_metrics]") {
+		t.Fatalf("expected capabilities summary in openai health detail, got %q", openaiChk.Detail)
+	}
+	echoChk := findDoctorCheck(t, sum, "echo")
+	if !strings.Contains(echoChk.Detail, "[capabilities: none]") {
+		t.Fatalf("expected [capabilities: none] in echo health detail, got %q", echoChk.Detail)
+	}
+}

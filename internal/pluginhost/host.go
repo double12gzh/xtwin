@@ -19,15 +19,16 @@ import (
 
 // PluginInfo summarizes one loaded plugin across L1, L2, and L3 tiers.
 type PluginInfo struct {
-	Name        string              `json:"name"`
-	Version     string              `json:"version"`
-	Kind        sdk.PluginKind      `json:"kind"`
-	Transport   sdk.PluginTransport `json:"transport"`
-	Description string              `json:"description,omitempty"`
-	Source      string              `json:"source"`
-	Hooks       []sdk.HookStage     `json:"hooks,omitempty"`
-	SHA256      string              `json:"sha256,omitempty"`
-	AuditStatus string              `json:"audit_status,omitempty"`
+	Name         string                    `json:"name"`
+	Version      string                    `json:"version"`
+	Kind         sdk.PluginKind            `json:"kind"`
+	Transport    sdk.PluginTransport       `json:"transport"`
+	Description  string                    `json:"description,omitempty"`
+	Source       string                    `json:"source"`
+	Hooks        []sdk.HookStage           `json:"hooks,omitempty"`
+	SHA256       string                    `json:"sha256,omitempty"`
+	AuditStatus  string                    `json:"audit_status,omitempty"`
+	Capabilities *sdk.ExecutorCapabilities `json:"capabilities,omitempty"`
 }
 
 // Host manages unified discovery, invocation, and health probing across L1, L2, and L3 plugins.
@@ -224,21 +225,25 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string, locked *Locked
 			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("webhook plugin %q missing endpoint", m.Name))
 		}
 		wp := newWebhookPlugin(m)
+		var execCaps *sdk.ExecutorCapabilities
 		if m.Kind == sdk.PluginKindHook {
 			h.hooks = append(h.hooks, wp)
 		} else if m.Kind == sdk.PluginKindExecutor {
 			h.executors[m.Name] = wp
+			caps := sdk.ResolveExecutorCapabilities(wp)
+			execCaps = &caps
 		}
 		h.infos = append(h.infos, PluginInfo{
-			Name:        m.Name,
-			Version:     m.Version,
-			Kind:        m.Kind,
-			Transport:   m.Transport,
-			Description: m.Description,
-			Source:      m.SourcePath,
-			Hooks:       m.Hooks,
-			SHA256:      lockedSHA,
-			AuditStatus: lockedAudit,
+			Name:         m.Name,
+			Version:      m.Version,
+			Kind:         m.Kind,
+			Transport:    m.Transport,
+			Description:  m.Description,
+			Source:       m.SourcePath,
+			Hooks:        m.Hooks,
+			SHA256:       lockedSHA,
+			AuditStatus:  lockedAudit,
+			Capabilities: execCaps,
 		})
 		return nil
 
@@ -247,21 +252,25 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string, locked *Locked
 			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("stdio plugin %q missing command", m.Name))
 		}
 		sp := newStdioPlugin(m)
+		var execCaps *sdk.ExecutorCapabilities
 		if m.Kind == sdk.PluginKindHook {
 			h.hooks = append(h.hooks, sp)
 		} else if m.Kind == sdk.PluginKindExecutor {
 			h.executors[m.Name] = sp
+			caps := sdk.ResolveExecutorCapabilities(sp)
+			execCaps = &caps
 		}
 		h.infos = append(h.infos, PluginInfo{
-			Name:        m.Name,
-			Version:     m.Version,
-			Kind:        m.Kind,
-			Transport:   m.Transport,
-			Description: m.Description,
-			Source:      m.SourcePath,
-			Hooks:       m.Hooks,
-			SHA256:      lockedSHA,
-			AuditStatus: lockedAudit,
+			Name:         m.Name,
+			Version:      m.Version,
+			Kind:         m.Kind,
+			Transport:    m.Transport,
+			Description:  m.Description,
+			Source:       m.SourcePath,
+			Hooks:        m.Hooks,
+			SHA256:       lockedSHA,
+			AuditStatus:  lockedAudit,
+			Capabilities: execCaps,
 		})
 		return nil
 
@@ -280,12 +289,14 @@ func (h *Host) MountExecutor(ex sdk.Executor, source string) {
 		return
 	}
 	h.executors[key] = ex
+	caps := sdk.ResolveExecutorCapabilities(ex)
 	h.upsertInfo(PluginInfo{
-		Name:      key,
-		Version:   source,
-		Kind:      sdk.PluginKindExecutor,
-		Transport: sdk.TransportBuiltin,
-		Source:    source,
+		Name:         key,
+		Version:      source,
+		Kind:         sdk.PluginKindExecutor,
+		Transport:    sdk.TransportBuiltin,
+		Source:       source,
+		Capabilities: &caps,
 	})
 }
 

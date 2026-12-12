@@ -704,3 +704,18 @@ func TestMulticaSyncTaskSkipsLocalForgePRReconciliationEvenWithNoWake(t *testing
 		t.Fatalf("expected local Forge PR sync without external_id to skip multica CLI even with no_wake=true, got %d calls", called)
 	}
 }
+
+func TestMulticaExecutorCapabilitiesContract(t *testing.T) {
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica"})
+	caps := sdk.ResolveExecutorCapabilities(ex)
+	want := sdk.ExecutorCapabilities{
+		RequiresSubprocess: true,
+		AsyncDispatch:      true,
+	}
+	if caps != want {
+		t.Fatalf("MulticaExecutor capabilities mismatch: got %+v want %+v", caps, want)
+	}
+	if caps.SupportsTaskBinding() {
+		t.Fatalf("expected async MulticaExecutor SupportsTaskBinding=false")
+	}
+}

@@ -51,8 +51,20 @@ func NewEchoExecutor(cfg *config.Config) *EchoExecutor {
 	return &EchoExecutor{replyPrefix: prefix}
 }
 
+// Compile-time capability contract assertions.
+var (
+	_ sdk.CapabilityExecutor = (*EchoExecutor)(nil)
+	_ sdk.CapabilityExecutor = (*OpenAIExecutor)(nil)
+	_ sdk.CapabilityExecutor = (*CLIExecutor)(nil)
+)
+
 // Name returns "echo".
 func (e *EchoExecutor) Name() string { return "echo" }
+
+// Capabilities declares the runtime capabilities supported by EchoExecutor.
+func (e *EchoExecutor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{}
+}
 
 // Execute echoes the routed agent and sanitized input back immediately.
 func (e *EchoExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
@@ -109,6 +121,15 @@ func NewOpenAIExecutorWithTools(cfg *config.Config, tools sdk.ToolProvider) *Ope
 
 // Name returns "openai".
 func (o *OpenAIExecutor) Name() string { return "openai" }
+
+// Capabilities declares the runtime capabilities supported by OpenAIExecutor.
+func (o *OpenAIExecutor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		SupportsToolsAllowlist: true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+	}
+}
 
 type openAIToolFunction struct {
 	Name        string         `json:"name"`
@@ -581,6 +602,14 @@ func (c *CLIExecutor) resolveCWD(reqCWD string) string {
 
 // Name returns "cli".
 func (c *CLIExecutor) Name() string { return "cli" }
+
+// Capabilities declares the runtime capabilities supported by CLIExecutor.
+func (c *CLIExecutor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		SupportsCWD:        true,
+		RequiresSubprocess: true,
+	}
+}
 
 // Execute runs the configured local command with RenderedPrompt on stdin.
 func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {

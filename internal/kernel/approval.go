@@ -15,7 +15,6 @@ import (
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
-	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -693,18 +692,9 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 		Meta:             meta,
 	}
 	canonicalAgent, agentCfg := e.lookupAgentConfig(apr.TargetAgent)
-	sysPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
-	if dp, ok := e.plugins.(intake.DeclarativeProvider); ok && dp != nil {
-		if add := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); add != "" {
-			if sysPrompt != "" {
-				sysPrompt += "\n\n---\n\n" + add
-			} else {
-				sysPrompt = add
-			}
-		}
-	}
+	sysPrompt := e.resolveSystemPromptForExecutor(canonicalAgent, execImpl)
 
-	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, apr.TargetAgent, agentCfg, apr.Subject, apr.Channel, meta["request_id"], meta)
+	resolvedCWD, releaseWT, wtErr := e.prepareExecutorCWD(ctx, execImpl, apr.TargetAgent, agentCfg, apr.Subject, apr.Channel, meta["request_id"], meta)
 	if wtErr != nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		e.recordAudit(ctx, act.ActorID, "approval.worktree", apr.ID, approvalAuditError, logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
@@ -712,24 +702,22 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 	defer releaseWT()
 
-	meta = applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
-	instructionsHash := sdk.ComputeInstructionsHash(sysPrompt)
-	meta[sdk.MetaKeyInstructionsHash] = instructionsHash
-	dispReq := sdk.DispatchRequest{
-		RequestID:        meta["request_id"],
-		AgentName:        apr.TargetAgent,
-		Channel:          apr.Channel,
-		ThreadID:         apr.ThreadID,
-		CWD:              resolvedCWD,
-		Model:            agentCfg.Model,
-		ToolsAllowlist:   agentCfg.Tools,
-		SystemPrompt:     sysPrompt,
-		Instruction:      instruction,
-		UntrustedContent: untrusted,
-		RenderedPrompt:   prompt.Render(e.cfg.Executor.RenderMode),
-		RenderMode:       e.cfg.Executor.RenderMode,
-		Metadata:         meta,
-	}
+	dispReq, instructionsHash := buildDispatchRequest(
+		execImpl,
+		agentCfg,
+		meta["request_id"],
+		apr.TargetAgent,
+		apr.Channel,
+		apr.ThreadID,
+		resolvedCWD,
+		sysPrompt,
+		instruction,
+		untrusted,
+		prompt.Render(e.cfg.Executor.RenderMode),
+		meta,
+		e.cfg.Executor.RenderMode,
+	)
+	meta = dispReq.Metadata
 
 	execCtx := sdk.WithInstructionsHash(ctx, instructionsHash)
 	var dispRes sdk.DispatchResult

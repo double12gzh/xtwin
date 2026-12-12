@@ -12,6 +12,31 @@ type Executor interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// CapabilityExecutor is an optional extension of Executor that declares which
+// runtime capabilities the executor supports so the kernel and diagnostics can
+// adapt dispatch behavior without hardcoding executor names.
+type CapabilityExecutor interface {
+	Executor
+	Capabilities() ExecutorCapabilities
+}
+
+// ResolveExecutorCapabilities returns the declared ExecutorCapabilities when ex
+// implements CapabilityExecutor, or safe conservative defaults for legacy L2/L3
+// executors that do not implement the optional interface.
+func ResolveExecutorCapabilities(ex Executor) ExecutorCapabilities {
+	if ex == nil {
+		return ExecutorCapabilities{}
+	}
+	if ce, ok := ex.(CapabilityExecutor); ok {
+		return ce.Capabilities()
+	}
+	var caps ExecutorCapabilities
+	if _, isOrch := ex.(SessionOrchestrator); isOrch {
+		caps.AsyncDispatch = true
+	}
+	return caps
+}
+
 // SessionOrchestrator is an optional extension for async multi-agent orchestration backends
 // supporting follow-ups and specialist handoffs on already-dispatched external tasks.
 type SessionOrchestrator interface {
