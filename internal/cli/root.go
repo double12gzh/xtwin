@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/discovery"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/mcp"
@@ -147,7 +148,7 @@ func NewRootCmd() *cobra.Command {
 		Short:         "XTwin — lightweight, pluggable AI Twin & Digital Workforce Hub",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
@@ -159,6 +160,19 @@ func NewRootCmd() *cobra.Command {
 			}
 			cmd.SetContext(ctx)
 			cmd.Root().SetContext(ctx)
+
+			wsRef := strings.TrimSpace(a.workspaceDir)
+			if wsRef == "" {
+				wsRef = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
+			}
+			if strings.HasPrefix(wsRef, "@") {
+				wsInfo, err := discovery.ResolveAlias(ctx, wsRef, discovery.Options{})
+				if err != nil {
+					return err
+				}
+				a.workspaceDir = wsInfo.RuntimeDir
+			}
+			return nil
 		},
 	}
 
@@ -187,6 +201,7 @@ func NewRootCmd() *cobra.Command {
 		a.newSkillCmd(),
 		a.newWorkspaceCmd(),
 		a.newWebCmd(),
+		a.newHubCmd(),
 		a.newAuditCmd(),
 		a.newUsageCmd(),
 		a.newSecurityCmd(),

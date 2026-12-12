@@ -88,6 +88,7 @@ type snapshotFileEntry struct {
 
 type releaseManifest struct {
 	WorkspaceName string            `json:"workspace_name"`
+	SourceRoot    string            `json:"source_root,omitempty"`
 	PublishedAt   string            `json:"published_at"`
 	Files         map[string]string `json:"files"`
 }
@@ -162,7 +163,7 @@ func (a *app) newWorkspaceCmd() *cobra.Command {
 	publishCmd.Flags().StringVar(&publishTarget, "target", "", "Target runtime directory outside macOS TCC paths (defaults to ~/.xtwin/<workspace>)")
 	publishCmd.Flags().IntVar(&publishMaxChars, "max-prompt-chars", defaultWorkspacePromptBudget, "Maximum expanded SOUL/prompt character budget per agent")
 
-	wsCmd.AddCommand(verifyCmd, publishCmd)
+	wsCmd.AddCommand(verifyCmd, publishCmd, a.newWorkspaceListCmd(), a.newWorkspaceUpgradeCmd())
 	return wsCmd
 }
 

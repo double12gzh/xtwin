@@ -18,6 +18,8 @@
 - `internal/service/` — Cross-platform per-workspace OS daemon supervisor (`launchd` / `systemd`: `io.xtwin.<workspace>`)
 - `internal/security/` — Clean-room 3-stage plugin/skill/PR security audit pipeline (confined static scan, file-role contextual denoiser, optional budget-capped LLM intent review)
 - `internal/web/` — Single-binary embedded Web Console (`embed.FS` SPA + authenticated JSON control-plane API for `xtwin serve --web`)
+- `internal/discovery/` — Read-only multi-workspace scanner (OS daemons, `~/.xtwin/*`, `workspaces.yaml`, conflict detection, loopback `/healthz` probe, isolated SQLite deep summary)
+- `internal/hub/` — Embedded read-only multi-workspace Hub Console (`xtwin hub serve` + 30s HMAC login tickets + peer console ticket minting)
 - `internal/mcp/` — Pure-Go MCP Client runtime (`stdio` & Streamable HTTP / SSE) wired into `OpenAIExecutor` multi-turn tool calling
 - `internal/store/` — Pure-Go SQLite + optional PostgreSQL (`internal/store/postgres`) state store (`tasks`, `slots`, `gate_state`, `approvals`, `effects`, `deferred_events`, `inbound_dedup`, `kb_notes`/`kb_drafts`, `agent_sessions`, `scheduled_actions`, `alert_cooldowns`, `audit_logs`, `sync_cursors`, `usage_logs`)
 - `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
@@ -27,7 +29,7 @@
 - `internal/doctor/` — Actionable health, budget status, live MCP probe, and sync freshness diagnostics with secret redaction
 - `internal/builtin/` — Zero-dependency built-in executors (`echo`, `openai` with multi-turn MCP tool calling + cache-token tracking, `cli`)
 - `internal/adapters/` — Optional zero-hardcoding `pkg/sdk` adapters (`feishu` InteractiveChannel + WatchableTracker, `telegram` pure-Go Bot API InteractiveChannel, `dingtalk` `dws`-backed ServeableChannel, `pi` headless `pi`/`omp` JSONL executor, `multica`, `orca`, `forge` for GitHub, GitCode & GitLab)
-- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `admission`, `channel`, `plugin`, `mcp`, `gate`, `approval`, `effect`, `deferred`, `job`, `service`, `skill`, `web`, `audit`, `usage`, `security`, `task`, `forge`, `kb`, `node`, `why`, `route`, `store`, `version`)
+- `internal/cli/` — Cobra CLI subcommands (`init`, `doctor`, `chat`, `serve`, `admission`, `channel`, `plugin`, `mcp`, `gate`, `approval`, `effect`, `deferred`, `job`, `service`, `skill`, `workspace`, `web`, `hub`, `audit`, `usage`, `security`, `task`, `forge`, `kb`, `node`, `why`, `route`, `store`, `version`)
 - `presets/` — Out-of-the-box workspace templates (`solo`, `team`, `rd-team`)
 - `examples/plugins/` — Runnable L1 (`daily-brief-pack`), L2 (`webhook-guard`, `mcp-notes-server`), and L3 (`sdk-custom-build`) plugin examples
 

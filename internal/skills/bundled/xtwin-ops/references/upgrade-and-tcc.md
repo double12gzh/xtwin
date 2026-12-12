@@ -2,7 +2,18 @@
 
 ## 1. Standard SSOT -> Non-TCC Runtime Upgrade Loop
 
-When a workspace maintains a Git SSOT repo (`<src>`) separately from its non-TCC runtime directory (`<runtime>`, recommended convention: `~/.xtwin/xtwin-workspace-<name>` with vault `~/.xtwin/xtwin-vault-<name>`):
+Once a runtime workspace has been published at least once (`xtwin workspace publish --workspace <src> --target <runtime>`), its `.xtwin-release-manifest.json` records `source_root`. You can upgrade directly in one command:
+
+```bash
+# Preview or run full SSOT upgrade: verify -> publish -> kb sync -> service restart -> doctor
+xtwin workspace upgrade @<alias> --dry-run
+xtwin workspace upgrade @<alias>
+
+# Or upgrade every discovered workspace that has a known SSOT source directory:
+xtwin workspace upgrade --all
+```
+
+Manual step-by-step form (for custom target directories or initial migration):
 
 ```bash
 SRC=<path-to-ssot-repo>
@@ -17,9 +28,8 @@ xtwin workspace publish --workspace "$SRC" --target "$RUNTIME"
 # 3. Refresh knowledge index (use --rebuild if vault files changed timestamps or path)
 xtwin kb sync --workspace "$RUNTIME"
 
-# 4. Restart the background OS daemon (stop -> start; never kill -9 SQLite)
-xtwin service stop --workspace "$RUNTIME"
-xtwin service start --workspace "$RUNTIME"
+# 4. Restart the background OS daemon (or run xtwin service restart -w @<alias>)
+xtwin service restart --workspace "$RUNTIME"
 
 # 5. Verify live daemon & diagnostics
 xtwin service status --workspace "$RUNTIME"
