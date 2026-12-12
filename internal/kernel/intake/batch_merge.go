@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -19,14 +20,22 @@ const (
 	metaKeyLastMessageID    = "last_message_id"
 	metaKeyMessageIDs       = "message_ids"
 	metaKeyIntent           = "intent"
-	prodEnvToken            = "prod"
 )
+
+// ThreadBatchMergeOptions configures optional policy vocabularies for MergeThreadBatch.
+type ThreadBatchMergeOptions struct {
+	ProdEnvKeywords []string
+}
 
 var opsEnvMetaKeys = []string{"env", "target_env", "deploy_env", "ops_env", "environment"}
 
 // MergeThreadBatch coalesces an ordered burst of same-thread LaneWork events into a single Event,
 // combining text/attachments cleanly and retaining the strongest authorization and policy metadata.
-func MergeThreadBatch(events []sdk.Event) sdk.Event {
+func MergeThreadBatch(events []sdk.Event, opts ...ThreadBatchMergeOptions) sdk.Event {
+	var prodEnvKeywords []string
+	if len(opts) > 0 {
+		prodEnvKeywords = opts[0].ProdEnvKeywords
+	}
 	if len(events) == 0 {
 		return sdk.Event{}
 	}
@@ -203,7 +212,7 @@ func MergeThreadBatch(events []sdk.Event) sdk.Event {
 					meta[k] = trimmedVal
 				}
 			default:
-				if isOpsEnvMetaKey(k) && isProdEnvToken(meta[k]) {
+				if isOpsEnvMetaKey(k) && config.IsProductionOpsEnvWithKeywords(meta[k], prodEnvKeywords) {
 					continue
 				}
 				meta[k] = trimmedVal
@@ -338,13 +347,4 @@ func isOpsEnvMetaKey(k string) bool {
 		}
 	}
 	return false
-}
-
-func isProdEnvToken(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case prodEnvToken, "production", "prd", "生产", "生产环境", "线上", "线上环境":
-		return true
-	default:
-		return false
-	}
 }

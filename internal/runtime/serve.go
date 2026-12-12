@@ -229,6 +229,7 @@ func (c *Container) NewServeDispatcher(eng *kernel.Engine) *execrt.IngressDispat
 		EventTimeout:           evTimeout,
 		ThreadBatchWindow:      c.Config.Admission.ThreadBatchWindowDuration(),
 		ThreadBatchMaxMessages: c.Config.Admission.ThreadBatchMaxMessagesValue(),
+		ProdEnvKeywords:        c.Config.EffectiveProdEnvKeywords(),
 		HasActiveThreadTask:    eng.HasActiveThreadTask,
 		CanSteerActiveRun:      eng.CanSteerActiveRun,
 		MaintenanceMessage:     c.Config.Serve.MaintenanceNotice,

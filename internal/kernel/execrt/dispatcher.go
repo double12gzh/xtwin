@@ -150,6 +150,7 @@ type IngressDispatcherOptions struct {
 	EventTimeout           time.Duration
 	ThreadBatchWindow      time.Duration
 	ThreadBatchMaxMessages int
+	ProdEnvKeywords        []string
 	HasActiveThreadTask    func(ctx context.Context, channel, threadID string) bool
 	CanSteerActiveRun      func(ctx context.Context, ev sdk.Event) bool
 	MaintenanceMessage     string
@@ -398,6 +399,7 @@ type IngressDispatcher struct {
 	eventTimeout        time.Duration
 	threadBatchWindow   time.Duration
 	threadBatchMax      int
+	prodEnvKeywords     []string
 	hasActiveThreadTask func(ctx context.Context, channel, threadID string) bool
 	canSteerActiveRun   func(ctx context.Context, ev sdk.Event) bool
 	maintenanceMessage  string
@@ -489,6 +491,7 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 		eventTimeout:        evTimeout,
 		threadBatchWindow:   batchWindow,
 		threadBatchMax:      batchMax,
+		prodEnvKeywords:     append([]string(nil), opts.ProdEnvKeywords...),
 		hasActiveThreadTask: opts.HasActiveThreadTask,
 		canSteerActiveRun:   opts.CanSteerActiveRun,
 		maintenanceMessage:  strings.TrimSpace(opts.MaintenanceMessage),
@@ -1357,7 +1360,7 @@ func (d *IngressDispatcher) executeBatch(batch []*ingressTask) {
 		}
 	}()
 
-	mergedTask := mergeIngressTaskBatch(batch)
+	mergedTask := d.mergeIngressTaskBatch(batch)
 	releaseSlot, err := d.work.acquireExecSlot(d.abortCtx, mergedTask.humanPriority)
 	if err != nil {
 		return
@@ -1367,7 +1370,19 @@ func (d *IngressDispatcher) executeBatch(batch []*ingressTask) {
 	d.invokeHandler(LaneWork, mergedTask)
 }
 
-func mergeIngressTaskBatch(batch []*ingressTask) *ingressTask {
+func (d *IngressDispatcher) effectiveProdEnvKeywords() []string {
+	if d != nil && len(d.prodEnvKeywords) > 0 {
+		return d.prodEnvKeywords
+	}
+	if d != nil && d.router != nil {
+		if cfg := d.router.Config(); cfg != nil {
+			return cfg.EffectiveProdEnvKeywords()
+		}
+	}
+	return nil
+}
+
+func (d *IngressDispatcher) mergeIngressTaskBatch(batch []*ingressTask) *ingressTask {
 	if len(batch) == 1 {
 		return batch[0]
 	}
@@ -1397,7 +1412,9 @@ func mergeIngressTaskBatch(batch []*ingressTask) *ingressTask {
 	if bestIdx >= 0 {
 		baseCtx = batch[bestIdx].ctx
 	}
-	mergedEv := intake.MergeThreadBatch(events)
+	mergedEv := intake.MergeThreadBatch(events, intake.ThreadBatchMergeOptions{
+		ProdEnvKeywords: d.effectiveProdEnvKeywords(),
+	})
 	if IsAutomatedBackgroundEvent(mergedEv) {
 		humanPriority = false
 	}

@@ -1,9 +1,11 @@
 package intake
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -135,5 +137,48 @@ func TestMergeThreadBatchImageOnlyFallbackPlaceholder(t *testing.T) {
 	}
 	if len(merged.Attachments) != 2 {
 		t.Fatalf("expected 2 attachments, got %d", len(merged.Attachments))
+	}
+}
+
+func TestMergeThreadBatchProdEnvDefaultsAndRDTeamKeywords(t *testing.T) {
+	// Default (no ops_policy keywords): ASCII prod tokens stay protected; Chinese env words are not hardcoded.
+	asciiProtected := MergeThreadBatch([]sdk.Event{
+		{ID: "e1", Channel: "feishu", ThreadID: "th-1", Metadata: map[string]string{"env": "prod"}},
+		{ID: "e2", Channel: "feishu", ThreadID: "th-1", Metadata: map[string]string{"env": "staging"}},
+	})
+	if asciiProtected.Metadata["env"] != "prod" {
+		t.Fatalf("expected ASCII prod to stay protected by default, got %q", asciiProtected.Metadata["env"])
+	}
+
+	withoutPreset := MergeThreadBatch([]sdk.Event{
+		{ID: "e1", Channel: "feishu", ThreadID: "th-2", Metadata: map[string]string{"env": "线上"}},
+		{ID: "e2", Channel: "feishu", ThreadID: "th-2", Metadata: map[string]string{"env": "staging"}},
+	})
+	if withoutPreset.Metadata["env"] != "staging" {
+		t.Fatalf("expected kernel defaults not to hardcode Chinese env words, got %q", withoutPreset.Metadata["env"])
+	}
+
+	// rd-team preset ops_policy keywords: any Chinese production env word in the batch keeps production.
+	rdCfg, err := config.Load(t.TempDir(), filepath.Join("..", "..", "..", "presets", "rd-team", "config.yaml"))
+	if err != nil {
+		t.Fatalf("load rd-team preset: %v", err)
+	}
+	opts := ThreadBatchMergeOptions{ProdEnvKeywords: rdCfg.EffectiveProdEnvKeywords()}
+
+	firstProd := MergeThreadBatch([]sdk.Event{
+		{ID: "e1", Channel: "feishu", ThreadID: "th-3", Metadata: map[string]string{"env": "线上"}},
+		{ID: "e2", Channel: "feishu", ThreadID: "th-3", Metadata: map[string]string{"env": "staging"}},
+	}, opts)
+	if firstProd.Metadata["env"] != "线上" {
+		t.Fatalf("expected rd-team preset to retain 线上 over later staging, got %q", firstProd.Metadata["env"])
+	}
+
+	laterProd := MergeThreadBatch([]sdk.Event{
+		{ID: "e1", Channel: "feishu", ThreadID: "th-4", Metadata: map[string]string{"target_env": "staging"}},
+		{ID: "e2", Channel: "feishu", ThreadID: "th-4", Metadata: map[string]string{"target_env": "生产环境"}},
+		{ID: "e3", Channel: "feishu", ThreadID: "th-4", Metadata: map[string]string{"target_env": "dev"}},
+	}, opts)
+	if laterProd.Metadata["target_env"] != "生产环境" {
+		t.Fatalf("expected rd-team preset to retain 生产环境 regardless of position, got %q", laterProd.Metadata["target_env"])
 	}
 }
