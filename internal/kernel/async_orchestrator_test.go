@@ -84,6 +84,14 @@ func (c *asyncInteractiveChannel) ResolveCallbackRef(externalRef, _ string) stri
 	return strings.TrimSpace(externalRef)
 }
 
+func (c *asyncInteractiveChannel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{
+		SupportsOwnerDM:          true,
+		SupportsInteractiveCards: true,
+		SupportsCardRef:          true,
+	}
+}
+
 func (c *asyncInteractiveChannel) snapshotCards() []recordedCard {
 	c.mu.Lock()
 	defer c.mu.Unlock()

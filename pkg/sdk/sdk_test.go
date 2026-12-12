@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 )
 
 type stubExecutor struct{ name string }
@@ -312,5 +313,140 @@ func TestExecutorCapabilitiesContractAndConservativeDefaults(t *testing.T) {
 	}
 	if !reflect.DeepEqual(roundTrip, want) {
 		t.Fatalf("ExecutorCapabilities JSON round-trip mismatch: got %#v want %#v", roundTrip, want)
+	}
+}
+
+type stubMinimalChannel struct{ name string }
+
+func (s stubMinimalChannel) Name() string { return s.name }
+func (s stubMinimalChannel) Send(_ context.Context, _, _ string, _ map[string]string) error {
+	return nil
+}
+func (s stubMinimalChannel) Health(_ context.Context) HealthReport {
+	return HealthReport{Name: s.name, Kind: string(PluginKindChannel), State: HealthHealthy}
+}
+
+type stubLegacyRichChannel struct{ stubMinimalChannel }
+
+func (s stubLegacyRichChannel) Listen(_ context.Context, _ func(context.Context, Event)) error {
+	return nil
+}
+func (s stubLegacyRichChannel) OwnerDMThreadID(ownerID string) (string, bool) {
+	return ownerID, ownerID != ""
+}
+func (s stubLegacyRichChannel) DefaultThreadID() string { return "default-chat" }
+func (s stubLegacyRichChannel) IsStreamConnected() bool { return true }
+func (s stubLegacyRichChannel) SendApprovalCard(_ context.Context, _ string, _ ApprovalCard) (string, error) {
+	return "card-1", nil
+}
+func (s stubLegacyRichChannel) UpdateCallbackCard(_ context.Context, _ string, _ ActionOutcome, _ string) error {
+	return nil
+}
+func (s stubLegacyRichChannel) MenuCardContext(_ Event) map[string]string { return nil }
+func (s stubLegacyRichChannel) ResolveCallbackRef(ref, _ string) string   { return ref }
+func (s stubLegacyRichChannel) StartProgress(_ context.Context, _ Event, _, _ string) (string, error) {
+	return "prog-1", nil
+}
+func (s stubLegacyRichChannel) FinishProgress(_ context.Context, _ Event, _, _ string, _ DispatchResult, _ error) error {
+	return nil
+}
+func (s stubLegacyRichChannel) EnrichEvent(_ context.Context, ev Event) (Event, bool) {
+	return ev, true
+}
+func (s stubLegacyRichChannel) DownloadAttachment(_ context.Context, _ Event, _ AttachmentRef, _ int64) ([]byte, string, error) {
+	return nil, "", nil
+}
+func (s stubLegacyRichChannel) ReplyComment(_ context.Context, _, _, _, _ string) error { return nil }
+func (s stubLegacyRichChannel) HasActorActivitySince(_ context.Context, _, _ string, _ time.Time, _ []string) (bool, string, error) {
+	return false, "", nil
+}
+
+type stubDeclaredCapChannel struct {
+	stubMinimalChannel
+	caps ChannelCapabilities
+}
+
+func (s stubDeclaredCapChannel) ChannelCapabilities() ChannelCapabilities { return s.caps }
+
+func TestChannelCapabilitiesContractAndLegacyInference(t *testing.T) {
+	// 1. Nil channel returns safe zero defaults.
+	if got := ResolveChannelCapabilities(nil); !reflect.DeepEqual(got, ChannelCapabilities{}) ||
+		got.SupportsMessagingDelivery() || got.SupportsCardLifecycle() ||
+		got.SupportsMediaEnrichment() || got.SupportsThreadContext() || len(got.EnabledNames()) != 0 {
+		t.Fatalf("expected zero defaults for nil channel, got %#v", got)
+	}
+
+	// 2. Minimal 3-method Channel is not forced to implement CapabilityChannel and gets zero capabilities.
+	var minimal Channel = stubMinimalChannel{name: "minimal"}
+	if _, ok := any(minimal).(CapabilityChannel); ok {
+		t.Fatal("minimal 3-method Channel must not be forced to implement CapabilityChannel")
+	}
+	if minCaps := ResolveChannelCapabilities(minimal); !reflect.DeepEqual(minCaps, ChannelCapabilities{}) {
+		t.Fatalf("expected zero capabilities for minimal Channel, got %#v", minCaps)
+	}
+
+	// 3. Legacy channel implementing optional seams satisfies all 4 orthogonal family interfaces
+	//    and ResolveChannelCapabilities derives all flags accurately without requiring CapabilityChannel.
+	var legacyRich Channel = stubLegacyRichChannel{stubMinimalChannel{name: "legacy-rich"}}
+	if _, ok := any(legacyRich).(MessagingChannel); !ok {
+		t.Fatal("expected legacyRich to satisfy MessagingChannel")
+	}
+	if _, ok := any(legacyRich).(InteractiveCardChannel); !ok {
+		t.Fatal("expected legacyRich to satisfy InteractiveCardChannel")
+	}
+	if _, ok := any(legacyRich).(MediaEnrichmentChannel); !ok {
+		t.Fatal("expected legacyRich to satisfy MediaEnrichmentChannel")
+	}
+	if _, ok := any(legacyRich).(ThreadContextChannel); !ok {
+		t.Fatal("expected legacyRich to satisfy ThreadContextChannel")
+	}
+	wantAll := ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsStreamStatus:     true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsProgressCards:    true,
+		SupportsEventEnrichment:  true,
+		SupportsAttachments:      true,
+		SupportsCommentReplies:   true,
+		SupportsThreadActivity:   true,
+	}
+	if got := ResolveChannelCapabilities(legacyRich); !reflect.DeepEqual(got, wantAll) {
+		t.Fatalf("ResolveChannelCapabilities legacy inference mismatch:\ngot:  %#v\nwant: %#v", got, wantAll)
+	}
+
+	// 4. CapabilityChannel returns declared capabilities verbatim and projects deterministic names + JSON round-trip.
+	declared := ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsInteractiveCards: true,
+		SupportsAttachments:      true,
+		SupportsThreadActivity:   true,
+	}
+	capCh := stubDeclaredCapChannel{stubMinimalChannel: stubMinimalChannel{name: "declared"}, caps: declared}
+	gotDeclared := ResolveChannelCapabilities(capCh)
+	if !reflect.DeepEqual(gotDeclared, declared) ||
+		!gotDeclared.SupportsMessagingDelivery() ||
+		!gotDeclared.SupportsCardLifecycle() ||
+		!gotDeclared.SupportsMediaEnrichment() ||
+		!gotDeclared.SupportsThreadContext() {
+		t.Fatalf("declared ChannelCapabilities mismatch: %#v", gotDeclared)
+	}
+	wantNames := []string{"inbound_listen", "interactive_cards", "attachments", "thread_activity"}
+	if !reflect.DeepEqual(gotDeclared.EnabledNames(), wantNames) {
+		t.Fatalf("EnabledNames mismatch: got %#v want %#v", gotDeclared.EnabledNames(), wantNames)
+	}
+
+	raw, err := json.Marshal(wantAll)
+	if err != nil {
+		t.Fatalf("marshal ChannelCapabilities: %v", err)
+	}
+	var roundTrip ChannelCapabilities
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatalf("unmarshal ChannelCapabilities: %v", err)
+	}
+	if !reflect.DeepEqual(roundTrip, wantAll) {
+		t.Fatalf("ChannelCapabilities JSON round-trip mismatch: got %#v want %#v", roundTrip, wantAll)
 	}
 }

@@ -141,13 +141,23 @@ import (
 func main() {
 	sdk.MustRegisterHook(myComplianceHook{})
 	sdk.MustRegisterExecutor(myInternalExecutor{})
+	sdk.MustRegisterChannel(myOpsChannel{})
 	os.Exit(app.Run())
 }
 ```
 
 Compile your distribution cleanly with `CGO_ENABLED=0 go build`. See the full runnable module in [`examples/plugins/sdk-custom-build/`](../examples/plugins/sdk-custom-build/).
 
-`pkg/sdk` also provides optional channel seams (`ServeableChannel`, `InteractiveChannel`, `MenuCardContextChannel`, `OwnerDMChannel`, `CardRefChannel`, `ProgressChannel`) and `sdk.BuildApprovalCardView` so custom L3 channels share uniform approval card semantics without coupling vendor logic into `internal/kernel`.
+### Channel Capability Families (`pkg/sdk`)
+
+Every L3 channel only needs to implement the 3-method `sdk.Channel` base interface (`Name`, `Send`, `Health`). Richer capabilities are declared via `sdk.CapabilityChannel` (`ChannelCapabilities() sdk.ChannelCapabilities`) and grouped into four orthogonal capability families (while preserving full backward compatibility with all legacy optional seams):
+
+- **Messaging & Delivery (`sdk.MessagingChannel`)**: composes `ServeableChannel` (`Listen`) and `OwnerDMChannel` (`OwnerDMThreadID`, `DefaultThreadID`), alongside optional `StreamStatusChannel` (`IsStreamConnected`).
+- **Interactive Card & Action Lifecycle (`sdk.InteractiveCardChannel`)**: composes `InteractiveChannel` (`SendApprovalCard`, `UpdateCallbackCard`), `MenuCardContextChannel` (`MenuCardContext`), and `CardRefChannel` (`ResolveCallbackRef`), alongside optional `ProgressChannel` (`StartProgress`, `FinishProgress`) and `sdk.BuildApprovalCardView`.
+- **Media & Context Enrichment (`sdk.MediaEnrichmentChannel`)**: composes `EventEnricher` (`EnrichEvent`) and `AttachmentDownloader` (`DownloadAttachment`).
+- **Thread Context & Comments (`sdk.ThreadContextChannel`)**: composes `ThreadActivityReader` (`HasActorActivitySince`) and `CommentReplyChannel` (`ReplyComment`).
+
+The kernel and `xtwin doctor` inspect `sdk.ResolveChannelCapabilities(ch)`, which reads `CapabilityChannel.ChannelCapabilities()` directly when implemented or infers capabilities conservatively from optional interfaces on legacy L2/L3 channels.
 
 ---
 

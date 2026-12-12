@@ -433,7 +433,7 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 	)
 	if isComment {
 		var ok bool
-		crc, ok = ch.(sdk.CommentReplyChannel)
+		crc, ok = channelAsCommentReply(ch)
 		if !ok {
 			_ = e.store.ReopenApproval(ctx, apr.ID)
 			return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("channel %q does not support comment replies", ch.Name()))
@@ -564,7 +564,7 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 			followMeta[sdk.MetaKeyConfirmURL] = confirmURL
 		}
 		if ch := e.resolveChannel(guard.NonEmpty(apr.Channel, act.Channel)); ch != nil {
-			if ic, ok := ch.(sdk.InteractiveChannel); ok {
+			if ic, ok := channelAsInteractive(ch); ok {
 				if ref, sendErr := e.sendApprovalCardWithOutbox(ctx, ic, followThread, sdk.ApprovalCard{
 					ApprovalID: followApr.ID,
 					Kind:       followApr.Kind,

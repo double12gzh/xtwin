@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -593,5 +594,33 @@ func TestTelegramChannelSeams(t *testing.T) {
 	}
 	if got := ch.MenuCardContext(sdk.Event{Kind: "message", Metadata: map[string]string{sdk.MetaKeyCallbackToken: "1:2"}}); len(got) != 0 {
 		t.Fatalf("expected no context for plain messages, got %#v", got)
+	}
+}
+
+func TestTelegramChannelCapabilitiesContract(t *testing.T) {
+	ch := NewChannel(config.TelegramChannelConfig{Enabled: true})
+	got := sdk.ResolveChannelCapabilities(ch)
+	want := sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsAttachments:      true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Telegram ChannelCapabilities mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
+	if _, ok := any(ch).(sdk.MessagingChannel); !ok {
+		t.Fatal("expected telegram Channel to satisfy sdk.MessagingChannel")
+	}
+	if _, ok := any(ch).(sdk.InteractiveCardChannel); !ok {
+		t.Fatal("expected telegram Channel to satisfy sdk.InteractiveCardChannel")
+	}
+	if _, ok := any(ch).(sdk.AttachmentDownloader); !ok {
+		t.Fatal("expected telegram Channel to satisfy sdk.AttachmentDownloader")
+	}
+	if _, ok := any(ch).(sdk.MediaEnrichmentChannel); ok {
+		t.Fatal("expected telegram Channel not to claim EventEnricher / MediaEnrichmentChannel")
 	}
 }

@@ -716,8 +716,10 @@ func (m *MenuService) probeMenuChannelNotice(ctx context.Context, channelName st
 	reg := m.Registry()
 
 	var notices []string
-	if ssc, ok := ch.(StreamStatusChannel); ok && !ssc.IsStreamConnected() {
-		notices = append(notices, "stream disconnected (card callbacks may be delayed; use /status, /approve, /reject, /reply)")
+	if sdk.ResolveChannelCapabilities(ch).SupportsStreamStatus {
+		if ssc, ok := ch.(StreamStatusChannel); ok && !ssc.IsStreamConnected() {
+			notices = append(notices, "stream disconnected (card callbacks may be delayed; use /status, /approve, /reject, /reply)")
+		}
 	}
 
 	key := strings.ToLower(strings.TrimSpace(channelName))

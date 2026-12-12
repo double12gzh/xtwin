@@ -37,6 +37,7 @@ type Summary struct {
 	Preset               string                              `json:"preset"`
 	ExecutorType         string                              `json:"executor_type"`
 	ExecutorCapabilities map[string]sdk.ExecutorCapabilities `json:"executor_capabilities,omitempty"`
+	ChannelCapabilities  map[string]sdk.ChannelCapabilities  `json:"channel_capabilities,omitempty"`
 	GateMode             string                              `json:"gate_mode"`
 	Paused               bool                                `json:"paused"`
 	Checks               []sdk.HealthReport                  `json:"checks"`
@@ -177,7 +178,10 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	}
 
 	// 4. Active workspace & per-agent executors + external hook plugins check.
-	var execCaps map[string]sdk.ExecutorCapabilities
+	var (
+		execCaps    map[string]sdk.ExecutorCapabilities
+		channelCaps map[string]sdk.ChannelCapabilities
+	)
 	if host != nil {
 		checkedExecutors := make(map[string]struct{}, len(cfg.Agents)+2)
 		executorNames := make([]string, 0, len(cfg.Agents)+2)
@@ -211,7 +215,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 				caps := sdk.ResolveExecutorCapabilities(ex)
 				execCaps[execName] = caps
 				rep := ex.Health(ctx)
-				rep.Detail = appendExecutorCapabilitiesDetail(rep.Detail, caps)
+				rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
 				checks = append(checks, rep)
 			} else {
 				checks = append(checks, sdk.HealthReport{
@@ -223,9 +227,25 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 				})
 			}
 		}
+		if channels := host.Channels(); len(channels) > 0 {
+			channelCaps = make(map[string]sdk.ChannelCapabilities, len(channels))
+			for _, ch := range channels {
+				if ch == nil {
+					continue
+				}
+				if key := strings.ToLower(strings.TrimSpace(ch.Name())); key != "" {
+					channelCaps[key] = sdk.ResolveChannelCapabilities(ch)
+				}
+			}
+		}
 		for _, rep := range host.HealthReports(ctx) {
 			if rep.Kind == string(sdk.PluginKindExecutor) {
 				continue // Active executors already checked above; avoid flagging unused built-ins.
+			}
+			if rep.Kind == string(sdk.PluginKindChannel) {
+				if caps, ok := channelCaps[strings.ToLower(strings.TrimSpace(rep.Name))]; ok {
+					rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
+				}
 			}
 			checks = append(checks, rep)
 		}
@@ -283,6 +303,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		Preset:               cfg.Preset,
 		ExecutorType:         cfg.Executor.Type,
 		ExecutorCapabilities: execCaps,
+		ChannelCapabilities:  channelCaps,
 		GateMode:             gateMode,
 		Paused:               paused,
 		Checks:               checks,
@@ -292,8 +313,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	}
 }
 
-func appendExecutorCapabilitiesDetail(detail string, caps sdk.ExecutorCapabilities) string {
-	enabled := caps.EnabledNames()
+func appendCapabilitiesDetail(detail string, enabled []string) string {
 	capLabel := "none"
 	if len(enabled) > 0 {
 		capLabel = strings.Join(enabled, ",")

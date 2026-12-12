@@ -75,6 +75,10 @@ func (m *mockRadarInteractiveChannel) UpdateCallbackCard(_ context.Context, toke
 	return nil
 }
 
+func (m *mockRadarInteractiveChannel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{SupportsInteractiveCards: true}
+}
+
 type mockRadarPlainChannel struct {
 	name     string
 	mu       sync.Mutex

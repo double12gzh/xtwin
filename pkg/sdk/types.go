@@ -226,6 +226,94 @@ func (c ExecutorCapabilities) EnabledNames() []string {
 	return names
 }
 
+// ChannelCapabilities declares the optional capability families supported by a
+// Channel so the microkernel, scheduler, CLI server, and diagnostics can adapt
+// outbound and inbound behavior declaratively instead of probing fragmented
+// optional interfaces everywhere.
+type ChannelCapabilities struct {
+	// Messaging & delivery family.
+	SupportsInboundListen bool `json:"supports_inbound_listen"`
+	SupportsOwnerDM       bool `json:"supports_owner_dm"`
+	SupportsStreamStatus  bool `json:"supports_stream_status"`
+
+	// Interactive card & action lifecycle family.
+	SupportsInteractiveCards bool `json:"supports_interactive_cards"`
+	SupportsMenuCardContext  bool `json:"supports_menu_card_context"`
+	SupportsCardRef          bool `json:"supports_card_ref"`
+	SupportsProgressCards    bool `json:"supports_progress_cards"`
+
+	// Media & context enrichment family.
+	SupportsEventEnrichment bool `json:"supports_event_enrichment"`
+	SupportsAttachments     bool `json:"supports_attachments"`
+
+	// Thread context & comment lifecycle family.
+	SupportsCommentReplies bool `json:"supports_comment_replies"`
+	SupportsThreadActivity bool `json:"supports_thread_activity"`
+}
+
+// SupportsMessagingDelivery reports whether the channel provides inbound listening,
+// operator DM routing, or in-memory stream connectivity reporting beyond Send.
+func (c ChannelCapabilities) SupportsMessagingDelivery() bool {
+	return c.SupportsInboundListen || c.SupportsOwnerDM || c.SupportsStreamStatus
+}
+
+// SupportsCardLifecycle reports whether the channel supports interactive cards,
+// menu card update context, callback reference normalization, or progress cards.
+func (c ChannelCapabilities) SupportsCardLifecycle() bool {
+	return c.SupportsInteractiveCards || c.SupportsMenuCardContext || c.SupportsCardRef || c.SupportsProgressCards
+}
+
+// SupportsMediaEnrichment reports whether the channel supports pre-dispatch event
+// context enrichment or inbound attachment downloading.
+func (c ChannelCapabilities) SupportsMediaEnrichment() bool {
+	return c.SupportsEventEnrichment || c.SupportsAttachments
+}
+
+// SupportsThreadContext reports whether the channel supports read-only thread
+// activity polling or external document/table comment replies.
+func (c ChannelCapabilities) SupportsThreadContext() bool {
+	return c.SupportsThreadActivity || c.SupportsCommentReplies
+}
+
+// EnabledNames returns a deterministic slice of capability identifiers enabled on c.
+func (c ChannelCapabilities) EnabledNames() []string {
+	var names []string
+	if c.SupportsInboundListen {
+		names = append(names, "inbound_listen")
+	}
+	if c.SupportsOwnerDM {
+		names = append(names, "owner_dm")
+	}
+	if c.SupportsStreamStatus {
+		names = append(names, "stream_status")
+	}
+	if c.SupportsInteractiveCards {
+		names = append(names, "interactive_cards")
+	}
+	if c.SupportsMenuCardContext {
+		names = append(names, "menu_card_context")
+	}
+	if c.SupportsCardRef {
+		names = append(names, "card_ref")
+	}
+	if c.SupportsProgressCards {
+		names = append(names, "progress_cards")
+	}
+	if c.SupportsEventEnrichment {
+		names = append(names, "event_enrichment")
+	}
+	if c.SupportsAttachments {
+		names = append(names, "attachments")
+	}
+	if c.SupportsCommentReplies {
+		names = append(names, "comment_replies")
+	}
+	if c.SupportsThreadActivity {
+		names = append(names, "thread_activity")
+	}
+	return names
+}
+
 // AttentionPromptKind constants classify structured human-attention prompts.
 const (
 	AttentionKindQuestion = "question"

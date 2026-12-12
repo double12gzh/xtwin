@@ -865,3 +865,91 @@ func TestDoctorSurfacesExecutorCapabilities(t *testing.T) {
 		t.Fatalf("expected [capabilities: none] in echo health detail, got %q", echoChk.Detail)
 	}
 }
+
+type legacyDoctorTestChannel struct{ name string }
+
+func (c legacyDoctorTestChannel) Name() string { return c.name }
+func (c legacyDoctorTestChannel) Send(_ context.Context, _, _ string, _ map[string]string) error {
+	return nil
+}
+func (c legacyDoctorTestChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: c.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy, Detail: "legacy channel ok"}
+}
+
+type capDoctorTestChannel struct {
+	legacyDoctorTestChannel
+	caps sdk.ChannelCapabilities
+}
+
+func (c capDoctorTestChannel) ChannelCapabilities() sdk.ChannelCapabilities { return c.caps }
+
+func TestDoctorSurfacesChannelCapabilities(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Preset:     config.PresetTeam,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-channel-caps-doc",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Executor: "echo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := sdk.NewRegistry()
+	if err := reg.RegisterChannel(legacyDoctorTestChannel{name: "legacy-ch"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterChannel(capDoctorTestChannel{
+		legacyDoctorTestChannel: legacyDoctorTestChannel{name: "rich-ch"},
+		caps: sdk.ChannelCapabilities{
+			SupportsInboundListen:    true,
+			SupportsInteractiveCards: true,
+			SupportsAttachments:      true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host, err := pluginhost.Load(cfg, reg, builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy summary, got %#v", sum)
+	}
+	if len(sum.ChannelCapabilities) != 2 {
+		t.Fatalf("expected 2 channel capabilities entries, got %#v", sum.ChannelCapabilities)
+	}
+	if sum.ChannelCapabilities["legacy-ch"] != (sdk.ChannelCapabilities{}) {
+		t.Fatalf("unexpected legacy-ch capabilities: %+v", sum.ChannelCapabilities["legacy-ch"])
+	}
+	wantRich := sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsInteractiveCards: true,
+		SupportsAttachments:      true,
+	}
+	if sum.ChannelCapabilities["rich-ch"] != wantRich {
+		t.Fatalf("unexpected rich-ch capabilities: %+v", sum.ChannelCapabilities["rich-ch"])
+	}
+
+	richChk := findDoctorCheck(t, sum, "rich-ch")
+	if !strings.Contains(richChk.Detail, "[capabilities: inbound_listen,interactive_cards,attachments]") {
+		t.Fatalf("expected capabilities summary in rich-ch health detail, got %q", richChk.Detail)
+	}
+	legacyChk := findDoctorCheck(t, sum, "legacy-ch")
+	if !strings.Contains(legacyChk.Detail, "[capabilities: none]") {
+		t.Fatalf("expected [capabilities: none] in legacy-ch health detail, got %q", legacyChk.Detail)
+	}
+}

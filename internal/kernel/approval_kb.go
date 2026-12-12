@@ -389,7 +389,7 @@ func (e *Engine) DeliverKBApprovalCard(ctx context.Context, apr *store.Approval,
 		return "", errcode.ErrConfigInvalid.WithMsg("owner DM thread is not configured")
 	}
 	card := BuildKBApprovalCard(*apr, payload, e.MintActionConfirmURL(*apr))
-	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+	if ic, ok := channelAsInteractive(ch); ok {
 		ref, err := e.sendApprovalCardWithOutbox(ctx, ic, dmThread, card)
 		if err != nil {
 			logger.Warn(ctx, "failed delivering KB approval card to owner DM",

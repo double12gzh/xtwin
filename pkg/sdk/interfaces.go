@@ -59,6 +59,100 @@ type Channel interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// CapabilityChannel is an optional extension of Channel that declares which
+// capability families and optional seams the channel supports so the kernel,
+// scheduler, and diagnostics can discover capabilities declaratively.
+type CapabilityChannel interface {
+	Channel
+	ChannelCapabilities() ChannelCapabilities
+}
+
+// ResolveChannelCapabilities returns the declared ChannelCapabilities when ch
+// implements CapabilityChannel, or derives conservative capabilities from the
+// optional channel interfaces implemented by legacy L2/L3 channels.
+func ResolveChannelCapabilities(ch Channel) ChannelCapabilities {
+	if ch == nil {
+		return ChannelCapabilities{}
+	}
+	if cc, ok := ch.(CapabilityChannel); ok {
+		return cc.ChannelCapabilities()
+	}
+	var caps ChannelCapabilities
+	if _, ok := ch.(ServeableChannel); ok {
+		caps.SupportsInboundListen = true
+	}
+	if _, ok := ch.(OwnerDMChannel); ok {
+		caps.SupportsOwnerDM = true
+	}
+	if _, ok := ch.(StreamStatusChannel); ok {
+		caps.SupportsStreamStatus = true
+	}
+	if _, ok := ch.(InteractiveChannel); ok {
+		caps.SupportsInteractiveCards = true
+	}
+	if _, ok := ch.(MenuCardContextChannel); ok {
+		caps.SupportsMenuCardContext = true
+	}
+	if _, ok := ch.(CardRefChannel); ok {
+		caps.SupportsCardRef = true
+	}
+	if _, ok := ch.(ProgressChannel); ok {
+		caps.SupportsProgressCards = true
+	}
+	if _, ok := ch.(EventEnricher); ok {
+		caps.SupportsEventEnrichment = true
+	}
+	if _, ok := ch.(AttachmentDownloader); ok {
+		caps.SupportsAttachments = true
+	}
+	if _, ok := ch.(CommentReplyChannel); ok {
+		caps.SupportsCommentReplies = true
+	}
+	if _, ok := ch.(ThreadActivityReader); ok {
+		caps.SupportsThreadActivity = true
+	}
+	return caps
+}
+
+// MessagingChannel is the converged capability-family interface for channels that
+// combine real-time inbound event listening (ServeableChannel) with operator DM
+// and default thread routing (OwnerDMChannel).
+type MessagingChannel interface {
+	ServeableChannel
+	OwnerDMChannel
+}
+
+// InteractiveCardChannel is the converged capability-family interface for channels
+// supporting interactive approval/menu cards, callback reference normalization,
+// and menu card update context.
+type InteractiveCardChannel interface {
+	InteractiveChannel
+	MenuCardContextChannel
+	CardRefChannel
+}
+
+// MediaEnrichmentChannel is the converged capability-family interface for channels
+// supporting pre-dispatch event context enrichment and inbound attachment downloads.
+type MediaEnrichmentChannel interface {
+	Channel
+	EventEnricher
+	AttachmentDownloader
+}
+
+// ThreadContextChannel is the converged capability-family interface for channels
+// supporting 0-Token thread activity polling and external comment thread replies.
+type ThreadContextChannel interface {
+	Channel
+	ThreadActivityReader
+	CommentReplyChannel
+}
+
+// StreamStatusChannel is an optional Channel extension reporting live stream connectivity
+// purely from in-memory atomic state without spawning a child subprocess.
+type StreamStatusChannel interface {
+	IsStreamConnected() bool
+}
+
 // ServeableChannel is an optional extension of Channel for real-time inbound event listeners.
 type ServeableChannel interface {
 	Channel

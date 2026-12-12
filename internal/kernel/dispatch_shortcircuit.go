@@ -393,7 +393,7 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
-	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+	if ic, ok := channelAsInteractive(ch); ok {
 		ref, err := e.sendApprovalCardWithOutbox(ctx, ic, dmThread, sdk.ApprovalCard{
 			ApprovalID: apr.ID,
 			Kind:       apr.Kind,

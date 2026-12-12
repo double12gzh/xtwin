@@ -1445,8 +1445,14 @@ func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 	return out
 }
 
-// Compile-time proof of the optional channel seams implemented by this adapter.
+// Compile-time proof of the optional channel seams and capability families implemented by this adapter.
 var (
+	_ sdk.CapabilityChannel      = (*Channel)(nil)
+	_ sdk.MessagingChannel       = (*Channel)(nil)
+	_ sdk.InteractiveCardChannel = (*Channel)(nil)
+	_ sdk.MediaEnrichmentChannel = (*Channel)(nil)
+	_ sdk.StreamStatusChannel    = (*Channel)(nil)
+	_ sdk.ThreadActivityReader   = (*Channel)(nil)
 	_ sdk.MenuCardContextChannel = (*Channel)(nil)
 	_ sdk.OwnerDMChannel         = (*Channel)(nil)
 	_ sdk.CardRefChannel         = (*Channel)(nil)

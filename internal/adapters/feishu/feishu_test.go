@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -888,5 +889,37 @@ func TestFeishuChannelSeams(t *testing.T) {
 	}
 	if got := ch.ResolveCallbackRef(" ref ", "thread"); got != "ref" {
 		t.Fatalf("expected identity callback ref, got %q", got)
+	}
+}
+
+func TestFeishuChannelCapabilitiesContract(t *testing.T) {
+	ch := NewChannel(config.FeishuChannelConfig{Enabled: true})
+	got := sdk.ResolveChannelCapabilities(ch)
+	want := sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsProgressCards:    true,
+		SupportsEventEnrichment:  true,
+		SupportsAttachments:      true,
+		SupportsCommentReplies:   true,
+		SupportsThreadActivity:   true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Feishu ChannelCapabilities mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
+	if _, ok := any(ch).(sdk.MessagingChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.MessagingChannel")
+	}
+	if _, ok := any(ch).(sdk.InteractiveCardChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.InteractiveCardChannel")
+	}
+	if _, ok := any(ch).(sdk.MediaEnrichmentChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.MediaEnrichmentChannel")
+	}
+	if _, ok := any(ch).(sdk.ThreadContextChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.ThreadContextChannel")
 	}
 }

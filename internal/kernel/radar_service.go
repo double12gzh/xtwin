@@ -142,10 +142,7 @@ func (r *RadarService) ResolveOwnerDMThread(ctx context.Context, channelName str
 		return explicit
 	}
 	ch := r.ResolveChannelWithContext(ctx, channelName)
-	var dm sdk.OwnerDMChannel
-	if ch != nil {
-		dm, _ = ch.(sdk.OwnerDMChannel)
-	}
+	dm, _ := channelAsOwnerDM(ch)
 	for _, id := range r.deps.Cfg.Gate.OwnerIDs {
 		ownerID := strings.TrimSpace(id)
 		if ownerID == "" {
@@ -356,7 +353,7 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
-	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+	if ic, ok := channelAsInteractive(ch); ok {
 		card := sdk.ApprovalCard{
 			ApprovalID: apr.ID,
 			Kind:       apr.Kind,
