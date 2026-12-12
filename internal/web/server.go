@@ -37,7 +37,7 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-//go:embed static/*
+//go:embed static
 var staticFiles embed.FS
 
 // DefaultAddr is the loopback-only default bind address for `xtwin serve --web`.

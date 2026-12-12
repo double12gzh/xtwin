@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1294,6 +1296,45 @@ func TestWebKBModeBGitConcurrentSyncLintAndJobRun(t *testing.T) {
 	}
 }
 
+func readEmbeddedStaticGraph(t *testing.T, h http.Handler, entryPath string) string {
+	t.Helper()
+	jsImportRe := regexp.MustCompile(`(?m)\bfrom\s+["'](\.[^"']+)["']`)
+	cssImportRe := regexp.MustCompile(`@import\s+url\(["']?(\.[^"')]+)["']?\)`)
+
+	seen := make(map[string]struct{})
+	var out strings.Builder
+	var visit func(p string)
+	visit = func(p string) {
+		norm := path.Clean("/" + strings.TrimPrefix(p, "/"))
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+norm, http.NoBody))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: status=%d", norm, rec.Code)
+		}
+		body := rec.Body.String()
+		out.WriteString("\n/* " + norm + " */\n")
+		out.WriteString(body)
+
+		dir := path.Dir(norm)
+		if strings.HasSuffix(norm, ".js") {
+			for _, m := range jsImportRe.FindAllStringSubmatch(body, -1) {
+				visit(path.Join(dir, m[1]))
+			}
+		} else if strings.HasSuffix(norm, ".css") {
+			for _, m := range cssImportRe.FindAllStringSubmatch(body, -1) {
+				visit(path.Join(dir, m[1]))
+			}
+		}
+	}
+	visit(entryPath)
+	return out.String()
+}
+
 func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
 	srv, _, _, _ := setupTestServer(t, "127.0.0.1:0", "")
 	h := srv.Handler()
@@ -1305,7 +1346,7 @@ func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
 		t.Fatalf("GET / failed: status=%d", recHTML.Code)
 	}
 	html := recHTML.Body.String()
-	for _, want := range []string{`data-tab="reliability"`, `id="tab-reliability"`, `data-tab="knowledge"`, `id="tab-knowledge"`, `id="reconcile-modal"`, `class="main-body"`, `id="chat-editor-host"`} {
+	for _, want := range []string{`data-tab="reliability"`, `id="tab-reliability"`, `data-tab="knowledge"`, `id="tab-knowledge"`, `id="reconcile-modal"`, `class="main-body"`, `id="chat-editor-host"`, `type="module"`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("index.html missing %q", want)
 		}
@@ -1314,16 +1355,17 @@ func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
 		t.Fatalf("index.html must not contain inline onclick handlers under strict CSP")
 	}
 
-	reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/app.js", nil)
-	recJS := httptest.NewRecorder()
-	h.ServeHTTP(recJS, reqJS)
-	if recJS.Code != http.StatusOK {
-		t.Fatalf("GET /app.js failed: status=%d", recJS.Code)
+	css := readEmbeddedStaticGraph(t, h, "/style.css")
+	for _, want := range []string{".shell", ".split-layout", ".md-preview", ".xce-editor"} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("modular style.css graph missing %q", want)
+		}
 	}
-	js := recJS.Body.String()
-	for _, want := range []string{"/api/v1/effects", "/api/v1/deferred/replay", "/api/v1/kb/search", "/api/v1/kb/sync", "/api/v1/kb/lint", "/api/v1/kb/drafts", "/api/v1/kb/notes", "XTwinUI", "EditorPool", "mountCodeEditor", "mountMarkdownPreview"} {
+
+	js := readEmbeddedStaticGraph(t, h, "/app.js")
+	for _, want := range []string{"/api/v1/effects", "/api/v1/deferred/replay", "/api/v1/kb/search", "/api/v1/kb/sync", "/api/v1/kb/lint", "/api/v1/kb/drafts", "/api/v1/kb/notes", "XTwinUI", "EditorPool", "mountCodeEditor", "mountMarkdownPreview", "buildApprovalActionSpecs"} {
 		if !strings.Contains(js, want) {
-			t.Fatalf("app.js missing endpoint wiring %q", want)
+			t.Fatalf("modular app.js graph missing endpoint/component wiring %q", want)
 		}
 	}
 }
