@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/cli/render"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/discovery"
 	"github.com/double12gzh/xtwin/internal/kernel"
@@ -62,6 +64,9 @@ type app struct {
 	requestID    string
 	logLevel     string
 	serverURL    string
+	format       string
+	detail       bool
+	noColor      bool
 }
 
 type runtimeDeps struct {
@@ -161,6 +166,23 @@ func NewRootCmd() *cobra.Command {
 			cmd.SetContext(ctx)
 			cmd.Root().SetContext(ctx)
 
+			isTTY := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
+			formatExplicit := cmd.Flags().Changed("format")
+			resolvedFormat, fmtErr := render.ResolveFormat(a.format, formatExplicit, os.Getenv("XTWIN_FORMAT"), isTTY)
+			if fmtErr != nil {
+				return fmtErr
+			}
+			if resolvedFormat == render.FormatPretty {
+				renderer := render.New(render.Options{
+					CommandPath: cmd.CommandPath(),
+					Detail:      a.detail,
+					Color:       render.ShouldUseColor(a.noColor, isTTY),
+				})
+				ctx = response.WithRenderer(ctx, renderer)
+				cmd.SetContext(ctx)
+				cmd.Root().SetContext(ctx)
+			}
+
 			wsRef := strings.TrimSpace(a.workspaceDir)
 			if wsRef == "" {
 				wsRef = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
@@ -181,6 +203,9 @@ func NewRootCmd() *cobra.Command {
 	root.PersistentFlags().StringVar(&a.requestID, "request-id", "", "Trace X-Request-Id propagated across logs, hooks, and audit entries")
 	root.PersistentFlags().StringVar(&a.logLevel, "log-level", "info", "Structured log level: debug|info|warn|error")
 	root.PersistentFlags().StringVar(&a.serverURL, "server-url", "", "Forward supported control queries/actions to a remote XTwin Web API (http(s)://host:port)")
+	root.PersistentFlags().StringVarP(&a.format, "format", "o", render.FormatAuto, "Output format: auto|pretty|json (auto uses pretty on TTY, json when piped; env XTWIN_FORMAT)")
+	root.PersistentFlags().BoolVar(&a.detail, "detail", false, "Show expanded fields, paths, and metadata in pretty output")
+	root.PersistentFlags().BoolVar(&a.noColor, "no-color", false, "Disable ANSI colors in pretty output (also honors NO_COLOR)")
 
 	root.AddCommand(
 		a.newVersionCmd(),
