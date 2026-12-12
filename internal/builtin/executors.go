@@ -19,6 +19,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -31,9 +32,14 @@ func DefaultExecutors(cfg *config.Config) []sdk.Executor {
 
 // DefaultExecutorsWithTools constructs built-in executors with an optional ToolProvider (e.g. MCP Manager).
 func DefaultExecutorsWithTools(cfg *config.Config, tools sdk.ToolProvider) []sdk.Executor {
+	return DefaultExecutorsWithSessions(cfg, tools, nil)
+}
+
+// DefaultExecutorsWithSessions constructs built-in executors with optional ToolProvider and SessionStore.
+func DefaultExecutorsWithSessions(cfg *config.Config, tools sdk.ToolProvider, sessions SessionStore) []sdk.Executor {
 	return []sdk.Executor{
 		NewEchoExecutor(cfg),
-		NewOpenAIExecutorWithTools(cfg, tools),
+		NewOpenAIExecutorWithSessions(cfg, tools, sessions),
 		NewCLIExecutor(cfg),
 	}
 }
@@ -95,11 +101,16 @@ const (
 )
 
 // OpenAIExecutor calls any OpenAI-compatible /chat/completions endpoint
-// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling.
+// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling
+// and per-thread multi-turn session memory with rolling compaction.
 type OpenAIExecutor struct {
-	cfg    config.ExecutorConfig
-	client *http.Client
-	tools  sdk.ToolProvider
+	cfg        config.ExecutorConfig
+	client     *http.Client
+	tools      sdk.ToolProvider
+	sessionsMu sync.RWMutex
+	sessions   SessionStore
+	keyLocksMu sync.Mutex
+	keyLocks   map[string]*sessionKeyLock
 }
 
 // NewOpenAIExecutor constructs an OpenAIExecutor from workspace configuration.
@@ -109,15 +120,38 @@ func NewOpenAIExecutor(cfg *config.Config) *OpenAIExecutor {
 
 // NewOpenAIExecutorWithTools constructs an OpenAIExecutor wired with a ToolProvider for MCP tool calling.
 func NewOpenAIExecutorWithTools(cfg *config.Config, tools sdk.ToolProvider) *OpenAIExecutor {
+	return NewOpenAIExecutorWithSessions(cfg, tools, nil)
+}
+
+// NewOpenAIExecutorWithSessions constructs an OpenAIExecutor wired with a ToolProvider and SessionStore.
+func NewOpenAIExecutorWithSessions(cfg *config.Config, tools sdk.ToolProvider, sessions SessionStore) *OpenAIExecutor {
 	ec := config.ExecutorConfig{}
 	if cfg != nil {
 		ec = cfg.Executor
 	}
-	return &OpenAIExecutor{
-		cfg:    ec,
-		client: &http.Client{Timeout: ec.TimeoutDuration()},
-		tools:  tools,
+	if store.IsNil(sessions) {
+		sessions = nil
 	}
+	return &OpenAIExecutor{
+		cfg:      ec,
+		client:   &http.Client{Timeout: ec.TimeoutDuration()},
+		tools:    tools,
+		sessions: sessions,
+		keyLocks: make(map[string]*sessionKeyLock),
+	}
+}
+
+// SetSessionStore configures or replaces the SessionStore used for multi-turn memory.
+func (o *OpenAIExecutor) SetSessionStore(sessions SessionStore) {
+	if o == nil {
+		return
+	}
+	if store.IsNil(sessions) {
+		sessions = nil
+	}
+	o.sessionsMu.Lock()
+	o.sessions = sessions
+	o.sessionsMu.Unlock()
 }
 
 // Name returns "openai".
@@ -126,6 +160,7 @@ func (o *OpenAIExecutor) Name() string { return "openai" }
 // Capabilities declares the runtime capabilities supported by OpenAIExecutor.
 func (o *OpenAIExecutor) Capabilities() sdk.ExecutorCapabilities {
 	return sdk.ExecutorCapabilities{
+		SupportsSessions:       true,
 		SupportsToolsAllowlist: true,
 		SupportsSystemPrompt:   true,
 		SupportsUsageMetrics:   true,
@@ -212,13 +247,24 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 	ctx = sdk.WithAgentName(ctx, req.AgentName)
 	scopedTools := ScopeToolProvider(o.tools, req.ToolsAllowlist)
 	toolSpecs := discoverToolSpecs(ctx, scopedTools, req.Tools, req.ToolsAllowlist)
-	msgs := make([]chatMessage, 0, 4)
-	if sp := strings.TrimSpace(req.SystemPrompt); sp != "" {
-		msgs = append(msgs, chatMessage{Role: "system", Content: sp})
+
+	sessions := o.getSessionStore()
+	sessionKey := ""
+	if sessions != nil {
+		sessionKey = BuildOpenAISessionKey(req)
 	}
-	msgs = append(msgs, chatMessage{Role: "user", Content: req.RenderedPrompt})
+	if sessionKey != "" {
+		unlock := o.lockSessionKey(sessionKey)
+		defer unlock()
+	}
 
 	totalUsage := &sdk.UsageMetrics{}
+	instructionsHash := resolveInstructionsHash(ctx, req)
+	prep, prepErr := o.prepareSessionMemory(ctx, sessions, sessionKey, req.AgentName, req.RequestID, instructionsHash, baseURL, apiKey, model, totalUsage)
+	if prepErr != nil {
+		return sdk.DispatchResult{}, prepErr
+	}
+	msgs := o.buildMessagesWithSession(req, prep.memory)
 	var (
 		lastID    string
 		toolsUsed []string
@@ -253,7 +299,33 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			assistantMsg.Content = StripThinkBlocks(assistantMsg.Content)
 		}
 		if len(assistantMsg.ToolCalls) == 0 || scopedTools == nil {
+			finalOutput := strings.TrimSpace(assistantMsg.Content)
+			compacted := false
+			if sessionKey != "" && sessions != nil {
+				var persistErr error
+				compacted, persistErr = o.persistAndCompactSession(
+					ctx, sessions, sessionKey, req, finalOutput, lastID, instructionsHash, baseURL, apiKey, model, totalUsage,
+				)
+				if persistErr != nil {
+					return sdk.DispatchResult{}, persistErr
+				}
+			}
 			meta := map[string]string{"model": model}
+			if sessionKey != "" {
+				meta["session_key"] = sessionKey
+				if instructionsHash != "" {
+					meta[sdk.MetaKeyInstructionsHash] = instructionsHash
+				}
+				if prep.rotatedFromID != "" {
+					meta["session_rotated"] = guard.MetaFlagTrue
+				}
+				if prep.expired {
+					meta["session_expired"] = guard.MetaFlagTrue
+				}
+				if compacted {
+					meta["session_compacted"] = guard.MetaFlagTrue
+				}
+			}
 			if toolCount > 0 {
 				meta["tool_calls_count"] = fmt.Sprintf("%d", toolCount)
 				meta["tools_used"] = strings.Join(toolsUsed, ",")
@@ -261,7 +333,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			return sdk.DispatchResult{
 				Executor:   o.Name(),
 				AgentName:  req.AgentName,
-				Output:     strings.TrimSpace(assistantMsg.Content),
+				Output:     finalOutput,
 				ExternalID: lastID,
 				Metadata:   meta,
 				Usage:      totalUsage,

@@ -116,13 +116,17 @@ type UsageStore interface {
 	AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error)
 }
 
-// SessionStore persists conversation thread bindings for stateful CLI/executor sessions.
+// SessionStore persists conversation thread bindings, bounded multi-turn message history,
+// and rolling compaction summaries for stateful CLI/executor sessions.
 type SessionStore interface {
 	GetSession(ctx context.Context, sessionKey string) (AgentSession, bool, error)
 	UpsertSession(ctx context.Context, sess AgentSession) error
 	DeleteSession(ctx context.Context, sessionKey string) error
 	DeleteSessionsByThread(ctx context.Context, channel, threadID string) (int64, error)
 	ListSessions(ctx context.Context, limit int) ([]AgentSession, error)
+	GetSessionMemory(ctx context.Context, sessionKey string, limit int) (SessionMemory, error)
+	AppendSessionMessages(ctx context.Context, sessionKey string, msgs []SessionMessage, maxMessages int) error
+	CompactSessionMemory(ctx context.Context, sessionKey, summary string, keepFromID int64, compactedTurns int) error
 }
 
 // InboundDedupStore manages idempotent inbound event deduplication claims and TTL expiry.

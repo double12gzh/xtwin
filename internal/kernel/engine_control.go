@@ -162,11 +162,15 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		reply = fmt.Sprintf("%s workspace resumed", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.resume", "workspace", "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionReset:
-		cleared, resetErr := e.store.DeleteSessionsByThread(ctx, guard.NonEmpty(ev.Channel, "default"), ev.ThreadID)
-		if resetErr != nil {
-			return HandleResult{}, resetErr
+		var cleared int64
+		if e.store != nil {
+			var resetErr error
+			cleared, resetErr = e.store.DeleteSessionsByThread(ctx, guard.NonEmpty(ev.Channel, "default"), ev.ThreadID)
+			if resetErr != nil {
+				return HandleResult{}, resetErr
+			}
+			gate, _ = e.store.GetGateState(ctx)
 		}
-		gate, _ = e.store.GetGateState(ctx)
 		if cleared > 0 {
 			reply = fmt.Sprintf("%s cleared %d active session(s) for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix, cleared)
 		} else {

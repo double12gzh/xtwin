@@ -699,6 +699,7 @@ func TestBuiltinExecutorsCapabilitiesContract(t *testing.T) {
 	openAIExec := NewOpenAIExecutor(nil)
 	openAICaps := sdk.ResolveExecutorCapabilities(openAIExec)
 	wantOpenAI := sdk.ExecutorCapabilities{
+		SupportsSessions:       true,
 		SupportsToolsAllowlist: true,
 		SupportsSystemPrompt:   true,
 		SupportsUsageMetrics:   true,

@@ -7,16 +7,86 @@ import (
 
 // ExecutorConfig configures the active execution backend.
 type ExecutorConfig struct {
-	Type                 string            `json:"type" yaml:"type"`
-	Model                string            `json:"model,omitempty" yaml:"model,omitempty"`
-	BaseURL              string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	APIKeyEnv            string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	Command              []string          `json:"command,omitempty" yaml:"command,omitempty"`
-	Timeout              string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	RenderMode           string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
-	StripThinkTags       *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
-	MaxSystemPromptChars int               `json:"max_system_prompt_chars,omitempty" yaml:"max_system_prompt_chars,omitempty"`
-	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Type                      string            `json:"type" yaml:"type"`
+	Model                     string            `json:"model,omitempty" yaml:"model,omitempty"`
+	BaseURL                   string            `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv                 string            `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Command                   []string          `json:"command,omitempty" yaml:"command,omitempty"`
+	Timeout                   string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	RenderMode                string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
+	StripThinkTags            *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
+	MaxSystemPromptChars      int               `json:"max_system_prompt_chars,omitempty" yaml:"max_system_prompt_chars,omitempty"`
+	SessionTTL                string            `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty"`
+	SessionMaxMessages        int               `json:"session_max_messages,omitempty" yaml:"session_max_messages,omitempty"`
+	SessionKeepRecentMessages int               `json:"session_keep_recent_messages,omitempty" yaml:"session_keep_recent_messages,omitempty"`
+	SessionHistoryTokenBudget int               `json:"session_history_token_budget,omitempty" yaml:"session_history_token_budget,omitempty"`
+	SessionHistoryCharBudget  int               `json:"session_history_char_budget,omitempty" yaml:"session_history_char_budget,omitempty"`
+	SessionCompactionMode     string            `json:"session_compaction_mode,omitempty" yaml:"session_compaction_mode,omitempty"` // auto | deterministic | llm
+	Env                       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+const (
+	defaultExecutorSessionTTL                = 24 * time.Hour
+	defaultExecutorSessionMaxMessages        = 40
+	defaultExecutorSessionKeepRecentMessages = 6
+	defaultExecutorSessionHistoryTokenBudget = 6000
+	defaultExecutorSessionHistoryCharBudget  = 24000
+)
+
+// SessionTTLDuration parses ExecutorConfig.SessionTTL with a 24h default (0/off disables expiry).
+func (e ExecutorConfig) SessionTTLDuration() time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(e.SessionTTL))
+	if raw == "" {
+		return defaultExecutorSessionTTL
+	}
+	if isDisabledDurationToken(raw) {
+		return 0
+	}
+	return ParseDurationOr(e.SessionTTL, defaultExecutorSessionTTL)
+}
+
+// EffectiveSessionMaxMessages returns the bounded per-session message storage limit (default 40).
+func (e ExecutorConfig) EffectiveSessionMaxMessages() int {
+	if e.SessionMaxMessages <= 0 {
+		return defaultExecutorSessionMaxMessages
+	}
+	return e.SessionMaxMessages
+}
+
+// EffectiveSessionKeepRecentMessages returns the number of recent messages preserved across compaction (default 6).
+func (e ExecutorConfig) EffectiveSessionKeepRecentMessages() int {
+	if e.SessionKeepRecentMessages <= 0 {
+		return defaultExecutorSessionKeepRecentMessages
+	}
+	return e.SessionKeepRecentMessages
+}
+
+// EffectiveSessionHistoryTokenBudget returns the token threshold triggering rolling compaction (default 6000).
+func (e ExecutorConfig) EffectiveSessionHistoryTokenBudget() int {
+	if e.SessionHistoryTokenBudget <= 0 {
+		return defaultExecutorSessionHistoryTokenBudget
+	}
+	return e.SessionHistoryTokenBudget
+}
+
+// EffectiveSessionHistoryCharBudget returns the char threshold triggering rolling compaction (default 24000).
+func (e ExecutorConfig) EffectiveSessionHistoryCharBudget() int {
+	if e.SessionHistoryCharBudget <= 0 {
+		return defaultExecutorSessionHistoryCharBudget
+	}
+	return e.SessionHistoryCharBudget
+}
+
+// EffectiveSessionCompactionMode returns the normalized compaction mode ("auto", "deterministic", or "llm").
+func (e ExecutorConfig) EffectiveSessionCompactionMode() string {
+	switch strings.ToLower(strings.TrimSpace(e.SessionCompactionMode)) {
+	case "deterministic":
+		return "deterministic"
+	case "llm":
+		return "llm"
+	default:
+		return "auto"
+	}
 }
 
 // EffectiveMaxSystemPromptChars returns MaxSystemPromptChars with a 24,000-rune default.

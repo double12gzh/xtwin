@@ -70,15 +70,15 @@ func TestEmbeddedMigrationsAndOpenValidation(t *testing.T) {
 	if len(files) < 2 || files[0] != "001_schema.sql" || files[1] != "002_deferred_lease.sql" {
 		t.Fatalf("unexpected embedded postgres migrations: %v", files)
 	}
-	if files[len(files)-1] != "011_thread_subscriptions.sql" {
-		t.Fatalf("expected latest postgres migration 011_thread_subscriptions.sql, got %v", files)
+	if files[len(files)-1] != "012_session_memory.sql" {
+		t.Fatalf("expected latest postgres migration 012_session_memory.sql, got %v", files)
 	}
-	rawMig, readErr := embeddedMigrationsFS.ReadFile("sql/migrations/011_thread_subscriptions.sql")
+	rawMig, readErr := embeddedMigrationsFS.ReadFile("sql/migrations/012_session_memory.sql")
 	if readErr != nil {
-		t.Fatalf("read 011_thread_subscriptions.sql: %v", readErr)
+		t.Fatalf("read 012_session_memory.sql: %v", readErr)
 	}
-	if !strings.Contains(string(rawMig), "CREATE TABLE IF NOT EXISTS thread_subscriptions") {
-		t.Fatalf("expected idempotent thread_subscriptions migration, got %q", string(rawMig))
+	if !strings.Contains(string(rawMig), "CREATE TABLE IF NOT EXISTS agent_session_messages") {
+		t.Fatalf("expected idempotent session_memory migration, got %q", string(rawMig))
 	}
 
 	ctx := context.Background()

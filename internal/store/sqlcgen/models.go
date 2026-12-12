@@ -15,6 +15,26 @@ type AgentSession struct {
 	InstructionsHash string
 }
 
+type AgentSessionMessage struct {
+	ID            int64
+	SessionKey    string
+	Role          string
+	Content       string
+	Name          string
+	ToolCallID    string
+	ToolCallsJson string
+	CharCount     int64
+	TokenEstimate int64
+	CreatedAt     string
+}
+
+type AgentSessionSummary struct {
+	SessionKey     string
+	Summary        string
+	CompactedTurns int64
+	UpdatedAt      string
+}
+
 type AlertCooldown struct {
 	AlertKey    string
 	LastSentAt  string

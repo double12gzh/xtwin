@@ -32,6 +32,61 @@ func (q *Queries) DeleteAgentSessionsByPrefix(ctx context.Context, length interf
 	return result.RowsAffected()
 }
 
+const deleteSessionMessagesBeforeID = `-- name: DeleteSessionMessagesBeforeID :exec
+DELETE FROM agent_session_messages
+WHERE session_key = ?1 AND id < ?2
+`
+
+type DeleteSessionMessagesBeforeIDParams struct {
+	SessionKey string
+	ID         int64
+}
+
+func (q *Queries) DeleteSessionMessagesBeforeID(ctx context.Context, arg DeleteSessionMessagesBeforeIDParams) error {
+	_, err := q.db.ExecContext(ctx, deleteSessionMessagesBeforeID, arg.SessionKey, arg.ID)
+	return err
+}
+
+const deleteSessionMessagesByKey = `-- name: DeleteSessionMessagesByKey :exec
+DELETE FROM agent_session_messages
+WHERE session_key = ?
+`
+
+func (q *Queries) DeleteSessionMessagesByKey(ctx context.Context, sessionKey string) error {
+	_, err := q.db.ExecContext(ctx, deleteSessionMessagesByKey, sessionKey)
+	return err
+}
+
+const deleteSessionMessagesByPrefix = `-- name: DeleteSessionMessagesByPrefix :exec
+DELETE FROM agent_session_messages
+WHERE substr(session_key, 1, length(?1)) = ?1
+`
+
+func (q *Queries) DeleteSessionMessagesByPrefix(ctx context.Context, length interface{}) error {
+	_, err := q.db.ExecContext(ctx, deleteSessionMessagesByPrefix, length)
+	return err
+}
+
+const deleteSessionSummariesByPrefix = `-- name: DeleteSessionSummariesByPrefix :exec
+DELETE FROM agent_session_summaries
+WHERE substr(session_key, 1, length(?1)) = ?1
+`
+
+func (q *Queries) DeleteSessionSummariesByPrefix(ctx context.Context, length interface{}) error {
+	_, err := q.db.ExecContext(ctx, deleteSessionSummariesByPrefix, length)
+	return err
+}
+
+const deleteSessionSummary = `-- name: DeleteSessionSummary :exec
+DELETE FROM agent_session_summaries
+WHERE session_key = ?
+`
+
+func (q *Queries) DeleteSessionSummary(ctx context.Context, sessionKey string) error {
+	_, err := q.db.ExecContext(ctx, deleteSessionSummary, sessionKey)
+	return err
+}
+
 const getAgentSession = `-- name: GetAgentSession :one
 SELECT session_key, executor, agent_name, session_id, cwd, turn_count, updated_at, instructions_hash
 FROM agent_sessions
@@ -52,6 +107,58 @@ func (q *Queries) GetAgentSession(ctx context.Context, sessionKey string) (Agent
 		&i.InstructionsHash,
 	)
 	return i, err
+}
+
+const getSessionSummary = `-- name: GetSessionSummary :one
+SELECT session_key, summary, compacted_turns, updated_at
+FROM agent_session_summaries
+WHERE session_key = ?
+`
+
+func (q *Queries) GetSessionSummary(ctx context.Context, sessionKey string) (AgentSessionSummary, error) {
+	row := q.db.QueryRowContext(ctx, getSessionSummary, sessionKey)
+	var i AgentSessionSummary
+	err := row.Scan(
+		&i.SessionKey,
+		&i.Summary,
+		&i.CompactedTurns,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const insertSessionMessage = `-- name: InsertSessionMessage :exec
+INSERT INTO agent_session_messages (
+	session_key, role, content, name, tool_call_id, tool_calls_json, char_count, token_estimate, created_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertSessionMessageParams struct {
+	SessionKey    string
+	Role          string
+	Content       string
+	Name          string
+	ToolCallID    string
+	ToolCallsJson string
+	CharCount     int64
+	TokenEstimate int64
+	CreatedAt     string
+}
+
+func (q *Queries) InsertSessionMessage(ctx context.Context, arg InsertSessionMessageParams) error {
+	_, err := q.db.ExecContext(ctx, insertSessionMessage,
+		arg.SessionKey,
+		arg.Role,
+		arg.Content,
+		arg.Name,
+		arg.ToolCallID,
+		arg.ToolCallsJson,
+		arg.CharCount,
+		arg.TokenEstimate,
+		arg.CreatedAt,
+	)
+	return err
 }
 
 const listAgentSessions = `-- name: ListAgentSessions :many
@@ -79,6 +186,57 @@ func (q *Queries) ListAgentSessions(ctx context.Context, limit int64) ([]AgentSe
 			&i.TurnCount,
 			&i.UpdatedAt,
 			&i.InstructionsHash,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentSessionMessages = `-- name: ListRecentSessionMessages :many
+SELECT id, session_key, role, content, name, tool_call_id, tool_calls_json, char_count, token_estimate, created_at
+FROM (
+	SELECT id, session_key, role, content, name, tool_call_id, tool_calls_json, char_count, token_estimate, created_at
+	FROM agent_session_messages
+	WHERE session_key = ?1
+	ORDER BY id DESC
+	LIMIT ?2
+) sub
+ORDER BY id ASC
+`
+
+type ListRecentSessionMessagesParams struct {
+	SessionKey string
+	Limit      int64
+}
+
+func (q *Queries) ListRecentSessionMessages(ctx context.Context, arg ListRecentSessionMessagesParams) ([]AgentSessionMessage, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentSessionMessages, arg.SessionKey, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentSessionMessage{}
+	for rows.Next() {
+		var i AgentSessionMessage
+		if err := rows.Scan(
+			&i.ID,
+			&i.SessionKey,
+			&i.Role,
+			&i.Content,
+			&i.Name,
+			&i.ToolCallID,
+			&i.ToolCallsJson,
+			&i.CharCount,
+			&i.TokenEstimate,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -124,6 +282,32 @@ func (q *Queries) UpsertAgentSession(ctx context.Context, arg UpsertAgentSession
 		arg.SessionID,
 		arg.Cwd,
 		arg.InstructionsHash,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertSessionSummary = `-- name: UpsertSessionSummary :exec
+INSERT INTO agent_session_summaries (session_key, summary, compacted_turns, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(session_key) DO UPDATE SET
+	summary = excluded.summary,
+	compacted_turns = excluded.compacted_turns,
+	updated_at = excluded.updated_at
+`
+
+type UpsertSessionSummaryParams struct {
+	SessionKey     string
+	Summary        string
+	CompactedTurns int64
+	UpdatedAt      string
+}
+
+func (q *Queries) UpsertSessionSummary(ctx context.Context, arg UpsertSessionSummaryParams) error {
+	_, err := q.db.ExecContext(ctx, upsertSessionSummary,
+		arg.SessionKey,
+		arg.Summary,
+		arg.CompactedTurns,
 		arg.UpdatedAt,
 	)
 	return err

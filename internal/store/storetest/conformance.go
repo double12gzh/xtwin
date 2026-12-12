@@ -377,6 +377,60 @@ func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Reposito
 	if _, foundLower, _ := repo.GetSession(ctx, "pi:dingtalk:cidabc:dev"); !foundLower {
 		t.Fatal("DeleteSessionsByThread(cidAbC) wrongly deleted case-distinct cidabc session")
 	}
+
+	// Verify bounded multi-turn session message history, rolling compaction summary, and openai: prefix reset.
+	openAIKey := "openai:feishu:th-mem-1:assistant"
+	if err := repo.UpsertSession(ctx, store.AgentSession{
+		SessionKey:       openAIKey,
+		Executor:         "openai",
+		AgentName:        "assistant",
+		SessionID:        "cmpl-1",
+		InstructionsHash: "hash-a",
+	}); err != nil {
+		t.Fatalf("UpsertSession(openai) failed: %v", err)
+	}
+	if err := repo.AppendSessionMessages(ctx, openAIKey, []store.SessionMessage{
+		{Role: "user", Content: "m1"},
+		{Role: "assistant", Content: "a1"},
+		{Role: "user", Content: "m2"},
+		{Role: "assistant", Content: "a2"},
+		{Role: "user", Content: "m3"},
+		{Role: "assistant", Content: "a3"},
+	}, 4); err != nil {
+		t.Fatalf("AppendSessionMessages failed: %v", err)
+	}
+	mem, err := repo.GetSessionMemory(ctx, openAIKey, 10)
+	if err != nil {
+		t.Fatalf("GetSessionMemory failed: %v", err)
+	}
+	if len(mem.Messages) != 4 || mem.Messages[0].Content != "m2" || mem.Messages[3].Content != "a3" {
+		t.Fatalf("expected maxMessages=4 to retain [m2 a2 m3 a3], got %+v", mem.Messages)
+	}
+	keepFromID := mem.Messages[2].ID // Keep [m3, a3]
+	if err := repo.CompactSessionMemory(ctx, openAIKey, "Earlier user asked m2 -> a2", keepFromID, 2); err != nil {
+		t.Fatalf("CompactSessionMemory failed: %v", err)
+	}
+	compacted, err := repo.GetSessionMemory(ctx, openAIKey, 10)
+	if err != nil {
+		t.Fatalf("GetSessionMemory after compact failed: %v", err)
+	}
+	if compacted.Summary != "Earlier user asked m2 -> a2" || compacted.CompactedTurns != 2 {
+		t.Fatalf("unexpected compacted summary state: %+v", compacted)
+	}
+	if len(compacted.Messages) != 2 || compacted.Messages[0].Content != "m3" || compacted.Messages[1].Content != "a3" {
+		t.Fatalf("expected [m3 a3] after compaction, got %+v", compacted.Messages)
+	}
+	delOpenAI, err := repo.DeleteSessionsByThread(ctx, "feishu", "th-mem-1")
+	if err != nil || delOpenAI != 1 {
+		t.Fatalf("DeleteSessionsByThread(feishu, th-mem-1) failed: deleted=%d err=%v", delOpenAI, err)
+	}
+	clearedMem, err := repo.GetSessionMemory(ctx, openAIKey, 10)
+	if err != nil {
+		t.Fatalf("GetSessionMemory after delete failed: %v", err)
+	}
+	if clearedMem.Summary != "" || len(clearedMem.Messages) != 0 {
+		t.Fatalf("expected summary and messages cleared after DeleteSessionsByThread, got %+v", clearedMem)
+	}
 }
 
 func testInboundDedupConcurrentClaim(ctx context.Context, t *testing.T, repo store.Repository) {

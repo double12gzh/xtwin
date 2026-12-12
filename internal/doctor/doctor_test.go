@@ -846,7 +846,7 @@ func TestDoctorSurfacesExecutorCapabilities(t *testing.T) {
 	if sum.ExecutorCapabilities["echo"] != (sdk.ExecutorCapabilities{}) {
 		t.Fatalf("unexpected echo capabilities: %+v", sum.ExecutorCapabilities["echo"])
 	}
-	if !sum.ExecutorCapabilities["openai"].SupportsSystemPrompt || !sum.ExecutorCapabilities["openai"].SupportsToolsAllowlist {
+	if !sum.ExecutorCapabilities["openai"].SupportsSessions || !sum.ExecutorCapabilities["openai"].SupportsSystemPrompt || !sum.ExecutorCapabilities["openai"].SupportsToolsAllowlist {
 		t.Fatalf("unexpected openai capabilities: %+v", sum.ExecutorCapabilities["openai"])
 	}
 	if !sum.ExecutorCapabilities["cli"].SupportsCWD || !sum.ExecutorCapabilities["cli"].RequiresSubprocess {
@@ -857,7 +857,7 @@ func TestDoctorSurfacesExecutorCapabilities(t *testing.T) {
 	}
 
 	openaiChk := findDoctorCheck(t, sum, "openai")
-	if !strings.Contains(openaiChk.Detail, "[capabilities: tools_allowlist,system_prompt,usage_metrics]") {
+	if !strings.Contains(openaiChk.Detail, "[capabilities: sessions,tools_allowlist,system_prompt,usage_metrics]") {
 		t.Fatalf("expected capabilities summary in openai health detail, got %q", openaiChk.Detail)
 	}
 	echoChk := findDoctorCheck(t, sum, "echo")
