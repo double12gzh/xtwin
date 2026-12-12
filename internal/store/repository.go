@@ -201,15 +201,17 @@ type KnowledgeStore interface {
 
 // Canonical real-time control-plane change event names emitted over ChangeNotifier (LISTEN/NOTIFY).
 const (
-	ChangeEventGateModeChanged      = "gate.mode_changed"
-	ChangeEventGatePausedChanged    = "gate.paused_changed"
-	ChangeEventGateExecutorChanged  = "gate.executor_changed"
-	ChangeEventGateRadarChanged     = "gate.radar_changed"
-	ChangeEventApprovalCreated      = "approval.created"
-	ChangeEventApprovalTransitioned = "approval.transitioned"
-	ChangeEventApprovalReopened     = "approval.reopened"
-	ChangeEventEffectReconciled     = "effect.reconciled"
-	ChangeEventDeferredEnqueued     = "deferred.enqueued"
+	ChangeEventGateModeChanged           = "gate.mode_changed"
+	ChangeEventGatePausedChanged         = "gate.paused_changed"
+	ChangeEventGateExecutorChanged       = "gate.executor_changed"
+	ChangeEventGateRadarChanged          = "gate.radar_changed"
+	ChangeEventApprovalCreated           = "approval.created"
+	ChangeEventApprovalTransitioned      = "approval.transitioned"
+	ChangeEventApprovalReopened          = "approval.reopened"
+	ChangeEventEffectReconciled          = "effect.reconciled"
+	ChangeEventDeferredEnqueued          = "deferred.enqueued"
+	ChangeEventStormFlightCompleted      = "coordination.storm_completed"
+	ChangeEventCoordinationLeaseReleased = "coordination.lease_released"
 )
 
 // ChangeNotification represents a lightweight real-time state change broadcast emitted
@@ -241,6 +243,92 @@ type DistributedDeferredClaimer interface {
 // scheduler instances never execute the same named background job concurrently.
 type DistributedJobLocker interface {
 	TryAcquireJobLock(ctx context.Context, jobName string) (release func(context.Context) error, acquired bool, err error)
+}
+
+// DistributedChannelLocker is an optional capability implemented by multi-node backends
+// (such as PostgreSQL via session-level pg_try_advisory_lock) so horizontally scaled
+// daemon replicas elect a single active consumer leader per ServeableChannel and fail over
+// automatically when the leader exits or loses its database session.
+type DistributedChannelLocker interface {
+	TryAcquireChannelLock(ctx context.Context, channelName string) (release func(context.Context) error, acquired bool, err error)
+}
+
+// DistributedChannelLockVerifier is an optional extension of DistributedChannelLocker
+// allowing the runtime HA supervisor to verify that the pinned advisory-lock session
+// remains healthy and step down promptly on database disconnect.
+type DistributedChannelLockVerifier interface {
+	VerifyChannelLock(ctx context.Context, channelName string) error
+}
+
+// CoordinationLeaseRequest specifies parameters for acquiring a cluster-wide bounded slot lease.
+type CoordinationLeaseRequest struct {
+	Scope             string
+	LeaseKey          string
+	HolderID          string
+	Tier              string // "interactive" | "background" | "background_poll"
+	Total             int
+	MaxBackground     int
+	MaxBackgroundPoll int
+	TTL               time.Duration
+}
+
+// CoordinationLeaseCounts summarizes currently active non-expired leases in a scope.
+type CoordinationLeaseCounts struct {
+	Total          int
+	Background     int
+	BackgroundPoll int
+}
+
+// BudgetLeaseStore is an optional multi-node capability for enforcing bounded slot budgets
+// across horizontally scaled replicas using TTL-backed leases.
+type BudgetLeaseStore interface {
+	TryAcquireCoordinationLease(ctx context.Context, req CoordinationLeaseRequest) (acquired bool, err error)
+	RenewCoordinationLease(ctx context.Context, scope, leaseKey string, ttl time.Duration) (bool, error)
+	ReleaseCoordinationLease(ctx context.Context, scope, leaseKey string) error
+	CountCoordinationLeases(ctx context.Context, scope string) (CoordinationLeaseCounts, error)
+}
+
+// StormFlightRecord persists an active or completed distributed storm coalescing flight.
+type StormFlightRecord struct {
+	FlightID         string    `json:"flight_id"`
+	BucketKey        string    `json:"bucket_key"`
+	LeaderJSON       string    `json:"leader_json"`
+	SignatureJSON    string    `json:"signature_json"`
+	ParticipantsJSON string    `json:"participants_json"`
+	Completed        bool      `json:"completed"`
+	ResultJSON       string    `json:"result_json"`
+	Reply            string    `json:"reply"`
+	ErrorText        string    `json:"error_text"`
+	StartedAt        time.Time `json:"started_at"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+// StormFlightStore is an optional multi-node capability for sharing storm-coalescing
+// leader flights across horizontally scaled replicas.
+type StormFlightStore interface {
+	AcquireOrJoinStormFlight(
+		ctx context.Context,
+		bucketKey string,
+		now time.Time,
+		candidate StormFlightRecord,
+		participantJSON string,
+		matchFn func(existingSignatureJSON string) bool,
+	) (record StormFlightRecord, isLeader bool, coalesced bool, err error)
+	CompleteStormFlight(
+		ctx context.Context,
+		flightID string,
+		bucketKey string,
+		finalizeFn func(participantsJSON string) (resultJSON, reply, errText string, err error),
+	) (StormFlightRecord, error)
+	GetStormFlight(ctx context.Context, flightID string) (StormFlightRecord, bool, error)
+	ListActiveStormFlights(ctx context.Context, bucketKey string, now time.Time) ([]StormFlightRecord, error)
+}
+
+// CoordinationStore combines optional multi-node coordination capabilities for
+// distributed subprocess budgets and cross-replica storm coalescing.
+type CoordinationStore interface {
+	BudgetLeaseStore
+	StormFlightStore
 }
 
 // BackupResult summarizes one online local SQLite backup and retention pruning pass.

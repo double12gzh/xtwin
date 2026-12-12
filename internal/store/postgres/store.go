@@ -55,7 +55,15 @@ type Options struct {
 	DeferredLeaseTTL time.Duration
 }
 
-// Store implements store.Repository, store.ChangeNotifier, and store.DistributedDeferredClaimer
+type channelLockEntry struct {
+	mu       sync.Mutex
+	conn     *sql.Conn
+	lockName string
+	released bool
+}
+
+// Store implements store.Repository, store.ChangeNotifier, store.DistributedDeferredClaimer,
+// store.DistributedJobLocker, store.DistributedChannelLocker, and store.CoordinationStore
 // backed by PostgreSQL without CGO or external message brokers.
 type Store struct {
 	db               *sql.DB
@@ -66,17 +74,23 @@ type Store struct {
 	deferredLeaseTTL time.Duration
 	taskIDPrefix     string
 	taskNumRe        *regexp.Regexp
+
+	channelLocksMu sync.Mutex
+	channelLocks   map[string]*channelLockEntry
 }
 
 var (
-	_ store.Repository                 = (*Store)(nil)
-	_ store.ChangeNotifier             = (*Store)(nil)
-	_ store.DistributedDeferredClaimer = (*Store)(nil)
-	_ store.DistributedJobLocker       = (*Store)(nil)
-	_ store.TaskReviewStore            = (*Store)(nil)
-	_ store.TaskAuditSearchStore       = (*Store)(nil)
-	_ store.PauseLifecycleStore        = (*Store)(nil)
-	_ store.DeadlineExpiryStore        = (*Store)(nil)
+	_ store.Repository                     = (*Store)(nil)
+	_ store.ChangeNotifier                 = (*Store)(nil)
+	_ store.DistributedDeferredClaimer     = (*Store)(nil)
+	_ store.DistributedJobLocker           = (*Store)(nil)
+	_ store.DistributedChannelLocker       = (*Store)(nil)
+	_ store.DistributedChannelLockVerifier = (*Store)(nil)
+	_ store.CoordinationStore              = (*Store)(nil)
+	_ store.TaskReviewStore                = (*Store)(nil)
+	_ store.TaskAuditSearchStore           = (*Store)(nil)
+	_ store.PauseLifecycleStore            = (*Store)(nil)
+	_ store.DeadlineExpiryStore            = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL, configures the pool, applies embedded idempotent migrations,
@@ -140,6 +154,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		deferredLeaseTTL: leaseTTL,
 		taskIDPrefix:     prefix,
 		taskNumRe:        regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `-(\d+)$`),
+		channelLocks:     make(map[string]*channelLockEntry),
 	}
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -669,6 +684,114 @@ func (s *Store) TryAcquireJobLock(ctx context.Context, jobName string) (func(con
 		return relErr
 	}
 	return release, true, nil
+}
+
+// TryAcquireChannelLock attempts a non-blocking cluster-wide PostgreSQL session advisory lock
+// for channelName so only one daemon replica actively runs a single-connection ServeableChannel
+// listener at a time. The lock stays held on a dedicated session until release is called or
+// PostgreSQL detects that the holding session disconnected.
+func (s *Store) TryAcquireChannelLock(ctx context.Context, channelName string) (func(context.Context) error, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, errcode.ErrConfigInvalid.WithMsg("postgres store is not initialized")
+	}
+	name := strings.ToLower(strings.TrimSpace(channelName))
+	if name == "" {
+		return nil, false, errcode.ErrParamMissing.WithMsg("channel name is required for distributed lock")
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, false, errcode.ErrInternal.Wrap(err)
+	}
+	var acquired bool
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT pg_try_advisory_lock(hashtext('xtwin_channel'), hashtext($1))`,
+		name,
+	).Scan(&acquired); err != nil {
+		_ = conn.Close()
+		return nil, false, errcode.ErrInternal.Wrap(err)
+	}
+	if !acquired {
+		_ = conn.Close()
+		return nil, false, nil
+	}
+
+	entry := &channelLockEntry{
+		conn:     conn,
+		lockName: name,
+	}
+	s.channelLocksMu.Lock()
+	if s.channelLocks == nil {
+		s.channelLocks = make(map[string]*channelLockEntry)
+	}
+	s.channelLocks[name] = entry
+	s.channelLocksMu.Unlock()
+
+	var once sync.Once
+	release := func(relCtx context.Context) error {
+		var relErr error
+		once.Do(func() {
+			entry.mu.Lock()
+			entry.released = true
+			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(relCtx), 3*time.Second)
+			defer cancel()
+			_, unlockErr := conn.ExecContext(
+				unlockCtx,
+				`SELECT pg_advisory_unlock(hashtext('xtwin_channel'), hashtext($1))`,
+				name,
+			)
+			closeErr := conn.Close()
+			entry.mu.Unlock()
+
+			s.channelLocksMu.Lock()
+			if s.channelLocks[name] == entry {
+				delete(s.channelLocks, name)
+			}
+			s.channelLocksMu.Unlock()
+
+			if unlockErr != nil {
+				relErr = unlockErr
+			} else {
+				relErr = closeErr
+			}
+		})
+		return relErr
+	}
+	return release, true, nil
+}
+
+// VerifyChannelLock verifies that the dedicated PostgreSQL session holding the advisory lock
+// for channelName is still alive so the active replica can step down promptly if disconnected.
+func (s *Store) VerifyChannelLock(ctx context.Context, channelName string) error {
+	if s == nil || s.db == nil {
+		return errcode.ErrConfigInvalid.WithMsg("postgres store is not initialized")
+	}
+	name := strings.ToLower(strings.TrimSpace(channelName))
+	if name == "" {
+		return errcode.ErrParamMissing.WithMsg("channel name is required")
+	}
+	s.channelLocksMu.Lock()
+	var entry *channelLockEntry
+	if s.channelLocks != nil {
+		entry = s.channelLocks[name]
+	}
+	s.channelLocksMu.Unlock()
+	if entry == nil {
+		return errcode.ErrInternal.WithMsg(fmt.Sprintf("channel lock %q is not held", name))
+	}
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.released || entry.conn == nil {
+		return errcode.ErrInternal.WithMsg(fmt.Sprintf("channel lock %q has been released", name))
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var one int
+	if err := entry.conn.QueryRowContext(pingCtx, `SELECT 1`).Scan(&one); err != nil {
+		return errcode.ErrInternal.WithMsg(fmt.Sprintf("channel lock %q session check failed", name)).Wrap(err)
+	}
+	return nil
 }
 
 func nowRFC3339() string {

@@ -135,39 +135,34 @@ func IsInteractiveEvent(ev sdk.Event) bool {
 	}
 }
 
-var (
-	defaultSubprocessBudgetOnce sync.Once
-	defaultSubprocessBudgetInst *SubprocessBudget
+// BudgetSlotKind classifies the priority tier of a subprocess budget lease.
+type BudgetSlotKind string
+
+const (
+	BudgetSlotInteractive    BudgetSlotKind = "interactive"
+	BudgetSlotBackground     BudgetSlotKind = "background"
+	BudgetSlotBackgroundPoll BudgetSlotKind = "background_poll"
 )
 
-// DefaultSubprocessBudget returns the process-wide shared SubprocessBudget singleton (Total=6, ReservedInteractive=2).
-func DefaultSubprocessBudget() *SubprocessBudget {
-	defaultSubprocessBudgetOnce.Do(func() {
-		defaultSubprocessBudgetInst = NewSubprocessBudget(DefaultSubprocessTotal, DefaultSubprocessReservedInteractive)
-	})
-	return defaultSubprocessBudgetInst
+// BudgetStats captures point-in-time slot occupancy and limits from a BudgetCoordinator.
+type BudgetStats struct {
+	InUseTotal          int
+	InUseBackground     int
+	InUseBackgroundPoll int
+	Total               int
+	ReservedInteractive int
+	MaxBackground       int
+	MaxBackgroundPoll   int
 }
 
-// SubprocessBudget bounds concurrent short-lived OS child processes (<30s leaf CLI calls)
-// while reserving capacity for interactive requests and capping background polling concurrency.
-type SubprocessBudget struct {
-	mu                  sync.Mutex
-	total               int
-	reservedInteractive int
-	maxBackground       int
-	maxBackgroundPoll   int
-	inUseTotal          int
-	inUseBackground     int
-	inUseBackgroundPoll int
-	waitingInteractive  int
-	lockDir             string
-	notify              chan struct{}
+// BudgetCoordinator abstracts slot acquisition, release, and occupancy reporting
+// for SubprocessBudget across single-node in-memory and multi-replica distributed backends.
+type BudgetCoordinator interface {
+	Acquire(ctx context.Context, kind BudgetSlotKind) (func(), error)
+	Stats() BudgetStats
 }
 
-// NewSubprocessBudget creates a bounded subprocess semaphore.
-// Non-positive total falls back to DefaultSubprocessTotal (6); when both arguments are <= 0,
-// reservedInteractive falls back to DefaultSubprocessReservedInteractive (2).
-func NewSubprocessBudget(total, reservedInteractive int) *SubprocessBudget {
+func normalizeBudgetLimits(total, reservedInteractive int) (normTotal, normReserved, maxBg, maxBgPoll int) {
 	if total <= 0 {
 		if reservedInteractive <= 0 {
 			reservedInteractive = DefaultSubprocessReservedInteractive
@@ -184,29 +179,239 @@ func NewSubprocessBudget(total, reservedInteractive int) *SubprocessBudget {
 			reservedInteractive = 0
 		}
 	}
-	maxBg := total - reservedInteractive
-	maxBgPoll := maxBg - 1
+	maxBg = total - reservedInteractive
+	maxBgPoll = maxBg - 1
 	if maxBgPoll < 1 {
 		maxBgPoll = 1
 	}
-	return &SubprocessBudget{
-		total:               total,
-		reservedInteractive: reservedInteractive,
-		maxBackground:       maxBg,
-		maxBackgroundPoll:   maxBgPoll,
+	return total, reservedInteractive, maxBg, maxBgPoll
+}
+
+type inMemoryBudgetCoordinator struct {
+	mu                  sync.Mutex
+	total               int
+	reservedInteractive int
+	maxBackground       int
+	maxBackgroundPoll   int
+	inUseTotal          int
+	inUseBackground     int
+	inUseBackgroundPoll int
+	waitingInteractive  int
+	lockDir             string
+	notify              chan struct{}
+}
+
+func newInMemoryBudgetCoordinator(total, reservedInteractive int) *inMemoryBudgetCoordinator {
+	t, r, bg, bgPoll := normalizeBudgetLimits(total, reservedInteractive)
+	return &inMemoryBudgetCoordinator{
+		total:               t,
+		reservedInteractive: r,
+		maxBackground:       bg,
+		maxBackgroundPoll:   bgPoll,
 		notify:              make(chan struct{}),
 	}
 }
 
+func (c *inMemoryBudgetCoordinator) SetCrossProcessLockDir(dir string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lockDir = strings.TrimSpace(dir)
+	c.mu.Unlock()
+}
+
+func (c *inMemoryBudgetCoordinator) Acquire(ctx context.Context, kind BudgetSlotKind) (func(), error) {
+	if c == nil {
+		return func() {}, nil
+	}
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		doneCh = ctx.Done()
+	}
+	interactive := kind == BudgetSlotInteractive
+	bgPoll := kind == BudgetSlotBackgroundPoll
+
+	c.mu.Lock()
+	for !c.canAcquireKindLocked(interactive, bgPoll) {
+		waitCh := c.notify
+		if interactive {
+			c.waitingInteractive++
+		}
+		c.mu.Unlock()
+
+		select {
+		case <-doneCh:
+			if interactive {
+				c.mu.Lock()
+				c.waitingInteractive--
+				c.broadcastLocked()
+				c.mu.Unlock()
+			}
+			return nil, ctx.Err()
+		case <-waitCh:
+			c.mu.Lock()
+			if interactive {
+				c.waitingInteractive--
+			}
+		}
+	}
+
+	c.inUseTotal++
+	if !interactive {
+		c.inUseBackground++
+	}
+	if bgPoll {
+		c.inUseBackgroundPoll++
+	}
+	lockDir := c.lockDir
+	total := c.total
+	c.mu.Unlock()
+
+	procRel, lockErr := acquireBudgetCrossProcessLock(ctx, lockDir, total)
+	if lockErr != nil {
+		c.release(interactive, bgPoll)
+		return nil, lockErr
+	}
+
+	return sync.OnceFunc(func() {
+		procRel()
+		c.release(interactive, bgPoll)
+	}), nil
+}
+
+func (c *inMemoryBudgetCoordinator) Stats() BudgetStats {
+	if c == nil {
+		return BudgetStats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return BudgetStats{
+		InUseTotal:          c.inUseTotal,
+		InUseBackground:     c.inUseBackground,
+		InUseBackgroundPoll: c.inUseBackgroundPoll,
+		Total:               c.total,
+		ReservedInteractive: c.reservedInteractive,
+		MaxBackground:       c.maxBackground,
+		MaxBackgroundPoll:   c.maxBackgroundPoll,
+	}
+}
+
+func (c *inMemoryBudgetCoordinator) canAcquireKindLocked(interactive, bgPoll bool) bool {
+	if bgPoll {
+		return c.inUseBackgroundPoll < c.maxBackgroundPoll && c.canAcquireLocked(false)
+	}
+	return c.canAcquireLocked(interactive)
+}
+
+func (c *inMemoryBudgetCoordinator) canAcquireLocked(interactive bool) bool {
+	if interactive {
+		return c.inUseTotal < c.total
+	}
+	return c.inUseBackground < c.maxBackground && c.inUseTotal+c.waitingInteractive < c.total
+}
+
+func (c *inMemoryBudgetCoordinator) release(interactive, bgPoll bool) {
+	c.mu.Lock()
+	if c.inUseTotal > 0 {
+		c.inUseTotal--
+	}
+	if !interactive && c.inUseBackground > 0 {
+		c.inUseBackground--
+	}
+	if bgPoll && c.inUseBackgroundPoll > 0 {
+		c.inUseBackgroundPoll--
+	}
+	c.broadcastLocked()
+	c.mu.Unlock()
+}
+
+func (c *inMemoryBudgetCoordinator) broadcastLocked() {
+	close(c.notify)
+	c.notify = make(chan struct{})
+}
+
+var (
+	defaultSubprocessBudgetOnce sync.Once
+	defaultSubprocessBudgetInst *SubprocessBudget
+)
+
+// DefaultSubprocessBudget returns the process-wide shared SubprocessBudget singleton (Total=6, ReservedInteractive=2).
+func DefaultSubprocessBudget() *SubprocessBudget {
+	defaultSubprocessBudgetOnce.Do(func() {
+		defaultSubprocessBudgetInst = NewSubprocessBudget(DefaultSubprocessTotal, DefaultSubprocessReservedInteractive)
+	})
+	return defaultSubprocessBudgetInst
+}
+
+// SubprocessBudget bounds concurrent short-lived OS child processes (<30s leaf CLI calls)
+// while reserving capacity for interactive requests and capping background polling concurrency.
+type SubprocessBudget struct {
+	mu    sync.RWMutex
+	coord BudgetCoordinator
+}
+
+// NewSubprocessBudget creates a bounded subprocess semaphore backed by the default
+// zero-overhead in-memory coordinator.
+// Non-positive total falls back to DefaultSubprocessTotal (6); when both arguments are <= 0,
+// reservedInteractive falls back to DefaultSubprocessReservedInteractive (2).
+func NewSubprocessBudget(total, reservedInteractive int) *SubprocessBudget {
+	return &SubprocessBudget{
+		coord: newInMemoryBudgetCoordinator(total, reservedInteractive),
+	}
+}
+
+// NewSubprocessBudgetWithCoordinator creates a SubprocessBudget backed by coord
+// (falling back to the default in-memory coordinator when coord is nil).
+func NewSubprocessBudgetWithCoordinator(coord BudgetCoordinator) *SubprocessBudget {
+	if coord == nil {
+		coord = newInMemoryBudgetCoordinator(DefaultSubprocessTotal, DefaultSubprocessReservedInteractive)
+	}
+	return &SubprocessBudget{coord: coord}
+}
+
+// SetCoordinator replaces the active BudgetCoordinator backend on SubprocessBudget.
+func (b *SubprocessBudget) SetCoordinator(coord BudgetCoordinator) {
+	if b == nil {
+		return
+	}
+	if coord == nil {
+		coord = newInMemoryBudgetCoordinator(DefaultSubprocessTotal, DefaultSubprocessReservedInteractive)
+	}
+	b.mu.Lock()
+	b.coord = coord
+	b.mu.Unlock()
+}
+
+// Coordinator returns the active BudgetCoordinator backend.
+func (b *SubprocessBudget) Coordinator() BudgetCoordinator {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	coord := b.coord
+	b.mu.RUnlock()
+	if coord == nil {
+		return newInMemoryBudgetCoordinator(DefaultSubprocessTotal, DefaultSubprocessReservedInteractive)
+	}
+	return coord
+}
+
 // SetCrossProcessLockDir configures an optional directory for cross-process advisory file locks
-// shared between the XTwin daemon and standalone CLI invocations.
+// shared between the XTwin daemon and standalone CLI invocations when using the local coordinator.
 func (b *SubprocessBudget) SetCrossProcessLockDir(dir string) {
 	if b == nil {
 		return
 	}
-	b.mu.Lock()
-	b.lockDir = strings.TrimSpace(dir)
-	b.mu.Unlock()
+	type lockDirSetter interface {
+		SetCrossProcessLockDir(string)
+	}
+	if s, ok := b.Coordinator().(lockDirSetter); ok {
+		s.SetCrossProcessLockDir(dir)
+	}
 }
 
 // BackgroundPollLimit returns the concurrency ceiling for background polling loops,
@@ -215,12 +420,11 @@ func (b *SubprocessBudget) BackgroundPollLimit() int {
 	if b == nil {
 		return 1
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.maxBackgroundPoll < 1 {
+	st := b.Coordinator().Stats()
+	if st.MaxBackgroundPoll < 1 {
 		return 1
 	}
-	return b.maxBackgroundPoll
+	return st.MaxBackgroundPoll
 }
 
 // Acquire claims one subprocess slot, respecting ctx cancellation.
@@ -239,50 +443,11 @@ func (b *SubprocessBudget) Acquire(ctx context.Context, interactive bool) (func(
 	if !interactive && IsHumanPriorityContext(ctx) {
 		interactive = true
 	}
-
-	b.mu.Lock()
-	for !b.canAcquireLocked(interactive) {
-		waitCh := b.notify
-		if interactive {
-			b.waitingInteractive++
-		}
-		b.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			if interactive {
-				b.mu.Lock()
-				b.waitingInteractive--
-				b.broadcastLocked()
-				b.mu.Unlock()
-			}
-			return nil, ctx.Err()
-		case <-waitCh:
-			b.mu.Lock()
-			if interactive {
-				b.waitingInteractive--
-			}
-		}
+	kind := BudgetSlotBackground
+	if interactive {
+		kind = BudgetSlotInteractive
 	}
-
-	b.inUseTotal++
-	if !interactive {
-		b.inUseBackground++
-	}
-	lockDir := b.lockDir
-	total := b.total
-	b.mu.Unlock()
-
-	procRel, lockErr := acquireBudgetCrossProcessLock(ctx, lockDir, total)
-	if lockErr != nil {
-		b.release(interactive, false)
-		return nil, lockErr
-	}
-
-	return sync.OnceFunc(func() {
-		procRel()
-		b.release(interactive, false)
-	}), nil
+	return b.Coordinator().Acquire(ctx, kind)
 }
 
 // AcquireBackgroundPoll claims a background polling slot capped at max(1, maxBackground-1)
@@ -291,40 +456,12 @@ func (b *SubprocessBudget) AcquireBackgroundPoll(ctx context.Context) (func(), e
 	if b == nil {
 		return func() {}, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	b.mu.Lock()
-	for !(b.inUseBackgroundPoll < b.maxBackgroundPoll && b.canAcquireLocked(false)) {
-		waitCh := b.notify
-		b.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-waitCh:
-			b.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
-
-	b.inUseTotal++
-	b.inUseBackground++
-	b.inUseBackgroundPoll++
-	lockDir := b.lockDir
-	total := b.total
-	b.mu.Unlock()
-
-	procRel, lockErr := acquireBudgetCrossProcessLock(ctx, lockDir, total)
-	if lockErr != nil {
-		b.release(false, true)
-		return nil, lockErr
-	}
-
-	return sync.OnceFunc(func() {
-		procRel()
-		b.release(false, true)
-	}), nil
+	return b.Coordinator().Acquire(ctx, BudgetSlotBackgroundPoll)
 }
 
 // Stats returns a point-in-time snapshot of in-use and configured slot counts.
@@ -332,9 +469,8 @@ func (b *SubprocessBudget) Stats() (inUseTotal, inUseBackground, total, reserved
 	if b == nil {
 		return 0, 0, 0, 0
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.inUseTotal, b.inUseBackground, b.total, b.reservedInteractive
+	st := b.Coordinator().Stats()
+	return st.InUseTotal, st.InUseBackground, st.Total, st.ReservedInteractive
 }
 
 // BackgroundPollStats returns the current in-use and limit counts for background polling slots.
@@ -342,36 +478,12 @@ func (b *SubprocessBudget) BackgroundPollStats() (inUse, limit int) {
 	if b == nil {
 		return 0, 1
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.inUseBackgroundPoll, b.maxBackgroundPoll
-}
-
-func (b *SubprocessBudget) canAcquireLocked(interactive bool) bool {
-	if interactive {
-		return b.inUseTotal < b.total
+	st := b.Coordinator().Stats()
+	lim := st.MaxBackgroundPoll
+	if lim < 1 {
+		lim = 1
 	}
-	return b.inUseBackground < b.maxBackground && b.inUseTotal+b.waitingInteractive < b.total
-}
-
-func (b *SubprocessBudget) release(interactive, bgPoll bool) {
-	b.mu.Lock()
-	if b.inUseTotal > 0 {
-		b.inUseTotal--
-	}
-	if !interactive && b.inUseBackground > 0 {
-		b.inUseBackground--
-	}
-	if bgPoll && b.inUseBackgroundPoll > 0 {
-		b.inUseBackgroundPoll--
-	}
-	b.broadcastLocked()
-	b.mu.Unlock()
-}
-
-func (b *SubprocessBudget) broadcastLocked() {
-	close(b.notify)
-	b.notify = make(chan struct{})
+	return st.InUseBackgroundPoll, lim
 }
 
 func acquireBudgetCrossProcessLock(ctx context.Context, lockDir string, total int) (func(), error) {

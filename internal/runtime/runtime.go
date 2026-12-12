@@ -215,6 +215,22 @@ func (c *Container) ResolveKBVaults() ([]knowledge.VaultProvider, error) {
 	return vaults, err
 }
 
+// NewSubprocessBudget returns a distributed SubprocessBudget when c.Store implements
+// store.BudgetLeaseStore (e.g. PostgreSQL), or the process-wide default singleton for SQLite.
+func (c *Container) NewSubprocessBudget() *execrt.SubprocessBudget {
+	if c != nil && !store.IsNil(c.Store) {
+		if leaseSt, ok := c.Store.(store.BudgetLeaseStore); ok {
+			return execrt.NewSubprocessBudgetWithCoordinator(
+				execrt.NewStoreBudgetCoordinator(leaseSt, execrt.StoreBudgetCoordinatorOptions{
+					Total:               execrt.DefaultSubprocessTotal,
+					ReservedInteractive: execrt.DefaultSubprocessReservedInteractive,
+				}),
+			)
+		}
+	}
+	return execrt.DefaultSubprocessBudget()
+}
+
 // NewEngine constructs a microkernel Engine wired with knowledge hooks, handoff wakeups,
 // and action confirmation URL minting from the runtime container.
 func (c *Container) NewEngine() *kernel.Engine {

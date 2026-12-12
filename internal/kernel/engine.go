@@ -156,7 +156,14 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		if strings.TrimSpace(cfg.Workspace.PluginsDir) != "" {
 			skillRefTools = pluginhost.NewSkillReferenceToolProvider(cfg.Workspace.PluginsDir)
 		}
-		stormCoalescer = intake.NewStormCoalescer(cfg.Admission.StormWindowDuration())
+		if stormSt, ok := st.(store.StormFlightStore); ok && !store.IsNil(stormSt) {
+			stormCoalescer = intake.NewStormCoalescerWithCoordinator(
+				cfg.Admission.StormWindowDuration(),
+				intake.NewStoreStormCoordinator(stormSt),
+			)
+		} else {
+			stormCoalescer = intake.NewStormCoalescer(cfg.Admission.StormWindowDuration())
+		}
 		defaultAgent = cfg.Roles.Default
 	}
 	var maxHops int

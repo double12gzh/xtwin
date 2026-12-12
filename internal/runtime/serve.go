@@ -14,6 +14,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -36,6 +37,7 @@ type ServeOptions struct {
 	WebAddr          string
 	DrainTimeout     time.Duration
 	MaintenanceSigCh <-chan os.Signal
+	HA               HAOptions
 }
 
 // Serve runs the long-lived XTwin daemon (ServeableChannels, 0-Token Scheduler, Menu Health Refresher,
@@ -67,7 +69,7 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 
 	drainTimeout := ResolveServeDrainTimeout(c.Config, opts.DrainTimeout)
 	eng := c.NewEngine() //nolint:contextcheck // NewEngine constructs kernel wiring independent of daemon lifetime context.
-	budget := execrt.DefaultSubprocessBudget()
+	budget := c.NewSubprocessBudget()
 	eng.SetSubprocessBudget(budget)
 	dispatcher := c.NewServeDispatcher(eng) //nolint:contextcheck // NewServeDispatcher spawns lane workers bound to per-event contexts on Submit.
 	runner := c.BuildScheduler(eng)
@@ -136,25 +138,22 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 		}()
 	}
 
+	var channelLocker store.DistributedChannelLocker
+	if locker, ok := c.Store.(store.DistributedChannelLocker); ok && !store.IsNil(locker) {
+		channelLocker = locker
+	}
 	for _, sc := range serveables {
 		wg.Add(1)
 		go func(channel sdk.ServeableChannel) {
 			defer wg.Done()
-			logger.Info(serveCtx, "channel listener starting", zap.String("channel", channel.Name()))
-			listenErr := channel.Listen(serveCtx, func(evCtx context.Context, ev sdk.Event) {
+			runServeableChannelWithHA(serveCtx, channelLocker, channel, func(evCtx context.Context, ev sdk.Event) {
 				if subErr := dispatcher.Submit(evCtx, channel, ev); subErr != nil {
 					logger.Warn(evCtx, "failed submitting inbound channel event to dispatcher",
 						zap.String("channel", channel.Name()),
 						zap.String("error", logger.RedactSecrets(subErr.Error())),
 					)
 				}
-			})
-			if listenErr != nil && serveCtx.Err() == nil {
-				logger.Error(serveCtx, "channel listener exited with error",
-					zap.String("channel", channel.Name()),
-					zap.Error(listenErr),
-				)
-			}
+			}, opts.HA)
 		}(sc)
 	}
 

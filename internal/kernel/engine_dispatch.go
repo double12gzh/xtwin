@@ -599,7 +599,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}
 		if isLeader && stormFlight != nil {
 			defer func() {
-				e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
+				e.stormCoalescer.CompleteFlightContext(context.WithoutCancel(ctx), stormFlight, sdk.DispatchResult{}, "", retErr)
 			}()
 		}
 	}
@@ -620,7 +620,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	if exit != nil {
 		return exit.result, exit.err
 	}
-	dispRes = e.consolidateStormLeader(p, stormFlight, isLeader, dispRes)
+	dispRes = e.consolidateStormLeader(ctx, p, stormFlight, isLeader, dispRes)
 
 	if dispRes.AsyncPending {
 		return e.completeAsyncDispatch(ctx, ev, route, gate, dispRes, meta, start)
@@ -764,12 +764,12 @@ func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline,
 }
 
 // consolidateStormLeader applies the storm-coalescing leader outcome to the result.
-func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *intake.StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
+func (e *Engine) consolidateStormLeader(ctx context.Context, p *dispatchPipeline, stormFlight *intake.StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
 	if !isLeader || stormFlight == nil {
 		return dispRes
 	}
 	output := dispRes.Output
-	consolidated, followers := e.stormCoalescer.CompleteFlight(stormFlight, dispRes, output, nil)
+	consolidated, followers := e.stormCoalescer.CompleteFlightContext(ctx, stormFlight, dispRes, output, nil)
 	dispRes.Output = consolidated
 	if len(followers) > 0 {
 		if dispRes.Metadata == nil {
@@ -825,7 +825,7 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 	if e != nil && e.stormCoalescer != nil && e.stormCoalescer.Enabled() &&
 		ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
 		symptom := composeUntrustedWithQuoted(ev.UntrustedPayload, preview.Route.Body, ev.Metadata[sdk.MetaKeyQuotedText])
-		if e.stormCoalescer.MatchesActiveFlight(ev, preview.Route.AgentName, symptom, ev.Metadata) {
+		if e.stormCoalescer.MatchesActiveFlightContext(ctx, ev, preview.Route.AgentName, symptom, ev.Metadata) {
 			return true
 		}
 	}
@@ -1201,7 +1201,7 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 		}
 	}
 	var coalesced bool
-	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesceWithHints(ev, route.AgentName, untrusted, meta, stormHints)
+	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesceWithHintsContext(ctx, ev, route.AgentName, untrusted, meta, stormHints)
 	if coalesced && flight != nil {
 		if waitErr := flight.Wait(ctx); waitErr != nil {
 			return nil, false, &stageExit{err: waitErr}
