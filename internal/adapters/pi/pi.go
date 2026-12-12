@@ -35,11 +35,14 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-// Supported Pi family CLI dialects.
+// Supported Pi family CLI dialects and execution modes.
 const (
 	DialectAuto = "auto"
 	DialectPi   = "pi"
 	DialectOMP  = "omp"
+
+	ModeJSON = "json"
+	ModeRPC  = "rpc"
 )
 
 const (
@@ -74,15 +77,20 @@ type SessionStore interface {
 
 // RunSpec captures a fully resolved headless Pi/OMP subprocess invocation.
 type RunSpec struct {
-	Bin   string
-	Args  []string
-	CWD   string
-	Env   []string
-	Stdin string
+	Bin             string
+	Args            []string
+	CWD             string
+	Env             []string
+	Stdin           string
+	SessionKey      string
+	ResumeID        string
+	ConfigHash      string
+	HasSessionStore bool
 }
 
 // Runner executes a RunSpec and streams its stdout JSONL records into parse.
-// Phase 1 uses jsonRunner; Phase 2 can swap in an rpcRunner without changing Executor's contract.
+// jsonRunner handles single-shot `--mode json` runs, while rpcRunner manages a
+// bounded pool of long-lived `--mode rpc` subprocesses.
 type Runner interface {
 	Run(ctx context.Context, spec RunSpec, consume func(stdout io.Reader) error) (stderr string, err error)
 }
@@ -109,20 +117,31 @@ type keyLock struct {
 
 // New constructs a Pi/OMP Executor bound to workspace configuration and optional SQLite session storage.
 func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStore) *Executor {
+	return NewWithRPCOptions(cfg, workspaceRoot, sessions, RPCRunnerOptions{})
+}
+
+// NewWithRPCOptions constructs a Pi/OMP Executor with explicit RPC process-pool tuning.
+func NewWithRPCOptions(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStore, opts RPCRunnerOptions) *Executor {
 	if strings.TrimSpace(cfg.CLIBin) == "" {
 		cfg.CLIBin = defaultExecutorName
 	}
-	if strings.TrimSpace(cfg.Mode) == "" {
-		cfg.Mode = "json"
+	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if mode == "" {
+		mode = ModeJSON
 	}
+	cfg.Mode = mode
 	if strings.TrimSpace(cfg.Dialect) == "" {
 		cfg.Dialect = DialectAuto
+	}
+	var runner Runner = &jsonRunner{}
+	if mode == ModeRPC {
+		runner = newRPCRunner(opts)
 	}
 	return &Executor{
 		cfg:           cfg,
 		workspaceRoot: workspaceRoot,
 		sessions:      sessions,
-		runner:        &jsonRunner{},
+		runner:        runner,
 		keyLocks:      make(map[string]*keyLock),
 	}
 }
@@ -130,22 +149,98 @@ func New(cfg config.PiExecutorConfig, workspaceRoot string, sessions SessionStor
 var (
 	_ sdk.Executor           = (*Executor)(nil)
 	_ sdk.CapabilityExecutor = (*Executor)(nil)
+	_ sdk.SteerableExecutor  = (*Executor)(nil)
+	_ sdk.SessionKeyResolver = (*Executor)(nil)
 )
 
 // Name returns "pi".
 func (e *Executor) Name() string { return defaultExecutorName }
 
+func (e *Executor) isRPCMode() bool {
+	return e != nil && strings.EqualFold(strings.TrimSpace(e.cfg.Mode), ModeRPC)
+}
+
 // Capabilities declares the runtime capabilities supported by the Pi/OMP Executor.
 func (e *Executor) Capabilities() sdk.ExecutorCapabilities {
+	isRPC := e.isRPCMode()
 	return sdk.ExecutorCapabilities{
 		SupportsSessions:       true,
 		SupportsStreaming:      true,
+		SupportsSteer:          isRPC,
+		SupportsAbort:          isRPC,
 		SupportsToolsAllowlist: true,
 		SupportsCWD:            true,
 		SupportsSystemPrompt:   true,
 		SupportsUsageMetrics:   true,
 		RequiresSubprocess:     true,
 	}
+}
+
+// ResolveSessionKey derives the canonical Pi/OMP session key for req.
+func (e *Executor) ResolveSessionKey(req sdk.DispatchRequest) string {
+	return BuildSessionKey(req)
+}
+
+// Steer injects a mid-run steering follow-up into an active `--mode rpc` run for sessionKey.
+func (e *Executor) Steer(ctx context.Context, sessionKey, text string) error {
+	if e == nil {
+		return errcode.ErrConfigInvalid.WithMsg("pi executor is nil")
+	}
+	if !e.isRPCMode() {
+		return errcode.ErrParamInvalid.WithMsg("pi steer requires executors.pi.mode=rpc")
+	}
+	if strings.TrimSpace(sessionKey) == "" {
+		return errcode.ErrParamInvalid.WithMsg("sessionKey is required for pi steer")
+	}
+	if strings.TrimSpace(text) == "" {
+		return errcode.ErrParamInvalid.WithMsg("steer text must not be empty")
+	}
+	ctrl, ok := e.runner.(rpcController)
+	if !ok || ctrl == nil {
+		return errcode.ErrExecutorFailed.WithMsg("active pi runner does not support RPC steer")
+	}
+	if err := ctrl.Steer(ctx, sessionKey, text); err != nil {
+		if errors.Is(err, sdk.ErrNoActiveRun) {
+			return err
+		}
+		return errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("pi steer failed: %s", logger.RedactSecrets(err.Error()))).Wrap(err)
+	}
+	return nil
+}
+
+// Abort cancels an active `--mode rpc` run for sessionKey.
+func (e *Executor) Abort(ctx context.Context, sessionKey string) error {
+	if e == nil {
+		return errcode.ErrConfigInvalid.WithMsg("pi executor is nil")
+	}
+	if !e.isRPCMode() {
+		return errcode.ErrParamInvalid.WithMsg("pi abort requires executors.pi.mode=rpc")
+	}
+	if strings.TrimSpace(sessionKey) == "" {
+		return errcode.ErrParamInvalid.WithMsg("sessionKey is required for pi abort")
+	}
+	ctrl, ok := e.runner.(rpcController)
+	if !ok || ctrl == nil {
+		return errcode.ErrExecutorFailed.WithMsg("active pi runner does not support RPC abort")
+	}
+	if err := ctrl.Abort(ctx, sessionKey); err != nil {
+		if errors.Is(err, sdk.ErrNoActiveRun) {
+			return err
+		}
+		return errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("pi abort failed: %s", logger.RedactSecrets(err.Error()))).Wrap(err)
+	}
+	return nil
+}
+
+// Close terminates any pooled `--mode rpc` subprocesses and stops background pool reapers.
+func (e *Executor) Close() error {
+	if e == nil || e.runner == nil {
+		return nil
+	}
+	if closer, ok := e.runner.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // SetRunner overrides the underlying subprocess stream Runner (primarily for testing or custom transports).
@@ -219,6 +314,10 @@ func (e *Executor) ResolvedDialect() string {
 // and returning normalized output and cache-aware UsageMetrics.
 func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
 	start := time.Now()
+	mode := strings.ToLower(strings.TrimSpace(e.cfg.Mode))
+	if mode != "" && mode != ModeJSON && mode != ModeRPC {
+		return sdk.DispatchResult{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("unsupported executors.pi.mode %q (expected json or rpc)", e.cfg.Mode))
+	}
 	dialect := e.ResolvedDialect()
 	cwd := e.resolveCWD(req.CWD)
 	policy := e.getLockdownPolicy()
@@ -291,11 +390,15 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	defer cancel()
 
 	spec := RunSpec{
-		Bin:   e.cfg.CLIBin,
-		Args:  args,
-		CWD:   cwd,
-		Env:   e.buildEnvWithMainCheckout(req, mainCheckout),
-		Stdin: req.RenderedPrompt,
+		Bin:             e.cfg.CLIBin,
+		Args:            args,
+		CWD:             cwd,
+		Env:             e.buildEnvWithMainCheckout(req, mainCheckout),
+		Stdin:           req.RenderedPrompt,
+		SessionKey:      sessionKey,
+		ResumeID:        prep.resumeID,
+		ConfigHash:      e.computeRunConfigHash(dialect, req, cwd, prep.sessionDir, instructionsHash),
+		HasSessionStore: e.sessions != nil,
 	}
 
 	var (
@@ -320,6 +423,11 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			Wrap(parseErr)
 	}
 	if runErr != nil {
+		if parsed.Aborted || errors.Is(runErr, context.Canceled) {
+			return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
+				WithMsg(fmt.Sprintf("%s run was aborted before completion", dialect)).
+				Wrap(runErr)
+		}
 		detail := logger.RedactSecrets(strings.TrimSpace(parsed.ErrorMessage))
 		if detail == "" {
 			detail = logger.RedactSecrets(strings.TrimSpace(stderr))
@@ -463,7 +571,11 @@ func (e *Executor) Health(_ context.Context) sdk.HealthReport {
 }
 
 func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessionDir, resumeID, sysPromptPath string) []string {
-	args := []string{"--mode", "json"}
+	mode := ModeJSON
+	if e.isRPCMode() {
+		mode = ModeRPC
+	}
+	args := []string{"--mode", mode}
 
 	if model := firstNonEmpty(req.Model, e.cfg.Model); model != "" {
 		args = append(args, "--model", model)
@@ -526,10 +638,35 @@ func (e *Executor) buildArgs(dialect string, req sdk.DispatchRequest, cwd, sessi
 		}
 	}
 
-	// Never pass untrusted user input as a positional argument so `@path` file
-	// attachment and `-flag` injection are impossible; the fenced prompt arrives on stdin.
-	args = append(args, "--", defaultStdinInstruction)
+	if !e.isRPCMode() {
+		// Never pass untrusted user input as a positional argument so `@path` file
+		// attachment and `-flag` injection are impossible; the fenced prompt arrives on stdin.
+		args = append(args, "--", defaultStdinInstruction)
+	}
 	return args
+}
+
+func (e *Executor) computeRunConfigHash(dialect string, req sdk.DispatchRequest, cwd, sessionDir, instructionsHash string) string {
+	h := sha256.New()
+	writePart := func(part string) {
+		_, _ = h.Write([]byte(part))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(dialect)
+	writePart(e.cfg.CLIBin)
+	writePart(cwd)
+	writePart(sessionDir)
+	writePart(instructionsHash)
+	writePart(firstNonEmpty(req.Model, e.cfg.Model))
+	writePart(strings.TrimSpace(e.cfg.Thinking))
+	writePart(strings.Join(cleanNonEmpty(e.effectiveTools(req)), ","))
+	writePart(strings.Join(cleanNonEmpty(e.cfg.ExcludeTools), ","))
+	writePart(strconv.FormatBool(e.cfg.NoExtensions))
+	writePart(strings.TrimSpace(e.cfg.ApprovalMode))
+	writePart(strconv.FormatFloat(e.cfg.MaxCostUSD, 'f', 4, 64))
+	writePart(strings.Join(cleanNonEmpty(e.cfg.ExtraArgs), "\x1f"))
+	writePart(strconv.FormatBool(guard.IsReadOnlyDispatch(req.Metadata)))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 type preparedSession struct {

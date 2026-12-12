@@ -151,6 +151,7 @@ type IngressDispatcherOptions struct {
 	ThreadBatchWindow      time.Duration
 	ThreadBatchMaxMessages int
 	HasActiveThreadTask    func(ctx context.Context, channel, threadID string) bool
+	CanSteerActiveRun      func(ctx context.Context, ev sdk.Event) bool
 	MaintenanceMessage     string
 	OnDrainReject          func(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, deferred bool, message string)
 	Handler                IngressHandlerFunc
@@ -187,6 +188,7 @@ type ingressTask struct {
 	threadKey     string
 	seq           uint64
 	hasSeq        bool
+	bypassMailbox bool
 	humanPriority bool
 	queueSem      chan struct{}
 	dropped       bool
@@ -397,6 +399,7 @@ type IngressDispatcher struct {
 	threadBatchWindow   time.Duration
 	threadBatchMax      int
 	hasActiveThreadTask func(ctx context.Context, channel, threadID string) bool
+	canSteerActiveRun   func(ctx context.Context, ev sdk.Event) bool
 	maintenanceMessage  string
 	onDrainReject       func(ctx context.Context, channel sdk.ServeableChannel, ev sdk.Event, deferred bool, message string)
 	handler             IngressHandlerFunc
@@ -487,6 +490,7 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 		threadBatchWindow:   batchWindow,
 		threadBatchMax:      batchMax,
 		hasActiveThreadTask: opts.HasActiveThreadTask,
+		canSteerActiveRun:   opts.CanSteerActiveRun,
 		maintenanceMessage:  strings.TrimSpace(opts.MaintenanceMessage),
 		onDrainReject:       opts.OnDrainReject,
 		handler:             opts.Handler,
@@ -570,6 +574,11 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 	ev.Channel = chName
 
 	laneKind := ClassifyEventLane(d.router, ev)
+	bypassMailbox := false
+	if laneKind == LaneWork && d.canSteerActiveRun != nil && strings.TrimSpace(ev.ThreadID) != "" && d.canSteerActiveRun(ctx, ev) {
+		bypassMailbox = true
+		laneKind = LaneInteractive
+	}
 	if handled, err := d.checkDrainBeforeEnqueue(ctx, channel, ev, laneKind); handled {
 		return err
 	}
@@ -623,10 +632,11 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 		channel:       channel,
 		ev:            ev,
 		lane:          laneKind,
+		bypassMailbox: bypassMailbox,
 		humanPriority: humanPriority,
 		queueSem:      queueSem,
 	}
-	if (laneKind == LaneInteractive || laneKind == LaneWork) && strings.TrimSpace(ev.ThreadID) != "" {
+	if !bypassMailbox && (laneKind == LaneInteractive || laneKind == LaneWork) && strings.TrimSpace(ev.ThreadID) != "" {
 		tKey := makeEventMailboxKey(laneKind, chName, ev, d.threadBatchWindow > 0)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)
@@ -1058,7 +1068,7 @@ func (d *IngressDispatcher) processTask(lane IngressLane, queueSem chan struct{}
 	// Run sdk.EventEnricher BEFORE acquiring the per-(channel, threadID) write lock.
 	d.enrichTask(task)
 
-	if !task.hasSeq && (lane == LaneInteractive || lane == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
+	if !task.hasSeq && !task.bypassMailbox && (lane == LaneInteractive || lane == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
 		tKey := makeEventMailboxKey(lane, task.ev.Channel, task.ev, d.threadBatchWindow > 0)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)

@@ -349,8 +349,11 @@ func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (
 		}, nil
 	}
 
-	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume).
+	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume, /abort).
 	if route.Mode == intake.RouteModeControl {
+		if route.Action == intake.ActionAbort {
+			return e.handleAbortControl(ctx, ev, route, start)
+		}
 		return e.handleControl(ctx, ev, route, start)
 	}
 
@@ -425,6 +428,10 @@ func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (
 			Reply:      "",
 			DurationMS: durationMS,
 		}, nil
+	}
+
+	if steerRes, steered, steerErr := e.trySteerActiveRun(ctx, p); steered || steerErr != nil {
+		return steerRes, steerErr
 	}
 
 	if ex := e.stageGate(ctx, p); ex != nil {
@@ -688,7 +695,11 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	if humanPriority {
 		execCtx = execrt.WithHumanPriority(execCtx, true)
 	}
-	dispRes, err := e.executeWithSubprocessBudget(execCtx, execImpl, req, interactiveExec)
+	runCtx, runCancel := context.WithCancel(execCtx)
+	defer runCancel()
+	unregRun := e.registerActiveRun(ev, route.AgentName, execImpl, req, runCancel)
+	defer unregRun()
+	dispRes, err := e.executeWithSubprocessBudget(runCtx, execImpl, req, interactiveExec)
 	if err != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)}
@@ -780,6 +791,9 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 	ctx = e.AttachSubprocessContext(ctx, ev)
 	if e.hasResumableOwnerSubscription(ctx, ev) {
 		return false
+	}
+	if e.CanSteerActiveRun(ctx, ev) {
+		return true
 	}
 	preview, err := e.PreviewAdmission(ev)
 	if err == nil && (preview.Decision == intake.AdmissionDecisionIgnored || preview.ObserveShadow) {

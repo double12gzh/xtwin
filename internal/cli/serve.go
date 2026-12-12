@@ -90,6 +90,7 @@ func (a *app) newServeCmd() *cobra.Command {
 				ThreadBatchWindow:      deps.cfg.Admission.ThreadBatchWindowDuration(),
 				ThreadBatchMaxMessages: deps.cfg.Admission.ThreadBatchMaxMessagesValue(),
 				HasActiveThreadTask:    eng.HasActiveThreadTask,
+				CanSteerActiveRun:      eng.CanSteerActiveRun,
 				MaintenanceMessage:     deps.cfg.Serve.MaintenanceNotice,
 				OnDrainReject: func(nCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event, deferred bool, msg string) {
 					sendServeMaintenanceNotice(nCtx, deps.cfg.Identity.ReplyPrefix, channel, ev, deferred, msg)

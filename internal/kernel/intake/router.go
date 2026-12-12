@@ -57,6 +57,7 @@ const (
 	ActionReply        = "reply_cmd"
 	ActionUnsubscribe  = "unsubscribe"
 	ActionStop         = "stop"
+	ActionAbort        = "abort"
 	ActionInvalid      = "invalid"
 	ActionNoRouteMatch = "no_route_match"
 )
@@ -180,6 +181,7 @@ var (
 	reReply       = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
 	reUnsubscribe = regexp.MustCompile(`(?i)^/unsubscribe(?:\s+(\S+))?$`)
 	reStop        = regexp.MustCompile(`(?i)^/stop(?:\s+(\S+))?$`)
+	reAbort       = regexp.MustCompile(`(?i)^/abort(?:\s+(\S+))?$`)
 	// ReApprovalID matches approval IDs such as APR-123 or WS-APR-123 in control and quote commands.
 	ReApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
 	reDMQuoteReply = regexp.MustCompile(`(?is)^(?:回复|reply)\s*[:：]\s*(.+)$`)
@@ -1109,6 +1111,14 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 		return RouteResult{
 			Mode:    RouteModeControl,
 			Action:  ActionStop,
+			Arg:     strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reAbort.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionAbort,
 			Arg:     strings.TrimSpace(m[1]),
 			Cleaned: cleaned,
 		}, true
