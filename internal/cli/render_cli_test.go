@@ -50,11 +50,11 @@ func TestGlobalOutputFormatFlagsAndNonTTYDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("version pretty failed: %v", err)
 	}
-	if !strings.Contains(prettyOut, "xtwin version") || !strings.Contains(prettyOut, "binary: xtwin") {
+	if !strings.Contains(prettyOut, "XTwin Version") || !strings.Contains(prettyOut, "platform:") {
 		t.Fatalf("unexpected pretty version output:\n%s", prettyOut)
 	}
 
-	// Explicit --detail includes request_id and code in generic pretty view.
+	// Explicit --detail includes request_id in version pretty view.
 	detailOut, err := runRootCaptureStdout(t, "version", "--format", "pretty", "--detail", "--no-color")
 	if err != nil {
 		t.Fatalf("version pretty --detail failed: %v", err)
@@ -69,7 +69,7 @@ func TestGlobalOutputFormatFlagsAndNonTTYDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("XTWIN_FORMAT=pretty failed: %v", err)
 	}
-	if !strings.Contains(envPrettyOut, "xtwin version") {
+	if !strings.Contains(envPrettyOut, "XTwin Version") {
 		t.Fatalf("expected pretty output under XTWIN_FORMAT=pretty:\n%s", envPrettyOut)
 	}
 

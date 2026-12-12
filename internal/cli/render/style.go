@@ -67,18 +67,20 @@ func (s styler) stateText(state string) string {
 		lower == "succeeded" || lower == "active" || lower == "published" ||
 		lower == "approved" || lower == "done" || lower == "true" ||
 		lower == "safe" || lower == "passed" || lower == "allow" ||
-		lower == "resolved_by_owner" || lower == "low":
+		lower == "resolved_by_owner" || lower == "low" ||
+		lower == "up_to_date" || lower == "installed" || lower == "updated" || lower == "pass":
 		return s.green(state)
 	case strings.Contains(lower, "stale") || lower == stateWarning || lower == stateWarn ||
 		strings.Contains(lower, keyPending) || lower == stateStopped ||
 		lower == "deferred" || lower == "uncertain" || lower == "medium" ||
-		lower == "in_progress" || lower == "draft" || lower == "closed":
+		lower == "in_progress" || lower == "draft" || lower == "closed" ||
+		lower == "outdated" || lower == "missing" || lower == "symlink" || lower == "partial":
 		return s.yellow(state)
 	case lower == stateDanger || lower == stateError || lower == stateFailed ||
 		lower == stateCritical || lower == "blocked" || lower == "denied" ||
 		strings.Contains(lower, "unhealthy") || lower == "false" ||
 		lower == "high_risk" || lower == "high" || lower == "rejected" ||
-		lower == "cancelled" || lower == "dropped" || lower == "dead_letter":
+		lower == "cancelled" || lower == "dropped" || lower == "dead_letter" || lower == "fail":
 		return s.red(state)
 	default:
 		return state

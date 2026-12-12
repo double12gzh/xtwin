@@ -102,6 +102,7 @@ WS=<target>
 ```
 
 Additional checks by mode:
+- **CLI Output Format**: Human terminals default to compact Pretty tables/summaries (`--detail` expands full diagnostic payloads; `--no-color` / `NO_COLOR` disables ANSI color), while non-TTY pipes and scripts automatically receive JSON. Pass `-o json` when parsing output strictly from a PTY.
 - **If Web Console is configured (`web.enabled: true`)**: Start `"$BIN" serve --workspace "$WS" --web` briefly in a subshell or test harness, confirm `curl -fsS http://<web.addr>/healthz` returns OK and `"$BIN" web login-url --workspace "$WS"` generates a valid ticket URL, then stop the temporary foreground process cleanly before Step 5.
 - **If `team` / `rd-team`**: Run `"$BIN" job list --workspace "$WS"` and verify `gate.mode` / `owner_ids` match user intent.
 

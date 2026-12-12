@@ -239,11 +239,11 @@ func TestRenderWorkspaceListDeepAndGenericFail(t *testing.T) {
 	}
 
 	var genBuf bytes.Buffer
-	if err := New(Options{CommandPath: "xtwin version", Detail: false, Color: false}).RenderOK(&genBuf, map[string]any{
+	if err := New(Options{CommandPath: "xtwin gate status", Detail: false, Color: false}).RenderOK(&genBuf, map[string]any{
 		"ok":         true,
 		"code":       0,
-		"request_id": "cli-ver-1",
-		"binary":     "xtwin",
+		"request_id": "cli-gen-1",
+		"mode":       "AUTO_LOW_RISK",
 		"items":      []any{map[string]any{"id": "1"}, map[string]any{"id": "2"}},
 	}); err != nil {
 		t.Fatalf("RenderOK generic failed: %v", err)
