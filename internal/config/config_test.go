@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func TestLoadSoloWorkspaceConfig(t *testing.T) {
@@ -924,5 +926,495 @@ executor:
 		if got[i] != want[i] {
 			t.Fatalf("expected published_dirs[%d]=%q, got %q (all=%v)", i, want[i], got[i], got)
 		}
+	}
+}
+
+func TestAdmissionThreadBatchConfigDefaultsAndValidation(t *testing.T) {
+	if got := (AdmissionConfig{}).ThreadBatchWindowDuration(); got != 0 {
+		t.Fatalf("expected zero default thread_batch_window, got %s", got)
+	}
+	if got := (AdmissionConfig{}).ThreadBatchMaxMessagesValue(); got != defaultThreadBatchMaxMessages {
+		t.Fatalf("expected default thread_batch_max_messages=%d, got %d", defaultThreadBatchMaxMessages, got)
+	}
+
+	for _, disabled := range []string{"0", "0s", "off", "false", "disabled", "none"} {
+		cfg := AdmissionConfig{ThreadBatchWindow: disabled}
+		if got := cfg.ThreadBatchWindowDuration(); got != 0 {
+			t.Fatalf("expected disabled token %q to resolve to 0, got %s", disabled, got)
+		}
+	}
+
+	cfg := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": {}},
+		Executor: ExecutorConfig{RenderMode: "markdown"},
+		Admission: AdmissionConfig{
+			ThreadBatchWindow:      "1500ms",
+			ThreadBatchMaxMessages: 5,
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid thread batch config, got %v", err)
+	}
+	if got := cfg.Admission.ThreadBatchWindowDuration(); got != 1500*time.Millisecond {
+		t.Fatalf("expected 1500ms, got %s", got)
+	}
+	if got := cfg.Admission.ThreadBatchMaxMessagesValue(); got != 5 {
+		t.Fatalf("expected 5, got %d", got)
+	}
+
+	badDur := *cfg
+	badDur.Admission.ThreadBatchWindow = "not-a-duration"
+	if err := badDur.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for invalid thread_batch_window, got %v", err)
+	}
+
+	negDur := *cfg
+	negDur.Admission.ThreadBatchWindow = "-1s"
+	if err := negDur.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative thread_batch_window, got %v", err)
+	}
+
+	negMax := *cfg
+	negMax.Admission.ThreadBatchMaxMessages = -2
+	if err := negMax.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative thread_batch_max_messages, got %v", err)
+	}
+}
+
+func TestSecurityConfigDefaultsAndEnvOverride(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+security:
+  enforce_on_load: true
+  lockfile_path: ./custom.lock.json
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !cfg.Security.EnforceOnLoad {
+		t.Fatal("expected security.enforce_on_load=true")
+	}
+	wantLock := filepath.Join(ws, "custom.lock.json")
+	if cfg.Security.LockfilePath != wantLock {
+		t.Fatalf("expected lockfile_path %q, got %q", wantLock, cfg.Security.LockfilePath)
+	}
+
+	// Default solo config leaves enforce_on_load=false unless env overrides it.
+	ws2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws2, "config.yaml"), []byte("version: \"1\"\npreset: solo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load(ws2, "")
+	if err != nil {
+		t.Fatalf("Load default failed: %v", err)
+	}
+	if cfg2.Security.EnforceOnLoad {
+		t.Fatal("expected default security.enforce_on_load=false")
+	}
+
+	t.Setenv("XTWIN_SECURITY_ENFORCE_ON_LOAD", "true")
+	cfg3, err := Load(ws2, "")
+	if err != nil {
+		t.Fatalf("Load with env override failed: %v", err)
+	}
+	if !cfg3.Security.EnforceOnLoad {
+		t.Fatal("expected XTWIN_SECURITY_ENFORCE_ON_LOAD=true to enable enforce_on_load")
+	}
+}
+
+func TestHumanExpressSlotConfigDefaultsAndValidation(t *testing.T) {
+	adm := AdmissionConfig{}
+	if got := adm.WorkWorkersValue(); got != DefaultWorkWorkers {
+		t.Fatalf("expected default WorkWorkersValue=%d, got %d", DefaultWorkWorkers, got)
+	}
+	if !adm.HumanExpressSlotEnabled() {
+		t.Fatal("expected AdmissionConfig.HumanExpressSlotEnabled to default to true")
+	}
+	if got := adm.HumanExpressSlotsValue(); got != DefaultHumanExpressSlots {
+		t.Fatalf("expected default HumanExpressSlotsValue=%d, got %d", DefaultHumanExpressSlots, got)
+	}
+
+	ag := AgentConfig{}
+	if got := ag.EffectiveMaxConcurrent(); got != DefaultAgentMaxConcurrent {
+		t.Fatalf("expected default EffectiveMaxConcurrent=%d, got %d", DefaultAgentMaxConcurrent, got)
+	}
+	if !ag.HumanExpressSlotEnabled() {
+		t.Fatal("expected AgentConfig.HumanExpressSlotEnabled to default to true")
+	}
+	if got := ag.EffectiveHumanExpressSlots(true); got != DefaultHumanExpressSlots {
+		t.Fatalf("expected EffectiveHumanExpressSlots(true)=%d, got %d", DefaultHumanExpressSlots, got)
+	}
+	if got := ag.EffectiveHumanExpressSlots(false); got != 0 {
+		t.Fatalf("expected EffectiveHumanExpressSlots(false)=0 when unset, got %d", got)
+	}
+	if got := ag.EffectiveMaxConcurrentWithExpress(); got != DefaultAgentMaxConcurrent+DefaultHumanExpressSlots {
+		t.Fatalf("expected EffectiveMaxConcurrentWithExpress=%d, got %d", DefaultAgentMaxConcurrent+DefaultHumanExpressSlots, got)
+	}
+
+	agDisabled := AgentConfig{MaxConcurrent: 2, HumanExpressSlot: boolPtr(false)}
+	if got := agDisabled.EffectiveHumanExpressSlots(true); got != 0 {
+		t.Fatalf("expected per-agent false override to yield 0 express slots, got %d", got)
+	}
+	agEnabled := AgentConfig{MaxConcurrent: 2, HumanExpressSlot: boolPtr(true)}
+	if got := agEnabled.EffectiveHumanExpressSlots(false); got != DefaultHumanExpressSlots {
+		t.Fatalf("expected per-agent true override to yield %d express slots, got %d", DefaultHumanExpressSlots, got)
+	}
+
+	cfg := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": agDisabled},
+		Executor: ExecutorConfig{RenderMode: "markdown"},
+		Admission: AdmissionConfig{
+			WorkWorkers:      6,
+			HumanExpressSlot: boolPtr(false),
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid express slot config, got %v", err)
+	}
+	if cfg.Admission.WorkWorkersValue() != 6 || cfg.Admission.HumanExpressSlotsValue() != 0 {
+		t.Fatalf("unexpected resolved admission work settings: workers=%d express=%d", cfg.Admission.WorkWorkersValue(), cfg.Admission.HumanExpressSlotsValue())
+	}
+
+	badWorkers := *cfg
+	badWorkers.Admission.WorkWorkers = -1
+	if err := badWorkers.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative admission.work_workers, got %v", err)
+	}
+
+	base := context.Background()
+	if HasHumanPriority(base) || IsHumanPriority(base) {
+		t.Fatal("expected bare context to have HasHumanPriority=false and IsHumanPriority=false")
+	}
+	intCtx := sdk.WithInteractiveExecution(base, true)
+	if !IsHumanPriority(intCtx) {
+		t.Fatal("expected interactive execution context to inherit IsHumanPriority=true")
+	}
+	overrideFalse := WithHumanPriority(intCtx, false)
+	if !HasHumanPriority(overrideFalse) || IsHumanPriority(overrideFalse) {
+		t.Fatal("expected explicit WithHumanPriority(false) to override interactive flag")
+	}
+	overrideTrue := WithHumanPriority(sdk.WithInteractiveExecution(base, false), true)
+	if !HasHumanPriority(overrideTrue) || !IsHumanPriority(overrideTrue) {
+		t.Fatal("expected explicit WithHumanPriority(true) to override non-interactive flag")
+	}
+}
+
+func TestServeConfigDrainTimeoutDefaultsAndValidation(t *testing.T) {
+	if got := (ServeConfig{}).DrainTimeoutDuration(); got != DefaultServeDrainTimeout {
+		t.Fatalf("expected default ServeConfig.DrainTimeoutDuration()=%s, got %s", DefaultServeDrainTimeout, got)
+	}
+	if got := (ServeConfig{DrainTimeout: "45s"}).DrainTimeoutDuration(); got != 45*time.Second {
+		t.Fatalf("expected parsed ServeConfig.DrainTimeoutDuration()=45s, got %s", got)
+	}
+
+	valid := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": {}},
+		Executor: ExecutorConfig{RenderMode: "markdown"},
+		Serve:    ServeConfig{DrainTimeout: "30s"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid serve.drain_timeout, got %v", err)
+	}
+
+	for _, bad := range []string{"not-a-duration", "0s", "-5s"} {
+		cfg := *valid
+		cfg.Serve.DrainTimeout = bad
+		if err := cfg.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+			t.Fatalf("expected ErrConfigInvalid for serve.drain_timeout=%q, got %v", bad, err)
+		}
+	}
+}
+
+func TestACPExecutorConfigDefaultsEnvOverrideAndValidation(t *testing.T) {
+	ws := t.TempDir()
+	acpRepo := filepath.Join(ws, "repos", "app")
+	if err := os.MkdirAll(acpRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  coder:
+    route_prefix: /code
+    executor: acp
+executors:
+  acp:
+    enabled: true
+    cli_bin: custom-acp
+    args: ["--acp"]
+    dialect: claude
+    cwd: ./repos/app
+    timeout: 5m
+    session_ttl: 12h
+    approval_mode: read_only
+    tools: ["read", "search"]
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACP_CLI_COMMAND", "/usr/local/bin/acp-override")
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Executors.ACP == nil || !cfg.Executors.ACP.Enabled {
+		t.Fatalf("expected executors.acp enabled, got %+v", cfg.Executors.ACP)
+	}
+	if cfg.Executors.ACP.CLIBin != "/usr/local/bin/acp-override" {
+		t.Fatalf("expected ACP_CLI_COMMAND override, got %q", cfg.Executors.ACP.CLIBin)
+	}
+	if cfg.Executors.ACP.CWD != acpRepo {
+		t.Fatalf("expected resolved CWD %q, got %q", acpRepo, cfg.Executors.ACP.CWD)
+	}
+	if cfg.Executors.ACP.TimeoutDuration() != 5*time.Minute {
+		t.Fatalf("expected 5m timeout, got %s", cfg.Executors.ACP.TimeoutDuration())
+	}
+	if cfg.Executors.ACP.SessionTTLDuration() != 12*time.Hour {
+		t.Fatalf("expected 12h session_ttl, got %s", cfg.Executors.ACP.SessionTTLDuration())
+	}
+	if cfg.EventTimeoutDuration() != 5*time.Minute {
+		t.Fatalf("expected EventTimeoutDuration=5m, got %s", cfg.EventTimeoutDuration())
+	}
+	roots := cfg.CodeRoots()
+	if len(roots) != 1 || roots[0] != acpRepo {
+		t.Fatalf("expected CodeRoots to include %q, got %v", acpRepo, roots)
+	}
+
+	// Default solo config leaves Executors.ACP nil and default executor as echo.
+	wsSolo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsSolo, "config.yaml"), []byte("version: \"1\"\npreset: solo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	soloCfg, err := Load(wsSolo, "")
+	if err != nil {
+		t.Fatalf("Load solo failed: %v", err)
+	}
+	if soloCfg.Executors.ACP != nil || soloCfg.Executor.Type != "echo" {
+		t.Fatalf("expected untouched solo defaults, got type=%q acp=%+v", soloCfg.Executor.Type, soloCfg.Executors.ACP)
+	}
+
+	// Invalid duration & approval mode should fail validation cleanly.
+	badTimeout := *cfg
+	badACP := *cfg.Executors.ACP
+	badACP.Timeout = "not-a-duration"
+	badTimeout.Executors.ACP = &badACP
+	if err := badTimeout.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for invalid acp timeout, got %v", err)
+	}
+
+	badMode := *cfg
+	badACP2 := *cfg.Executors.ACP
+	badACP2.ApprovalMode = "bogus-mode"
+	badMode.Executors.ACP = &badACP2
+	if err := badMode.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for invalid acp approval_mode, got %v", err)
+	}
+}
+
+func TestExecutorFallbacksConfigAndValidation(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+executor:
+  type: openai
+  model: gpt-4o
+  base_url: https://primary.example.com/v1
+  api_key_env: PRIMARY_API_KEY
+  timeout: 15s
+  failure_threshold: 2
+  cooldown: 45s
+  fallbacks:
+    - name: deepseek
+      base_url: https://api.deepseek.com/v1
+      api_key_env: DEEPSEEK_API_KEY
+      model: deepseek-chat
+      timeout: 25s
+      failure_threshold: 4
+      cooldown: 60s
+    - model: gpt-4o-mini
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Executor.EffectiveFailureThreshold() != 2 || cfg.Executor.CooldownDuration() != 45*time.Second {
+		t.Fatalf("unexpected primary circuit settings: thresh=%d cooldown=%s",
+			cfg.Executor.EffectiveFailureThreshold(), cfg.Executor.CooldownDuration())
+	}
+	if len(cfg.Executor.Fallbacks) != 2 {
+		t.Fatalf("expected 2 fallbacks, got %d", len(cfg.Executor.Fallbacks))
+	}
+	fb0 := cfg.Executor.Fallbacks[0]
+	if fb0.Name != "deepseek" || fb0.Model != "deepseek-chat" ||
+		fb0.TimeoutDuration(cfg.Executor.TimeoutDuration()) != 25*time.Second ||
+		fb0.EffectiveFailureThreshold(cfg.Executor.EffectiveFailureThreshold()) != 4 ||
+		fb0.CooldownDuration(cfg.Executor.CooldownDuration()) != 60*time.Second {
+		t.Fatalf("unexpected fallback[0]: %+v", fb0)
+	}
+	fb1 := cfg.Executor.Fallbacks[1]
+	if fb1.TimeoutDuration(cfg.Executor.TimeoutDuration()) != 15*time.Second ||
+		fb1.EffectiveFailureThreshold(cfg.Executor.EffectiveFailureThreshold()) != 2 ||
+		fb1.CooldownDuration(cfg.Executor.CooldownDuration()) != 45*time.Second {
+		t.Fatalf("expected fallback[1] to inherit primary defaults, got %+v", fb1)
+	}
+
+	// Validation error cases.
+	badCases := []struct {
+		name   string
+		mutate func(c *Config)
+	}{
+		{
+			name: "empty fallback model and base_url",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Name: "empty"}}
+			},
+		},
+		{
+			name: "invalid fallback base_url",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", BaseURL: "ftp://bad.example.com"}}
+			},
+		},
+		{
+			name: "invalid fallback api_key_env",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", APIKeyEnv: "BAD KEY=1"}}
+			},
+		},
+		{
+			name: "invalid fallback timeout",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", Timeout: "-5s"}}
+			},
+		},
+		{
+			name: "negative fallback failure_threshold",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", FailureThreshold: -1}}
+			},
+		},
+		{
+			name: "invalid fallback cooldown",
+			mutate: func(c *Config) {
+				c.Executor.Fallbacks = []ExecutorFallbackConfig{{Model: "m1", Cooldown: "not-a-duration"}}
+			},
+		},
+		{
+			name: "negative primary failure_threshold",
+			mutate: func(c *Config) {
+				c.Executor.FailureThreshold = -2
+			},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloned := *cfg
+			cloned.Executor.Fallbacks = append([]ExecutorFallbackConfig(nil), cfg.Executor.Fallbacks...)
+			tc.mutate(&cloned)
+			if err := cloned.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+				t.Fatalf("expected ErrConfigInvalid for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestOpsPolicyConfigurableVocabularyAndPresetEnablement(t *testing.T) {
+	// Default IsProductionOpsEnv checks only safe ASCII defaults, not hardcoded localized terms.
+	for _, asciiProd := range []string{"prod", "production", "prd", "prod-us-east", "k8s_prd"} {
+		if !IsProductionOpsEnv(asciiProd) {
+			t.Fatalf("expected ASCII prod env %q detected", asciiProd)
+		}
+	}
+	if IsProductionOpsEnv("生产环境") || IsProductionOpsEnv("线上") {
+		t.Fatal("expected IsProductionOpsEnv default to contain zero hardcoded localized keywords")
+	}
+	if !IsProductionOpsEnvWithKeywords("生产环境", []string{"生产", "线上"}) {
+		t.Fatal("expected IsProductionOpsEnvWithKeywords to match configured keyword")
+	}
+
+	presetsRoot := filepath.Join("..", "..", "presets")
+	soloCfg, err := Load(filepath.Join(presetsRoot, "solo"), "")
+	if err != nil {
+		t.Fatalf("load solo preset: %v", err)
+	}
+	if soloCfg.IsRDPolicyEnabled() {
+		t.Fatal("expected solo preset to have IsRDPolicyEnabled=false")
+	}
+
+	teamCfg, err := Load(filepath.Join(presetsRoot, "team"), "")
+	if err != nil {
+		t.Fatalf("load team preset: %v", err)
+	}
+	if teamCfg.IsRDPolicyEnabled() {
+		t.Fatal("expected generic team preset to have IsRDPolicyEnabled=false by default")
+	}
+
+	rdCfg, err := Load(filepath.Join(presetsRoot, "rd-team"), "")
+	if err != nil {
+		t.Fatalf("load rd-team preset: %v", err)
+	}
+	if !rdCfg.IsRDPolicyEnabled() || !rdCfg.OpsPolicy.Enabled {
+		t.Fatalf("expected rd-team preset to enable ops_policy, got %+v", rdCfg.OpsPolicy)
+	}
+	if len(rdCfg.OpsPolicy.ProdEnvKeywords) == 0 || len(rdCfg.OpsPolicy.DecisionOptions) != 2 {
+		t.Fatalf("expected rd-team ops_policy vocabularies configured, got %+v", rdCfg.OpsPolicy)
+	}
+}
+
+func TestExecutorNodeHostValidation(t *testing.T) {
+	baseCfg := func(nodeHost string, nodes map[string]RemoteNodeConfig) *Config {
+		return &Config{
+			Gate: GateConfig{Mode: GateAuto},
+			Roles: RolesConfig{
+				Default: "coder",
+			},
+			Agents: map[string]AgentConfig{
+				"coder": {Description: "Coder"},
+			},
+			Executor: ExecutorConfig{
+				Type:     "cli",
+				Command:  []string{"echo", "hi"},
+				NodeHost: nodeHost,
+			},
+			RemoteNodes: nodes,
+		}
+	}
+
+	valid := baseCfg("local", map[string]RemoteNodeConfig{
+		"local": {UnixSocket: "/tmp/xtwin-node.sock"},
+	})
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid executor.node_host to pass Validate(), got %v", err)
+	}
+
+	missingNodes := baseCfg("local", nil)
+	if err := missingNodes.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid when executor.node_host missing from remote_nodes, got %v", err)
+	}
+
+	unknownNode := baseCfg("other-node", map[string]RemoteNodeConfig{
+		"local": {UnixSocket: "/tmp/xtwin-node.sock"},
+	})
+	if err := unknownNode.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for unknown executor.node_host, got %v", err)
 	}
 }

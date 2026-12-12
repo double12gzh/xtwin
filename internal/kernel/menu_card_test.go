@@ -490,6 +490,10 @@ func (c *stubStreamStatusChannel) IsStreamConnected() bool {
 	return c.connected.Load()
 }
 
+func (c *stubStreamStatusChannel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{SupportsStreamStatus: true}
+}
+
 type fakeMenuDraftChannel struct {
 	mu           sync.Mutex
 	sentThreads  []string
@@ -516,6 +520,9 @@ func (f *fakeMenuDraftChannel) UpdateCallbackCard(_ context.Context, _ string, o
 	defer f.mu.Unlock()
 	f.updatedCards = append(f.updatedCards, outcome)
 	return nil
+}
+func (f *fakeMenuDraftChannel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{SupportsInteractiveCards: true}
 }
 
 func TestMenuSWRHealthSnapshotStreamDisconnectedAndZeroSubprocessBlocking(t *testing.T) {

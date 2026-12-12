@@ -12,6 +12,12 @@ import (
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
+const deferredNotBeforeMigrationErrMsg = "deferred not_before migration failed"
+
+func migrateDeferredNotBeforeTx(ctx context.Context, tx *sql.Tx) error {
+	return execEmbeddedMigrationTx(ctx, tx, migrationDeferredNotBefore, deferredNotBeforeMigrationErrMsg)
+}
+
 // DeferredEvent represents a queued inbound event deferred while a read-only dependency was unreachable.
 type DeferredEvent struct {
 	ID              string `json:"id"`
@@ -23,8 +29,21 @@ type DeferredEvent struct {
 	MaxAttempts     int    `json:"max_attempts"`
 	Attempts        int    `json:"attempts"`
 	ExpiresAt       string `json:"expires_at"`
+	NotBeforeAt     string `json:"not_before_at,omitempty"`
 	ReplayedAt      string `json:"replayed_at,omitempty"`
 	CreatedAt       string `json:"created_at"`
+}
+
+func formatDeferredNotBefore(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	u := t.UTC()
+	// Round sub-second timestamps up to the next whole second so RFC3339 string comparisons never replay early.
+	if u.Nanosecond() > 0 {
+		u = u.Truncate(time.Second).Add(time.Second)
+	}
+	return u.Format(time.RFC3339)
 }
 
 // EnqueueDeferredEvent persists an inbound event for later replay when a remote dependency is unreachable.
@@ -107,8 +126,8 @@ func (s *Store) enqueueDeferredEventAt(ctx context.Context, source, externalEven
 	}
 	if _, insErr := tx.ExecContext(
 		ctx,
-		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`,
+		`INSERT INTO deferred_events (id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)`,
 		ev.ID, ev.Source, ev.ExternalEventID, ev.EventJSON, ev.DeferReason, ev.Status, ev.MaxAttempts, ev.Attempts, ev.ExpiresAt, ev.CreatedAt,
 	); insErr != nil {
 		return DeferredEvent{}, false, errcode.ErrInternal.Wrap(insErr)
@@ -142,15 +161,16 @@ func (s *Store) listDeferredEventsByStatusAt(ctx context.Context, status string,
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(
-		ctx,
-		`SELECT `+deferredSelectColumns+` FROM deferred_events
-		 WHERE status = ? AND replayed_at = '' AND expires_at > ?
-		 ORDER BY created_at ASC, id ASC LIMIT ?`,
-		status,
-		nowStr,
-		limit,
-	)
+	query := `SELECT ` + deferredSelectColumns + ` FROM deferred_events
+		 WHERE status = ? AND replayed_at = '' AND expires_at > ?`
+	args := []any{status, nowStr}
+	if status == DeferredStatusPending {
+		query += ` AND (not_before_at = '' OR not_before_at <= ?)`
+		args = append(args, nowStr)
+	}
+	query += ` ORDER BY created_at ASC, id ASC LIMIT ?`
+	args = append(args, limit)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -190,7 +210,7 @@ func (s *Store) markDeferredReplayedAt(ctx context.Context, id string, now time.
 
 	res, err := tx.ExecContext(
 		ctx,
-		`UPDATE deferred_events SET replayed_at = ?, status = ?, attempts = attempts + 1 WHERE id = ? AND replayed_at = ''`,
+		`UPDATE deferred_events SET replayed_at = ?, status = ?, attempts = attempts + 1, not_before_at = '' WHERE id = ? AND replayed_at = ''`,
 		nowStr,
 		DeferredStatusReplayed,
 		defID,
@@ -221,6 +241,61 @@ func (s *Store) markDeferredReplayedAt(ctx context.Context, id string, now time.
 // IncrementDeferredAttempt increments the retry attempt count, transitioning status to dead_letter
 // when attempts >= max_attempts (default 12 when max_attempts <= 0).
 func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string) error {
+	return s.ScheduleDeferredRetry(ctx, id, reason, time.Time{})
+}
+
+// ScheduleDeferredRetry increments the retry attempt count, records defer_reason, and sets an
+// optional not_before_at backoff timestamp (clearing it when notBeforeAt is zero).
+func (s *Store) ScheduleDeferredRetry(ctx context.Context, id, reason string, notBeforeAt time.Time) error {
+	defID := strings.TrimSpace(id)
+	if defID == "" {
+		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
+	}
+	db, err := s.openDB()
+	if err != nil {
+		return err
+	}
+	notBeforeStr := formatDeferredNotBefore(notBeforeAt)
+	res, err := db.ExecContext(
+		ctx,
+		`UPDATE deferred_events
+		 SET attempts = attempts + 1,
+		     defer_reason = ?,
+		     not_before_at = ?,
+		     status = CASE
+		         WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN ? ELSE max_attempts END)
+		         THEN ?
+		         ELSE status
+		     END
+		 WHERE id = ? AND replayed_at = ''`,
+		logger.RedactSecrets(strings.TrimSpace(reason)),
+		notBeforeStr,
+		DefaultDeferredMaxAttempts,
+		DeferredStatusDeadLetter,
+		defID,
+	)
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return errcode.ErrInternal.Wrap(err)
+	}
+	if affected == 0 {
+		var marker int
+		chkErr := db.QueryRowContext(ctx, `SELECT 1 FROM deferred_events WHERE id = ?`, defID).Scan(&marker)
+		if errors.Is(chkErr, sql.ErrNoRows) {
+			return errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("deferred event %s not found", defID))
+		}
+		if chkErr != nil {
+			return errcode.ErrInternal.Wrap(chkErr)
+		}
+	}
+	return nil
+}
+
+// SetDeferredNotBefore updates not_before_at on a pending deferred event without altering attempts.
+func (s *Store) SetDeferredNotBefore(ctx context.Context, id string, notBeforeAt time.Time) error {
 	defID := strings.TrimSpace(id)
 	if defID == "" {
 		return errcode.ErrParamMissing.WithMsg("deferred event id is required")
@@ -231,18 +306,8 @@ func (s *Store) IncrementDeferredAttempt(ctx context.Context, id, reason string)
 	}
 	res, err := db.ExecContext(
 		ctx,
-		`UPDATE deferred_events
-		 SET attempts = attempts + 1,
-		     defer_reason = ?,
-		     status = CASE
-		         WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN ? ELSE max_attempts END)
-		         THEN ?
-		         ELSE status
-		     END
-		 WHERE id = ? AND replayed_at = ''`,
-		logger.RedactSecrets(strings.TrimSpace(reason)),
-		DefaultDeferredMaxAttempts,
-		DeferredStatusDeadLetter,
+		`UPDATE deferred_events SET not_before_at = ? WHERE id = ? AND replayed_at = ''`,
+		formatDeferredNotBefore(notBeforeAt),
 		defID,
 	)
 	if err != nil {
@@ -302,6 +367,7 @@ func scanDeferredRow(row rowScanner) (DeferredEvent, error) {
 		&d.MaxAttempts,
 		&d.Attempts,
 		&d.ExpiresAt,
+		&d.NotBeforeAt,
 		&d.ReplayedAt,
 		&d.CreatedAt,
 	)

@@ -1,0 +1,9 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"codex-acp","version":"0.9.0"},"agentCapabilities":{"loadSession":false}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-codex-002"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-codex-002","update":{"sessionUpdate":"plan","entries":[{"content":"Inspect kernel dispatch","priority":"high","status":"in_progress"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-codex-002","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Read internal/kernel/engine.go","kind":"read","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-codex-002","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-codex-002","update":{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"Run go test ./internal/kernel/...","kind":"execute","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-codex-002","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-2","status":"completed"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-codex-002","update":{"sessionUpdate":"agent_message_chunk","content":[{"type":"text","text":"Inspected engine.go "},{"type":"text","text":"and tests passed."}]}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","model":"gpt-5.2-codex","usage":{"prompt_tokens":300,"completion_tokens":80,"prompt_tokens_details":{"cached_tokens":100},"total_tokens":380}}}

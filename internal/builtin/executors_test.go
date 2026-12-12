@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -682,5 +683,282 @@ func TestCLIExecutorWiresCommandGuardPathAndStripsAmbientToken(t *testing.T) {
 	}
 	if !strings.HasSuffix(resAuth.Output, "|valid-one-time-token") {
 		t.Fatalf("expected explicit outbox token propagated, got %q", resAuth.Output)
+	}
+}
+
+func TestBuiltinExecutorsCapabilitiesContract(t *testing.T) {
+	echoExec := NewEchoExecutor(nil)
+	echoCaps := sdk.ResolveExecutorCapabilities(echoExec)
+	if echoCaps != (sdk.ExecutorCapabilities{}) {
+		t.Fatalf("expected EchoExecutor to declare zero capabilities, got %+v", echoCaps)
+	}
+	if echoCaps.SupportsTaskBinding() {
+		t.Fatalf("expected EchoExecutor SupportsTaskBinding=false")
+	}
+
+	openAIExec := NewOpenAIExecutor(nil)
+	openAICaps := sdk.ResolveExecutorCapabilities(openAIExec)
+	wantOpenAI := sdk.ExecutorCapabilities{
+		SupportsSessions:       true,
+		SupportsStreaming:      true,
+		SupportsToolsAllowlist: true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+	}
+	if openAICaps != wantOpenAI {
+		t.Fatalf("OpenAIExecutor capabilities mismatch: got %+v want %+v", openAICaps, wantOpenAI)
+	}
+	if !openAICaps.SupportsTaskBinding() {
+		t.Fatalf("expected OpenAIExecutor SupportsTaskBinding=true")
+	}
+
+	cliExec := NewCLIExecutor(nil)
+	cliCaps := sdk.ResolveExecutorCapabilities(cliExec)
+	wantCLI := sdk.ExecutorCapabilities{
+		SupportsCWD:        true,
+		RequiresSubprocess: true,
+	}
+	if cliCaps != wantCLI {
+		t.Fatalf("CLIExecutor capabilities mismatch: got %+v want %+v", cliCaps, wantCLI)
+	}
+	if !cliCaps.SupportsTaskBinding() {
+		t.Fatalf("expected CLIExecutor SupportsTaskBinding=true")
+	}
+}
+
+func TestCLIExecutorLockdownEnvAllowlistAndBoundaries(t *testing.T) {
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
+	t.Setenv("NODE_OPTIONS", "--require=/tmp/allowed.js")
+	t.Setenv("PYTHONPATH", "/tmp/allowed-py")
+	t.Setenv("RUBYOPT", "-r/tmp/evil.rb")
+	t.Setenv("PERL5OPT", "-Mevil")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
+	t.Setenv("GIT_EXEC_PATH", "/tmp/evil-git-exec")
+	t.Setenv("BASH_ENV", "/tmp/evil-bash-env")
+	t.Setenv("ENV", "/tmp/evil-sh-env")
+	t.Setenv("ZDOTDIR", "/tmp/evil-zsh")
+
+	wsDir := t.TempDir()
+	ex := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: wsDir,
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "printf '%s|%s|%s|%s|%s|%s|%s' \"${LD_PRELOAD:-}\" \"${DYLD_INSERT_LIBRARIES:-}\" \"${NODE_OPTIONS:-}\" \"${PYTHONPATH:-}\" \"${BASH_ENV:-}\" \"${GIT_EXEC_PATH:-}\" \"${SAFE_EXPLICIT:-}\""},
+			Timeout: "5s",
+			Env: map[string]string{
+				"SAFE_EXPLICIT": "explicit-ok",
+				"LD_AUDIT":      "/tmp/evil-audit.so",
+			},
+		},
+	})
+	ex.SetEnvAllowlist([]string{"NODE_OPTIONS", "PYTHONPATH"})
+
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            wsDir,
+		RenderedPrompt: "ping",
+	})
+	if err != nil {
+		t.Fatalf("CLIExecutor lockdown Execute failed: %v", err)
+	}
+	want := "||--require=/tmp/allowed.js|/tmp/allowed-py|||explicit-ok"
+	if res.Output != want {
+		t.Fatalf("unexpected CLIExecutor lockdown env output: got %q want %q", res.Output, want)
+	}
+
+	// Non-existent CWD rejected pre-launch with ErrParamInvalid.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            filepath.Join(wsDir, "does-not-exist"),
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for missing CWD, got %v", err)
+	}
+
+	// Read-only dispatch with mutating tool allowlist rejected pre-launch with ErrGateBlocked.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            wsDir,
+		ToolsAllowlist: []string{"read", "bash"},
+		Metadata:       map[string]string{guard.MetaKeyReadOnly: guard.MetaFlagTrue},
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for read_only mutating tools, got %v", err)
+	}
+
+	// AllowedRoots & ReadOnlyRoots enforced via SetLockdownPolicy.
+	roDir := t.TempDir()
+	outsideDir := t.TempDir()
+	ex.SetLockdownPolicy(guard.SubprocessLockdownPolicy{
+		AllowedRoots:  []string{wsDir, roDir},
+		ReadOnlyRoots: []string{roDir},
+		EnvAllowlist:  []string{"NODE_OPTIONS"},
+	})
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            outsideDir,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for CWD outside AllowedRoots, got %v", err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            roDir,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for mutating execution inside ReadOnlyRoots, got %v", err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            roDir,
+		Metadata:       map[string]string{guard.MetaKeyReadOnly: guard.MetaFlagTrue},
+		RenderedPrompt: "ping",
+	}); err != nil {
+		t.Fatalf("expected ReadOnly=true inside ReadOnlyRoots to succeed, got %v", err)
+	}
+
+	// Dangerous .git/config rejected before spawning subprocess.
+	evilRepo := filepath.Join(wsDir, "evil-repo")
+	if err := os.MkdirAll(filepath.Join(evilRepo, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilRepo, ".git", "config"), []byte("[core]\n\tfsmonitor = /tmp/evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            evilRepo,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for dangerous .git/config inside AllowedRoots, got %v", err)
+	}
+}
+
+type stubNodeTaskRunner struct {
+	mu       sync.Mutex
+	requests []NodeTaskExecutionRequest
+	res      sdk.DispatchResult
+	err      error
+}
+
+func (s *stubNodeTaskRunner) RunDetached(_ context.Context, req NodeTaskExecutionRequest) (sdk.DispatchResult, error) {
+	s.mu.Lock()
+	s.requests = append(s.requests, req)
+	s.mu.Unlock()
+	return s.res, s.err
+}
+
+func TestCLIExecutorNodeTaskRunnerDelegation(t *testing.T) {
+	wsDir := t.TempDir()
+	workerBin := filepath.Join(t.TempDir(), "worker-bin")
+	if err := os.MkdirAll(workerBin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	shimPath := filepath.Join(workerBin, "agent-cli")
+	if err := os.WriteFile(shimPath, []byte("#!/bin/sh\necho shim\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ex := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: wsDir,
+		Executor: config.ExecutorConfig{
+			Type:     "cli",
+			Command:  []string{"agent-cli", "--flag"},
+			NodeHost: "local-node",
+			Timeout:  "12s",
+			Env: map[string]string{
+				"SAFE_VAR": "ok",
+			},
+		},
+	})
+
+	runner := &stubNodeTaskRunner{
+		res: sdk.DispatchResult{
+			Executor:   "cli",
+			AgentName:  "coder",
+			Output:     "delegated output",
+			ExternalID: "ntask_abc",
+		},
+	}
+	ex.SetNodeTaskRunner(runner)
+
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		RequestID:        "req-node-1",
+		AgentName:        "coder",
+		Channel:          "feishu",
+		ThreadID:         "oc_thread_1",
+		CWD:              wsDir,
+		UntrustedContent: "run remote job",
+		RenderedPrompt:   "fenced-prompt",
+		Metadata: map[string]string{
+			"task_id":                  "T-100",
+			"actor_id":                 "user-42",
+			config.MetaKeyWorkerBinDir: workerBin,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute with NodeTaskRunner failed: %v", err)
+	}
+	if res.Output != "delegated output" || res.ExternalID != "ntask_abc" {
+		t.Fatalf("unexpected DispatchResult: %+v", res)
+	}
+	if len(runner.requests) != 1 {
+		t.Fatalf("expected 1 RunDetached call, got %d", len(runner.requests))
+	}
+	got := runner.requests[0]
+	wantCWD, _ := filepath.EvalSymlinks(wsDir)
+	gotCWD, _ := filepath.EvalSymlinks(got.CWD)
+	if got.NodeName != "local-node" ||
+		got.TaskID != "T-100" ||
+		got.RequestID != "req-node-1" ||
+		got.Actor != "user-42" ||
+		got.AgentName != "coder" ||
+		got.Executor != "cli" ||
+		got.Channel != "feishu" ||
+		got.ThreadID != "oc_thread_1" ||
+		got.Title != "run remote job" ||
+		got.Stdin != "fenced-prompt" ||
+		got.TimeoutSec != 12 ||
+		gotCWD != wantCWD {
+		t.Fatalf("unexpected NodeTaskExecutionRequest: %+v (want CWD=%s)", got, wantCWD)
+	}
+	if !reflect.DeepEqual(got.Command, []string{shimPath, "--flag"}) {
+		t.Fatalf("expected worker-bin resolved command %v, got %v", []string{shimPath, "--flag"}, got.Command)
+	}
+	var hasSafe, hasAgent bool
+	for _, e := range got.Env {
+		if e == "SAFE_VAR=ok" {
+			hasSafe = true
+		}
+		if e == "XTWIN_AGENT=coder" {
+			hasAgent = true
+		}
+	}
+	if !hasSafe || !hasAgent {
+		t.Fatalf("expected lockdown env to include SAFE_VAR and XTWIN_AGENT, got %v", got.Env)
+	}
+
+	// Lockdown failures must reject BEFORE calling NodeTaskRunner.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "coder",
+		CWD:            filepath.Join(wsDir, "missing-dir"),
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid before RunDetached, got %v", err)
+	}
+	if len(runner.requests) != 1 {
+		t.Fatalf("expected RunDetached not called on lockdown failure, got %d calls", len(runner.requests))
+	}
+
+	// Detached error from NodeTaskRunner must propagate cleanly.
+	detachedErr := errors.New("node task detached")
+	ex.SetNodeTaskRunner(&stubNodeTaskRunner{err: detachedErr})
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "coder",
+		CWD:            wsDir,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, detachedErr) {
+		t.Fatalf("expected detached error propagated, got %v", err)
 	}
 }

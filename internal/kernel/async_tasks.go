@@ -61,21 +61,22 @@ type ExternalHandoffInput struct {
 }
 
 type asyncDispatchContext struct {
-	TaskID          string            `json:"task_id,omitempty"`
-	ExternalID      string            `json:"external_id,omitempty"`
-	Executor        string            `json:"executor,omitempty"`
-	AgentName       string            `json:"agent_name,omitempty"`
-	Channel         string            `json:"channel,omitempty"`
-	ThreadID        string            `json:"thread_id,omitempty"`
-	ActorID         string            `json:"actor_id,omitempty"`
-	SourceKind      string            `json:"source_kind,omitempty"`
-	SourceChatID    string            `json:"source_chat_id,omitempty"`
-	SourceMessageID string            `json:"source_message_id,omitempty"`
-	SourceURL       string            `json:"source_url,omitempty"`
-	OriginalText    string            `json:"original_text,omitempty"`
-	HandoffTarget   string            `json:"handoff_target,omitempty"`
-	RequestID       string            `json:"request_id,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
+	TaskID               string            `json:"task_id,omitempty"`
+	ExternalID           string            `json:"external_id,omitempty"`
+	Executor             string            `json:"executor,omitempty"`
+	AgentName            string            `json:"agent_name,omitempty"`
+	Channel              string            `json:"channel,omitempty"`
+	ThreadID             string            `json:"thread_id,omitempty"`
+	ActorID              string            `json:"actor_id,omitempty"`
+	SourceKind           string            `json:"source_kind,omitempty"`
+	SourceChatID         string            `json:"source_chat_id,omitempty"`
+	SourceMessageID      string            `json:"source_message_id,omitempty"`
+	SourceURL            string            `json:"source_url,omitempty"`
+	OriginalText         string            `json:"original_text,omitempty"`
+	HandoffTarget        string            `json:"handoff_target,omitempty"`
+	RequestID            string            `json:"request_id,omitempty"`
+	SubscriptionDetached bool              `json:"subscription_detached,omitempty"`
+	Metadata             map[string]string `json:"metadata,omitempty"`
 }
 
 func asyncSessionKey(taskID string) string {
@@ -144,6 +145,16 @@ func (e *Engine) persistAsyncDispatchTask(
 		}
 	}
 
+	if task.ID != "" {
+		var gate store.GateState
+		if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+			gate = gs
+		}
+		if snapped, snapErr := e.attachTaskMandateSnapshot(ctx, task.ID, effAgent, gate, ev.ActorID, ev.Channel, ev.ThreadID, meta); snapErr == nil && snapped.ID != "" {
+			task = snapped
+		}
+	}
+
 	_, sourceKind := isRadarInterceptSource(ev)
 	if sourceKind == "" && meta != nil {
 		sourceKind = strings.TrimSpace(meta["source_kind"])
@@ -178,6 +189,7 @@ func (e *Engine) persistAsyncDispatchTask(
 		Metadata:        mergedMeta,
 	}
 	e.saveAsyncDispatchContext(ctx, asyncCtx)
+	e.ensureOwnerThreadSubscription(ctx, ev, task.ID, effAgent, mergedMeta)
 	return task, nil
 }
 
@@ -269,7 +281,7 @@ func (e *Engine) lookupAsyncTask(ctx context.Context, taskID, externalID string)
 
 func isTerminalTaskStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case store.TaskStatusClosed, store.TaskStatusMerged, store.ScheduledActionStatusCancelled, "canceled", taskStatusDone, store.ScheduledActionStatusFailed:
+	case store.TaskStatusClosed, store.TaskStatusMerged, store.TaskStatusExpired, store.ScheduledActionStatusCancelled, "canceled", taskStatusDone, store.ScheduledActionStatusFailed:
 		return true
 	default:
 		return false
@@ -292,6 +304,7 @@ func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, thre
 		return store.Task{}, asyncDispatchContext{}, false
 	}
 	wantAgent := strings.TrimSpace(agentName)
+	subStore := e.threadSubscriptionStore()
 	for _, t := range tasks {
 		if isTerminalTaskStatus(t.Status) || strings.TrimSpace(t.ExternalID) == "" {
 			continue
@@ -300,16 +313,50 @@ func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, thre
 			continue
 		}
 		ac, ok := e.loadAsyncDispatchContext(ctx, t.ID)
-		if !ok {
+		if !ok || ac.SubscriptionDetached {
 			continue
 		}
 		taskCh := strings.TrimSpace(guard.NonEmpty(ac.Channel, t.Channel))
 		taskThread := strings.TrimSpace(guard.NonEmpty(ac.ThreadID, ac.SourceChatID))
 		if strings.EqualFold(taskCh, ch) && taskThread == tid {
+			if subStore != nil {
+				if sub, found, err := subStore.GetThreadSubscription(ctx, ch, tid, t.ID); err == nil && found {
+					if sub.StoppedByHuman || sub.Role == store.ThreadSubscriptionRoleContextOnly {
+						continue
+					}
+				}
+			}
 			return t, ac, true
 		}
 	}
 	return store.Task{}, asyncDispatchContext{}, false
+}
+
+// HasActiveThreadTask reports whether a non-terminal task or unstopped active owner subscription
+// is currently bound to (channel, threadID).
+func (e *Engine) HasActiveThreadTask(ctx context.Context, channel, threadID string) bool {
+	if e == nil || e.store == nil {
+		return false
+	}
+	ch := strings.TrimSpace(channel)
+	tid := strings.TrimSpace(threadID)
+	if ch == "" || tid == "" {
+		return false
+	}
+	if subStore := e.threadSubscriptionStore(); subStore != nil {
+		if subs, err := subStore.ListThreadSubscriptions(ctx, ch, tid); err == nil && len(subs) > 0 {
+			for _, sub := range subs {
+				if sub.StoppedByHuman || sub.Role != store.ThreadSubscriptionRoleOwner {
+					continue
+				}
+				if t, tErr := e.store.GetTask(ctx, sub.TaskID); tErr == nil && !isTerminalTaskStatus(t.Status) {
+					return true
+				}
+			}
+		}
+	}
+	_, _, found := e.findActiveThreadExternalTask(ctx, ch, tid, "")
+	return found
 }
 
 // IngestTrackerRecord ingests a structured WatchableTracker completion record directly into
@@ -425,8 +472,8 @@ func (e *Engine) ingestTrackerReport(
 				agentName = canonical
 				break
 			}
-		} else if e.cfg != nil {
-			if canonical, _, ok := guard.LookupAgentConfigNamedCaseInsensitive(e.cfg.Agents, trimmed); ok {
+		} else if cfg := e.currentConfig(); cfg != nil {
+			if canonical, _, ok := guard.LookupAgentConfigNamedCaseInsensitive(cfg.Agents, trimmed); ok {
 				agentName = canonical
 				break
 			}
@@ -434,8 +481,8 @@ func (e *Engine) ingestTrackerReport(
 	}
 	if agentName == "" {
 		defaultAgent := defaultFallbackAgent
-		if e.cfg != nil {
-			defaultAgent = guard.NonEmpty(e.cfg.Roles.Default, defaultFallbackAgent)
+		if cfg := e.currentConfig(); cfg != nil {
+			defaultAgent = guard.NonEmpty(cfg.Roles.Default, defaultFallbackAgent)
 		}
 		agentName = strings.TrimSpace(guard.NonEmpty(asyncCtx.AgentName, guard.NonEmpty(task.AgentName, guard.NonEmpty(ev.Metadata["agent_name"], guard.NonEmpty(report.AgentName, defaultAgent)))))
 	}
@@ -450,8 +497,21 @@ func (e *Engine) ingestTrackerReport(
 			options = append(options, clean)
 		}
 	}
-	if len(options) == 0 && (externalID != "" || taskID != "" || strings.TrimSpace(report.HandoffTarget) != "") {
-		options = []string{sdk.ApprovalOptionSendReply, sdk.ApprovalOptionHandoffFix}
+	if len(options) == 0 {
+		hasExtRef := externalID != "" || taskID != "" || strings.TrimSpace(report.HandoffTarget) != ""
+		if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+			Stage:          sdk.DispatchPolicyStageDraftOptions,
+			Event:          ev,
+			AgentName:      agentName,
+			HasExternalRef: hasExtRef,
+			Metadata: map[string]string{
+				"task_id":        taskID,
+				"external_id":    externalID,
+				"handoff_target": strings.TrimSpace(report.HandoffTarget),
+			},
+		}); handled && len(polDec.DraftOptions) > 0 {
+			options = append(options, polDec.DraftOptions...)
+		}
 	}
 
 	payloadMeta := cloneMap(asyncCtx.Metadata)
@@ -548,8 +608,9 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 		return sdk.FollowupResult{}, errcode.ErrParamMissing.WithMsg("external_id is required to append follow-up to external session")
 	}
 	agentName := strings.TrimSpace(guard.NonEmpty(in.AgentName, guard.NonEmpty(asyncCtx.AgentName, task.AgentName)))
-	if agentName == "" && e.cfg != nil {
-		agentName = e.cfg.Roles.Default
+	cfg := e.currentConfig()
+	if agentName == "" && cfg != nil {
+		agentName = cfg.Roles.Default
 	}
 	channel := strings.TrimSpace(guard.NonEmpty(in.Channel, guard.NonEmpty(asyncCtx.Channel, task.Channel)))
 	threadID := strings.TrimSpace(guard.NonEmpty(in.ThreadID, asyncCtx.ThreadID))
@@ -560,8 +621,8 @@ func (e *Engine) AppendTaskFollowup(ctx context.Context, in FollowupTaskInput) (
 	}
 
 	renderMode := ""
-	if e.cfg != nil {
-		renderMode = e.cfg.Executor.RenderMode
+	if cfg != nil {
+		renderMode = cfg.Executor.RenderMode
 	}
 	meta := cloneMap(in.Metadata)
 	delete(meta, guard.MetaTrustedControlPlane)
@@ -619,8 +680,10 @@ func (e *Engine) HandoffExternalTask(ctx context.Context, in ExternalHandoffInpu
 	}
 	fromAgent := strings.TrimSpace(guard.NonEmpty(in.FromAgent, guard.NonEmpty(asyncCtx.AgentName, task.AgentName)))
 	toAgent := strings.TrimSpace(guard.NonEmpty(in.ToAgent, guard.NonEmpty(in.Metadata["handoff_target"], asyncCtx.HandoffTarget)))
-	if toAgent == "" && e.cfg != nil {
-		toAgent = guard.NonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default)
+	if toAgent == "" {
+		if cfg := e.currentConfig(); cfg != nil {
+			toAgent = guard.NonEmpty(cfg.Roles.Coordinator, cfg.Roles.Default)
+		}
 	}
 	if toAgent == "" {
 		return sdk.HandoffResult{}, errcode.ErrParamMissing.WithMsg("to_agent is required to hand off external task")
@@ -725,7 +788,8 @@ func (e *Engine) ResolveTaskByOwner(ctx context.Context, taskID, actorID, reason
 }
 
 func (e *Engine) resolveOrchestrator(ctx context.Context, preferredExec, agentName string) (sdk.SessionOrchestrator, string, error) {
-	if e.plugins == nil {
+	plugins := e.currentPlugins()
+	if plugins == nil {
 		return nil, "", errcode.ErrExecutorFailed.WithMsg("executor plugin host is not configured")
 	}
 	execName := strings.ToLower(strings.TrimSpace(preferredExec))
@@ -738,7 +802,7 @@ func (e *Engine) resolveOrchestrator(ctx context.Context, preferredExec, agentNa
 		}
 		execName = e.resolveExecutorName(agentName, gateExec)
 	}
-	execImpl, ok := e.plugins.ResolveExecutor(execName)
+	execImpl, ok := plugins.ResolveExecutor(execName)
 	if !ok {
 		return nil, "", errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("executor %q is not registered", execName))
 	}
@@ -750,10 +814,10 @@ func (e *Engine) resolveOrchestrator(ctx context.Context, preferredExec, agentNa
 }
 
 func (e *Engine) resolveTrackers() []sdk.Tracker {
-	if e == nil || e.plugins == nil {
+	if e == nil {
 		return nil
 	}
-	if tp, ok := e.plugins.(TrackerProvider); ok && tp != nil {
+	if tp, ok := e.currentPlugins().(TrackerProvider); ok && tp != nil {
 		return tp.Trackers()
 	}
 	return nil

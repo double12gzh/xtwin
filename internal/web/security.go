@@ -12,7 +12,8 @@ import (
 
 func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if s.opts.Config == nil {
+	cfg := s.currentConfig()
+	if cfg == nil {
 		writeFail(ctx, w, http.StatusBadRequest, errcode.ErrConfigInvalid.WithMsg("workspace config is not initialized"))
 		return
 	}
@@ -26,7 +27,7 @@ func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 	}
 	target := strings.TrimSpace(req.Path)
 	if target == "" {
-		target = s.opts.Config.Workspace.PluginsDir
+		target = cfg.Workspace.PluginsDir
 	}
 	confined, err := s.confineScanTarget(target)
 	if err != nil {
@@ -36,15 +37,15 @@ func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 	target = confined
 	opts := security.ScanOptions{WithLLM: req.WithLLM}
 	if req.WithLLM {
-		envName := strings.TrimSpace(s.opts.Config.Executor.APIKeyEnv)
+		envName := strings.TrimSpace(cfg.Executor.APIKeyEnv)
 		if envName == "" {
 			envName = "OPENAI_API_KEY"
 		}
 		opts.LLM = security.LLMReviewOptions{
-			BaseURL: s.opts.Config.Executor.BaseURL,
-			Model:   s.opts.Config.Executor.Model,
+			BaseURL: cfg.Executor.BaseURL,
+			Model:   cfg.Executor.Model,
 			APIKey:  strings.TrimSpace(os.Getenv(envName)),
-			Timeout: s.opts.Config.Executor.TimeoutDuration(),
+			Timeout: cfg.Executor.TimeoutDuration(),
 		}
 	}
 	report, err := security.Scan(ctx, target, opts)
@@ -59,10 +60,10 @@ func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 // primitive: the target must resolve inside the workspace (or plugins dir as a fallback).
 func (s *Server) confineScanTarget(raw string) (string, error) {
 	root := ""
-	if s.opts.Config != nil {
-		root = strings.TrimSpace(s.opts.Config.WorkspaceRoot)
+	if cfg := s.currentConfig(); cfg != nil {
+		root = strings.TrimSpace(cfg.WorkspaceRoot)
 		if root == "" {
-			root = strings.TrimSpace(s.opts.Config.Workspace.PluginsDir)
+			root = strings.TrimSpace(cfg.Workspace.PluginsDir)
 		}
 	}
 	if root == "" {

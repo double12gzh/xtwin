@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -343,4 +344,52 @@ func TestCommentOnlyFrontmatterPreserved(t *testing.T) {
 			t.Fatalf("expected status=published after re-parse, got %+v", reparsed.Frontmatter)
 		}
 	})
+}
+
+func TestFrontmatterAndWikiLinksSanitizeInvisibleUnicode(t *testing.T) {
+	raw := []byte("---\n" +
+		"title: \"Runbook\u200b \u202eTitle\U000E0001\"\n" +
+		"custom_owner: \"sre\u2066-team\u2069\u061c\"\n" +
+		"status: \"published\u200c\"\n" +
+		"curation_tier: \"published\u2060\"\n" +
+		"tags:\n" +
+		"  - \"ops\u200d\"\n" +
+		"  - \"kb\ufeff\"\n" +
+		"summary: \"Clean\u200e summary\U000E007F\"\n" +
+		"---\n\n" +
+		"See [[00-Drafts/tar\u200bget-note]] and body\u202e text\U000E0041.\n")
+
+	doc, err := ParseDocument(raw)
+	if err != nil {
+		t.Fatalf("ParseDocument failed: %v", err)
+	}
+	if doc.Frontmatter.Title != "Runbook Title" {
+		t.Fatalf("unexpected title: %q", doc.Frontmatter.Title)
+	}
+	if doc.Frontmatter.Status != store.KBStatusPublished || doc.Frontmatter.CurationTier != store.KBTierPublished {
+		t.Fatalf("unexpected status/tier: %+v", doc.Frontmatter)
+	}
+	if doc.Frontmatter.Summary != "Clean summary" {
+		t.Fatalf("unexpected summary: %q", doc.Frontmatter.Summary)
+	}
+	if len(doc.Frontmatter.Tags) != 2 || doc.Frontmatter.Tags[0] != "ops" || doc.Frontmatter.Tags[1] != "kb" {
+		t.Fatalf("unexpected tags: %#v", doc.Frontmatter.Tags)
+	}
+	if err := doc.SetField("custom_note", "val\u202e\U000E0020"); err != nil {
+		t.Fatalf("SetField failed: %v", err)
+	}
+	out, err := doc.Render()
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if guard.ContainsInvisibleUnicode(string(out)) {
+		t.Fatalf("expected rendered output free of invisible Unicode, got %q", string(out))
+	}
+	if !strings.Contains(string(out), "custom_owner: \"sre-team\"") && !strings.Contains(string(out), "custom_owner: sre-team") {
+		t.Fatalf("expected sanitized custom_owner preserved, got:\n%s", string(out))
+	}
+	targets := ExtractWikiLinkTargets(string(raw))
+	if len(targets) != 1 || targets[0] != "00-Drafts/target-note" {
+		t.Fatalf("expected sanitized wikilink target, got %#v", targets)
+	}
 }

@@ -68,6 +68,11 @@ func applyEnvOverrides(cfg *Config) {
 	if storeDriver := strings.TrimSpace(os.Getenv("XTWIN_STORE_DRIVER")); storeDriver != "" {
 		cfg.Store.Driver = strings.ToLower(storeDriver)
 	}
+	if rawEnforce := strings.TrimSpace(os.Getenv("XTWIN_SECURITY_ENFORCE_ON_LOAD")); rawEnforce != "" {
+		if b, err := strconv.ParseBool(rawEnforce); err == nil {
+			cfg.Security.EnforceOnLoad = b
+		}
+	}
 	if cfg.Channels.Feishu != nil {
 		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" {
 			cfg.Channels.Feishu.AppID = v
@@ -144,6 +149,9 @@ func applyEnvOverrides(cfg *Config) {
 		if v := strings.TrimSpace(os.Getenv(prefix + "XTWIN_BIN")); v != "" {
 			rn.XTwinBin = v
 		}
+		if v := strings.TrimSpace(os.Getenv(prefix + "UNIX_SOCKET")); v != "" {
+			rn.UnixSocket = v
+		}
 		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
 			rn.AllowedRepoRoots = ParseCSV(v)
 		}
@@ -155,6 +163,11 @@ func applyEnvOverrides(cfg *Config) {
 	if cfg.Executors.Pi != nil {
 		if v := strings.TrimSpace(os.Getenv("PI_CLI_COMMAND")); v != "" {
 			cfg.Executors.Pi.CLIBin = v
+		}
+	}
+	if cfg.Executors.ACP != nil {
+		if v := strings.TrimSpace(os.Getenv("ACP_CLI_COMMAND")); v != "" {
+			cfg.Executors.ACP.CLIBin = v
 		}
 	}
 	for name, repo := range cfg.Repos {

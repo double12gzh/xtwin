@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -50,7 +51,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 			if !ok {
 				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", listRepo))
 			}
-			fg, err := forge.ForRepo(repoCfg)
+			fg, err := resolveRepoForge(deps, repoCfg)
 			if err != nil {
 				return err
 			}
@@ -153,7 +154,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 					}
 				}
 			}
-			fg, err := forge.ForRepo(repoCfg)
+			fg, err := resolveRepoForge(deps, repoCfg)
 			if err != nil {
 				return err
 			}
@@ -305,7 +306,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 			if !ok {
 				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", inspPRRepo))
 			}
-			fg, err := forge.ForRepo(repoCfg)
+			fg, err := resolveRepoForge(deps, repoCfg)
 			if err != nil {
 				return err
 			}
@@ -334,4 +335,15 @@ func (a *app) newForgeCmd() *cobra.Command {
 	prCmd.AddCommand(listCmd, createCmd, inspectPRCmd)
 	forgeCmd.AddCommand(prCmd, checkCmd)
 	return forgeCmd
+}
+
+func resolveRepoForge(deps *runtimeDeps, repoCfg config.RepoConfig) (sdk.Forge, error) {
+	if deps != nil && deps.host != nil {
+		if key := strings.ToLower(strings.TrimSpace(repoCfg.Forge)); key != "" {
+			if fg, ok := deps.host.ResolveForge(key); ok {
+				return fg, nil
+			}
+		}
+	}
+	return forge.ForRepo(repoCfg)
 }

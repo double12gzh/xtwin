@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"generic-acp","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-gen-004"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-gen-004","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial output before failure..."}}}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"upstream error with Authorization: Bearer sk-secret-token-123456"}}

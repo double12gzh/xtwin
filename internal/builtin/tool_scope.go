@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -79,21 +81,66 @@ func (m toolMatcher) allows(qualifiedName string) bool {
 }
 
 type scopedToolProvider struct {
-	base    sdk.ToolProvider
-	matcher toolMatcher
+	base             sdk.ToolProvider
+	matcher          toolMatcher
+	approvalPatterns []string
+	scopeMeta        guard.ToolApprovalScopeMeta
 }
 
 // ScopeToolProvider wraps base so ListTools and CallTool strictly enforce an agent's tools allowlist.
 // When base is nil or allowlist is nil (omitted in config.yaml), base is returned unchanged.
 // An explicit empty slice ([]string{}) blocks all tool discovery and execution.
 func ScopeToolProvider(base sdk.ToolProvider, allowlist []string) sdk.ToolProvider {
-	if base == nil || allowlist == nil {
-		return base
+	return ScopeToolProviderWithApproval(base, allowlist, nil, guard.ToolApprovalScopeMeta{})
+}
+
+// ScopeToolProviderWithApproval wraps base to enforce both an optional agent tools allowlist
+// and optional require_approval_tools patterns (checked after allowlist enforcement).
+func ScopeToolProviderWithApproval(base sdk.ToolProvider, allowlist, requireApproval []string, scopeMeta guard.ToolApprovalScopeMeta) sdk.ToolProvider {
+	if base == nil {
+		return nil
+	}
+	normApproval := normalizeToolPatterns(requireApproval)
+	if allowlist == nil {
+		return WrapToolApprovalProvider(base, normApproval, scopeMeta)
 	}
 	return &scopedToolProvider{
-		base:    base,
-		matcher: compileToolMatcher(allowlist),
+		base:             base,
+		matcher:          compileToolMatcher(allowlist),
+		approvalPatterns: normApproval,
+		scopeMeta:        scopeMeta,
 	}
+}
+
+// WrapToolApprovalProvider wraps base so any CallTool matching requireApproval requires a valid
+// guard.ToolApprovalGrant on ctx before delegating to base. ListTools remains unfiltered so models
+// can still discover guarded tools and request approval.
+func WrapToolApprovalProvider(base sdk.ToolProvider, requireApproval []string, scopeMeta guard.ToolApprovalScopeMeta) sdk.ToolProvider {
+	if base == nil {
+		return nil
+	}
+	norm := normalizeToolPatterns(requireApproval)
+	if len(norm) == 0 {
+		return base
+	}
+	return &approvalGatedToolProvider{
+		base:             base,
+		approvalPatterns: norm,
+		scopeMeta:        scopeMeta,
+	}
+}
+
+func normalizeToolPatterns(patterns []string) []string {
+	if len(patterns) == 0 {
+		return nil
+	}
+	var out []string
+	for _, raw := range patterns {
+		if clean := strings.TrimSpace(raw); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
 }
 
 func (s *scopedToolProvider) ListTools(ctx context.Context) ([]sdk.ToolDefinition, error) {
@@ -119,7 +166,71 @@ func (s *scopedToolProvider) CallTool(ctx context.Context, qualifiedName, argsJS
 			fmt.Sprintf("tool %q is not permitted by agent tools allowlist", qualifiedName),
 		)
 	}
+	if err := checkToolApprovalRequirement(ctx, s.approvalPatterns, s.scopeMeta, qualifiedName, argsJSON); err != nil {
+		return sdk.ToolCallResult{}, err
+	}
 	return s.base.CallTool(ctx, qualifiedName, argsJSON)
+}
+
+type approvalGatedToolProvider struct {
+	base             sdk.ToolProvider
+	approvalPatterns []string
+	scopeMeta        guard.ToolApprovalScopeMeta
+}
+
+func (a *approvalGatedToolProvider) ListTools(ctx context.Context) ([]sdk.ToolDefinition, error) {
+	return a.base.ListTools(ctx)
+}
+
+func (a *approvalGatedToolProvider) CallTool(ctx context.Context, qualifiedName, argsJSON string) (sdk.ToolCallResult, error) {
+	if err := checkToolApprovalRequirement(ctx, a.approvalPatterns, a.scopeMeta, qualifiedName, argsJSON); err != nil {
+		return sdk.ToolCallResult{}, err
+	}
+	return a.base.CallTool(ctx, qualifiedName, argsJSON)
+}
+
+func (a *approvalGatedToolProvider) Health(ctx context.Context) []sdk.HealthReport {
+	return a.base.Health(ctx)
+}
+
+func (a *approvalGatedToolProvider) Close() error {
+	return a.base.Close()
+}
+
+func checkToolApprovalRequirement(
+	ctx context.Context,
+	patterns []string,
+	scopeMeta guard.ToolApprovalScopeMeta,
+	qualifiedName string,
+	argsJSON string,
+) error {
+	if len(patterns) == 0 || !config.MatchesAnyToolPattern(patterns, qualifiedName) {
+		return nil
+	}
+	resolvedMeta := scopeMeta
+	if strings.TrimSpace(resolvedMeta.AgentName) == "" {
+		resolvedMeta.AgentName = strings.TrimSpace(sdk.AgentNameFromContext(ctx))
+	}
+	if grant, ok := guard.ToolApprovalGrantFromContext(ctx); ok {
+		if guard.IsToolApprovalGrantValid(grant, resolvedMeta, qualifiedName, argsJSON) {
+			return nil
+		}
+	}
+	fp := guard.ComputeToolApprovalFingerprint(
+		resolvedMeta.AgentName,
+		resolvedMeta.Channel,
+		resolvedMeta.ThreadID,
+		qualifiedName,
+		argsJSON,
+	)
+	return &guard.ToolApprovalRequiredError{
+		ToolName:          qualifiedName,
+		ArgsJSON:          argsJSON,
+		TargetFingerprint: fp,
+		AgentName:         resolvedMeta.AgentName,
+		Channel:           resolvedMeta.Channel,
+		ThreadID:          resolvedMeta.ThreadID,
+	}
 }
 
 func (s *scopedToolProvider) Health(ctx context.Context) []sdk.HealthReport {

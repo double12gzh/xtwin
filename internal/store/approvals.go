@@ -27,6 +27,7 @@ const (
 	TaskStatusPROpen     = "pr_open"
 	TaskStatusMerged     = "merged"
 	TaskStatusClosed     = "closed"
+	TaskStatusExpired    = "expired"
 )
 
 // Canonical kernel approval status constants.
@@ -37,6 +38,7 @@ const (
 	ApprovalRejected        = "rejected"
 	ApprovalUncertain       = "uncertain"
 	ApprovalResolvedByOwner = "resolved_by_owner"
+	ApprovalExpired         = "expired"
 )
 
 // Canonical approval kind constants (mirrored from pkg/sdk).
@@ -57,38 +59,50 @@ const (
 
 // Canonical ApprovalPayload.Metadata keys shared across kernel, knowledge, store, and CLI.
 const (
-	ApprovalMetaVaultID       = "vault_id"
-	ApprovalMetaDraftID       = "draft_id"
-	ApprovalMetaDraftRelPath  = "draft_rel_path"
-	ApprovalMetaTargetRelPath = "target_rel_path"
-	ApprovalMetaDraftSHA256   = "draft_sha256"
-	ApprovalMetaNoteID        = "note_id"
-	ApprovalMetaNoteRelPath   = "note_rel_path"
-	ApprovalMetaNoteSHA256    = "note_sha256"
-	ApprovalMetaPackSlug      = "pack_slug"
-	ApprovalMetaRepo          = "repo"
-	ApprovalMetaBranch        = "branch"
+	ApprovalMetaVaultID              = "vault_id"
+	ApprovalMetaDraftID              = "draft_id"
+	ApprovalMetaDraftRelPath         = "draft_rel_path"
+	ApprovalMetaTargetRelPath        = "target_rel_path"
+	ApprovalMetaDraftSHA256          = "draft_sha256"
+	ApprovalMetaNoteID               = "note_id"
+	ApprovalMetaNoteRelPath          = "note_rel_path"
+	ApprovalMetaNoteSHA256           = "note_sha256"
+	ApprovalMetaPackSlug             = "pack_slug"
+	ApprovalMetaRepo                 = "repo"
+	ApprovalMetaBranch               = "branch"
+	ApprovalMetaToolName             = "tool_name"
+	ApprovalMetaToolArgsJSON         = "tool_args_json"
+	ApprovalMetaToolCallID           = "tool_call_id"
+	ApprovalMetaToolChannel          = "tool_channel"
+	ApprovalMetaToolThreadID         = "tool_thread_id"
+	ApprovalMetaToolExecutor         = "tool_executor"
+	ApprovalMetaToolContinuationJSON = "tool_continuation_json"
 )
 
 var reApprovalNum = regexp.MustCompile(`^APR-(\d+)$`)
 
 // Approval represents a persisted human-in-the-loop approval record.
 type Approval struct {
-	ID                string `json:"id"`
-	Kind              string `json:"kind"` // task_dispatch | draft_reply | tool_approval | custom
-	Status            string `json:"status"`
-	TargetAgent       string `json:"target_agent"`
-	Subject           string `json:"subject"`
-	PayloadJSON       string `json:"payload_json"`
-	TargetFingerprint string `json:"target_fingerprint,omitempty"`
-	Channel           string `json:"channel,omitempty"`
-	ThreadID          string `json:"thread_id,omitempty"`
-	ExternalRef       string `json:"external_ref,omitempty"`
-	DecidedBy         string `json:"decided_by,omitempty"`
-	DecidedAt         string `json:"decided_at,omitempty"`
-	RequestID         string `json:"request_id,omitempty"`
-	CreatedAt         string `json:"created_at"`
-	UpdatedAt         string `json:"updated_at"`
+	ID                 string `json:"id"`
+	Kind               string `json:"kind"` // task_dispatch | draft_reply | tool_approval | custom
+	Status             string `json:"status"`
+	TargetAgent        string `json:"target_agent"`
+	Subject            string `json:"subject"`
+	PayloadJSON        string `json:"payload_json"`
+	TargetFingerprint  string `json:"target_fingerprint,omitempty"`
+	Channel            string `json:"channel,omitempty"`
+	ThreadID           string `json:"thread_id,omitempty"`
+	ExternalRef        string `json:"external_ref,omitempty"`
+	DecidedBy          string `json:"decided_by,omitempty"`
+	DecidedAt          string `json:"decided_at,omitempty"`
+	RequestID          string `json:"request_id,omitempty"`
+	PolicyVersion      string `json:"policy_version,omitempty"`
+	MandateBasisJSON   string `json:"mandate_basis_json,omitempty"`
+	PausedAt           string `json:"paused_at,omitempty"`
+	PauseAccumulatedMS int64  `json:"pause_accumulated_ms,omitempty"`
+	ExpiresAt          string `json:"expires_at,omitempty"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
 }
 
 const (
@@ -116,11 +130,56 @@ type ApprovalPayload struct {
 	DraftReply      string            `json:"draft_reply,omitempty"`
 }
 
+// CanonicalToolArgsJSON normalizes raw JSON tool arguments into a deterministic compact JSON representation
+// (or trimmed raw text when non-JSON) for fingerprint stability.
+func CanonicalToolArgsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	if json.Valid([]byte(trimmed)) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err == nil {
+			if norm, mErr := json.Marshal(v); mErr == nil {
+				return string(norm)
+			}
+		}
+	}
+	return trimmed
+}
+
+// ComputeToolApprovalTargetFingerprint computes the deterministic 32-char lowercase hex SHA-256
+// target fingerprint for a tool_approval request over tool, args, agent, channel, and thread.
+func ComputeToolApprovalTargetFingerprint(targetAgent, channel, threadID, toolName, argsJSON string) string {
+	return ComputeApprovalTargetFingerprint(ApprovalKindToolApproval, targetAgent, ApprovalPayload{
+		Metadata: map[string]string{
+			ApprovalMetaToolChannel:  strings.TrimSpace(channel),
+			ApprovalMetaToolThreadID: strings.TrimSpace(threadID),
+			ApprovalMetaToolName:     strings.TrimSpace(toolName),
+			ApprovalMetaToolArgsJSON: argsJSON,
+		},
+	})
+}
+
 // ComputeApprovalTargetFingerprint computes a deterministic 32-char lowercase hex SHA-256 digest
 // over the canonical approval target fields (excluding volatile metadata like request_id).
 func ComputeApprovalTargetFingerprint(kind, targetAgent string, payload ApprovalPayload) string {
 	normKind := strings.ToLower(strings.TrimSpace(firstNonEmpty(kind, defaultApprovalKind)))
 	normAgent := strings.TrimSpace(targetAgent)
+	if normKind == ApprovalKindToolApproval {
+		parts := []string{
+			normKind,
+			normAgent,
+			strings.TrimSpace(firstNonEmpty(payload.Metadata[ApprovalMetaToolChannel], payload.SourceKind)),
+			strings.TrimSpace(firstNonEmpty(payload.Metadata[ApprovalMetaToolThreadID], payload.SourceChatID)),
+			strings.TrimSpace(payload.Metadata[ApprovalMetaToolName]),
+			CanonicalToolArgsJSON(payload.Metadata[ApprovalMetaToolArgsJSON]),
+		}
+		sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+		return hex.EncodeToString(sum[:16])
+	}
 	normRepo := strings.TrimSpace(firstNonEmpty(payload.Repo, payload.Metadata[ApprovalMetaRepo]))
 	normBranch := strings.TrimSpace(firstNonEmpty(payload.Branch, payload.Metadata[ApprovalMetaBranch]))
 	normDraftPath := strings.TrimSpace(payload.Metadata[ApprovalMetaDraftRelPath])
@@ -333,21 +392,26 @@ func ensureColumnTx(ctx context.Context, tx *sql.Tx, table, column, definition s
 
 func approvalFromSQLC(row sqlcgen.Approval) Approval {
 	return Approval{
-		ID:                row.ID,
-		Kind:              row.Kind,
-		Status:            row.Status,
-		TargetAgent:       row.TargetAgent,
-		Subject:           row.Subject,
-		PayloadJSON:       row.PayloadJson,
-		TargetFingerprint: row.TargetFingerprint,
-		Channel:           row.Channel,
-		ThreadID:          row.ThreadID,
-		ExternalRef:       row.ExternalRef,
-		DecidedBy:         row.DecidedBy,
-		DecidedAt:         row.DecidedAt,
-		RequestID:         row.RequestID,
-		CreatedAt:         row.CreatedAt,
-		UpdatedAt:         row.UpdatedAt,
+		ID:                 row.ID,
+		Kind:               row.Kind,
+		Status:             row.Status,
+		TargetAgent:        row.TargetAgent,
+		Subject:            row.Subject,
+		PayloadJSON:        row.PayloadJson,
+		TargetFingerprint:  row.TargetFingerprint,
+		Channel:            row.Channel,
+		ThreadID:           row.ThreadID,
+		ExternalRef:        row.ExternalRef,
+		DecidedBy:          row.DecidedBy,
+		DecidedAt:          row.DecidedAt,
+		RequestID:          row.RequestID,
+		PolicyVersion:      row.PolicyVersion,
+		MandateBasisJSON:   row.MandateBasisJson,
+		PausedAt:           row.PausedAt,
+		PauseAccumulatedMS: row.PauseAccumulatedMs,
+		ExpiresAt:          row.ExpiresAt,
+		CreatedAt:          row.CreatedAt,
+		UpdatedAt:          row.UpdatedAt,
 	}
 }
 
@@ -412,25 +476,50 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch TaskPatch) 
 			return Task{}, vErr
 		}
 	}
+	var (
+		setPausedAt, setPauseAccum, setDeadline int64
+		pausedAtVal, deadlineAtVal              string
+		pauseAccumVal                           int64
+	)
+	if patch.PausedAt != nil {
+		setPausedAt = 1
+		pausedAtVal = strings.TrimSpace(*patch.PausedAt)
+	}
+	if patch.PauseAccumulatedMS != nil {
+		setPauseAccum = 1
+		pauseAccumVal = *patch.PauseAccumulatedMS
+	}
+	if patch.DeadlineAt != nil {
+		setDeadline = 1
+		deadlineAtVal = strings.TrimSpace(*patch.DeadlineAt)
+	}
 	var updated Task
 	err := s.withWriteTxHandle(ctx, func(tx *sql.Tx, q *sqlcgen.Queries) error {
 		n, err := q.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
-			AgentName:     strings.TrimSpace(patch.AgentName),
-			Status:        strings.TrimSpace(patch.Status),
-			Repo:          strings.TrimSpace(patch.Repo),
-			PrNumber:      int64(patch.PRNumber),
-			PrUrl:         strings.TrimSpace(patch.PRURL),
-			Worktree:      strings.TrimSpace(patch.Worktree),
-			SourceRef:     strings.TrimSpace(patch.SourceRef),
-			ExternalID:    strings.TrimSpace(patch.ExternalID),
-			SetHopCount:   setHop,
-			HopCount:      hopVal,
-			CoderAgent:    strings.TrimSpace(patch.CoderAgent),
-			ReviewedBy:    strings.TrimSpace(patch.ReviewedBy),
-			ReviewSha:     strings.TrimSpace(patch.ReviewSHA),
-			ReviewVerdict: reviewVerdict,
-			UpdatedAt:     nowRFC3339(),
-			ID:            id,
+			AgentName:             strings.TrimSpace(patch.AgentName),
+			Status:                strings.TrimSpace(patch.Status),
+			Repo:                  strings.TrimSpace(patch.Repo),
+			PrNumber:              int64(patch.PRNumber),
+			PrUrl:                 strings.TrimSpace(patch.PRURL),
+			Worktree:              strings.TrimSpace(patch.Worktree),
+			SourceRef:             strings.TrimSpace(patch.SourceRef),
+			ExternalID:            strings.TrimSpace(patch.ExternalID),
+			SetHopCount:           setHop,
+			HopCount:              hopVal,
+			CoderAgent:            strings.TrimSpace(patch.CoderAgent),
+			ReviewedBy:            strings.TrimSpace(patch.ReviewedBy),
+			ReviewSha:             strings.TrimSpace(patch.ReviewSHA),
+			ReviewVerdict:         reviewVerdict,
+			PolicyVersion:         strings.TrimSpace(patch.PolicyVersion),
+			MandateBasisJson:      strings.TrimSpace(patch.MandateBasisJSON),
+			SetPausedAt:           setPausedAt,
+			PausedAt:              pausedAtVal,
+			SetPauseAccumulatedMs: setPauseAccum,
+			PauseAccumulatedMs:    pauseAccumVal,
+			SetDeadlineAt:         setDeadline,
+			DeadlineAt:            deadlineAtVal,
+			UpdatedAt:             nowRFC3339(),
+			ID:                    id,
 		})
 		if err != nil {
 			return s.wrapSQLiteErr(err)
@@ -488,6 +577,15 @@ func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, err
 		req.RequestID = logger.RequestIDFromContext(ctx)
 	}
 	req.Status = ApprovalPending
+	req.PolicyVersion = strings.TrimSpace(req.PolicyVersion)
+	req.MandateBasisJSON = strings.TrimSpace(req.MandateBasisJSON)
+	req.PausedAt = strings.TrimSpace(req.PausedAt)
+	req.ExpiresAt = strings.TrimSpace(req.ExpiresAt)
+	if req.ExpiresAt != "" {
+		if parsedExp, expErr := ParseTimestampFlexible(req.ExpiresAt); expErr == nil {
+			req.ExpiresAt = FormatTimestampFlexible(parsedExp)
+		}
+	}
 	req.CreatedAt = now
 	req.UpdatedAt = now
 
@@ -497,20 +595,33 @@ func (s *Store) CreateApproval(ctx context.Context, req Approval) (Approval, err
 			return idErr
 		}
 		req.ID = nextID
+		if req.PausedAt == "" {
+			if gs, gsErr := q.GetGateState(ctx); gsErr == nil && gs.Paused != 0 {
+				req.PausedAt = strings.TrimSpace(gs.PausedAt)
+				if req.PausedAt == "" {
+					req.PausedAt = FormatTimestampFlexible(time.Now().UTC())
+				}
+			}
+		}
 		if createErr := q.CreateApproval(ctx, sqlcgen.CreateApprovalParams{
-			ID:                req.ID,
-			Kind:              req.Kind,
-			Status:            req.Status,
-			TargetAgent:       req.TargetAgent,
-			Subject:           req.Subject,
-			PayloadJson:       req.PayloadJSON,
-			TargetFingerprint: req.TargetFingerprint,
-			Channel:           req.Channel,
-			ThreadID:          req.ThreadID,
-			ExternalRef:       req.ExternalRef,
-			RequestID:         req.RequestID,
-			CreatedAt:         req.CreatedAt,
-			UpdatedAt:         req.UpdatedAt,
+			ID:                 req.ID,
+			Kind:               req.Kind,
+			Status:             req.Status,
+			TargetAgent:        req.TargetAgent,
+			Subject:            req.Subject,
+			PayloadJson:        req.PayloadJSON,
+			TargetFingerprint:  req.TargetFingerprint,
+			Channel:            req.Channel,
+			ThreadID:           req.ThreadID,
+			ExternalRef:        req.ExternalRef,
+			RequestID:          req.RequestID,
+			PolicyVersion:      req.PolicyVersion,
+			MandateBasisJson:   req.MandateBasisJSON,
+			PausedAt:           req.PausedAt,
+			PauseAccumulatedMs: req.PauseAccumulatedMS,
+			ExpiresAt:          req.ExpiresAt,
+			CreatedAt:          req.CreatedAt,
+			UpdatedAt:          req.UpdatedAt,
 		}); createErr != nil {
 			return s.wrapSQLiteErr(createErr)
 		}

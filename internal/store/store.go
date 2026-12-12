@@ -147,6 +147,7 @@ func (s *Store) wrapSQLiteErr(err error) error {
 type GateState struct {
 	Mode         string `json:"mode"`
 	Paused       bool   `json:"paused"`
+	PausedAt     string `json:"paused_at,omitempty"`
 	ExecutorType string `json:"executor_type"`
 	RadarMode    string `json:"radar_mode,omitempty"`
 	UpdatedAt    string `json:"updated_at"`
@@ -155,25 +156,30 @@ type GateState struct {
 
 // Task represents a tracked work item in the local store.
 type Task struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	AgentName     string `json:"agent_name"`
-	Status        string `json:"status"`
-	Channel       string `json:"channel,omitempty"`
-	ExternalID    string `json:"external_id,omitempty"`
-	RequestID     string `json:"request_id,omitempty"`
-	Repo          string `json:"repo,omitempty"`
-	PRNumber      int    `json:"pr_number,omitempty"`
-	PRURL         string `json:"pr_url,omitempty"`
-	Worktree      string `json:"worktree,omitempty"`
-	SourceRef     string `json:"source_ref,omitempty"`
-	HopCount      int    `json:"hop_count"`
-	CoderAgent    string `json:"coder_agent,omitempty"`
-	ReviewedBy    string `json:"reviewed_by,omitempty"`
-	ReviewSHA     string `json:"review_sha,omitempty"`
-	ReviewVerdict string `json:"review_verdict,omitempty"`
-	CreatedAt     string `json:"created_at"`
-	UpdatedAt     string `json:"updated_at"`
+	ID                 string `json:"id"`
+	Title              string `json:"title"`
+	AgentName          string `json:"agent_name"`
+	Status             string `json:"status"`
+	Channel            string `json:"channel,omitempty"`
+	ExternalID         string `json:"external_id,omitempty"`
+	RequestID          string `json:"request_id,omitempty"`
+	Repo               string `json:"repo,omitempty"`
+	PRNumber           int    `json:"pr_number,omitempty"`
+	PRURL              string `json:"pr_url,omitempty"`
+	Worktree           string `json:"worktree,omitempty"`
+	SourceRef          string `json:"source_ref,omitempty"`
+	HopCount           int    `json:"hop_count"`
+	CoderAgent         string `json:"coder_agent,omitempty"`
+	ReviewedBy         string `json:"reviewed_by,omitempty"`
+	ReviewSHA          string `json:"review_sha,omitempty"`
+	ReviewVerdict      string `json:"review_verdict,omitempty"`
+	PolicyVersion      string `json:"policy_version,omitempty"`
+	MandateBasisJSON   string `json:"mandate_basis_json,omitempty"`
+	PausedAt           string `json:"paused_at,omitempty"`
+	PauseAccumulatedMS int64  `json:"pause_accumulated_ms,omitempty"`
+	DeadlineAt         string `json:"deadline_at,omitempty"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
 }
 
 // AuditEntry records a single write operation or execution event for enterprise traceability.
@@ -423,6 +429,15 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 	if err := migrateTasksAuditFTS5Tx(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateThreadSubscriptionsTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateMandatePauseTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateDeferredNotBeforeTx(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return errcode.ErrInternal.WithMsg(sqliteMigrationErrMsg).Wrap(err)
 	}
@@ -431,25 +446,30 @@ func migrateDB(ctx context.Context, db *sql.DB, q *sqlcgen.Queries, defaultGateM
 
 func taskFromSQLC(row sqlcgen.Task) Task {
 	return Task{
-		ID:            row.ID,
-		Title:         row.Title,
-		AgentName:     row.AgentName,
-		Status:        row.Status,
-		Channel:       row.Channel,
-		ExternalID:    row.ExternalID,
-		RequestID:     row.RequestID,
-		Repo:          row.Repo,
-		PRNumber:      int(row.PrNumber),
-		PRURL:         row.PrUrl,
-		Worktree:      row.Worktree,
-		SourceRef:     row.SourceRef,
-		HopCount:      int(row.HopCount),
-		CoderAgent:    row.CoderAgent,
-		ReviewedBy:    row.ReviewedBy,
-		ReviewSHA:     row.ReviewSha,
-		ReviewVerdict: row.ReviewVerdict,
-		CreatedAt:     row.CreatedAt,
-		UpdatedAt:     row.UpdatedAt,
+		ID:                 row.ID,
+		Title:              row.Title,
+		AgentName:          row.AgentName,
+		Status:             row.Status,
+		Channel:            row.Channel,
+		ExternalID:         row.ExternalID,
+		RequestID:          row.RequestID,
+		Repo:               row.Repo,
+		PRNumber:           int(row.PrNumber),
+		PRURL:              row.PrUrl,
+		Worktree:           row.Worktree,
+		SourceRef:          row.SourceRef,
+		HopCount:           int(row.HopCount),
+		CoderAgent:         row.CoderAgent,
+		ReviewedBy:         row.ReviewedBy,
+		ReviewSHA:          row.ReviewSha,
+		ReviewVerdict:      row.ReviewVerdict,
+		PolicyVersion:      row.PolicyVersion,
+		MandateBasisJSON:   row.MandateBasisJson,
+		PausedAt:           row.PausedAt,
+		PauseAccumulatedMS: row.PauseAccumulatedMs,
+		DeadlineAt:         row.DeadlineAt,
+		CreatedAt:          row.CreatedAt,
+		UpdatedAt:          row.UpdatedAt,
 	}
 }
 
@@ -462,6 +482,7 @@ func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
 	gs := GateState{
 		Mode:         row.Mode,
 		Paused:       row.Paused != 0,
+		PausedAt:     row.PausedAt,
 		ExecutorType: row.ExecutorType,
 		RadarMode:    row.RadarMode,
 		UpdatedAt:    row.UpdatedAt,
@@ -492,21 +513,7 @@ func (s *Store) SetGateMode(ctx context.Context, mode, actor string) (GateState,
 
 // SetPaused toggles the global emergency pause flag.
 func (s *Store) SetPaused(ctx context.Context, paused bool, actor string) (GateState, error) {
-	var p int64
-	if paused {
-		p = 1
-	}
-	if actor == "" {
-		actor = defaultSystemActor
-	}
-	if err := s.q().UpdateGatePaused(ctx, sqlcgen.UpdateGatePausedParams{
-		Paused:    p,
-		UpdatedAt: nowRFC3339(),
-		UpdatedBy: actor,
-	}); err != nil {
-		return GateState{}, errcode.ErrInternal.Wrap(err)
-	}
-	return s.GetGateState(ctx)
+	return s.SetPausedAt(ctx, paused, actor, time.Now().UTC())
 }
 
 // SetExecutorType updates the persisted active executor backend in SQLite.
@@ -614,6 +621,16 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 			UpdatedAt:  t.UpdatedAt,
 		}); err != nil {
 			return s.wrapSQLiteErr(err)
+		}
+		if gs, gsErr := q.GetGateState(ctx); gsErr == nil && gs.Paused != 0 && !isTerminalPauseTaskStatus(t.Status) {
+			pausedAt := strings.TrimSpace(gs.PausedAt)
+			if pausedAt == "" {
+				pausedAt = FormatTimestampFlexible(time.Now().UTC())
+			}
+			if _, pErr := tx.ExecContext(ctx, `UPDATE tasks SET paused_at = ? WHERE id = ?`, pausedAt, t.ID); pErr != nil {
+				return s.wrapSQLiteErr(pErr)
+			}
+			t.PausedAt = pausedAt
 		}
 		return upsertTaskFTSTx(ctx, tx, t)
 	})

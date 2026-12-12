@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,8 +20,8 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-// composeDispatch builds the fenced payload, rendered prompt, agent config, and system prompt for the executor.
-func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string) (string, string, config.AgentConfig, string) {
+// composeDispatch builds the fenced payload, rendered prompt, agent config, and capability-gated system prompt for the executor.
+func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string, execImpl sdk.Executor) (string, string, config.AgentConfig, string) {
 	ev, meta, route := p.ev, p.meta, p.route
 	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
 	payload := guard.PromptPayload{
@@ -30,10 +31,30 @@ func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx st
 		Instruction:      instruction,
 		Meta:             meta,
 	}
-	rendered := payload.Render(e.cfg.Executor.RenderMode)
+	renderMode := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		renderMode = cfg.Executor.RenderMode
+	}
+	rendered := payload.Render(renderMode)
 	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
-	systemPrompt := e.cfg.ReadAgentSoul(canonicalAgent)
-	if dp, ok := e.plugins.(intake.DeclarativeProvider); ok && dp != nil {
+	systemPrompt := e.resolveSystemPromptForExecutor(canonicalAgent, execImpl)
+	return rendered, instruction, agentCfg, systemPrompt
+}
+
+func (e *Engine) resolveSystemPromptForExecutor(canonicalAgent string, execImpl sdk.Executor) string {
+	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
+		if !capExec.Capabilities().SupportsSystemPrompt {
+			return ""
+		}
+	}
+	snap := e.currentSnapshot()
+	var systemPrompt string
+	if snap.agentSouls != nil {
+		systemPrompt = snap.agentSouls[strings.ToLower(strings.TrimSpace(canonicalAgent))]
+	} else if snap.cfg != nil {
+		systemPrompt = snap.cfg.ReadAgentSoul(canonicalAgent)
+	}
+	if dp, ok := snap.plugins.(intake.DeclarativeProvider); ok && dp != nil {
 		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
 			if systemPrompt != "" {
 				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
@@ -42,7 +63,65 @@ func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx st
 			}
 		}
 	}
-	return rendered, instruction, agentCfg, systemPrompt
+	return systemPrompt
+}
+
+func (e *Engine) prepareExecutorCWD(
+	ctx context.Context,
+	execImpl sdk.Executor,
+	agentName string,
+	agentCfg config.AgentConfig,
+	title, channel, reqID string,
+	meta map[string]string,
+) (string, func(), error) {
+	noop := func() {}
+	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
+		if !capExec.Capabilities().SupportsCWD {
+			return "", noop, nil
+		}
+	}
+	return e.prepareAgentIsolatedWorktree(ctx, agentName, agentCfg, title, channel, reqID, meta)
+}
+
+func buildDispatchRequest(
+	execImpl sdk.Executor,
+	agentCfg config.AgentConfig,
+	reqID, agentName, channel, threadID, cwd, systemPrompt, instruction, untrusted, rendered string,
+	meta map[string]string,
+	renderMode string,
+) (sdk.DispatchRequest, string) {
+	toolsAllowlist := agentCfg.Tools
+	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
+		caps := capExec.Capabilities()
+		if !caps.SupportsToolsAllowlist {
+			toolsAllowlist = nil
+		}
+		if !caps.SupportsCWD {
+			cwd = ""
+		}
+		if !caps.SupportsSystemPrompt {
+			systemPrompt = ""
+		}
+	}
+	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
+	instructionsHash := sdk.ComputeInstructionsHash(systemPrompt)
+	reqMeta[sdk.MetaKeyInstructionsHash] = instructionsHash
+	req := sdk.DispatchRequest{
+		RequestID:        reqID,
+		AgentName:        agentName,
+		Channel:          channel,
+		ThreadID:         threadID,
+		CWD:              cwd,
+		Model:            agentCfg.Model,
+		ToolsAllowlist:   toolsAllowlist,
+		SystemPrompt:     systemPrompt,
+		Instruction:      instruction,
+		UntrustedContent: untrusted,
+		RenderedPrompt:   rendered,
+		RenderMode:       renderMode,
+		Metadata:         reqMeta,
+	}
+	return req, instructionsHash
 }
 
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
@@ -109,8 +188,8 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			existingDecision string
 		)
 		if e.store != nil {
-			if e.cfg != nil {
-				dedupTTL = e.cfg.Outbox.DedupTTLDuration()
+			if cfg := e.currentConfig(); cfg != nil {
+				dedupTTL = cfg.Outbox.DedupTTLDuration()
 			}
 			dup, prevDec, dupErr := e.store.ClaimInboundDedup(ctx, ev.Channel, evID, store.InboundDedupInFlight, dedupTTL)
 			if dupErr != nil {
@@ -158,8 +237,8 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
 		ev.Text = sdk.PlaceholderImageAttachment
 	}
-	if !intake.IsVisionEnriched(ctx) && e.vision != nil && e.vision.Enabled() && len(ev.Attachments) > 0 {
-		ev = e.vision.EnrichEvent(ctx, e.Radar().ResolveChannelWithContext(ctx, ev.Channel), ev)
+	if vis := e.VisionEnricher(); !intake.IsVisionEnriched(ctx) && vis != nil && vis.Enabled() && len(ev.Attachments) > 0 {
+		ev = vis.EnrichEvent(ctx, e.Radar().ResolveChannelWithContext(ctx, ev.Channel), ev)
 		ctx = intake.WithVisionEnriched(ctx)
 	}
 
@@ -196,13 +275,15 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if ev.ThreadID != "" && meta["thread_id"] == "" {
 		meta["thread_id"] = ev.ThreadID
 	}
-	if e.cfg.Identity.ReplyPrefix != "" && meta["reply_prefix"] == "" {
-		meta["reply_prefix"] = e.cfg.Identity.ReplyPrefix
-	}
-	if e.cfg.Trackers.FeishuBase != nil && e.cfg.Trackers.FeishuBase.Enabled {
-		// Never place live credentials (base tokens) into model-visible prompt metadata.
-		if e.cfg.Trackers.FeishuBase.TableID != "" && meta["default_table_id"] == "" {
-			meta["default_table_id"] = e.cfg.Trackers.FeishuBase.TableID
+	if cfg := e.currentConfig(); cfg != nil {
+		if cfg.Identity.ReplyPrefix != "" && meta["reply_prefix"] == "" {
+			meta["reply_prefix"] = cfg.Identity.ReplyPrefix
+		}
+		if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
+			// Never place live credentials (base tokens) into model-visible prompt metadata.
+			if cfg.Trackers.FeishuBase.TableID != "" && meta["default_table_id"] == "" {
+				meta["default_table_id"] = cfg.Trackers.FeishuBase.TableID
+			}
 		}
 	}
 
@@ -211,7 +292,49 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta[sdk.MetaKeyQuotedText] = extractedQuote
 	}
 
-	p = &dispatchPipeline{start: start, ev: ev, text: text, meta: meta}
+	p = &dispatchPipeline{
+		start:    start,
+		ev:       ev,
+		text:     text,
+		meta:     meta,
+		rawEvent: ev,
+		rawText:  text,
+		rawMeta:  cloneMap(meta),
+	}
+	return e.runPostInitPipeline(ctx, p)
+}
+
+func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (HandleResult, error) {
+	ev, meta, start := p.ev, p.meta, p.start
+
+	subRes := e.resolveThreadSubscription(ctx, ev, meta)
+	switch subRes.Kind {
+	case intake.SubscriptionMatchOwner:
+		allowResume := true
+		if subRes.HasTask && !intake.IsActiveSubscriptionTaskStatus(subRes.Task.Status) {
+			reval := e.RevalidateMandate(ctx, subRes.Task, ev)
+			if !reval.Valid {
+				allowResume = false
+				meta["mandate_revalidation_rejected"] = guard.MetaFlagTrue
+				if reval.ReasonCode != "" {
+					meta["mandate_revalidation_reason"] = reval.ReasonCode
+				}
+				e.recordAudit(ctx, ev.ActorID, "mandate.revalidate_rejected", subRes.Task.ID, "rejected",
+					fmt.Sprintf("reason=%s %s", guard.NonEmpty(reval.ReasonCode, "invalid"), logger.RedactSecrets(reval.Reason)), 0)
+			}
+		}
+		if allowResume {
+			p.subscription = &subRes
+			p.skipAdmissionNoise = true
+			meta[intake.MetaKeySubscribedFollowup] = guard.MetaFlagTrue
+			meta[intake.MetaKeySubscribedTaskID] = subRes.Subscription.TaskID
+			meta[intake.MetaKeySubscriptionRole] = store.ThreadSubscriptionRoleOwner
+		}
+	case intake.SubscriptionMatchContextOnly:
+		p.subscription = &subRes
+	}
+	p.meta = meta
+
 	if ex := e.stageAdmission(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
@@ -220,14 +343,26 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if ex := e.stageBeforeRoute(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
-	ev, text, meta = p.ev, p.text, p.meta
+	ev, text, meta := p.ev, p.text, p.meta
 
 	// Stage 2: deterministic zero-token event-aware routing.
 	evForRoute := ev
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
 	route := e.router.RouteEvent(evForRoute)
-	if route.Mode != intake.RouteModeControl && !route.BlockedExclusive {
+	if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchOwner && route.Mode != intake.RouteModeControl {
+		route = e.applySubscribedRouteAndClamp(ctx, p, route)
+		meta = p.meta
+	} else if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchContextOnly && route.Mode != intake.RouteModeControl {
+		explicitOther := route.Mode == intake.RouteModeDirect &&
+			(route.Prefix != "" || route.MatchedLayer == intake.MatchedLayerMentionAlias) &&
+			!strings.EqualFold(strings.TrimSpace(route.AgentName), strings.TrimSpace(guard.NonEmpty(p.subscription.Subscription.AgentName, p.subscription.Task.AgentName)))
+		if !explicitOther {
+			e.handleContextOnlySubscription(ctx, p, *p.subscription)
+			meta = p.meta
+		}
+	}
+	if route.Mode != intake.RouteModeControl && !route.BlockedExclusive && (p.subscription == nil || p.subscription.Kind != intake.SubscriptionMatchOwner) {
 		if resumedRoute, resumed := e.tryResumeAwaitingClue(ctx, p, route); resumed {
 			route = resumedRoute
 			ev, meta = p.ev, p.meta
@@ -242,13 +377,20 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}, nil
 	}
 
-	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume).
+	// Stage 3: deterministic control commands (/status, /help, /digest, /gate, /pause, /resume, /abort).
 	if route.Mode == intake.RouteModeControl {
+		if route.Action == intake.ActionAbort {
+			return e.handleAbortControl(ctx, ev, route, start)
+		}
 		return e.handleControl(ctx, ev, route, start)
 	}
 
 	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
-	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.Radar().IsConfiguredOwner(ev.ActorID) && !e.Radar().IsBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != guard.MetaFlagTrue {
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
+		e.Radar().IsConfiguredOwner(ev.ActorID) &&
+		!e.Radar().IsBotAddressedInGroup(ev, route) &&
+		meta["awaiting_clue_resumed"] != guard.MetaFlagTrue &&
+		meta[intake.MetaKeySubscribedFollowup] != guard.MetaFlagTrue {
 		return HandleResult{
 			RequestID:           ev.RequestID,
 			Status:              "ignored",
@@ -316,6 +458,10 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		}, nil
 	}
 
+	if steerRes, steered, steerErr := e.trySteerActiveRun(ctx, p); steered || steerErr != nil {
+		return steerRes, steerErr
+	}
+
 	if ex := e.stageGate(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
@@ -339,13 +485,31 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	untrusted := p.untrusted
 
 	knowledgeCtx := e.retrieveKnowledge(ctx, p, untrusted)
-	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx)
+	rendered, instruction, agentCfg, systemPrompt := e.composeDispatch(p, untrusted, knowledgeCtx, execImpl)
 
 	autoAttachedFollowup := false
 	isDirectDM := strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect)
+	if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchOwner &&
+		strings.TrimSpace(meta["followup_task_id"]) == "" &&
+		strings.TrimSpace(meta["followup_external_id"]) == "" {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch && p.subscription.HasTask && strings.TrimSpace(p.subscription.Task.ExternalID) != "" {
+			meta["followup_task_id"] = p.subscription.Task.ID
+			meta["followup_external_id"] = p.subscription.Task.ExternalID
+			autoAttachedFollowup = true
+		} else if strings.TrimSpace(meta["task_id"]) == "" && strings.TrimSpace(p.subscription.Subscription.TaskID) != "" {
+			if p.subscription.HasTask {
+				if e.reopenEndedTaskForOwnerSubscription(ctx, p.subscription.Task, ev) {
+					meta["task_id"] = p.subscription.Subscription.TaskID
+				}
+			} else {
+				meta["task_id"] = p.subscription.Subscription.TaskID
+			}
+		}
+	}
 	if !isDirectDM &&
 		strings.TrimSpace(meta["followup_task_id"]) == "" &&
 		strings.TrimSpace(meta["followup_external_id"]) == "" &&
+		strings.TrimSpace(meta[intake.MetaKeyContextOnlyTaskID]) == "" &&
 		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), guard.MetaFlagTrue) {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
 			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, ev.Channel, ev.ThreadID, route.AgentName); found {
@@ -363,9 +527,18 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 				return exit.result, exit.err
 			}
 			if !splitHandled {
+				if meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue && strings.TrimSpace(meta[guard.MetaKeyMandateFingerprint]) != "" {
+					if exit := e.verifyPreSendMandateStage(ctx, ev, route, gate, meta, false, start); exit != nil {
+						return exit.result, exit.err
+					}
+				}
 				e.startDeferredProgress(ctx, p)
+				followupCtx := ctx
+				if !guard.IsDeferredReplayContext(ctx) && !execrt.IsAutomatedBackgroundEvent(ev) {
+					followupCtx = execrt.WithHumanPriority(sdk.WithInteractiveExecution(ctx, true), true)
+				}
 				wake := !strings.EqualFold(strings.TrimSpace(meta["wake"]), "false")
-				fRes, fErr := e.AppendTaskFollowup(ctx, FollowupTaskInput{
+				fRes, fErr := e.AppendTaskFollowup(followupCtx, FollowupTaskInput{
 					TaskID:     followupTaskID,
 					ExternalID: followupExtID,
 					Executor:   execImpl.Name(),
@@ -377,7 +550,8 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 					Wake:       wake,
 					Metadata:   meta,
 				})
-				if fErr != nil {
+				switch {
+				case fErr != nil:
 					if autoAttachedFollowup && isExternalTaskNotFoundErr(fErr) {
 						logger.Warn(ctx, "stale external task not found during auto-attached followup; closing local task and dispatching fresh task",
 							zap.String("task_id", followupTaskID),
@@ -392,7 +566,11 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 					} else {
 						return HandleResult{}, fErr
 					}
-				} else {
+				case isHandbackSignal(fRes.Status, fRes.Metadata) && meta[intake.MetaKeyHandbackReleased] != guard.MetaFlagTrue:
+					releaseSub := !strings.EqualFold(strings.TrimSpace(fRes.Metadata[sdk.MetaKeyHandbackReleaseSubscription]), "false")
+					e.releaseSubscriptionOnHandback(ctx, p, followupTaskID, fRes.Metadata[sdk.MetaKeyHandbackReason], releaseSub)
+					return e.runPostInitPipeline(ctx, p)
+				default:
 					p.executed = true
 					durationMS := time.Since(start).Milliseconds()
 					disp := sdk.DispatchResult{
@@ -419,17 +597,24 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}
 	}
 
-	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
-	if ex != nil {
-		if ex.keepClaim {
-			p.executed = true
+	var (
+		stormFlight *intake.StormFlight
+		isLeader    bool
+	)
+	if meta[intake.MetaKeySubscribedFollowup] != guard.MetaFlagTrue {
+		var ex *stageExit
+		stormFlight, isLeader, ex = e.stormStage(ctx, p, untrusted)
+		if ex != nil {
+			if ex.keepClaim {
+				p.executed = true
+			}
+			return ex.result, ex.err
 		}
-		return ex.result, ex.err
-	}
-	if isLeader && stormFlight != nil {
-		defer func() {
-			e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
-		}()
+		if isLeader && stormFlight != nil {
+			defer func() {
+				e.stormCoalescer.CompleteFlightContext(context.WithoutCancel(ctx), stormFlight, sdk.DispatchResult{}, "", retErr)
+			}()
+		}
 	}
 
 	e.startDeferredProgress(ctx, p)
@@ -438,14 +623,23 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		return exit.result, exit.err
 	}
 
+	if isHandbackSignal("", dispRes.Metadata) && meta[intake.MetaKeyHandbackReleased] != guard.MetaFlagTrue && p.subscription != nil {
+		releaseSub := !strings.EqualFold(strings.TrimSpace(dispRes.Metadata[sdk.MetaKeyHandbackReleaseSubscription]), "false")
+		e.releaseSubscriptionOnHandback(ctx, p, p.subscription.Subscription.TaskID, dispRes.Metadata[sdk.MetaKeyHandbackReason], releaseSub)
+		return e.runPostInitPipeline(ctx, p)
+	}
+
 	dispRes, exit = e.applyAfterResultHooks(ctx, p, dispRes, meta)
 	if exit != nil {
 		return exit.result, exit.err
 	}
-	dispRes = e.consolidateStormLeader(p, stormFlight, isLeader, dispRes)
+	dispRes = e.consolidateStormLeader(ctx, p, stormFlight, isLeader, dispRes)
 
 	if dispRes.AsyncPending {
 		return e.completeAsyncDispatch(ctx, ev, route, gate, dispRes, meta, start)
+	}
+	if boundTaskID := strings.TrimSpace(guard.NonEmpty(meta["task_id"], dispRes.Metadata["task_id"])); boundTaskID != "" {
+		e.ensureOwnerThreadSubscription(ctx, ev, boundTaskID, route.AgentName, meta)
 	}
 
 	output := dispRes.Output
@@ -484,15 +678,16 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl sdk.Executor, agentCfg config.AgentConfig, rendered, instruction, systemPrompt string) (sdk.DispatchResult, *stageExit) {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 
-	resolvedCWD, releaseWT, wtErr := e.prepareAgentIsolatedWorktree(ctx, route.AgentName, agentCfg, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
+	resolvedCWD, releaseWT, wtErr := e.prepareExecutorCWD(ctx, execImpl, route.AgentName, agentCfg, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta)
 	if wtErr != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.worktree", route.AgentName, "error", logger.RedactSecrets(wtErr.Error()), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: wtErr}
 	}
 	defer releaseWT()
 
+	resolvedCaps := sdk.ResolveExecutorCapabilities(execImpl)
 	if !agentCfg.IsolateWorktree && e.store != nil && strings.TrimSpace(meta["task_id"]) == "" {
-		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && !strings.EqualFold(strings.TrimSpace(execImpl.Name()), "echo") {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && resolvedCaps.SupportsTaskBinding() {
 			if _, bindErr := execrt.EnsureDispatchTask(ctx, e.store, route.AgentName, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta); bindErr != nil {
 				logger.Warn(ctx, "failed ensuring dispatch task binding for solo executor",
 					zap.String("agent", route.AgentName),
@@ -502,23 +697,31 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 			}
 		}
 	}
-
-	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
-	req := sdk.DispatchRequest{
-		RequestID:        ev.RequestID,
-		AgentName:        route.AgentName,
-		Channel:          ev.Channel,
-		ThreadID:         ev.ThreadID,
-		CWD:              resolvedCWD,
-		Model:            agentCfg.Model,
-		ToolsAllowlist:   agentCfg.Tools,
-		SystemPrompt:     systemPrompt,
-		Instruction:      instruction,
-		UntrustedContent: p.untrusted,
-		RenderedPrompt:   rendered,
-		RenderMode:       e.cfg.Executor.RenderMode,
-		Metadata:         reqMeta,
+	if e.store != nil && strings.TrimSpace(meta["task_id"]) != "" {
+		if updatedTask, snapErr := e.attachTaskMandateSnapshot(ctx, meta["task_id"], route.AgentName, p.gate, ev.ActorID, ev.Channel, ev.ThreadID, meta); snapErr == nil && updatedTask.PolicyVersion != "" {
+			meta[MetaKeyPolicyVersion] = updatedTask.PolicyVersion
+		}
 	}
+
+	renderMode := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		renderMode = cfg.Executor.RenderMode
+	}
+	req, instructionsHash := buildDispatchRequest(
+		execImpl,
+		agentCfg,
+		ev.RequestID,
+		route.AgentName,
+		ev.Channel,
+		ev.ThreadID,
+		resolvedCWD,
+		systemPrompt,
+		instruction,
+		p.untrusted,
+		rendered,
+		meta,
+		renderMode,
+	)
 
 	logger.Info(ctx, "dispatching event to executor",
 		zap.String("agent", route.AgentName),
@@ -526,9 +729,26 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 		zap.String("channel", ev.Channel),
 	)
 
-	interactiveExec := execrt.IsInteractiveExecution(ctx) && !guard.IsDeferredReplayContext(ctx)
-	dispRes, err := e.executeWithSubprocessBudget(sdk.WithAgentName(ctx, route.AgentName), execImpl, req, interactiveExec)
+	humanPriority := execrt.IsHumanPriorityContext(ctx)
+	interactiveExec := (execrt.IsInteractiveExecution(ctx) || humanPriority) && !guard.IsDeferredReplayContext(ctx)
+	execCtx := sdk.WithInstructionsHash(sdk.WithAgentName(ctx, route.AgentName), instructionsHash)
+	if cfg := e.currentConfig(); cfg != nil {
+		if reqTools := cfg.EffectiveRequireApprovalTools(route.AgentName); len(reqTools) > 0 {
+			execCtx = guard.WithRequireApprovalTools(execCtx, reqTools)
+		}
+	}
+	if humanPriority {
+		execCtx = execrt.WithHumanPriority(execCtx, true)
+	}
+	runCtx, runCancel := context.WithCancel(execCtx)
+	defer runCancel()
+	unregRun := e.registerActiveRun(ev, route.AgentName, execImpl, req, runCancel)
+	defer unregRun()
+	dispRes, err := e.executeWithSubprocessBudget(runCtx, execImpl, req, interactiveExec)
 	if err != nil {
+		if exit := e.handleToolApprovalInterception(ctx, p, execImpl, dispRes, err); exit != nil {
+			return sdk.DispatchResult{}, exit
+		}
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
 		return sdk.DispatchResult{}, &stageExit{err: errcode.ErrExecutorFailed.WithMsg(err.Error()).Wrap(err)}
 	}
@@ -537,14 +757,191 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	return dispRes, nil
 }
 
+func (e *Engine) handleToolApprovalInterception(
+	ctx context.Context,
+	p *dispatchPipeline,
+	execImpl sdk.Executor,
+	dispRes sdk.DispatchResult,
+	execErr error,
+) *stageExit {
+	var toolAprErr *guard.ToolApprovalRequiredError
+	isToolApproval := errors.As(execErr, &toolAprErr) ||
+		(dispRes.Metadata != nil && dispRes.Metadata[guard.MetaKeyToolApprovalRequired] == guard.MetaFlagTrue)
+	if !isToolApproval {
+		return nil
+	}
+
+	ev, meta, route, start := p.ev, p.meta, p.route, p.start
+	if e.store == nil {
+		return &stageExit{err: errcode.ErrGateBlocked.WithMsg(execErr.Error()).Wrap(execErr)}
+	}
+
+	p.executed = true
+	e.recordUsage(ctx, ev.ActorID, route.AgentName, dispRes)
+
+	var (
+		toolName         string
+		argsJSON         string
+		toolCallID       string
+		executorName     string
+		continuationJSON string
+	)
+	if toolAprErr != nil {
+		toolName = strings.TrimSpace(toolAprErr.ToolName)
+		argsJSON = toolAprErr.ArgsJSON
+		toolCallID = strings.TrimSpace(toolAprErr.ToolCallID)
+		executorName = strings.TrimSpace(toolAprErr.Executor)
+		continuationJSON = toolAprErr.ContinuationJSON
+	}
+	if dispRes.Metadata != nil {
+		if toolName == "" {
+			toolName = strings.TrimSpace(dispRes.Metadata[store.ApprovalMetaToolName])
+		}
+		if argsJSON == "" {
+			argsJSON = dispRes.Metadata[store.ApprovalMetaToolArgsJSON]
+		}
+		if toolCallID == "" {
+			toolCallID = strings.TrimSpace(dispRes.Metadata[store.ApprovalMetaToolCallID])
+		}
+		if executorName == "" {
+			executorName = strings.TrimSpace(dispRes.Metadata[store.ApprovalMetaToolExecutor])
+		}
+		if continuationJSON == "" {
+			continuationJSON = dispRes.Metadata[store.ApprovalMetaToolContinuationJSON]
+		}
+	}
+	if executorName == "" && execImpl != nil {
+		executorName = execImpl.Name()
+	}
+
+	payload, summary := buildToolApprovalPayloadAndSummary(
+		ev.Channel,
+		ev.ThreadID,
+		route.AgentName,
+		guard.TruncateRunes(p.untrusted, 1000),
+		ev.Text,
+		meta,
+		toolName,
+		argsJSON,
+		toolCallID,
+		executorName,
+		continuationJSON,
+		dispRes.Attention,
+	)
+	subject := fmt.Sprintf("Tool approval: %s", guard.NonEmpty(toolName, "unknown_tool"))
+	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindToolApproval, route.AgentName, subject, payload, ev.Channel, ev.ThreadID)
+	if aprErr != nil {
+		e.recordAudit(ctx, ev.ActorID, auditActionToolApproval, route.AgentName, approvalAuditError, logger.RedactSecrets(aprErr.Error()), time.Since(start).Milliseconds())
+		return &stageExit{err: aprErr}
+	}
+
+	e.deliverApprovalCard(ctx, apr, ev, summary)
+	att := AttentionFromApproval(apr, e.MintActionConfirmURL(apr))
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(ctx, ev.ActorID, auditActionToolApproval, apr.ID, metricStatusPendingApproval,
+		fmt.Sprintf("tool=%s agent=%s fp=%s", toolName, route.AgentName, apr.TargetFingerprint), durationMS)
+
+	replyPrefix := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		replyPrefix = strings.TrimSpace(cfg.Identity.ReplyPrefix)
+	}
+	reply := fmt.Sprintf("Tool %q requires approval (%s).", toolName, apr.ID)
+	if replyPrefix != "" {
+		reply = replyPrefix + " " + reply
+	}
+	return &stageExit{
+		result: HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              metricStatusPendingApproval,
+			Route:               route,
+			Reply:               reply,
+			SuppressSourceReply: true,
+			Dispatch:            &dispRes,
+			Attention:           att,
+			GateState:           &p.gate,
+			Approval:            &apr,
+			DurationMS:          durationMS,
+		},
+	}
+}
+
+func buildToolApprovalPayloadAndSummary(
+	channel string,
+	threadID string,
+	agentName string,
+	prompt string,
+	originalText string,
+	srcMeta map[string]string,
+	toolName string,
+	argsJSON string,
+	toolCallID string,
+	executorName string,
+	continuationJSON string,
+	attHint *sdk.Attention,
+) (ApprovalPayload, string) {
+	aprMeta := cloneMap(srcMeta)
+	delete(aprMeta, guard.MetaTrustedControlPlane)
+	delete(aprMeta, config.MetaKeyOutboxAuthToken)
+	delete(aprMeta, config.MetaKeyWorkerBinDir)
+
+	aprMeta[store.ApprovalMetaToolName] = strings.TrimSpace(toolName)
+	aprMeta[store.ApprovalMetaToolArgsJSON] = argsJSON
+	if strings.TrimSpace(toolCallID) != "" {
+		aprMeta[store.ApprovalMetaToolCallID] = strings.TrimSpace(toolCallID)
+	}
+	aprMeta[store.ApprovalMetaToolChannel] = strings.TrimSpace(channel)
+	aprMeta[store.ApprovalMetaToolThreadID] = strings.TrimSpace(threadID)
+	if strings.TrimSpace(executorName) != "" {
+		aprMeta[store.ApprovalMetaToolExecutor] = strings.TrimSpace(executorName)
+	}
+	if strings.TrimSpace(continuationJSON) != "" {
+		aprMeta[store.ApprovalMetaToolContinuationJSON] = continuationJSON
+	}
+
+	redactedArgs := logger.RedactSecrets(guard.NonEmpty(strings.TrimSpace(argsJSON), "{}"))
+	if len(redactedArgs) > 320 {
+		redactedArgs = guard.TruncateRunes(redactedArgs, 320)
+	}
+	question := fmt.Sprintf("Approve sensitive tool %q for agent %q?", toolName, agentName)
+	detail := fmt.Sprintf("Tool: %s\nAgent: %s\nArgs: %s", toolName, agentName, redactedArgs)
+	if attHint != nil && strings.TrimSpace(attHint.Question) != "" {
+		question = strings.TrimSpace(attHint.Question)
+	}
+	att := sdk.Attention{
+		Kind:     sdk.AttentionKindApproval,
+		Question: question,
+		Detail:   detail,
+		Urgency:  "high",
+	}
+	if rawAtt, mErr := json.Marshal(att); mErr == nil {
+		aprMeta["attention_json"] = string(rawAtt)
+	}
+
+	summaryLines := []string{
+		fmt.Sprintf("Tool: `%s`", toolName),
+		fmt.Sprintf("Agent: `%s`", agentName),
+		fmt.Sprintf("Thread: `%s` (%s)", guard.NonEmpty(threadID, "-"), guard.NonEmpty(channel, "-")),
+		fmt.Sprintf("Args: `%s`", redactedArgs),
+	}
+	payload := ApprovalPayload{
+		TaskID:       strings.TrimSpace(aprMeta["task_id"]),
+		Prompt:       prompt,
+		OriginalText: originalText,
+		Question:     question,
+		Metadata:     aprMeta,
+	}
+	return payload, strings.Join(summaryLines, "\n")
+}
+
 // applyAfterResultHooks runs after_result hooks and returns the (possibly mutated) DispatchResult.
 func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline, dispRes sdk.DispatchResult, meta map[string]string) (sdk.DispatchResult, *stageExit) {
 	ev, route, start := p.ev, p.route, p.start
-	if e.plugins == nil {
+	plugins := e.currentPlugins()
+	if plugins == nil {
 		return dispRes, nil
 	}
 	output := dispRes.Output
-	dec, hookErr := e.plugins.EvaluateHooks(ctx, sdk.HookStageAfterResult, sdk.HookPayload{
+	dec, hookErr := plugins.EvaluateHooks(ctx, sdk.HookStageAfterResult, sdk.HookPayload{
 		Stage:      sdk.HookStageAfterResult,
 		RequestID:  ev.RequestID,
 		Channel:    ev.Channel,
@@ -569,12 +966,12 @@ func (e *Engine) applyAfterResultHooks(ctx context.Context, p *dispatchPipeline,
 }
 
 // consolidateStormLeader applies the storm-coalescing leader outcome to the result.
-func (e *Engine) consolidateStormLeader(p *dispatchPipeline, stormFlight *intake.StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
+func (e *Engine) consolidateStormLeader(ctx context.Context, p *dispatchPipeline, stormFlight *intake.StormFlight, isLeader bool, dispRes sdk.DispatchResult) sdk.DispatchResult {
 	if !isLeader || stormFlight == nil {
 		return dispRes
 	}
 	output := dispRes.Output
-	consolidated, followers := e.stormCoalescer.CompleteFlight(stormFlight, dispRes, output, nil)
+	consolidated, followers := e.stormCoalescer.CompleteFlightContext(ctx, stormFlight, dispRes, output, nil)
 	dispRes.Output = consolidated
 	if len(followers) > 0 {
 		if dispRes.Metadata == nil {
@@ -617,6 +1014,12 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 		return true
 	}
 	ctx = e.AttachSubprocessContext(ctx, ev)
+	if e.hasResumableOwnerSubscription(ctx, ev) {
+		return false
+	}
+	if e.CanSteerActiveRun(ctx, ev) {
+		return true
+	}
 	preview, err := e.PreviewAdmission(ev)
 	if err == nil && (preview.Decision == intake.AdmissionDecisionIgnored || preview.ObserveShadow) {
 		return true
@@ -624,7 +1027,7 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 	if e != nil && e.stormCoalescer != nil && e.stormCoalescer.Enabled() &&
 		ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
 		symptom := composeUntrustedWithQuoted(ev.UntrustedPayload, preview.Route.Body, ev.Metadata[sdk.MetaKeyQuotedText])
-		if e.stormCoalescer.MatchesActiveFlight(ev, preview.Route.AgentName, symptom, ev.Metadata) {
+		if e.stormCoalescer.MatchesActiveFlightContext(ctx, ev, preview.Route.AgentName, symptom, ev.Metadata) {
 			return true
 		}
 	}
@@ -639,16 +1042,22 @@ func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 
 // dispatchPipeline carries the mutable state threaded through the dispatch stages.
 type dispatchPipeline struct {
-	executed        bool
-	progressStarted bool
-	ev              sdk.Event
-	text            string
-	meta            map[string]string
-	route           intake.RouteResult
-	gate            store.GateState
-	untrusted       string
-	overrideAgent   string
-	start           time.Time
+	executed           bool
+	progressStarted    bool
+	skipAdmissionNoise bool
+	ev                 sdk.Event
+	text               string
+	meta               map[string]string
+	rawEvent           sdk.Event
+	rawText            string
+	rawMeta            map[string]string
+	route              intake.RouteResult
+	gate               store.GateState
+	untrusted          string
+	overrideAgent      string
+	subscription       *intake.ThreadSubscriptionResolution
+	origTaskMeta       map[string]string
+	start              time.Time
 }
 
 // ProgressStarter starts an optional channel progress card only after Stage-1 and Stage-2
@@ -708,8 +1117,9 @@ type stageExit struct {
 func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, text, meta := p.ev, p.text, p.meta
 
-	if e.admission != nil {
-		adm := e.admission.EvaluateEvent(ev)
+	cfg := e.currentConfig()
+	if admFilter := e.currentAdmission(); admFilter != nil {
+		adm := admFilter.EvaluateEventForSubscription(ev, p.skipAdmissionNoise)
 		if adm.Decision == intake.AdmissionDecisionIgnore {
 			durationMS := time.Since(p.start).Milliseconds()
 			e.recordAdmissionDropMetric(adm.Reason)
@@ -724,12 +1134,12 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 		}
 		if adm.Truncated {
 			inlineOut := adm.Text
-			if e.cfg != nil && strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+			if cfg != nil && strings.TrimSpace(cfg.Workspace.DataDir) != "" {
 				resID := intake.SanitizeRequestID(ev.RequestID)
-				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, resID, text); ok {
+				if archivePath, ok := archiveOversizedResource(ctx, cfg.Workspace.DataDir, resID, text); ok {
 					meta["admission_archive_path"] = archivePath
 					meta["admission_resource_id"] = resID
-					inlineOut = e.admission.TruncateWithResource(text, adm.Route, resID)
+					inlineOut = admFilter.TruncateWithResource(text, adm.Route, resID)
 				}
 			}
 			text = inlineOut
@@ -737,15 +1147,15 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 			meta["admission_truncated"] = guard.MetaFlagTrue
 		}
 	}
-	if e.cfg != nil && e.cfg.Admission.Enabled && ev.UntrustedPayload != "" {
-		maxInline := e.cfg.Admission.MaxInlineChars
+	if cfg != nil && cfg.Admission.Enabled && ev.UntrustedPayload != "" {
+		maxInline := cfg.Admission.MaxInlineChars
 		if maxInline <= 0 {
 			maxInline = intake.DefaultAdmissionMaxInlineChars
 		}
 		if bounded, payloadTrunc, _, _ := intake.TruncateInlineText(ev.UntrustedPayload, maxInline); payloadTrunc {
-			if strings.TrimSpace(e.cfg.Workspace.DataDir) != "" {
+			if strings.TrimSpace(cfg.Workspace.DataDir) != "" {
 				payloadResID := intake.SanitizeRequestID(ev.RequestID) + "-payload"
-				if archivePath, ok := archiveOversizedResource(ctx, e.cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
+				if archivePath, ok := archiveOversizedResource(ctx, cfg.Workspace.DataDir, payloadResID, ev.UntrustedPayload); ok {
 					meta["admission_payload_archive_path"] = archivePath
 					meta["admission_payload_resource_id"] = payloadResID
 					bounded, _, _, _ = intake.TruncateInlineTextWithResource(ev.UntrustedPayload, maxInline, payloadResID)
@@ -764,11 +1174,12 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 // p.text/p.meta and records p.overrideAgent for the router override later in the pipeline.
 // A non-nil stageExit short-circuits HandleEvent (denied, error, or hook-requested fast reply).
 func (e *Engine) stageBeforeRoute(ctx context.Context, p *dispatchPipeline) *stageExit {
-	if e.plugins == nil {
+	plugins := e.currentPlugins()
+	if plugins == nil {
 		return nil
 	}
 	text, meta := p.text, p.meta
-	dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
+	dec, err := plugins.EvaluateHooks(ctx, sdk.HookStageBeforeRoute, sdk.HookPayload{
 		Stage:     sdk.HookStageBeforeRoute,
 		RequestID: p.ev.RequestID,
 		Channel:   p.ev.Channel,
@@ -815,13 +1226,17 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 	}
 	p.gate = gate
 	if gate.Paused {
+		replyPrefix := ""
+		if cfg := e.currentConfig(); cfg != nil {
+			replyPrefix = cfg.Identity.ReplyPrefix
+		}
 		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "workspace is paused", time.Since(start).Milliseconds())
 		return &stageExit{
 			result: HandleResult{
 				RequestID:  ev.RequestID,
 				Status:     metricStatusGateBlocked,
 				Route:      route,
-				Reply:      fmt.Sprintf("%s Workspace is currently paused. Run '/resume' to continue.", e.cfg.Identity.ReplyPrefix),
+				Reply:      fmt.Sprintf("%s Workspace is currently paused. Run '/resume' to continue.", replyPrefix),
 				GateState:  &gate,
 				DurationMS: time.Since(start).Milliseconds(),
 			},
@@ -842,8 +1257,9 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 	if ex := e.classifyAmbiguousIntent(ctx, p); ex != nil {
 		return ex
 	}
-	e.applyCodeFixPolicyStage(ctx, p)
-	if ex := e.checkOpsEnvStage(ctx, p, false, ""); ex != nil {
+	e.applyDispatchPolicyStage(ctx, p)
+	e.clampSubscribedPrivileges(p)
+	if ex := e.checkDispatchPolicyOpsStage(ctx, p, false, ""); ex != nil {
 		return ex
 	}
 	return e.queueAllManualApproval(ctx, p)
@@ -854,8 +1270,8 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 
 	untrusted := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 	var hookMutatedText, hookMutatedMeta bool
-	if e.plugins != nil {
-		dec, err := e.plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
+	if plugins := e.currentPlugins(); plugins != nil {
+		dec, err := plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
 			Stage:     sdk.HookStageBeforeDispatch,
 			RequestID: ev.RequestID,
 			Channel:   ev.Channel,
@@ -899,7 +1315,7 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 	p.untrusted = untrusted
 	p.meta = meta
 	if hookMutatedText || hookMutatedMeta {
-		if ex := e.checkOpsEnvStage(ctx, p, hookMutatedText, untrusted); ex != nil {
+		if ex := e.checkDispatchPolicyOpsStage(ctx, p, hookMutatedText, untrusted); ex != nil {
 			return ex
 		}
 	}
@@ -911,12 +1327,16 @@ func (e *Engine) stageExecutor(ctx context.Context, p *dispatchPipeline) (sdk.Ex
 	ev, route, gate, start := p.ev, p.route, p.gate, p.start
 
 	if err := e.checkBudget(ctx, ev.ActorID, route.AgentName, start); err != nil {
+		replyPrefix := ""
+		if cfg := e.currentConfig(); cfg != nil {
+			replyPrefix = cfg.Identity.ReplyPrefix
+		}
 		return nil, &stageExit{
 			result: HandleResult{
 				RequestID:  ev.RequestID,
 				Status:     metricStatusGateBlocked,
 				Route:      route,
-				Reply:      fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, err.Error()),
+				Reply:      fmt.Sprintf("%s %s", replyPrefix, err.Error()),
 				GateState:  &gate,
 				DurationMS: time.Since(start).Milliseconds(),
 			},
@@ -925,12 +1345,13 @@ func (e *Engine) stageExecutor(ctx context.Context, p *dispatchPipeline) (sdk.Ex
 	}
 
 	execName := e.resolveExecutorName(route.AgentName, gate.ExecutorType)
-	if e.plugins == nil {
+	plugins := e.currentPlugins()
+	if plugins == nil {
 		return nil, &stageExit{err: errcode.ErrExecutorFailed.
 			WithMsg("executor plugin host is not configured").
 			WithHint("initialize the kernel with a plugin host or register a builtin executor")}
 	}
-	execImpl, ok := e.plugins.ResolveExecutor(execName)
+	execImpl, ok := plugins.ResolveExecutor(execName)
 	if !ok {
 		return nil, &stageExit{err: errcode.ErrExecutorFailed.
 			WithMsg(fmt.Sprintf("executor %q is not registered", execName)).
@@ -943,14 +1364,15 @@ func (e *Engine) stageExecutor(ctx context.Context, p *dispatchPipeline) (sdk.Ex
 func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, untrusted string) string {
 	ev, meta, route := p.ev, p.meta, p.route
 	_ = ev
-	if kr := e.knowledgeRetriever(); kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled && e.cfg.Knowledge.Inject.IsEnabled() {
+	cfg := e.currentConfig()
+	if kr := e.knowledgeRetriever(); kr != nil && cfg != nil && cfg.Knowledge.Enabled && cfg.Knowledge.Inject.IsEnabled() {
 		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[guard.MetaVisionOCRText], untrusted)
 		if meta["intent"] == intake.IntentKBQA {
 			if pubHit, pubErr := kr.RetrieveForDispatch(
 				ctx,
 				kbQuery,
-				e.cfg.Knowledge.Inject.TopK,
-				e.cfg.Knowledge.Inject.MaxChars,
+				cfg.Knowledge.Inject.TopK,
+				cfg.Knowledge.Inject.MaxChars,
 				false,
 			); pubErr == nil && strings.TrimSpace(pubHit) != "" {
 				meta["kb_published_hit"] = guard.MetaFlagTrue
@@ -960,9 +1382,9 @@ func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, unt
 		retrieved, kbErr := kr.RetrieveForDispatch(
 			ctx,
 			kbQuery,
-			e.cfg.Knowledge.Inject.TopK,
-			e.cfg.Knowledge.Inject.MaxChars,
-			e.cfg.Knowledge.Inject.IncludeCuratedDrafts,
+			cfg.Knowledge.Inject.TopK,
+			cfg.Knowledge.Inject.MaxChars,
+			cfg.Knowledge.Inject.IncludeCuratedDrafts,
 		)
 		if kbErr != nil {
 			logger.Warn(ctx, "fail-open pre-dispatch knowledge retrieval failed",
@@ -993,7 +1415,7 @@ func (e *Engine) stormStage(ctx context.Context, p *dispatchPipeline, untrusted 
 		}
 	}
 	var coalesced bool
-	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesceWithHints(ev, route.AgentName, untrusted, meta, stormHints)
+	flight, isLeader, coalesced := e.stormCoalescer.AcquireOrCoalesceWithHintsContext(ctx, ev, route.AgentName, untrusted, meta, stormHints)
 	if coalesced && flight != nil {
 		if waitErr := flight.Wait(ctx); waitErr != nil {
 			return nil, false, &stageExit{err: waitErr}

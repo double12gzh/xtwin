@@ -1,28 +1,33 @@
 -- name: CreateApproval :exec
 INSERT INTO approvals (
 	id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-	channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', '', $11, $12, $13);
+	channel, thread_id, external_ref, decided_by, decided_at, request_id,
+	policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at,
+	created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', '', $11, $12, $13, $14, $15, $16, $17, $18);
 
 -- name: ListApprovalIDs :many
 SELECT id FROM approvals;
 
 -- name: GetApproval :one
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 WHERE id = $1;
 
 -- name: ListApprovals :many
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 ORDER BY created_at DESC, id DESC
 LIMIT $1;
 
 -- name: ListApprovalsByStatus :many
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 WHERE status = $1
 ORDER BY created_at DESC, id DESC

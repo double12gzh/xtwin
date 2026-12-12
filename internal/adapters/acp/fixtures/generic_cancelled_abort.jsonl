@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"generic-acp","version":"0.2.0"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-gen-006"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-gen-006","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Search workspace","kind":"search","status":"in_progress"}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}

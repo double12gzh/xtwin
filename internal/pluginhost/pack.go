@@ -22,6 +22,8 @@ type DeclarativePack struct {
 	SoulContent   string
 	SkillContents []string
 	AttachTo      []string
+	SHA256        string
+	AuditStatus   string
 }
 
 func loadDeclarativePack(m sdk.PluginManifest, wsRoot string) (DeclarativePack, error) {
@@ -147,6 +149,13 @@ func readPackFile(baseDir, relPath string, required bool) (string, error) {
 		return "", errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("failed reading pack file %q: %v", relPath, err)).Wrap(err)
 	}
 	return strings.TrimSpace(string(raw)), nil
+}
+
+// DeclarativePacks returns copies of all mounted L1 declarative packs.
+func (h *Host) DeclarativePacks() []DeclarativePack {
+	out := make([]DeclarativePack, len(h.packs))
+	copy(out, h.packs)
+	return out
 }
 
 // DeclarativeAgents exposes agents and routes contributed by loaded L1 declarative packs.

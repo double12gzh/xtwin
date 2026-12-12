@@ -25,19 +25,24 @@ type GateStore interface {
 
 // TaskPatch specifies optional non-empty metadata fields to update on an existing task.
 type TaskPatch struct {
-	AgentName     string
-	Status        string
-	Repo          string
-	PRNumber      int
-	PRURL         string
-	Worktree      string
-	SourceRef     string
-	ExternalID    string
-	HopCount      *int
-	CoderAgent    string
-	ReviewedBy    string
-	ReviewSHA     string
-	ReviewVerdict string
+	AgentName          string
+	Status             string
+	Repo               string
+	PRNumber           int
+	PRURL              string
+	Worktree           string
+	SourceRef          string
+	ExternalID         string
+	HopCount           *int
+	CoderAgent         string
+	ReviewedBy         string
+	ReviewSHA          string
+	ReviewVerdict      string
+	PolicyVersion      string
+	MandateBasisJSON   string
+	PausedAt           *string
+	PauseAccumulatedMS *int64
+	DeadlineAt         *string
 }
 
 // TaskHandoffRequest specifies parameters for an atomic multi-agent task handoff.
@@ -116,13 +121,17 @@ type UsageStore interface {
 	AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error)
 }
 
-// SessionStore persists conversation thread bindings for stateful CLI/executor sessions.
+// SessionStore persists conversation thread bindings, bounded multi-turn message history,
+// and rolling compaction summaries for stateful CLI/executor sessions.
 type SessionStore interface {
 	GetSession(ctx context.Context, sessionKey string) (AgentSession, bool, error)
 	UpsertSession(ctx context.Context, sess AgentSession) error
 	DeleteSession(ctx context.Context, sessionKey string) error
 	DeleteSessionsByThread(ctx context.Context, channel, threadID string) (int64, error)
 	ListSessions(ctx context.Context, limit int) ([]AgentSession, error)
+	GetSessionMemory(ctx context.Context, sessionKey string, limit int) (SessionMemory, error)
+	AppendSessionMessages(ctx context.Context, sessionKey string, msgs []SessionMessage, maxMessages int) error
+	CompactSessionMemory(ctx context.Context, sessionKey, summary string, keepFromID int64, compactedTurns int) error
 }
 
 // InboundDedupStore manages idempotent inbound event deduplication claims and TTL expiry.
@@ -153,6 +162,13 @@ type DeferredEventStore interface {
 	MarkDeferredReplayed(ctx context.Context, id string) error
 	IncrementDeferredAttempt(ctx context.Context, id, reason string) error
 	PruneExpiredDeferredEvents(ctx context.Context) (int64, error)
+}
+
+// DeferredBackoffStore is an optional capability implemented by stores supporting
+// per-event not_before_at rate-limit backoff scheduling on deferred_events.
+type DeferredBackoffStore interface {
+	ScheduleDeferredRetry(ctx context.Context, id, reason string, notBeforeAt time.Time) error
+	SetDeferredNotBefore(ctx context.Context, id string, notBeforeAt time.Time) error
 }
 
 // WebControlStore manages one-time Web Console login tickets and aggregated runtime metrics.
@@ -192,15 +208,17 @@ type KnowledgeStore interface {
 
 // Canonical real-time control-plane change event names emitted over ChangeNotifier (LISTEN/NOTIFY).
 const (
-	ChangeEventGateModeChanged      = "gate.mode_changed"
-	ChangeEventGatePausedChanged    = "gate.paused_changed"
-	ChangeEventGateExecutorChanged  = "gate.executor_changed"
-	ChangeEventGateRadarChanged     = "gate.radar_changed"
-	ChangeEventApprovalCreated      = "approval.created"
-	ChangeEventApprovalTransitioned = "approval.transitioned"
-	ChangeEventApprovalReopened     = "approval.reopened"
-	ChangeEventEffectReconciled     = "effect.reconciled"
-	ChangeEventDeferredEnqueued     = "deferred.enqueued"
+	ChangeEventGateModeChanged           = "gate.mode_changed"
+	ChangeEventGatePausedChanged         = "gate.paused_changed"
+	ChangeEventGateExecutorChanged       = "gate.executor_changed"
+	ChangeEventGateRadarChanged          = "gate.radar_changed"
+	ChangeEventApprovalCreated           = "approval.created"
+	ChangeEventApprovalTransitioned      = "approval.transitioned"
+	ChangeEventApprovalReopened          = "approval.reopened"
+	ChangeEventEffectReconciled          = "effect.reconciled"
+	ChangeEventDeferredEnqueued          = "deferred.enqueued"
+	ChangeEventStormFlightCompleted      = "coordination.storm_completed"
+	ChangeEventCoordinationLeaseReleased = "coordination.lease_released"
 )
 
 // ChangeNotification represents a lightweight real-time state change broadcast emitted
@@ -232,6 +250,92 @@ type DistributedDeferredClaimer interface {
 // scheduler instances never execute the same named background job concurrently.
 type DistributedJobLocker interface {
 	TryAcquireJobLock(ctx context.Context, jobName string) (release func(context.Context) error, acquired bool, err error)
+}
+
+// DistributedChannelLocker is an optional capability implemented by multi-node backends
+// (such as PostgreSQL via session-level pg_try_advisory_lock) so horizontally scaled
+// daemon replicas elect a single active consumer leader per ServeableChannel and fail over
+// automatically when the leader exits or loses its database session.
+type DistributedChannelLocker interface {
+	TryAcquireChannelLock(ctx context.Context, channelName string) (release func(context.Context) error, acquired bool, err error)
+}
+
+// DistributedChannelLockVerifier is an optional extension of DistributedChannelLocker
+// allowing the runtime HA supervisor to verify that the pinned advisory-lock session
+// remains healthy and step down promptly on database disconnect.
+type DistributedChannelLockVerifier interface {
+	VerifyChannelLock(ctx context.Context, channelName string) error
+}
+
+// CoordinationLeaseRequest specifies parameters for acquiring a cluster-wide bounded slot lease.
+type CoordinationLeaseRequest struct {
+	Scope             string
+	LeaseKey          string
+	HolderID          string
+	Tier              string // "interactive" | "background" | "background_poll"
+	Total             int
+	MaxBackground     int
+	MaxBackgroundPoll int
+	TTL               time.Duration
+}
+
+// CoordinationLeaseCounts summarizes currently active non-expired leases in a scope.
+type CoordinationLeaseCounts struct {
+	Total          int
+	Background     int
+	BackgroundPoll int
+}
+
+// BudgetLeaseStore is an optional multi-node capability for enforcing bounded slot budgets
+// across horizontally scaled replicas using TTL-backed leases.
+type BudgetLeaseStore interface {
+	TryAcquireCoordinationLease(ctx context.Context, req CoordinationLeaseRequest) (acquired bool, err error)
+	RenewCoordinationLease(ctx context.Context, scope, leaseKey string, ttl time.Duration) (bool, error)
+	ReleaseCoordinationLease(ctx context.Context, scope, leaseKey string) error
+	CountCoordinationLeases(ctx context.Context, scope string) (CoordinationLeaseCounts, error)
+}
+
+// StormFlightRecord persists an active or completed distributed storm coalescing flight.
+type StormFlightRecord struct {
+	FlightID         string    `json:"flight_id"`
+	BucketKey        string    `json:"bucket_key"`
+	LeaderJSON       string    `json:"leader_json"`
+	SignatureJSON    string    `json:"signature_json"`
+	ParticipantsJSON string    `json:"participants_json"`
+	Completed        bool      `json:"completed"`
+	ResultJSON       string    `json:"result_json"`
+	Reply            string    `json:"reply"`
+	ErrorText        string    `json:"error_text"`
+	StartedAt        time.Time `json:"started_at"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+// StormFlightStore is an optional multi-node capability for sharing storm-coalescing
+// leader flights across horizontally scaled replicas.
+type StormFlightStore interface {
+	AcquireOrJoinStormFlight(
+		ctx context.Context,
+		bucketKey string,
+		now time.Time,
+		candidate StormFlightRecord,
+		participantJSON string,
+		matchFn func(existingSignatureJSON string) bool,
+	) (record StormFlightRecord, isLeader bool, coalesced bool, err error)
+	CompleteStormFlight(
+		ctx context.Context,
+		flightID string,
+		bucketKey string,
+		finalizeFn func(participantsJSON string) (resultJSON, reply, errText string, err error),
+	) (StormFlightRecord, error)
+	GetStormFlight(ctx context.Context, flightID string) (StormFlightRecord, bool, error)
+	ListActiveStormFlights(ctx context.Context, bucketKey string, now time.Time) ([]StormFlightRecord, error)
+}
+
+// CoordinationStore combines optional multi-node coordination capabilities for
+// distributed subprocess budgets and cross-replica storm coalescing.
+type CoordinationStore interface {
+	BudgetLeaseStore
+	StormFlightStore
 }
 
 // BackupResult summarizes one online local SQLite backup and retention pruning pass.
@@ -279,9 +383,33 @@ type AwaitingClueStore interface {
 	PruneExpiredAwaitingClues(ctx context.Context, now time.Time) (int64, error)
 }
 
+// ThreadSubscriptionStore manages persistent thread-to-task subscription bindings
+// (`owner` vs `context_only`) and permanent human `/stop` revocations.
+type ThreadSubscriptionStore interface {
+	UpsertThreadSubscription(ctx context.Context, sub ThreadSubscription) (ThreadSubscription, error)
+	GetThreadSubscription(ctx context.Context, channel, threadID, taskID string) (ThreadSubscription, bool, error)
+	ListThreadSubscriptions(ctx context.Context, channel, threadID string) ([]ThreadSubscription, error)
+	ListThreadSubscriptionsByTask(ctx context.Context, taskID string) ([]ThreadSubscription, error)
+	StopThreadSubscriptions(ctx context.Context, channel, threadID, taskID string) (int64, error)
+	DeleteThreadSubscription(ctx context.Context, channel, threadID, taskID string) (int64, error)
+}
+
 // TaskReviewStore manages persisted three-state task review verdict records.
 type TaskReviewStore interface {
 	ListTaskReviews(ctx context.Context, taskID string, limit int) ([]TaskReview, error)
+}
+
+// PauseLifecycleStore is an optional capability implemented by stores that record
+// pause timestamps and shift active task, approval, and scheduled deadlines upon resume.
+type PauseLifecycleStore interface {
+	SetPausedAt(ctx context.Context, paused bool, actor string, at time.Time) (GateState, error)
+}
+
+// DeadlineExpiryStore is an optional capability implemented by stores supporting
+// deterministic expiry scanning for tasks and approvals with deadlines.
+type DeadlineExpiryStore interface {
+	ExpireOverdueTasks(ctx context.Context, now time.Time) (int64, error)
+	ExpireOverdueApprovals(ctx context.Context, now time.Time) (int64, error)
 }
 
 // TaskSearchMatch pairs a matched Task with its relevance score (BM25 on SQLite, ts_rank_cd on PostgreSQL).
@@ -340,6 +468,7 @@ type Repository interface {
 	CausalTraceStore
 	ScheduledActionStore
 	AwaitingClueStore
+	ThreadSubscriptionStore
 }
 
 // IsNil reports whether a store interface value is nil or holds a typed nil pointer.
@@ -361,4 +490,7 @@ var (
 	_ LocalBackupable      = (*Store)(nil)
 	_ TaskReviewStore      = (*Store)(nil)
 	_ TaskAuditSearchStore = (*Store)(nil)
+	_ PauseLifecycleStore  = (*Store)(nil)
+	_ DeadlineExpiryStore  = (*Store)(nil)
+	_ DeferredBackoffStore = (*Store)(nil)
 )

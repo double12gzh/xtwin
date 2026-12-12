@@ -5,13 +5,34 @@
 package sqlcgen
 
 type AgentSession struct {
-	SessionKey string
-	Executor   string
-	AgentName  string
-	SessionID  string
-	Cwd        string
-	TurnCount  int64
-	UpdatedAt  string
+	SessionKey       string
+	Executor         string
+	AgentName        string
+	SessionID        string
+	Cwd              string
+	TurnCount        int64
+	UpdatedAt        string
+	InstructionsHash string
+}
+
+type AgentSessionMessage struct {
+	ID            int64
+	SessionKey    string
+	Role          string
+	Content       string
+	Name          string
+	ToolCallID    string
+	ToolCallsJson string
+	CharCount     int64
+	TokenEstimate int64
+	CreatedAt     string
+}
+
+type AgentSessionSummary struct {
+	SessionKey     string
+	Summary        string
+	CompactedTurns int64
+	UpdatedAt      string
 }
 
 type AlertCooldown struct {
@@ -21,21 +42,26 @@ type AlertCooldown struct {
 }
 
 type Approval struct {
-	ID                string
-	Kind              string
-	Status            string
-	TargetAgent       string
-	Subject           string
-	PayloadJson       string
-	TargetFingerprint string
-	Channel           string
-	ThreadID          string
-	ExternalRef       string
-	DecidedBy         string
-	DecidedAt         string
-	RequestID         string
-	CreatedAt         string
-	UpdatedAt         string
+	ID                 string
+	Kind               string
+	Status             string
+	TargetAgent        string
+	Subject            string
+	PayloadJson        string
+	TargetFingerprint  string
+	Channel            string
+	ThreadID           string
+	ExternalRef        string
+	DecidedBy          string
+	DecidedAt          string
+	RequestID          string
+	CreatedAt          string
+	UpdatedAt          string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	ExpiresAt          string
 }
 
 type AuditLog struct {
@@ -87,6 +113,7 @@ type DeferredEvent struct {
 	ExpiresAt       string
 	ReplayedAt      string
 	CreatedAt       string
+	NotBeforeAt     string
 }
 
 type Effect struct {
@@ -114,6 +141,7 @@ type GateState struct {
 	RadarMode    string
 	UpdatedAt    string
 	UpdatedBy    string
+	PausedAt     string
 }
 
 type InboundDedup struct {
@@ -221,25 +249,30 @@ type SyncCursor struct {
 }
 
 type Task struct {
-	ID            string
-	Title         string
-	AgentName     string
-	Status        string
-	Channel       string
-	ExternalID    string
-	RequestID     string
-	Repo          string
-	PrNumber      int64
-	PrUrl         string
-	Worktree      string
-	SourceRef     string
-	HopCount      int64
-	CoderAgent    string
-	ReviewedBy    string
-	ReviewSha     string
-	CreatedAt     string
-	UpdatedAt     string
-	ReviewVerdict string
+	ID                 string
+	Title              string
+	AgentName          string
+	Status             string
+	Channel            string
+	ExternalID         string
+	RequestID          string
+	Repo               string
+	PrNumber           int64
+	PrUrl              string
+	Worktree           string
+	SourceRef          string
+	HopCount           int64
+	CoderAgent         string
+	ReviewedBy         string
+	ReviewSha          string
+	CreatedAt          string
+	UpdatedAt          string
+	ReviewVerdict      string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	DeadlineAt         string
 }
 
 type TaskReview struct {
@@ -259,6 +292,17 @@ type TasksFt struct {
 	AgentTok string
 	RepoTok  string
 	MetaTok  string
+}
+
+type ThreadSubscription struct {
+	Channel        string
+	ThreadID       string
+	TaskID         string
+	Role           string
+	AgentName      string
+	StoppedByHuman int64
+	CreatedAt      string
+	UpdatedAt      string
 }
 
 type UsageLog struct {

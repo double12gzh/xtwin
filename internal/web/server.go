@@ -15,9 +15,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -55,10 +57,13 @@ const (
 	routeV1Deferred         = "/api/v1/deferred"
 	routeV1ScheduledActions = "/api/v1/scheduled-actions"
 	routeV1Tasks            = "/api/v1/tasks"
+	routeV1Attention        = "/api/v1/attention"
 	routeV1KBSearch         = "/api/v1/kb/search"
 	routeV1KBSync           = "/api/v1/kb/sync"
 	routeV1KBLint           = "/api/v1/kb/lint"
 	routeV1KBDrafts         = "/api/v1/kb/drafts"
+	routeV1RuntimeDrain     = "/api/v1/runtime/drain"
+	routeV1RuntimeReload    = "/api/v1/runtime/reload"
 	jsonKeyVaultID          = "vault_id"
 	queryParamVault         = "vault"
 
@@ -96,22 +101,52 @@ type ServerStore interface {
 	store.CausalTraceStore
 }
 
+// DrainTriggerRequest carries parsed parameters from POST /api/v1/runtime/drain.
+type DrainTriggerRequest struct {
+	Reason         string
+	DrainTimeout   time.Duration
+	ExitOnComplete bool
+	Actor          string
+}
+
+// RuntimeReloadResult summarizes the outcome of POST /api/v1/runtime/reload.
+type RuntimeReloadResult struct {
+	Workspace             string `json:"workspace"`
+	ReloadedAt            string `json:"reloaded_at"`
+	PluginCount           int    `json:"plugin_count"`
+	PackCount             int    `json:"pack_count"`
+	AgentCount            int    `json:"agent_count"`
+	PolicyChanged         bool   `json:"policy_changed"`
+	PreviousPolicyVersion string `json:"previous_policy_version,omitempty"`
+	PolicyVersion         string `json:"policy_version,omitempty"`
+	AffectedTasks         int    `json:"affected_tasks,omitempty"`
+	PreservedChannels     int    `json:"preserved_channels"`
+}
+
 // Options bundles runtime dependencies injected into the embedded Web Console server.
 type Options struct {
-	Addr         string
-	AuthTokenEnv string
-	Config       *config.Config
-	Store        ServerStore
-	Host         *pluginhost.Host
-	Engine       *kernel.Engine
-	Dispatcher   *execrt.IngressDispatcher
-	Tools        sdk.ToolProvider
-	Scheduler    *scheduler.Runner
+	Addr           string
+	AuthTokenEnv   string
+	Config         *config.Config
+	Store          ServerStore
+	Host           *pluginhost.Host
+	Engine         kernel.ControlPlaneEngine
+	Dispatcher     *execrt.IngressDispatcher
+	Tools          sdk.ToolProvider
+	Scheduler      *scheduler.Runner
+	OnDrainTrigger func(req DrainTriggerRequest)
+	OnReload       func(ctx context.Context) (RuntimeReloadResult, error)
+}
+
+type webRuntimeSnapshot struct {
+	cfg  *config.Config
+	host *pluginhost.Host
 }
 
 // Server exposes the embedded Web UI and structured JSON control-plane API.
 type Server struct {
 	opts             Options
+	snapshot         atomic.Pointer[webRuntimeSnapshot]
 	addr             string
 	authToken        string
 	isLoopback       bool
@@ -132,7 +167,7 @@ type Server struct {
 // New constructs a validated Web Console Server.
 // Non-loopback bind addresses strictly require an auth token via auth_token_env to prevent accidental public exposure.
 func New(opts Options) (*Server, error) {
-	if opts.Config == nil || store.IsNil(opts.Store) || opts.Engine == nil {
+	if opts.Config == nil || store.IsNil(opts.Store) || isNilInterface(opts.Engine) {
 		return nil, errcode.ErrConfigInvalid.WithMsg("web server requires config, store, and engine")
 	}
 	addr := strings.TrimSpace(opts.Addr)
@@ -203,8 +238,44 @@ func New(opts Options) (*Server, error) {
 		eventsHub:     eventsHub,
 		httpRequests:  make(map[httpMetricKey]int64),
 	}
+	s.snapshot.Store(&webRuntimeSnapshot{
+		cfg:  opts.Config,
+		host: opts.Host,
+	})
 	s.handler = s.buildRouter()
 	return s, nil
+}
+
+// UpdateRuntimeSnapshot atomically swaps the Server's active config and plugin host snapshot
+// across a runtime hot reload without dropping active HTTP or SSE connections.
+func (s *Server) UpdateRuntimeSnapshot(cfg *config.Config, host *pluginhost.Host) {
+	if s == nil {
+		return
+	}
+	s.snapshot.Store(&webRuntimeSnapshot{
+		cfg:  cfg,
+		host: host,
+	})
+}
+
+func (s *Server) currentConfig() *config.Config {
+	if s == nil {
+		return nil
+	}
+	if snap := s.snapshot.Load(); snap != nil && snap.cfg != nil {
+		return snap.cfg
+	}
+	return s.opts.Config
+}
+
+func (s *Server) currentHost() *pluginhost.Host {
+	if s == nil {
+		return nil
+	}
+	if snap := s.snapshot.Load(); snap != nil && snap.host != nil {
+		return snap.host
+	}
+	return s.opts.Host
 }
 
 // Addr returns the resolved listen address.
@@ -312,6 +383,7 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET "+routeV1ScheduledActions, s.handleScheduledActionsList)
 	apiMux.HandleFunc("POST /api/v1/scheduled-actions/{id}/cancel", s.handleScheduledActionCancel)
 	apiMux.HandleFunc("GET "+routeV1Tasks, s.handleTasksList)
+	apiMux.HandleFunc("GET "+routeV1Attention, s.handleAttentionList)
 	apiMux.HandleFunc("POST "+routeV1KBSearch, s.handleKBSearch)
 	apiMux.HandleFunc("POST "+routeV1KBSync, s.handleKBSync)
 	apiMux.HandleFunc("GET "+routeV1KBLint, s.handleKBLint)
@@ -319,6 +391,9 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/why/{ref}", s.handleWhyTrace)
 	apiMux.HandleFunc("POST /api/v1/route/dry-run", s.handleRouteDryRun)
 	apiMux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
+	apiMux.HandleFunc("GET "+routeV1RuntimeDrain, s.handleRuntimeDrainGet)
+	apiMux.HandleFunc("POST "+routeV1RuntimeDrain, s.handleRuntimeDrainPost)
+	apiMux.HandleFunc("POST "+routeV1RuntimeReload, s.handleRuntimeReloadPost)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 
@@ -393,7 +468,7 @@ func httpStatusForError(err error) int {
 			return http.StatusNotFound
 		case ec.Code == errcode.ErrEffectUncertain.Code || ec.Code == errcode.ErrFingerprintMismatch.Code:
 			return http.StatusConflict
-		case ec.Code == errcode.ErrEffectRejected.Code:
+		case ec.Code == errcode.ErrEffectRejected.Code || ec.Code == errcode.ErrPluginInvalid.Code:
 			return http.StatusUnprocessableEntity
 		}
 	}
@@ -424,4 +499,17 @@ func (w *statusCaptureWriter) Write(p []byte) (int, error) {
 		w.status = http.StatusOK
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }

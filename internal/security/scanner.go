@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
@@ -107,6 +108,14 @@ type Report struct {
 type ScanOptions struct {
 	WithLLM bool
 	LLM     LLMReviewOptions
+}
+
+// LoadGateResult summarizes a fast Stage 1+2 static security gate check executed during plugin loading.
+type LoadGateResult struct {
+	Allowed     bool      `json:"allowed"`
+	Report      Report    `json:"report"`
+	Redlines    []Finding `json:"redlines,omitempty"`
+	BlockReason string    `json:"block_reason,omitempty"`
 }
 
 const (
@@ -323,6 +332,9 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 
 		stats.FilesScanned++
 		role := classifyFileRole(relPath, d.Mode())
+		if pathUni := guard.DetectInvisibleUnicode(relPath); pathUni.HasAny() {
+			findings = append(findings, newInvisibleUnicodeFinding(relPath, role, 0, relPath, "file path", pathUni))
+		}
 		text := string(raw)
 		files = append(files, scannedFile{relPath: relPath, role: role, content: text})
 		findings = append(findings, scanContent(relPath, role, text)...)
@@ -405,19 +417,78 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 	return report, nil
 }
 
+// EvaluateLoadGate executes a lightweight 0-LLM static security check (Stage 1 + Stage 2)
+// against targetPath and rejects redline or high-risk payloads with actionable remediation hints.
+func EvaluateLoadGate(ctx context.Context, targetPath string) (LoadGateResult, error) {
+	report, err := Scan(ctx, targetPath, ScanOptions{WithLLM: false})
+	if err != nil {
+		return LoadGateResult{}, err
+	}
+	var redlines []Finding
+	for _, f := range report.Findings {
+		if f.Redline {
+			redlines = append(redlines, f)
+		}
+	}
+	if report.Verdict == VerdictHighRisk || len(redlines) > 0 {
+		reason := formatLoadGateBlockReason(targetPath, report, redlines)
+		gateErr := errcode.ErrSecurityHighRisk.
+			WithMsg(reason).
+			WithHint(fmt.Sprintf("inspect with 'xtwin security scan %s', remediate redline findings, and re-lock via 'xtwin plugin lock'", targetPath))
+		return LoadGateResult{
+			Allowed:     false,
+			Report:      report,
+			Redlines:    redlines,
+			BlockReason: reason,
+		}, gateErr
+	}
+	return LoadGateResult{
+		Allowed: true,
+		Report:  report,
+	}, nil
+}
+
+func formatLoadGateBlockReason(targetPath string, report Report, redlines []Finding) string {
+	if len(redlines) == 0 {
+		return fmt.Sprintf("load-time security gate blocked %s (verdict=%s, risk_score=%d)", targetPath, report.Verdict, report.RiskScore)
+	}
+	limit := len(redlines)
+	if limit > 3 {
+		limit = 3
+	}
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		f := redlines[i]
+		loc := f.File
+		if f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+		}
+		parts = append(parts, fmt.Sprintf("%s@%s", f.RuleID, loc))
+	}
+	extra := ""
+	if len(redlines) > limit {
+		extra = fmt.Sprintf(" (+%d more)", len(redlines)-limit)
+	}
+	return fmt.Sprintf("load-time security gate detected redline violation(s) in %s: %s%s", targetPath, strings.Join(parts, ", "), extra)
+}
+
 func scanContent(relPath string, role FileRole, content string) []Finding {
 	var hits []Finding
 	lines := strings.Split(content, "\n")
 	for idx, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		if uniRep := guard.DetectInvisibleUnicode(line); uniRep.HasAny() {
+			hits = append(hits, newInvisibleUnicodeFinding(relPath, role, idx+1, line, "content", uniRep))
+		}
+		cleanLine := guard.SanitizeInvisibleUnicode(line)
+		trimmed := strings.TrimSpace(cleanLine)
 		if trimmed == "" {
 			continue
 		}
 		for _, rule := range staticRules {
-			if !rule.pattern.MatchString(line) {
+			if !rule.pattern.MatchString(cleanLine) {
 				continue
 			}
-			if rule.filter != nil && !rule.filter(line) {
+			if rule.filter != nil && !rule.filter(cleanLine) {
 				continue
 			}
 			hits = append(hits, Finding{
@@ -435,6 +506,33 @@ func scanContent(relPath string, role FileRole, content string) []Finding {
 		}
 	}
 	return hits
+}
+
+func newInvisibleUnicodeFinding(relPath string, role FileRole, line int, rawText, target string, rep guard.InvisibleUnicodeReport) Finding {
+	var parts []string
+	if rep.BidiCount > 0 {
+		parts = append(parts, fmt.Sprintf("bidi_control=%d", rep.BidiCount))
+	}
+	if rep.TagCount > 0 {
+		parts = append(parts, fmt.Sprintf("unicode_tag=%d", rep.TagCount))
+	}
+	if rep.ZeroWidthCount > 0 {
+		parts = append(parts, fmt.Sprintf("zero_width=%d", rep.ZeroWidthCount))
+	}
+	escaped := strings.TrimSpace(guard.EscapeInvisibleUnicode(rawText))
+	return Finding{
+		RuleID:           "PI02",
+		Category:         "unicode_obfuscation",
+		OriginalSeverity: SeverityCritical,
+		Severity:         SeverityCritical,
+		Redline:          true,
+		File:             relPath,
+		FileRole:         role,
+		Line:             line,
+		Snippet:          truncateSnippet(escaped),
+		Message: fmt.Sprintf("hidden invisible or bidirectional Unicode control payload in %s (%s; codepoints=%s)",
+			target, strings.Join(parts, ", "), strings.Join(rep.CodePoints, ", ")),
+	}
 }
 
 func applyStage2Denoise(f *Finding) {
@@ -596,7 +694,7 @@ func shouldSkipDir(name string) bool {
 
 func isVCSOrCacheDir(name string) bool {
 	switch name {
-	case ".git", ".worktrees", "__pycache__":
+	case ".git", ".worktrees", "__pycache__", ".plugin-snapshots":
 		return true
 	default:
 		return false

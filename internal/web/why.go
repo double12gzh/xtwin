@@ -72,12 +72,13 @@ func (s *Server) handleRouteDryRun(w http.ResponseWriter, r *http.Request) {
 		Metadata: meta,
 	}
 
-	cfgCopy := *s.opts.Config
+	cfg := s.currentConfig()
+	cfgCopy := *cfg
 	var classifier intake.IntentClassifier
 	if req.LiveClassifier && cfgCopy.Admission.Classifier.Enabled {
 		classifier = intake.NewHTTPIntentClassifier(cfgCopy.Admission.Classifier)
 	}
-	res, err := intake.EvaluateRouteDryRun(ctx, cfgCopy, s.opts.Engine.Router(), s.opts.Host, classifier, ev)
+	res, err := intake.EvaluateRouteDryRun(ctx, cfgCopy, s.opts.Engine.Router(), s.currentHost(), classifier, ev)
 	if err != nil {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return

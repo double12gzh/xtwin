@@ -15,6 +15,41 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
+func channelAsInteractive(ch sdk.Channel) (sdk.InteractiveChannel, bool) {
+	if !sdk.ResolveChannelCapabilities(ch).SupportsInteractiveCards {
+		return nil, false
+	}
+	ic, ok := ch.(sdk.InteractiveChannel)
+	return ic, ok
+}
+
+func resolveChannelCallbackToken(ch sdk.Channel, externalRef, threadID string) string {
+	tok := strings.TrimSpace(externalRef)
+	if tok == "" || !sdk.ResolveChannelCapabilities(ch).SupportsCardRef {
+		return tok
+	}
+	if ref, ok := ch.(sdk.CardRefChannel); ok {
+		return ref.ResolveCallbackRef(tok, strings.TrimSpace(threadID))
+	}
+	return tok
+}
+
+func channelAsOwnerDM(ch sdk.Channel) (sdk.OwnerDMChannel, bool) {
+	if !sdk.ResolveChannelCapabilities(ch).SupportsOwnerDM {
+		return nil, false
+	}
+	dm, ok := ch.(sdk.OwnerDMChannel)
+	return dm, ok
+}
+
+func channelAsCommentReply(ch sdk.Channel) (sdk.CommentReplyChannel, bool) {
+	if !sdk.ResolveChannelCapabilities(ch).SupportsCommentReplies {
+		return nil, false
+	}
+	crc, ok := ch.(sdk.CommentReplyChannel)
+	return crc, ok
+}
+
 func (e *Engine) sendApprovalCardWithOutbox(ctx context.Context, targetCh sdk.InteractiveChannel, threadID string, card sdk.ApprovalCard) (string, error) {
 	if e.outbox == nil {
 		return targetCh.SendApprovalCard(ctx, threadID, card)
@@ -74,9 +109,10 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 
 	var targetCh sdk.InteractiveChannel
 	targetThread := strings.TrimSpace(ev.ThreadID)
-	if cp, ok := e.plugins.(ChannelProvider); ok && cp != nil {
+	cfg := e.currentConfig()
+	if cp, ok := e.currentPlugins().(ChannelProvider); ok && cp != nil {
 		for _, ch := range cp.Channels() {
-			ic, isIC := ch.(sdk.InteractiveChannel)
+			ic, isIC := channelAsInteractive(ch)
 			if !isIC {
 				continue
 			}
@@ -90,7 +126,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 		}
 	}
 	if targetCh == nil {
-		if ctxCh, isIC := sourceChannelFromContext(ctx).(sdk.InteractiveChannel); isIC {
+		if ctxCh, isIC := channelAsInteractive(sourceChannelFromContext(ctx)); isIC {
 			targetCh = ctxCh
 		}
 	}
@@ -105,8 +141,8 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			delete(cardMeta, "event_type")
 		} else if targetCh.Name() != ev.Channel || targetThread == "" {
 			targetThread = ""
-			if len(e.cfg.Gate.OwnerIDs) > 0 {
-				targetThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+			if cfg != nil && len(cfg.Gate.OwnerIDs) > 0 {
+				targetThread = strings.TrimSpace(cfg.Gate.OwnerIDs[0])
 			}
 		}
 		var metaArg map[string]string
@@ -121,6 +157,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			Summary:    guard.TruncateRunes(summary, 400),
 			Question:   payload.Question,
 			Options:    payload.Options,
+			Attention:  AttentionFromApproval(apr, confirmURL),
 			Metadata:   metaArg,
 		})
 		if err != nil {
@@ -145,8 +182,12 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	if plainThread == "" {
 		return
 	}
+	replyPrefix := ""
+	if cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+	}
 	lines := []string{
-		fmt.Sprintf("%s Approval Pending | %s", e.cfg.Identity.ReplyPrefix, apr.ID),
+		fmt.Sprintf("%s Approval Pending | %s", replyPrefix, apr.ID),
 		fmt.Sprintf("Subject: %s (%s)", apr.Subject, apr.TargetAgent),
 	}
 	if strings.TrimSpace(payload.Question) != "" {
@@ -199,14 +240,11 @@ func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Appro
 	if ch == nil {
 		return
 	}
-	ic, ok := ch.(sdk.InteractiveChannel)
+	ic, ok := channelAsInteractive(ch)
 	if !ok {
 		return
 	}
-	tok := strings.TrimSpace(apr.ExternalRef)
-	if ref, ok := ch.(sdk.CardRefChannel); ok {
-		tok = ref.ResolveCallbackRef(tok, strings.TrimSpace(apr.ThreadID))
-	}
+	tok := resolveChannelCallbackToken(ch, apr.ExternalRef, apr.ThreadID)
 	if err := ic.UpdateCallbackCard(ctx, tok, outcome, actorID); err != nil {
 		logger.Warn(ctx, "failed updating interactive callback card after /edit",
 			zap.String("approval_id", apr.ID),

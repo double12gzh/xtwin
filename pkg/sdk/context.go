@@ -2,6 +2,8 @@ package sdk
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"sync"
 )
@@ -105,4 +107,45 @@ func AcquireSubprocess(ctx context.Context) (func(), error) {
 		return noop, nil
 	}
 	return sync.OnceFunc(rel), nil
+}
+
+type instructionsHashContextKey struct{}
+
+// NormalizeInstructions canonicalizes system instructions by normalizing line endings
+// and trimming surrounding whitespace before computing a session invalidation hash.
+func NormalizeInstructions(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(s)
+}
+
+// ComputeInstructionsHash returns the deterministic lowercase SHA-256 hex digest
+// of normalized system instructions.
+func ComputeInstructionsHash(systemPrompt string) string {
+	norm := NormalizeInstructions(systemPrompt)
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:])
+}
+
+// WithInstructionsHash returns a derived context carrying the normalized system instructions hash.
+func WithInstructionsHash(ctx context.Context, hash string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(hash)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, instructionsHashContextKey{}, trimmed)
+}
+
+// InstructionsHashFromContext extracts the normalized system instructions hash from ctx, or "" if unset.
+func InstructionsHashFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(instructionsHashContextKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }

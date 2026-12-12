@@ -4,14 +4,39 @@
 
 package sqlcgen
 
+import (
+	"time"
+)
+
 type AgentSession struct {
-	SessionKey string
-	Executor   string
-	AgentName  string
-	SessionID  string
-	Cwd        string
-	TurnCount  int32
-	UpdatedAt  string
+	SessionKey       string
+	Executor         string
+	AgentName        string
+	SessionID        string
+	Cwd              string
+	TurnCount        int32
+	UpdatedAt        string
+	InstructionsHash string
+}
+
+type AgentSessionMessage struct {
+	ID            int64
+	SessionKey    string
+	Role          string
+	Content       string
+	Name          string
+	ToolCallID    string
+	ToolCallsJson string
+	CharCount     int32
+	TokenEstimate int32
+	CreatedAt     string
+}
+
+type AgentSessionSummary struct {
+	SessionKey     string
+	Summary        string
+	CompactedTurns int32
+	UpdatedAt      string
 }
 
 type AlertCooldown struct {
@@ -21,21 +46,26 @@ type AlertCooldown struct {
 }
 
 type Approval struct {
-	ID                string
-	Kind              string
-	Status            string
-	TargetAgent       string
-	Subject           string
-	PayloadJson       string
-	TargetFingerprint string
-	Channel           string
-	ThreadID          string
-	ExternalRef       string
-	DecidedBy         string
-	DecidedAt         string
-	RequestID         string
-	CreatedAt         string
-	UpdatedAt         string
+	ID                 string
+	Kind               string
+	Status             string
+	TargetAgent        string
+	Subject            string
+	PayloadJson        string
+	TargetFingerprint  string
+	Channel            string
+	ThreadID           string
+	ExternalRef        string
+	DecidedBy          string
+	DecidedAt          string
+	RequestID          string
+	CreatedAt          string
+	UpdatedAt          string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	ExpiresAt          string
 }
 
 type AuditLog struct {
@@ -76,6 +106,29 @@ type AwaitingClue struct {
 	UpdatedAt        string
 }
 
+type CoordinationLease struct {
+	Scope     string
+	LeaseKey  string
+	HolderID  string
+	Tier      string
+	ExpiresAt time.Time
+	CreatedAt time.Time
+}
+
+type CoordinationStormFlight struct {
+	FlightID         string
+	BucketKey        string
+	LeaderJson       string
+	SigJson          string
+	ParticipantsJson string
+	Completed        bool
+	ResultJson       string
+	Reply            string
+	ErrorText        string
+	StartedAt        time.Time
+	ExpiresAt        time.Time
+}
+
 type DeferredEvent struct {
 	ID              string
 	Source          string
@@ -89,6 +142,7 @@ type DeferredEvent struct {
 	LeaseUntil      string
 	MaxAttempts     int32
 	Status          string
+	NotBeforeAt     string
 }
 
 type Effect struct {
@@ -116,6 +170,7 @@ type GateState struct {
 	RadarMode    string
 	UpdatedAt    string
 	UpdatedBy    string
+	PausedAt     string
 }
 
 type InboundDedup struct {
@@ -229,25 +284,30 @@ type SyncCursor struct {
 }
 
 type Task struct {
-	ID            string
-	Title         string
-	AgentName     string
-	Status        string
-	Channel       string
-	ExternalID    string
-	RequestID     string
-	Repo          string
-	PrNumber      int32
-	PrUrl         string
-	Worktree      string
-	SourceRef     string
-	CreatedAt     string
-	UpdatedAt     string
-	HopCount      int32
-	CoderAgent    string
-	ReviewedBy    string
-	ReviewSha     string
-	ReviewVerdict string
+	ID                 string
+	Title              string
+	AgentName          string
+	Status             string
+	Channel            string
+	ExternalID         string
+	RequestID          string
+	Repo               string
+	PrNumber           int32
+	PrUrl              string
+	Worktree           string
+	SourceRef          string
+	CreatedAt          string
+	UpdatedAt          string
+	HopCount           int32
+	CoderAgent         string
+	ReviewedBy         string
+	ReviewSha          string
+	ReviewVerdict      string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	DeadlineAt         string
 }
 
 type TaskReview struct {
@@ -268,6 +328,17 @@ type TasksFt struct {
 	RepoTok   string
 	MetaTok   string
 	SearchTsv interface{}
+}
+
+type ThreadSubscription struct {
+	Channel        string
+	ThreadID       string
+	TaskID         string
+	Role           string
+	AgentName      string
+	StoppedByHuman int32
+	CreatedAt      string
+	UpdatedAt      string
 }
 
 type UsageLog struct {

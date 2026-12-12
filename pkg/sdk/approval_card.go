@@ -52,6 +52,7 @@ type ApprovalCardView struct {
 	OriginalText string
 	ConfirmURL   string
 	Options      []string
+	Attention    *Attention
 	Actions      []ApprovalCardAction
 }
 
@@ -80,6 +81,7 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 		}
 		view.Theme = ApprovalCardThemeOrange
 	}
+	att := card.Attention.Normalize()
 	view.Question = strings.TrimSpace(card.Question)
 	if card.Metadata != nil {
 		if view.Question == "" {
@@ -91,10 +93,47 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 			view.OriginalText = strings.TrimSpace(card.Metadata["original_text"])
 		}
 	}
-	for _, raw := range card.Options {
+	if view.Question == "" && att != nil {
+		view.Question = att.Question
+	}
+	if view.ConfirmURL == "" && att != nil {
+		view.ConfirmURL = att.ActionURL
+	}
+	rawOptions := card.Options
+	if len(rawOptions) == 0 && att != nil {
+		rawOptions = att.Options
+	}
+	for _, raw := range rawOptions {
 		if opt := strings.TrimSpace(raw); opt != "" {
 			view.Options = append(view.Options, opt)
 		}
+	}
+	if att != nil || view.Question != "" || len(view.Options) > 0 {
+		derived := Attention{
+			Kind:      AttentionKindApproval,
+			Question:  view.Question,
+			Options:   append([]string(nil), view.Options...),
+			ActionURL: view.ConfirmURL,
+			RefID:     view.IDValue,
+		}
+		if att != nil {
+			if att.Kind != "" {
+				derived.Kind = att.Kind
+			}
+			if derived.Question == "" {
+				derived.Question = att.Question
+			}
+			derived.Detail = att.Detail
+			derived.Default = att.Default
+			derived.Urgency = att.Urgency
+			if derived.ActionURL == "" {
+				derived.ActionURL = att.ActionURL
+			}
+			if att.RefID != "" {
+				derived.RefID = att.RefID
+			}
+		}
+		view.Attention = derived.Normalize()
 	}
 	view.Actions = buildApprovalCardActions(view, draft)
 	return view

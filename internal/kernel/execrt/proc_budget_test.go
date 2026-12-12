@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func TestSubprocessBudgetBackgroundPollCapAndCrossProcessFlock(t *testing.T) {
@@ -134,4 +137,70 @@ func TestCrossProcessLockHelperProcess(t *testing.T) {
 	}
 	rel()
 	os.Exit(0)
+}
+
+func TestHumanPriorityEventClassificationAndSubprocessPromotion(t *testing.T) {
+	automatedCases := []sdk.Event{
+		{Kind: "trigger", Channel: "webhook", ActorID: "webhook:github", ThreadID: "webhook:ci", Metadata: map[string]string{"webhook_source": "github", "followup_task_id": "T-1"}},
+		{Kind: "tracker_row", Channel: "feishu_base", ActorID: "tracker_watcher", Metadata: map[string]string{sdk.MetaKeyReplyTo: "om_1"}},
+		{Kind: sdk.EventKindTrackerReport, Channel: "feishu_base", ActorID: "tracker_watcher"},
+		{Kind: "trigger", Channel: "cli", Metadata: map[string]string{"scheduled_action_id": "SA-1"}},
+		{Kind: "message", Channel: "feishu", ActorID: "u-1", ThreadID: "oc_new", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup}},
+		{Kind: "message", Channel: "feishu", ActorID: "u-1", ThreadID: "oc_new", Metadata: map[string]string{"force_new_task": "true", "followup_task_id": "T-1"}},
+	}
+	for i, ev := range automatedCases {
+		if IsHumanPriorityEvent(ev) {
+			t.Errorf("case %d (%+v): expected IsHumanPriorityEvent=false", i, ev)
+		}
+	}
+
+	humanCases := []sdk.Event{
+		{Kind: "action", Channel: "feishu", ThreadID: "oc_1"},
+		{Kind: "message", Channel: "feishu", ThreadID: "dm:owner", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect}},
+		{Kind: "message", Channel: "cli", ThreadID: "local"},
+		{Kind: "message", Channel: "web", ThreadID: "web-1"},
+		{Kind: "message", Channel: "feishu", ThreadID: "oc_grp", Metadata: map[string]string{"followup_task_id": "T-10"}},
+		{Kind: "message", Channel: "dingtalk", ThreadID: "cid_grp", Metadata: map[string]string{"followup_external_id": "ext-1"}},
+		{Kind: "message", Channel: "feishu", ThreadID: "oc_grp", Metadata: map[string]string{sdk.MetaKeyReplyTo: "om_root"}},
+		{Kind: "message", Channel: "feishu", ThreadID: "oc_grp", Metadata: map[string]string{sdk.MetaKeyRootMessageID: "om_root"}},
+		{Kind: "message", Channel: "telegram", ThreadID: "tg_grp", Metadata: map[string]string{sdk.MetaKeyQuotedText: "previous output"}},
+	}
+	for i, ev := range humanCases {
+		if !IsHumanPriorityEvent(ev) {
+			t.Errorf("human case %d (%+v): expected IsHumanPriorityEvent=true", i, ev)
+		}
+	}
+
+	replayCtx := guard.WithDeferredReplay(WithHumanPriority(context.Background(), true))
+	if IsHumanPriorityContext(replayCtx) {
+		t.Fatal("expected deferred replay context never to qualify as human priority")
+	}
+
+	b := NewSubprocessBudget(3, 1) // 2 background + 1 reserved interactive
+	ctx := context.Background()
+	r1, err := b.Acquire(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := b.Acquire(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1()
+	defer r2()
+
+	shortBg, cancelBg := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelBg()
+	if _, err := b.Acquire(shortBg, false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected 3rd background Acquire to block, got %v", err)
+	}
+
+	// Human-priority context is promoted to reserved interactive capacity even if interactive=false was passed.
+	hpCtx, cancelHP := context.WithTimeout(WithHumanPriority(ctx, true), 200*time.Millisecond)
+	defer cancelHP()
+	hpRel, err := b.Acquire(hpCtx, false)
+	if err != nil {
+		t.Fatalf("expected human-priority context to acquire reserved interactive slot, got %v", err)
+	}
+	hpRel()
 }

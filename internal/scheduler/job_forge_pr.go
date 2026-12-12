@@ -40,15 +40,16 @@ type ReconcilerStore interface {
 // against GitHub/GitCode/GitLab, archives merged/closed PRs, auto-closes linked issues under
 // dual-condition (MR merged AND local task done), and syncs trackers silently (`no_wake: true`).
 type ForgePRReconcilerJob struct {
-	cfg          *config.Config
-	store        ReconcilerStore
-	trackers     []sdk.Tracker
-	channels     []sdk.Channel
-	interval     time.Duration
-	fetcher      PRFetcher
-	forgeFactory func(config.RepoConfig) (sdk.Forge, error)
-	issueForge   sdk.IssueForge
-	curator      ResolvedTaskCurator
+	cfg           *config.Config
+	store         ReconcilerStore
+	trackers      []sdk.Tracker
+	channels      []sdk.Channel
+	interval      time.Duration
+	fetcher       PRFetcher
+	forgeFactory  func(config.RepoConfig) (sdk.Forge, error)
+	forgeResolver func(string) (sdk.Forge, bool)
+	issueForge    sdk.IssueForge
+	curator       ResolvedTaskCurator
 }
 
 // NewForgePRReconcilerJob builds the 0-Token Forge PR reconciliation job.
@@ -78,6 +79,14 @@ func (j *ForgePRReconcilerJob) SetChannels(channels []sdk.Channel) {
 		return
 	}
 	j.channels = channels
+}
+
+// SetForgeResolver attaches a plugin host resolver so L2/L3 mounted Forges participate in PR reconciliation.
+func (j *ForgePRReconcilerJob) SetForgeResolver(fn func(string) (sdk.Forge, bool)) {
+	if j == nil {
+		return
+	}
+	j.forgeResolver = fn
 }
 
 // Name returns "forge_pr_reconciler".
@@ -520,6 +529,13 @@ func (j *ForgePRReconcilerJob) resolveIssueForge(repoCfg config.RepoConfig) (sdk
 func (j *ForgePRReconcilerJob) buildForge(repoCfg config.RepoConfig) (sdk.Forge, error) {
 	if j.forgeFactory != nil {
 		return j.forgeFactory(repoCfg)
+	}
+	if j.forgeResolver != nil {
+		if key := strings.ToLower(strings.TrimSpace(repoCfg.Forge)); key != "" {
+			if fg, ok := j.forgeResolver(key); ok {
+				return fg, nil
+			}
+		}
 	}
 	return forge.ForRepo(repoCfg)
 }

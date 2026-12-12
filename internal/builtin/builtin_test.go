@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -569,4 +572,438 @@ func TestOpenAIExecutorToolOutputUTF8SafeTruncation(t *testing.T) {
 	if !utf8.ValidString(mapped.Error()) || strings.Contains(mapped.Error(), "\ufffd") {
 		t.Fatalf("mapUpstreamHTTPError produced invalid UTF-8: %q", mapped.Error())
 	}
+}
+
+func TestOpenAIExecutorMultiTurnSessionMemoryAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", "AUTO", "openai")
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var (
+		mu       sync.Mutex
+		requests []chatCompletionReq
+		replyIdx int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatCompletionReq
+		if decErr := json.NewDecoder(r.Body).Decode(&req); decErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, req)
+		replyIdx++
+		n := replyIdx
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": fmt.Sprintf("cmpl-%d", n),
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": fmt.Sprintf("reply-%d", n)}},
+			},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		Executor: config.ExecutorConfig{
+			Type:       "openai",
+			Model:      "gpt-4o-mini",
+			BaseURL:    srv.URL,
+			Timeout:    "5s",
+			SessionTTL: "1h",
+		},
+	}
+	ex := NewOpenAIExecutorWithSessions(cfg, nil, st)
+
+	// Turn 1 in thread A.
+	res1, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:        "r1",
+		Channel:          "feishu",
+		ThreadID:         "th-A",
+		AgentName:        "assistant",
+		SystemPrompt:     "Persona v1",
+		UntrustedContent: "Remember alpha=123",
+		RenderedPrompt:   "fenced(Remember alpha=123)",
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if res1.Output != "reply-1" || res1.Metadata["session_key"] != "openai:feishu:th-A:assistant" {
+		t.Fatalf("unexpected Turn 1 result: %#v", res1)
+	}
+
+	// Turn 2 in thread A receives Turn 1 history.
+	res2, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:        "r2",
+		Channel:          "feishu",
+		ThreadID:         "th-A",
+		AgentName:        "assistant",
+		SystemPrompt:     "Persona v1",
+		UntrustedContent: "What is alpha?",
+		RenderedPrompt:   "fenced(What is alpha?)",
+	})
+	if err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if res2.Output != "reply-2" {
+		t.Fatalf("unexpected Turn 2 output: %q", res2.Output)
+	}
+
+	// Turn in thread B is isolated from thread A.
+	_, err = ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "r-b",
+		Channel:        "feishu",
+		ThreadID:       "th-B",
+		AgentName:      "assistant",
+		SystemPrompt:   "Persona v1",
+		RenderedPrompt: "Hi from B",
+	})
+	if err != nil {
+		t.Fatalf("Thread B failed: %v", err)
+	}
+
+	// Empty ThreadID stays stateless (does not touch or load sessions).
+	_, err = ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "r-stateless",
+		AgentName:      "assistant",
+		SystemPrompt:   "Persona v1",
+		RenderedPrompt: "One-shot",
+	})
+	if err != nil {
+		t.Fatalf("Stateless call failed: %v", err)
+	}
+
+	// Changing SystemPrompt invalidates thread A session via instructions_hash mismatch.
+	resRot, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:        "r3",
+		Channel:          "feishu",
+		ThreadID:         "th-A",
+		AgentName:        "assistant",
+		SystemPrompt:     "Persona v2",
+		UntrustedContent: "New persona check",
+		RenderedPrompt:   "fenced(New persona check)",
+	})
+	if err != nil {
+		t.Fatalf("Rotated turn failed: %v", err)
+	}
+	if resRot.Metadata["session_rotated"] != "true" {
+		t.Fatalf("expected session_rotated=true on instructions_hash change, got %#v", resRot.Metadata)
+	}
+
+	// Expire thread B manually via stale UpdatedAt and verify TTL invalidation.
+	if upErr := st.UpsertSession(ctx, store.AgentSession{
+		SessionKey:       "openai:feishu:th-B:assistant",
+		Executor:         "openai",
+		AgentName:        "assistant",
+		SessionID:        "cmpl-3",
+		InstructionsHash: sdk.ComputeInstructionsHash("Persona v1"),
+		UpdatedAt:        time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+	}); upErr != nil {
+		t.Fatalf("seed expired session failed: %v", upErr)
+	}
+	resExp, err := ex.Execute(ctx, sdk.DispatchRequest{
+		RequestID:      "r-b-exp",
+		Channel:        "feishu",
+		ThreadID:       "th-B",
+		AgentName:      "assistant",
+		SystemPrompt:   "Persona v1",
+		RenderedPrompt: "After expiry",
+	})
+	if err != nil {
+		t.Fatalf("Expired turn failed: %v", err)
+	}
+	if resExp.Metadata["session_expired"] != "true" {
+		t.Fatalf("expected session_expired=true after TTL expiry, got %#v", resExp.Metadata)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 6 {
+		t.Fatalf("expected 6 HTTP requests, got %d", len(requests))
+	}
+	// Request 2 (thread A turn 2): [system, user1(untrusted), assistant1, user2(rendered)]
+	req2 := requests[1].Messages
+	if len(req2) != 4 || req2[0].Content != "Persona v1" || req2[1].Content != "Remember alpha=123" || req2[2].Content != "reply-1" || req2[3].Content != "fenced(What is alpha?)" {
+		t.Fatalf("unexpected Turn 2 messages: %#v", req2)
+	}
+	// Request 3 (thread B): [system, userB]
+	if len(requests[2].Messages) != 2 {
+		t.Fatalf("expected isolated thread B to have 2 messages, got %#v", requests[2].Messages)
+	}
+	// Request 5 (thread A after instructions_hash rotation): [system(v2), user3]
+	if len(requests[4].Messages) != 2 || requests[4].Messages[0].Content != "Persona v2" {
+		t.Fatalf("expected rotated thread A to clear prior history, got %#v", requests[4].Messages)
+	}
+	// Request 6 (thread B after TTL expiry): [system(v1), userAfterExpiry]
+	if len(requests[5].Messages) != 2 || requests[5].Messages[1].Content != "After expiry" {
+		t.Fatalf("expected expired thread B to clear prior history, got %#v", requests[5].Messages)
+	}
+}
+
+func TestOpenAIExecutorRollingCompactionDeterministicAndLLM(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deterministic compaction keeps summary bounded and preserves recent turns", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir(), "T", "AUTO", "openai")
+		if err != nil {
+			t.Fatalf("store.Open failed: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var (
+			mu       sync.Mutex
+			requests []chatCompletionReq
+			turn     int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req chatCompletionReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			requests = append(requests, req)
+			turn++
+			n := turn
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": fmt.Sprintf("det-%d", n),
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": fmt.Sprintf("ack-%d:%s", n, strings.Repeat("x", 60))}},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		cfg := &config.Config{
+			Executor: config.ExecutorConfig{
+				Type:                      "openai",
+				Model:                     "gpt-4o-mini",
+				BaseURL:                   srv.URL,
+				Timeout:                   "5s",
+				SessionMaxMessages:        10,
+				SessionKeepRecentMessages: 2,
+				SessionHistoryCharBudget:  260,
+				SessionHistoryTokenBudget: 1000,
+				SessionCompactionMode:     "deterministic",
+			},
+		}
+		ex := NewOpenAIExecutorWithSessions(cfg, nil, st)
+
+		var sawCompacted bool
+		for i := 1; i <= 4; i++ {
+			res, execErr := ex.Execute(ctx, sdk.DispatchRequest{
+				RequestID:      fmt.Sprintf("det-r%d", i),
+				Channel:        "cli",
+				ThreadID:       "th-det",
+				AgentName:      "assistant",
+				SystemPrompt:   "Base prompt",
+				RenderedPrompt: fmt.Sprintf("question-%d %s", i, strings.Repeat("y", 50)),
+			})
+			if execErr != nil {
+				t.Fatalf("turn %d failed: %v", i, execErr)
+			}
+			if res.Metadata["session_compacted"] == "true" {
+				sawCompacted = true
+			}
+		}
+		if !sawCompacted {
+			t.Fatal("expected deterministic compaction to trigger across 4 turns")
+		}
+
+		// Deterministic compaction must make zero extra LLM requests (4 turns -> 4 HTTP calls).
+		mu.Lock()
+		reqCount := len(requests)
+		lastReq := requests[reqCount-1]
+		mu.Unlock()
+		if reqCount != 4 {
+			t.Fatalf("expected exactly 4 HTTP requests in deterministic compaction mode, got %d", reqCount)
+		}
+		if len(lastReq.Messages) == 0 || !strings.Contains(lastReq.Messages[0].Content, rollingSummaryHeader) {
+			t.Fatalf("expected rolling summary injected into system prompt on turn 4, got %#v", lastReq.Messages)
+		}
+
+		mem, memErr := st.GetSessionMemory(ctx, "openai:cli:th-det:assistant", 50)
+		if memErr != nil {
+			t.Fatalf("GetSessionMemory failed: %v", memErr)
+		}
+		if mem.Summary == "" || mem.CompactedTurns == 0 || len(mem.Messages) != 2 {
+			t.Fatalf("expected rolling summary + 2 recent messages, got summary=%q compactedTurns=%d msgs=%d",
+				mem.Summary, mem.CompactedTurns, len(mem.Messages))
+		}
+	})
+
+	t.Run("llm compaction summarizes and falls back deterministically on error", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir(), "T", "AUTO", "openai")
+		if err != nil {
+			t.Fatalf("store.Open failed: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var (
+			mu             sync.Mutex
+			failCompaction bool
+			compactionHits int
+			turn           int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req chatCompletionReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			isCompaction := len(req.Messages) > 0 && req.Messages[0].Content == sessionCompactionSystemMsg
+
+			mu.Lock()
+			if isCompaction {
+				compactionHits++
+				shouldFail := failCompaction
+				mu.Unlock()
+				if shouldFail {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":"compaction overloaded"}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "sum-1",
+					"choices": []map[string]any{
+						{"message": map[string]any{"role": "assistant", "content": "LLM summary: user set goal Z"}},
+					},
+					"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+				})
+				return
+			}
+			turn++
+			n := turn
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": fmt.Sprintf("llm-%d", n),
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": fmt.Sprintf("ans-%d:%s", n, strings.Repeat("a", 70))}},
+				},
+				"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50},
+			})
+		}))
+		defer srv.Close()
+
+		cfg := &config.Config{
+			Executor: config.ExecutorConfig{
+				Type:                      "openai",
+				Model:                     "gpt-4o-mini",
+				BaseURL:                   srv.URL,
+				Timeout:                   "5s",
+				SessionMaxMessages:        10,
+				SessionKeepRecentMessages: 2,
+				SessionHistoryCharBudget:  180,
+				SessionHistoryTokenBudget: 1000,
+				SessionCompactionMode:     "auto",
+			},
+		}
+		ex := NewOpenAIExecutorWithSessions(cfg, nil, st)
+
+		// Turn 1 & Turn 2 trigger LLM compaction on Turn 2.
+		for i := 1; i <= 2; i++ {
+			res, execErr := ex.Execute(ctx, sdk.DispatchRequest{
+				RequestID:      fmt.Sprintf("llm-r%d", i),
+				Channel:        "feishu",
+				ThreadID:       "th-llm",
+				AgentName:      "assistant",
+				RenderedPrompt: fmt.Sprintf("goal Z item %d %s", i, strings.Repeat("b", 40)),
+			})
+			if execErr != nil {
+				t.Fatalf("turn %d failed: %v", i, execErr)
+			}
+			if i == 2 && (res.Metadata["session_compacted"] != "true" || res.Usage.TotalTokens != 80) {
+				t.Fatalf("expected LLM compaction + aggregated usage 80 on turn 2, got meta=%#v usage=%#v", res.Metadata, res.Usage)
+			}
+		}
+		mem, err := st.GetSessionMemory(ctx, "openai:feishu:th-llm:assistant", 20)
+		if err != nil || mem.Summary != "LLM summary: user set goal Z" {
+			t.Fatalf("expected LLM rolling summary persisted, got mem=%+v err=%v", mem, err)
+		}
+
+		// Turn 3 with failing compaction endpoint must gracefully fall back to deterministic summary.
+		mu.Lock()
+		failCompaction = true
+		mu.Unlock()
+		res3, err := ex.Execute(ctx, sdk.DispatchRequest{
+			RequestID:      "llm-r3",
+			Channel:        "feishu",
+			ThreadID:       "th-llm",
+			AgentName:      "assistant",
+			RenderedPrompt: "next step " + strings.Repeat("c", 60),
+		})
+		if err != nil {
+			t.Fatalf("turn 3 with compaction fallback failed: %v", err)
+		}
+		if res3.Metadata["session_compacted"] != "true" {
+			t.Fatalf("expected fallback compaction on turn 3, got %#v", res3.Metadata)
+		}
+		memAfterFallback, err := st.GetSessionMemory(ctx, "openai:feishu:th-llm:assistant", 20)
+		if err != nil || !strings.Contains(memAfterFallback.Summary, "LLM summary: user set goal Z") || !strings.Contains(memAfterFallback.Summary, "USER:") {
+			t.Fatalf("expected fallback deterministic summary to merge prior LLM summary and compacted turns, got %+v err=%v", memAfterFallback, err)
+		}
+		mu.Lock()
+		hits := compactionHits
+		mu.Unlock()
+		if hits != 2 {
+			t.Fatalf("expected 2 compaction attempts, got %d", hits)
+		}
+	})
+}
+
+func TestOpenAIExecutorConcurrentSessionsRaceSafe(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", "AUTO", "openai")
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "race-1",
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "ok"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	ex := NewOpenAIExecutorWithSessions(&config.Config{
+		Executor: config.ExecutorConfig{
+			Type:                  "openai",
+			Model:                 "gpt-4o-mini",
+			BaseURL:               srv.URL,
+			Timeout:               "5s",
+			SessionCompactionMode: "deterministic",
+		},
+	}, nil, st)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			th := "th-shared"
+			if idx%2 == 1 {
+				th = "th-other"
+			}
+			_, execErr := ex.Execute(ctx, sdk.DispatchRequest{
+				RequestID:      fmt.Sprintf("race-%d", idx),
+				Channel:        "cli",
+				ThreadID:       th,
+				AgentName:      "assistant",
+				RenderedPrompt: fmt.Sprintf("msg-%d", idx),
+			})
+			if execErr != nil {
+				t.Errorf("concurrent Execute %d failed: %v", idx, execErr)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

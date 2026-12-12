@@ -58,6 +58,7 @@ type Executor struct {
 
 var (
 	_ sdk.Executor            = (*Executor)(nil)
+	_ sdk.CapabilityExecutor  = (*Executor)(nil)
 	_ sdk.SessionOrchestrator = (*Executor)(nil)
 	_ sdk.WatchableTracker    = (*Executor)(nil)
 )
@@ -112,6 +113,14 @@ func (e *Executor) withFallbackLimiter(ctx context.Context) context.Context {
 
 // Name returns "multica".
 func (e *Executor) Name() string { return adapterName }
+
+// Capabilities declares the runtime capabilities supported by the Multica Executor.
+func (e *Executor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		RequiresSubprocess: true,
+		AsyncDispatch:      true,
+	}
+}
 
 // Execute resolves the target agent UUID before any write, creates a Multica Issue carrying
 // the fenced Markdown prompt, and returns an AsyncPending dispatch result with ExternalID.

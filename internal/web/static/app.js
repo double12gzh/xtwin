@@ -1,14 +1,27 @@
 (() => {
   const I18N = {
     zh: {
+      nav_inbox: "待办收件箱",
       nav_chat: "对话与总览",
+      nav_tasks: "任务与定时",
       nav_approvals: "审批队列",
+      nav_why: "因果链 (Why)",
+      nav_route: "路由沙盒",
       nav_reliability: "可靠性 / Outbox",
       nav_knowledge: "知识库 / KB",
       nav_usage: "Token 预算",
       nav_security: "安全审计",
       nav_doctor: "健康与巡检",
       nav_audit: "审计日志",
+      inbox_title: "待人决策收件箱 (Attention Inbox)",
+      inbox_open_chat: "打开对话",
+      inbox_all_clear: "当前无待人工决策项，所有核心链路健康运行。",
+      sse_feed_title: "实时事件流 (SSE /api/v1/events/stream)",
+      tasks_title: "任务看板 (Tasks)",
+      scheduled_title: "定时调度动作 (Scheduled Actions)",
+      why_title: "因果链追踪时间线 (Why Trace)",
+      why_trace_btn: "追踪",
+      route_title: "路由与准入零副作用沙盒 (Route Dry-Run)",
       btn_token: "令牌",
       btn_refresh: "刷新",
       btn_send: "发送",
@@ -50,16 +63,31 @@
       pause: "暂停",
       resume: "恢复",
       dry_run: "演练 (Dry-Run)",
+      why_btn: "Why?",
+      cancel_action: "取消调度",
     },
     en: {
+      nav_inbox: "Action Inbox",
       nav_chat: "Overview & Chat",
+      nav_tasks: "Tasks & Schedule",
       nav_approvals: "Approvals",
+      nav_why: "Why Timeline",
+      nav_route: "Route Sandbox",
       nav_reliability: "Reliability / Outbox",
       nav_knowledge: "Knowledge Base",
       nav_usage: "Token Budget",
       nav_security: "Security Audit",
       nav_doctor: "Doctor & Jobs",
       nav_audit: "Audit Trail",
+      inbox_title: "Attention / Action Inbox",
+      inbox_open_chat: "Open Chat",
+      inbox_all_clear: "All clear — zero items awaiting human decision.",
+      sse_feed_title: "Live Event Stream (SSE /api/v1/events/stream)",
+      tasks_title: "Tasks Board",
+      scheduled_title: "Scheduled Actions",
+      why_title: "Why Causal Timeline",
+      why_trace_btn: "Trace",
+      route_title: "Route & Admission Sandbox (Dry-Run)",
       btn_token: "Token",
       btn_refresh: "Refresh",
       btn_send: "Send",
@@ -101,18 +129,23 @@
       pause: "Pause",
       resume: "Resume",
       dry_run: "Dry-Run",
+      why_btn: "Why?",
+      cancel_action: "Cancel",
     },
   };
 
   let lang = localStorage.getItem("xtwin_lang") || "zh";
-  let activeTab = "chat";
+  let activeTab = "inbox";
   let currentPaused = false;
   let defaultPluginsDir = "";
   let realtimeEnabled = false;
   let sseSource = null;
   let sseFetchAbort = null;
   let sseRefreshTimer = null;
+  let sseRecentEvents = [];
   let reconcilingEffectId = "";
+  let latestOverview = null;
+  let latestBudgetText = "$0.00";
 
   const $ = (id) => document.getElementById(id);
 
@@ -179,9 +212,9 @@
 
   function pillClass(state) {
     const s = String(state || "").toLowerCase();
-    if (["healthy", "safe", "passed", "ok", "approved", "resolved_by_owner", "succeeded", "published", "promoted"].includes(s)) return "pill pill-ok";
-    if (["warning", "attention_required", "pending", "pending_approval", "pending_review", "deferred", "uncertain", "unknown", "running", "draft", "stale"].includes(s)) return "pill pill-warn";
-    if (["danger", "high_risk", "critical", "high", "rejected", "denied", "blocked", "error", "dropped", "expired_note", "broken_wikilink"].includes(s)) return "pill pill-danger";
+    if (["healthy", "safe", "passed", "ok", "approved", "resolved_by_owner", "succeeded", "published", "promoted", "done", "closed", "consumed", "allow"].includes(s)) return "pill pill-ok";
+    if (["warning", "attention_required", "pending", "pending_approval", "pending_review", "deferred", "uncertain", "unknown", "running", "draft", "stale", "awaiting_answer", "in_progress", "observe_shadow"].includes(s)) return "pill pill-warn";
+    if (["danger", "high_risk", "critical", "high", "rejected", "denied", "blocked", "error", "dropped", "expired_note", "broken_wikilink", "failed", "dead_letter", "cancelled", "ignore"].includes(s)) return "pill pill-danger";
     return "pill";
   }
 
@@ -209,8 +242,66 @@
     return node;
   }
 
+  function updateSSEBadge(state, label) {
+    const pill = $("sse-status-pill");
+    if (!pill) return;
+    pill.textContent = label || `SSE: ${state}`;
+    pill.className = state === "live" ? "pill pill-ok" : state === "connecting" ? "pill pill-warn" : "pill";
+  }
+
+  function recordSSEEvent(rawData) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch (_) {
+      parsed = { event: "xtwin_change", target: String(rawData || "").trim() };
+    }
+    const ts = formatLocalTime(parsed.timestamp || new Date().toISOString());
+    const summary = `${ts} · ${parsed.event || "change"} · ${parsed.target || "-"} (${parsed.actor || "system"})`;
+    sseRecentEvents.unshift(summary);
+    if (sseRecentEvents.length > 20) sseRecentEvents.length = 20;
+    const lastEl = $("sse-last-event");
+    if (lastEl) lastEl.textContent = summary;
+    const logEl = $("sse-events-log");
+    if (logEl) {
+      clearEl(logEl);
+      sseRecentEvents.forEach((line) => logEl.appendChild(el("div", "mono muted", line)));
+    }
+  }
+
+  function inspectWhy(ref) {
+    const target = String(ref || "").trim();
+    if (!target) return;
+    $("why-ref-input").value = target;
+    switchTab("why");
+    runWhyLookup(target).catch((e) => showError(e.message));
+  }
+
+  function updateHealthyFold(totalAttention) {
+    const pill = $("healthy-state-pill");
+    const textEl = $("healthy-summary-text");
+    const ov = latestOverview || {};
+    const agents = Array.isArray(ov.agents) ? ov.agents.length : 0;
+    const mode = (ov.gate && ov.gate.mode) || "AUTO";
+    const execType = ov.executor_type || "echo";
+    const paused = !!(ov.gate && ov.gate.paused);
+    const sseLabel = realtimeEnabled ? "SSE: live" : "SSE: stand-by";
+    if (totalAttention > 0) {
+      pill.textContent = `${totalAttention} attention`;
+      pill.className = "pill pill-warn";
+    } else if (paused) {
+      pill.textContent = "paused";
+      pill.className = "pill pill-warn";
+    } else {
+      pill.textContent = "healthy";
+      pill.className = "pill pill-ok";
+    }
+    textEl.textContent = `Gate=${mode} · Executor=${execType} · Agents=${agents} · Budget=${latestBudgetText} · ${sseLabel}`;
+  }
+
   async function loadOverview() {
     const data = await api("/api/overview");
+    latestOverview = data;
     $("ws-name").textContent = data.workspace || "-";
     $("meta-preset").textContent = data.preset || "-";
     $("meta-version").textContent = (data.version && data.version.version) || "dev";
@@ -254,9 +345,10 @@
     if (data.realtime_events) {
       realtimeEnabled = true;
       ensureRealtimeStream();
-    } else if (realtimeEnabled) {
+    } else {
       realtimeEnabled = false;
       closeRealtimeStream();
+      updateSSEBadge("stand-by", "SSE: stand-by");
     }
     if (!$("sec-path").value && defaultPluginsDir) {
       $("sec-path").placeholder = defaultPluginsDir;
@@ -299,6 +391,419 @@
       };
       chips.appendChild(b);
     });
+
+    const sampleChips = $("route-sample-chips");
+    if (sampleChips) {
+      clearEl(sampleChips);
+      const samples = [
+        { label: "pure ack", channel: "feishu", chat_type: "group", text: "收到谢谢" },
+        { label: "group /status", channel: "feishu", chat_type: "group", text: "/status" },
+      ];
+      if (agents.length > 0 && agents[0].route_prefix) {
+        samples.unshift({
+          label: `group ${agents[0].route_prefix}`,
+          channel: "feishu",
+          chat_type: "group",
+          text: `${agents[0].route_prefix} check service health`,
+        });
+      }
+      samples.forEach((sm) => {
+        const b = el("button", "chip", sm.label);
+        b.type = "button";
+        b.onclick = () => {
+          $("route-channel").value = sm.channel;
+          $("route-chat-type").value = sm.chat_type;
+          $("route-text").value = sm.text;
+          $("route-dryrun-form").requestSubmit();
+        };
+        sampleChips.appendChild(b);
+      });
+    }
+    updateHealthyFold(Number($("inbox-total-pill").textContent || 0));
+  }
+
+  function renderAttentionApprovalControls(item, bodyWrap) {
+    const apr = item.approval;
+    const att = item.attention || {};
+    let draftEditor = null;
+    let optionSelect = null;
+    let origDraft = "";
+    let options = Array.isArray(att.options) ? att.options : [];
+    if (apr && apr.payload_json) {
+      try {
+        const parsed = JSON.parse(apr.payload_json);
+        if (!options.length && parsed && Array.isArray(parsed.options)) {
+          options = parsed.options;
+        }
+        if (apr.kind === "draft_reply" && parsed && typeof parsed.draft_reply === "string") {
+          origDraft = parsed.draft_reply;
+          draftEditor = el("textarea", "input", "");
+          draftEditor.rows = 3;
+          draftEditor.value = origDraft;
+          bodyWrap.appendChild(draftEditor);
+        }
+      } catch (_) {
+        // Ignore malformed payload_json.
+      }
+    }
+    if (options.length > 0) {
+      optionSelect = el("select", "select select-sm");
+      options.forEach((opt) => {
+        const o = el("option", "", String(opt));
+        o.value = String(opt);
+        optionSelect.appendChild(o);
+      });
+      if (att.default) optionSelect.value = att.default;
+      bodyWrap.appendChild(optionSelect);
+    }
+    if (!apr || apr.status !== "pending") return null;
+
+    const actions = el("div", "row-gap");
+    const specs = apr.kind === "draft_reply"
+      ? [
+          { act: "send_draft_reply", label: "Send Reply", cls: "btn btn-ok btn-sm" },
+          { act: "convert_draft_to_task", label: "Convert to Task", cls: "btn btn-secondary btn-sm" },
+          { act: "ignore_draft", label: "Ignore", cls: "btn btn-danger btn-sm" },
+        ]
+      : [
+          { act: "approve", label: "Approve", cls: "btn btn-ok btn-sm" },
+          { act: "defer", label: "Defer", cls: "btn btn-secondary btn-sm" },
+          { act: "reject", label: "Reject", cls: "btn btn-danger btn-sm" },
+        ];
+    specs.forEach((spec) => {
+      const btn = el("button", spec.cls, spec.label);
+      btn.type = "button";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          showError("");
+          const body = { action: spec.act };
+          if (spec.act === "send_draft_reply" && draftEditor && draftEditor.value !== origDraft) {
+            body.edited_draft_reply = draftEditor.value;
+          }
+          if (optionSelect && optionSelect.value) {
+            body.selected_option = optionSelect.value;
+          }
+          await api(`/api/approvals/${encodeURIComponent(apr.id)}/decide`, {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          await refreshAll();
+        } catch (e) {
+          btn.disabled = false;
+          showError(e.message);
+        }
+      };
+      actions.appendChild(btn);
+    });
+    if (att.action_url && isSafeDeepLink(att.action_url)) {
+      const link = el("a", "btn btn-ghost btn-sm", "Confirm URL");
+      link.href = att.action_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      actions.appendChild(link);
+    }
+    return actions;
+  }
+
+  async function loadAttentionInbox() {
+    const data = await api("/api/v1/attention?limit=50");
+    const items = Array.isArray(data.items) ? data.items : [];
+    const counts = data.counts || {};
+    const total = Number(data.count || items.length || 0);
+
+    $("inbox-total-pill").textContent = String(total);
+    $("inbox-total-pill").className = total > 0 ? "pill pill-warn" : "pill pill-ok";
+    const navBadge = $("nav-inbox-badge");
+    if (total > 0) {
+      navBadge.textContent = String(total);
+      navBadge.classList.remove("hidden");
+    } else {
+      navBadge.classList.add("hidden");
+    }
+
+    const countsEl = $("inbox-counts");
+    clearEl(countsEl);
+    [
+      ["approvals", counts.approvals || 0],
+      ["effects", counts.uncertain_effects || 0],
+      ["deferred", counts.deferred || 0],
+      ["tasks", counts.tasks || 0],
+      ["scheduled_failed", counts.scheduled_failed || 0],
+    ].forEach(([label, val]) => {
+      if (val > 0) {
+        countsEl.appendChild(el("span", "pill pill-warn", `${label}: ${val}`));
+      }
+    });
+
+    const list = $("inbox-list");
+    clearEl(list);
+    if (!items.length) {
+      list.appendChild(el("div", "subcard muted", t("inbox_all_clear")));
+      updateHealthyFold(0);
+      return;
+    }
+
+    items.forEach((item) => {
+      const att = item.attention || {};
+      const high = att.urgency === "high" || item.priority === 1;
+      const card = el("div", high ? "attention-card attention-card-high" : "attention-card");
+
+      const head = el("div", "attention-head");
+      const leftTags = el("div", "row-gap");
+      leftTags.appendChild(el("span", "pill pill-accent", String(item.category || "item").toUpperCase()));
+      leftTags.appendChild(el("span", "mono", item.id));
+      leftTags.appendChild(el("span", pillClass(item.status), item.status || "-"));
+      if (item.agent_name) leftTags.appendChild(el("span", "pill", item.agent_name));
+      if (item.channel) leftTags.appendChild(el("span", "pill", item.channel));
+      if (att.urgency === "high") leftTags.appendChild(el("span", "pill pill-danger", "high"));
+      head.appendChild(leftTags);
+
+      const rightBtns = el("div", "row-gap");
+      if (item.why_ref) {
+        const whyBtn = el("button", "btn btn-ghost btn-sm", t("why_btn"));
+        whyBtn.type = "button";
+        whyBtn.onclick = () => inspectWhy(item.why_ref);
+        rightBtns.appendChild(whyBtn);
+      }
+      head.appendChild(rightBtns);
+      card.appendChild(head);
+
+      if (att.question) {
+        card.appendChild(el("div", "attention-question", att.question));
+      } else if (item.title) {
+        card.appendChild(el("div", "attention-question", item.title));
+      }
+      if (att.detail) {
+        card.appendChild(el("div", "attention-detail", att.detail));
+      }
+
+      if (item.category === "approval") {
+        const actBar = renderAttentionApprovalControls(item, card);
+        if (actBar) card.appendChild(actBar);
+      } else if (item.category === "effect" && item.effect) {
+        const actBar = el("div", "row-gap");
+        const recBtn = el("button", "btn btn-secondary btn-sm", t("reconcile_btn"));
+        recBtn.type = "button";
+        recBtn.onclick = () => openReconcileModal(item.effect);
+        actBar.appendChild(recBtn);
+        card.appendChild(actBar);
+      } else if (item.category === "deferred") {
+        const actBar = el("div", "row-gap");
+        const dryBtn = el("button", "btn btn-secondary btn-sm", t("dry_run"));
+        dryBtn.type = "button";
+        dryBtn.onclick = async () => {
+          await runDeferredReplay(true);
+          await loadAttentionInbox();
+        };
+        const repBtn = el("button", "btn btn-primary btn-sm", t("rel_replay_now"));
+        repBtn.type = "button";
+        repBtn.onclick = async () => {
+          await runDeferredReplay(false);
+          await loadAttentionInbox();
+        };
+        actBar.appendChild(dryBtn);
+        actBar.appendChild(repBtn);
+        card.appendChild(actBar);
+      }
+      list.appendChild(card);
+    });
+    updateHealthyFold(total);
+  }
+
+  async function loadTasksAndScheduled() {
+    const taskStatus = $("tasks-filter").value;
+    const saStatus = $("scheduled-filter").value;
+    const taskQS = taskStatus ? `?status=${encodeURIComponent(taskStatus)}&limit=100` : "?limit=100";
+    const saQS = saStatus ? `?status=${encodeURIComponent(saStatus)}&limit=100` : "?limit=100";
+
+    const [tasksRes, saRes] = await Promise.all([
+      api("/api/v1/tasks" + taskQS),
+      api("/api/v1/scheduled-actions" + saQS),
+    ]);
+
+    const tBody = $("tasks-body");
+    clearEl(tBody);
+    const tasks = Array.isArray(tasksRes.items) ? tasksRes.items : [];
+    if (!tasks.length) {
+      appendEmptyRow(tBody, 7);
+    } else {
+      tasks.forEach((tk) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", tk.id));
+        tr.appendChild(el("td", "mono", tk.agent_name || "-"));
+        const stTd = el("td");
+        stTd.appendChild(el("span", pillClass(tk.status), tk.status || "-"));
+        tr.appendChild(stTd);
+        tr.appendChild(el("td", "", tk.title || "-"));
+        const prTd = el("td", "mono");
+        if (tk.pr_url && isSafeDeepLink(tk.pr_url)) {
+          const link = el("a", "kb-link", `${tk.repo || "PR"}#${tk.pr_number || ""}`);
+          link.href = tk.pr_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          prTd.appendChild(link);
+        } else {
+          prTd.textContent = tk.repo || "-";
+        }
+        tr.appendChild(prTd);
+        tr.appendChild(el("td", "mono muted", formatLocalTime(tk.updated_at || tk.created_at)));
+        const whyTd = el("td");
+        const whyBtn = el("button", "btn btn-ghost btn-sm", t("why_btn"));
+        whyBtn.type = "button";
+        whyBtn.onclick = () => inspectWhy(tk.id);
+        whyTd.appendChild(whyBtn);
+        tr.appendChild(whyTd);
+        tBody.appendChild(tr);
+      });
+    }
+
+    const saBody = $("scheduled-body");
+    clearEl(saBody);
+    const actions = Array.isArray(saRes.items) ? saRes.items : [];
+    if (!actions.length) {
+      appendEmptyRow(saBody, 7);
+    } else {
+      actions.forEach((sa) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", sa.id));
+        tr.appendChild(el("td", "mono", sa.target_agent || "-"));
+        const stTd = el("td");
+        stTd.appendChild(el("span", pillClass(sa.status), sa.status || "-"));
+        tr.appendChild(stTd);
+        tr.appendChild(el("td", "mono muted", formatLocalTime(sa.run_at)));
+        tr.appendChild(el("td", "mono", sa.post_check_status || "none"));
+        tr.appendChild(el("td", "", sa.prompt || "-"));
+        const actTd = el("td", "row-gap");
+        if (sa.status === "pending") {
+          const cBtn = el("button", "btn btn-danger btn-sm", t("cancel_action"));
+          cBtn.type = "button";
+          cBtn.onclick = async () => {
+            cBtn.disabled = true;
+            try {
+              showError("");
+              await api(`/api/v1/scheduled-actions/${encodeURIComponent(sa.id)}/cancel`, {
+                method: "POST",
+                body: JSON.stringify({ reason: "cancelled via web console" }),
+              });
+              await Promise.all([loadTasksAndScheduled(), loadAttentionInbox()]);
+            } catch (e) {
+              cBtn.disabled = false;
+              showError(e.message);
+            }
+          };
+          actTd.appendChild(cBtn);
+        } else {
+          actTd.appendChild(el("span", "muted", "-"));
+        }
+        tr.appendChild(actTd);
+        saBody.appendChild(tr);
+      });
+    }
+  }
+
+  async function runWhyLookup(rawRef) {
+    const ref = String(rawRef || $("why-ref-input").value || "").trim();
+    if (!ref) return;
+    const btn = $("why-run-btn");
+    btn.disabled = true;
+    try {
+      showError("");
+      const data = await api(`/api/v1/why/${encodeURIComponent(ref)}`);
+      const sum = $("why-summary");
+      clearEl(sum);
+      sum.classList.remove("hidden");
+      const s = data.summary || {};
+      sum.appendChild(el("span", "pill pill-accent", `ref: ${data.ref || ref}`));
+      if (s.primary_request_id) sum.appendChild(el("span", "pill", `req: ${s.primary_request_id}`));
+      sum.appendChild(el("span", "pill", `tasks: ${s.task_count || 0}`));
+      sum.appendChild(el("span", "pill", `approvals: ${s.approval_count || 0}`));
+      sum.appendChild(el("span", "pill", `effects: ${s.effect_count || 0}`));
+      sum.appendChild(el("span", "pill", `kb_hits: ${s.kb_hit_count || 0}`));
+      sum.appendChild(el("span", "pill", `tokens: ${s.total_tokens || 0} ($${Number(s.total_cost_usd || 0).toFixed(4)})`));
+
+      const tl = $("why-timeline");
+      clearEl(tl);
+      const steps = Array.isArray(data.timeline) ? data.timeline : [];
+      if (!steps.length) {
+        tl.appendChild(el("div", "muted", t("no_items")));
+        return;
+      }
+      steps.forEach((step) => {
+        const card = el("div", "why-step");
+        const head = el("div", "why-step-head");
+        head.appendChild(el("span", "mono muted", formatLocalTime(step.timestamp)));
+        head.appendChild(el("span", "pill pill-accent", step.kind || "-"));
+        head.appendChild(el("span", "mono", step.action || "-"));
+        if (step.status) head.appendChild(el("span", pillClass(step.status), step.status));
+        if (step.ref_id) head.appendChild(el("span", "mono muted", step.ref_id));
+        if (step.actor) head.appendChild(el("span", "pill", step.actor));
+        card.appendChild(head);
+        if (step.summary) card.appendChild(el("div", "", step.summary));
+        tl.appendChild(card);
+      });
+    } catch (e) {
+      $("why-summary").classList.add("hidden");
+      clearEl($("why-timeline"));
+      showError(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function runRouteDryRun(ev) {
+    ev.preventDefault();
+    const btn = $("route-dryrun-btn");
+    btn.disabled = true;
+    try {
+      showError("");
+      const data = await api("/api/v1/route/dry-run", {
+        method: "POST",
+        body: JSON.stringify({
+          channel: $("route-channel").value.trim(),
+          chat_type: $("route-chat-type").value,
+          actor_id: $("route-actor").value.trim(),
+          thread_id: $("route-thread").value.trim(),
+          thread_name: $("route-thread-name").value.trim(),
+          text: $("route-text").value,
+          quoted_text: $("route-quoted").value,
+          live_classifier: $("route-live-cls").checked,
+        }),
+      });
+      const box = $("route-dryrun-result");
+      clearEl(box);
+      box.classList.remove("hidden");
+      const head = el("div", "row-gap");
+      head.appendChild(el("span", pillClass(data.allowed ? "allow" : "ignore"), data.decision || (data.allowed ? "allow" : "ignore")));
+      if (data.target_agent) head.appendChild(el("span", "pill pill-accent", `agent: ${data.target_agent}`));
+      if (data.mode) head.appendChild(el("span", "pill", `mode: ${data.mode}`));
+      if (data.observe_shadow) head.appendChild(el("span", "pill pill-warn", "observe_shadow"));
+      head.appendChild(el("span", "mono muted", `${data.latency_us || 0} us`));
+      box.appendChild(head);
+
+      const grid = el("div", "kv-grid");
+      [
+        ["matched_layer", data.matched_layer || "-"],
+        ["matched_rule", data.matched_rule || "-"],
+        ["admission_mode", data.admission_mode || "-"],
+        ["owner_allowed", String(!!data.owner_allowed)],
+        ["explicit_addressed", String(!!data.explicit_addressed)],
+        ["reason", data.reason || "-"],
+      ].forEach(([k, v]) => {
+        const item = el("div", "kv-item");
+        item.appendChild(el("div", "kv-label", k));
+        item.appendChild(el("div", "mono", v));
+        grid.appendChild(item);
+      });
+      box.appendChild(grid);
+      if (data.stage2_intent) {
+        box.appendChild(el("div", "muted mono", `stage2_intent: ${JSON.stringify(data.stage2_intent)}`));
+      }
+    } catch (e) {
+      showError(e.message);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   async function loadUsage() {
@@ -310,7 +815,8 @@
 
     const spendStr = `$${Number(s.total_cost_usd || 0).toFixed(4)}`;
     const limitStr = s.monthly_limit_usd > 0 ? `$${Number(s.monthly_limit_usd).toFixed(2)}` : "∞";
-    $("kpi-budget").textContent = `${spendStr} / ${limitStr}`;
+    latestBudgetText = `${spendStr} / ${limitStr}`;
+    $("kpi-budget").textContent = latestBudgetText;
 
     $("usage-spend").textContent = spendStr;
     $("usage-projected").textContent = `$${Number(s.projected_month_usd || 0).toFixed(4)}`;
@@ -332,11 +838,7 @@
     clearEl(tbody);
     const rows = Array.isArray(s.by_agent) ? s.by_agent : [];
     if (!rows.length) {
-      const tr = el("tr");
-      const td = el("td", "muted", t("no_items"));
-      td.colSpan = 6;
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      appendEmptyRow(tbody, 6);
       return;
     }
     rows.forEach((r) => {
@@ -346,6 +848,7 @@
       });
       tbody.appendChild(tr);
     });
+    updateHealthyFold(Number($("inbox-total-pill").textContent || 0));
   }
 
   async function loadApprovals() {
@@ -366,6 +869,10 @@
       head.appendChild(el("span", "mono", apr.id));
       head.appendChild(el("span", pillClass(apr.status), apr.status));
       head.appendChild(el("span", "pill", apr.target_agent || "-"));
+      const whyBtn = el("button", "btn btn-ghost btn-sm", t("why_btn"));
+      whyBtn.type = "button";
+      whyBtn.onclick = () => inspectWhy(apr.id);
+      head.appendChild(whyBtn);
       left.appendChild(head);
       left.appendChild(el("div", "", apr.subject || "(no subject)"));
       left.appendChild(el("div", "muted mono", `${apr.kind} · ${formatLocalTime(apr.created_at)}`));
@@ -376,7 +883,7 @@
         try {
           const parsed = JSON.parse(apr.payload_json);
           if (parsed && parsed.question) {
-            left.appendChild(el("div", "muted", parsed.question));
+            left.appendChild(el("div", "attention-question", parsed.question));
           }
           if (parsed && Array.isArray(parsed.options) && parsed.options.length > 0) {
             optionSelect = el("select", "input");
@@ -431,7 +938,7 @@
                 method: "POST",
                 body: JSON.stringify(body),
               });
-              await Promise.all([loadApprovals(), loadOverview(), loadAudit()]);
+              await refreshAll();
             } catch (e) {
               btn.disabled = false;
               showError(e.message);
@@ -540,7 +1047,12 @@
     } else {
       effects.forEach((eff) => {
         const tr = el("tr");
-        tr.appendChild(el("td", "mono", eff.id));
+        const idTd = el("td", "mono");
+        const whyBtn = el("button", "btn btn-ghost btn-sm", eff.id);
+        whyBtn.type = "button";
+        whyBtn.onclick = () => inspectWhy(eff.id);
+        idTd.appendChild(whyBtn);
+        tr.appendChild(idTd);
         tr.appendChild(el("td", "mono", eff.effect_kind || "-"));
         const stTd = el("td");
         stTd.appendChild(el("span", pillClass(eff.status), eff.status || "-"));
@@ -804,21 +1316,38 @@
     const data = await api("/api/audit?limit=40");
     const tbody = $("audit-body");
     clearEl(tbody);
+    const quickChips = $("why-quick-chips");
+    if (quickChips) clearEl(quickChips);
+
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) {
-      const tr = el("tr");
-      const td = el("td", "muted", t("no_items"));
-      td.colSpan = 7;
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      appendEmptyRow(tbody, 7);
       return;
     }
+    const seenRefs = new Set();
     items.forEach((a) => {
       const tr = el("tr");
       tr.appendChild(el("td", "mono muted", formatLocalTime(a.created_at)));
       tr.appendChild(el("td", "mono", a.actor || "-"));
       tr.appendChild(el("td", "mono", a.action || "-"));
-      tr.appendChild(el("td", "mono", a.target || "-"));
+      const tgtTd = el("td", "mono");
+      if (a.request_id || a.target) {
+        const ref = a.request_id || a.target;
+        const btn = el("button", "btn btn-ghost btn-sm", a.target || ref);
+        btn.type = "button";
+        btn.onclick = () => inspectWhy(ref);
+        tgtTd.appendChild(btn);
+        if (quickChips && seenRefs.size < 5 && a.request_id && !seenRefs.has(a.request_id)) {
+          seenRefs.add(a.request_id);
+          const chip = el("button", "chip", a.request_id);
+          chip.type = "button";
+          chip.onclick = () => inspectWhy(a.request_id);
+          quickChips.appendChild(chip);
+        }
+      } else {
+        tgtTd.textContent = "-";
+      }
+      tr.appendChild(tgtTd);
       const stTd = el("td");
       stTd.appendChild(el("span", pillClass(a.status), a.status || "-"));
       tr.appendChild(stTd);
@@ -828,11 +1357,30 @@
     });
   }
 
-  function appendChatMsg(role, text, meta) {
+  function appendChatMsg(role, text, meta, attention) {
     const feed = $("chat-feed");
     const empty = feed.querySelector(".chat-empty");
     if (empty) empty.remove();
     const div = el("div", role === "user" ? "msg msg-user" : "msg msg-bot", text);
+    if (attention && attention.question) {
+      const attBox = el("div", "attention-inline");
+      attBox.appendChild(el("div", "attention-question", attention.question));
+      if (attention.detail) attBox.appendChild(el("div", "attention-detail", attention.detail));
+      if (Array.isArray(attention.options) && attention.options.length > 0) {
+        const optRow = el("div", "chip-row");
+        attention.options.forEach((opt) => {
+          const b = el("button", "chip", String(opt));
+          b.type = "button";
+          b.onclick = () => {
+            $("chat-input").value = String(opt);
+            $("chat-input").focus();
+          };
+          optRow.appendChild(b);
+        });
+        attBox.appendChild(optRow);
+      }
+      div.appendChild(attBox);
+    }
     if (meta) div.appendChild(el("div", "msg-meta", meta));
     feed.appendChild(div);
     feed.scrollTop = feed.scrollHeight;
@@ -861,14 +1409,17 @@
     let backoffMs = 500;
     while (!controller.signal.aborted && realtimeEnabled) {
       try {
+        updateSSEBadge("connecting", "SSE: connecting");
         const res = await fetch("/api/v1/events/stream", {
           headers: { Authorization: "Bearer " + token, Accept: "text/event-stream" },
           credentials: "same-origin",
           signal: controller.signal,
         });
         if (res.status === 401 || res.status === 403 || res.status === 501 || !res.ok || !res.body) {
+          updateSSEBadge("stand-by", "SSE: stand-by");
           return;
         }
+        updateSSEBadge("live", "SSE: live");
         backoffMs = 500;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -881,7 +1432,9 @@
           buf = frames.pop() || "";
           for (let i = 0; i < frames.length; i++) {
             const frame = frames[i];
-            if (frame.indexOf("data:") !== -1) {
+            const dataIdx = frame.indexOf("data:");
+            if (dataIdx !== -1) {
+              recordSSEEvent(frame.slice(dataIdx + 5).trim());
               scheduleRealtimeRefresh();
             }
           }
@@ -889,6 +1442,7 @@
       } catch (_err) {
         if (controller.signal.aborted) return;
       }
+      updateSSEBadge("connecting", "SSE: reconnecting");
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
       backoffMs = Math.min(backoffMs * 2, 5000);
     }
@@ -912,9 +1466,18 @@
       sseFetchAbort = null;
     }
     if (sseSource || typeof EventSource === "undefined") return;
+    updateSSEBadge("connecting", "SSE: connecting");
     const es = new EventSource("/api/v1/events/stream");
-    es.addEventListener("xtwin_change", () => scheduleRealtimeRefresh());
-    es.onmessage = () => scheduleRealtimeRefresh();
+    es.onopen = () => updateSSEBadge("live", "SSE: live");
+    es.onerror = () => updateSSEBadge("connecting", "SSE: reconnecting");
+    es.addEventListener("xtwin_change", (ev) => {
+      recordSSEEvent(ev.data);
+      scheduleRealtimeRefresh();
+    });
+    es.onmessage = (ev) => {
+      recordSSEEvent(ev.data);
+      scheduleRealtimeRefresh();
+    };
     sseSource = es;
   }
 
@@ -923,8 +1486,10 @@
   async function refreshAll() {
     showError("");
     try {
-      await Promise.all([loadOverview(), loadUsage()]);
+      await Promise.all([loadOverview(), loadUsage(), loadAttentionInbox()]);
+      if (activeTab === "tasks") await loadTasksAndScheduled();
       if (activeTab === "approvals") await loadApprovals();
+      if (activeTab === "why") await loadAudit();
       if (activeTab === "reliability") await loadReliability();
       if (activeTab === "knowledge") await loadKnowledge();
       if (activeTab === "doctor") await loadDoctorAndJobs();
@@ -943,7 +1508,10 @@
       p.classList.toggle("active", p.id === "tab-" + tab);
     });
     applyI18n();
+    if (tab === "inbox") loadAttentionInbox().catch((e) => showError(e.message));
+    if (tab === "tasks") loadTasksAndScheduled().catch((e) => showError(e.message));
     if (tab === "approvals") loadApprovals().catch((e) => showError(e.message));
+    if (tab === "why") loadAudit().catch((e) => showError(e.message));
     if (tab === "reliability") loadReliability().catch((e) => showError(e.message));
     if (tab === "knowledge") loadKnowledge().catch((e) => showError(e.message));
     if (tab === "usage") loadUsage().catch((e) => showError(e.message));
@@ -967,6 +1535,8 @@
     if (btn && btn.dataset.tab) switchTab(btn.dataset.tab);
   });
 
+  $("inbox-goto-chat").onclick = () => switchTab("chat");
+  $("inbox-goto-route").onclick = () => switchTab("route");
   $("btn-refresh").onclick = () => refreshAll();
   $("btn-lang").onclick = () => {
     lang = lang === "zh" ? "en" : "zh";
@@ -1017,6 +1587,14 @@
     }
   };
 
+  $("tasks-filter").onchange = () => loadTasksAndScheduled().catch((e) => showError(e.message));
+  $("scheduled-filter").onchange = () => loadTasksAndScheduled().catch((e) => showError(e.message));
+  $("why-form").onsubmit = (ev) => {
+    ev.preventDefault();
+    runWhyLookup();
+  };
+  $("route-dryrun-form").onsubmit = (ev) => runRouteDryRun(ev);
+
   $("approval-filter").onchange = () => loadApprovals().catch((e) => showError(e.message));
   $("effect-filter").onchange = () => loadReliability().catch((e) => showError(e.message));
   $("deferred-dryrun").onclick = () => runDeferredReplay(true);
@@ -1041,7 +1619,7 @@
         body: JSON.stringify({ to, evidence }),
       });
       closeReconcileModal();
-      await Promise.all([loadReliability(), loadAudit()]);
+      await refreshAll();
     } catch (e) {
       showError(e.message);
     } finally {
@@ -1069,8 +1647,9 @@
       const r = data.result || {};
       const routeAgent = (r.route && r.route.agent_name) || r.status || "kernel";
       const meta = `agent=${routeAgent} · status=${r.status} · ${r.duration_ms || 0}ms · ${r.request_id || ""}`;
-      appendChatMsg("bot", r.reply || JSON.stringify(r), meta);
-      await loadUsage();
+      const att = r.attention || (r.dispatch && r.dispatch.attention) || null;
+      appendChatMsg("bot", r.reply || JSON.stringify(r), meta, att);
+      await Promise.all([loadUsage(), loadAttentionInbox()]);
     } catch (e) {
       appendChatMsg("bot", `Error: ${e.message}`, "blocked / failed");
     } finally {

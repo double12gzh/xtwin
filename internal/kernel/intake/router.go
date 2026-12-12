@@ -4,6 +4,7 @@
 package intake
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"sort"
@@ -55,6 +56,9 @@ const (
 	ActionApprove      = "approve_cmd"
 	ActionReject       = "reject_cmd"
 	ActionReply        = "reply_cmd"
+	ActionUnsubscribe  = "unsubscribe"
+	ActionStop         = "stop"
+	ActionAbort        = "abort"
 	ActionInvalid      = "invalid"
 	ActionNoRouteMatch = "no_route_match"
 )
@@ -151,31 +155,36 @@ type routerTable struct {
 // Router classifies incoming events deterministically across 6 priority layers
 // with Last-Known-Good (LKG) atomic reload safety and a persistent group directory cache.
 type Router struct {
-	mu          sync.Mutex
-	baseCfg     *config.Config
-	dataDir     string
-	extraAgents map[string]config.AgentConfig
-	dirCache    atomic.Pointer[DirectoryCache]
-	table       atomic.Pointer[routerTable]
-	followups   *FollowupWatermarkTracker
+	mu               sync.Mutex
+	baseCfg          *config.Config
+	dataDir          string
+	extraAgents      map[string]config.AgentConfig
+	dirCache         atomic.Pointer[DirectoryCache]
+	table            atomic.Pointer[routerTable]
+	followups        *FollowupWatermarkTracker
+	policyMu         sync.RWMutex
+	dispatchPolicies []sdk.DispatchPolicy
 }
 
 var (
-	reStatus    = regexp.MustCompile(`(?i)^/status$`)
-	reHelp      = regexp.MustCompile(`(?i)^/help$`)
-	reDigest    = regexp.MustCompile(`(?i)^/digest$`)
-	reMenu      = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
-	reGate      = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine    = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
-	reRadar     = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	rePause     = regexp.MustCompile(`(?i)^/pause$`)
-	reResume    = regexp.MustCompile(`(?i)^/resume$`)
-	reReset     = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	reRemember  = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
-	reEditDraft = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reApprove   = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReject    = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReply     = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reStatus      = regexp.MustCompile(`(?i)^/status$`)
+	reHelp        = regexp.MustCompile(`(?i)^/help$`)
+	reDigest      = regexp.MustCompile(`(?i)^/digest$`)
+	reMenu        = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
+	reGate        = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine      = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
+	reRadar       = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	rePause       = regexp.MustCompile(`(?i)^/pause$`)
+	reResume      = regexp.MustCompile(`(?i)^/resume$`)
+	reReset       = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember    = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	reEditDraft   = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reApprove     = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReject      = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReply       = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reUnsubscribe = regexp.MustCompile(`(?i)^/unsubscribe(?:\s+(\S+))?$`)
+	reStop        = regexp.MustCompile(`(?i)^/stop(?:\s+(\S+))?$`)
+	reAbort       = regexp.MustCompile(`(?i)^/abort(?:\s+(\S+))?$`)
 	// ReApprovalID matches approval IDs such as APR-123 or WS-APR-123 in control and quote commands.
 	ReApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
 	reDMQuoteReply = regexp.MustCompile(`(?is)^(?:回复|reply)\s*[:：]\s*(.+)$`)
@@ -229,6 +238,16 @@ func NewRouter(cfg *config.Config) *Router {
 	return r
 }
 
+// Config returns the Router's active base Config under its internal lock.
+func (r *Router) Config() *config.Config {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.baseCfg
+}
+
 // DirectoryCache returns the Router's persistent group directory cache.
 func (r *Router) DirectoryCache() *DirectoryCache {
 	if r == nil {
@@ -245,6 +264,20 @@ func (r *Router) currentTable() *routerTable {
 		return tbl
 	}
 	return &routerTable{}
+}
+
+// ValidateRouterConfig compiles and validates routing rules for cfg and optional decl
+// without mutating any live Router instance.
+func ValidateRouterConfig(cfg *config.Config, decl DeclarativeProvider) error {
+	if cfg == nil {
+		return errcode.ErrConfigInvalid.WithMsg("config is nil")
+	}
+	var extra map[string]config.AgentConfig
+	if decl != nil {
+		extra = decl.DeclarativeAgents()
+	}
+	_, err := buildRouterTable(cfg, extra, true)
+	return err
 }
 
 // Reload atomically compiles and swaps in an updated routing table from cfg and optional decl.
@@ -617,8 +650,11 @@ func (r *Router) ResolveAgentAlias(name string) (canonicalName, label string, ok
 		if strings.EqualFold(strings.TrimSpace(cfg.OrchestratorTarget["agent"]), trimmed) ||
 			strings.EqualFold(strings.TrimSpace(cfg.OrchestratorTarget["role_key"]), trimmed) ||
 			strings.EqualFold(strings.TrimSpace(cfg.RouteLabel), trimmed) {
-			if canonical, lbl, found := r.ResolveAgent(k); found {
-				return canonical, lbl, true
+			if pr, exists := tbl.agents[k]; exists {
+				return pr.AgentName, pr.Label, true
+			}
+			if pr, exists := tbl.agentsLower[strings.ToLower(k)]; exists {
+				return pr.AgentName, pr.Label, true
 			}
 			return k, strings.TrimSpace(guard.NonEmpty(cfg.RouteLabel, k)), true
 		}
@@ -663,74 +699,233 @@ func (r *Router) AgentAutoReplyPolicy(agentName string) (allowed bool, explicit 
 	return agentCfg.AutoReplyOverride()
 }
 
-// IsCodeFixAllowed reports whether ev's actor is authorized for automated code_fix on agentName.
-func (r *Router) IsCodeFixAllowed(ev sdk.Event, agentName string) bool {
+// SetDispatchPolicies attaches optional pluggable DispatchPolicy extensions evaluated during routing.
+func (r *Router) SetDispatchPolicies(policies ...sdk.DispatchPolicy) {
 	if r == nil {
-		return false
+		return
 	}
-	tbl := r.currentTable()
-	agentCfg, _ := r.AgentConfig(agentName)
-	return guard.IsActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, tbl.ownerIDs)
+	clean := make([]sdk.DispatchPolicy, 0, len(policies))
+	for _, p := range policies {
+		if p != nil {
+			clean = append(clean, p)
+		}
+	}
+	r.policyMu.Lock()
+	r.dispatchPolicies = clean
+	r.policyMu.Unlock()
 }
 
-// ApplyCodeFixPolicy evaluates code_fix_allowlist authorization for route/meta and applies
-// deterministic triage downgrade or stop_boundary="draft_mr" enforcement.
-func (r *Router) ApplyCodeFixPolicy(ev sdk.Event, route *RouteResult, meta map[string]string, intent string) guard.CodeFixPolicyDecision {
+// DispatchPolicies returns a snapshot of the Router's active DispatchPolicy extensions.
+func (r *Router) DispatchPolicies() []sdk.DispatchPolicy {
+	if r == nil {
+		return nil
+	}
+	r.policyMu.RLock()
+	defer r.policyMu.RUnlock()
+	if len(r.dispatchPolicies) == 0 {
+		return nil
+	}
+	out := make([]sdk.DispatchPolicy, len(r.dispatchPolicies))
+	copy(out, r.dispatchPolicies)
+	return out
+}
+
+// EvaluateDispatchPolicies evaluates all mounted DispatchPolicy extensions for req and merges
+// their verdicts deterministically (stopping immediately on a Block decision).
+func (r *Router) EvaluateDispatchPolicies(ctx context.Context, req sdk.DispatchPolicyRequest) (sdk.DispatchPolicyDecision, bool) {
+	return mergeDispatchPolicyDecisions(r.DispatchPolicies(), func(pol sdk.DispatchPolicy) (sdk.DispatchPolicyDecision, error) {
+		return pol.EvaluatePolicy(ctx, req)
+	})
+}
+
+// EvaluateSyncDispatchPolicies evaluates mounted SyncDispatchPolicy extensions synchronously
+// for context-free routing and admission checks.
+func (r *Router) EvaluateSyncDispatchPolicies(req sdk.DispatchPolicyRequest) (sdk.DispatchPolicyDecision, bool) {
+	return mergeDispatchPolicyDecisions(r.DispatchPolicies(), func(pol sdk.DispatchPolicy) (sdk.DispatchPolicyDecision, error) {
+		sp, ok := pol.(sdk.SyncDispatchPolicy)
+		if !ok {
+			return sdk.DispatchPolicyDecision{}, nil
+		}
+		return sp.EvaluatePolicySync(req)
+	})
+}
+
+func mergeDispatchPolicyDecisions(
+	policies []sdk.DispatchPolicy,
+	eval func(sdk.DispatchPolicy) (sdk.DispatchPolicyDecision, error),
+) (sdk.DispatchPolicyDecision, bool) {
+	if len(policies) == 0 {
+		return sdk.DispatchPolicyDecision{}, false
+	}
+	var merged sdk.DispatchPolicyDecision
+	var anyHandled bool
+	for _, pol := range policies {
+		dec, err := eval(pol)
+		if err != nil {
+			continue
+		}
+		if dec.Handled {
+			anyHandled = true
+			merged.Handled = true
+		}
+		if dec.EffectiveIntent != "" {
+			merged.EffectiveIntent = dec.EffectiveIntent
+		}
+		if dec.RouteAction != "" {
+			merged.RouteAction = dec.RouteAction
+		}
+		if dec.StopBoundary != "" || (dec.PolicyDowngraded != nil && *dec.PolicyDowngraded) {
+			merged.StopBoundary = dec.StopBoundary
+		}
+		if dec.ReadOnly != nil {
+			v := *dec.ReadOnly
+			merged.ReadOnly = &v
+		}
+		if dec.PolicyDowngraded != nil {
+			v := *dec.PolicyDowngraded
+			merged.PolicyDowngraded = &v
+		}
+		if dec.PolicyReason != "" {
+			merged.PolicyReason = dec.PolicyReason
+		}
+		if dec.AuditAction != "" {
+			merged.AuditAction = dec.AuditAction
+			merged.AuditStatus = dec.AuditStatus
+			merged.AuditReason = dec.AuditReason
+		}
+		if dec.MutatedText != "" {
+			merged.MutatedText = dec.MutatedText
+		}
+		if len(dec.MetaSet) > 0 {
+			if merged.MetaSet == nil {
+				merged.MetaSet = make(map[string]string, len(dec.MetaSet))
+			}
+			for k, v := range dec.MetaSet {
+				merged.MetaSet[k] = v
+			}
+		}
+		if len(dec.MetaDelete) > 0 {
+			merged.MetaDelete = append(merged.MetaDelete, dec.MetaDelete...)
+		}
+		if len(dec.DecisionOptions) > 0 {
+			merged.DecisionOptions = append([]string(nil), dec.DecisionOptions...)
+		}
+		if len(dec.DraftOptions) > 0 {
+			merged.DraftOptions = append([]string(nil), dec.DraftOptions...)
+		}
+		if dec.Block {
+			merged.Block = true
+			merged.BlockCode = dec.BlockCode
+			merged.BlockReason = dec.BlockReason
+			return merged, true
+		}
+	}
+	return merged, anyHandled
+}
+
+// ApplyDispatchPolicies evaluates mounted DispatchPolicy extensions for route/meta at stage
+// and applies any returned route/metadata mutations.
+func (r *Router) ApplyDispatchPolicies(
+	ctx context.Context,
+	ev sdk.Event,
+	route *RouteResult,
+	meta map[string]string,
+	stage sdk.DispatchPolicyStage,
+	utterance string,
+	requestedIntent string,
+) (sdk.DispatchPolicyDecision, bool) {
+	if r == nil {
+		return sdk.DispatchPolicyDecision{}, false
+	}
+	dec, handled := r.EvaluateDispatchPolicies(ctx, buildDispatchPolicyRequest(ev, route, meta, stage, utterance, requestedIntent))
+	if !handled {
+		return dec, false
+	}
+	applyDispatchPolicyDecision(route, meta, dec)
+	return dec, true
+}
+
+// ApplySyncDispatchPolicies evaluates mounted SyncDispatchPolicy extensions synchronously
+// without requiring a Context and applies any returned route/metadata mutations.
+func (r *Router) ApplySyncDispatchPolicies(
+	ev sdk.Event,
+	route *RouteResult,
+	meta map[string]string,
+	stage sdk.DispatchPolicyStage,
+	utterance string,
+	requestedIntent string,
+) (sdk.DispatchPolicyDecision, bool) {
+	if r == nil {
+		return sdk.DispatchPolicyDecision{}, false
+	}
+	dec, handled := r.EvaluateSyncDispatchPolicies(buildDispatchPolicyRequest(ev, route, meta, stage, utterance, requestedIntent))
+	if !handled {
+		return dec, false
+	}
+	applyDispatchPolicyDecision(route, meta, dec)
+	return dec, true
+}
+
+func buildDispatchPolicyRequest(
+	ev sdk.Event,
+	route *RouteResult,
+	meta map[string]string,
+	stage sdk.DispatchPolicyStage,
+	utterance string,
+	requestedIntent string,
+) sdk.DispatchPolicyRequest {
 	agentName := ""
+	routeIntent := ""
+	routeAction := ""
+	wasDowngraded := false
 	if route != nil {
 		agentName = route.AgentName
+		routeIntent = route.Intent
+		routeAction = route.Action
+		wasDowngraded = route.PolicyDowngraded
 	}
-	var (
-		agentCfg config.AgentConfig
-		ownerIDs []string
-	)
-	if r != nil {
-		tbl := r.currentTable()
-		ownerIDs = tbl.ownerIDs
-		agentCfg, _ = r.AgentConfig(agentName)
+	return sdk.DispatchPolicyRequest{
+		Stage:            stage,
+		Event:            ev,
+		Text:             utterance,
+		AgentName:        agentName,
+		RouteIntent:      routeIntent,
+		RouteAction:      routeAction,
+		RequestedIntent:  requestedIntent,
+		PolicyDowngraded: wasDowngraded,
+		Metadata:         meta,
 	}
-	dec := guard.EvaluateCodeFixPolicy(ev, agentName, agentCfg, ownerIDs, intent)
+}
+
+func applyDispatchPolicyDecision(route *RouteResult, meta map[string]string, dec sdk.DispatchPolicyDecision) {
 	if route != nil {
 		if dec.EffectiveIntent != "" {
 			route.Intent = dec.EffectiveIntent
 		}
-		if dec.RequestedIntent == guard.IntentCodeFix {
+		if dec.StopBoundary != "" || (dec.PolicyDowngraded != nil && *dec.PolicyDowngraded) {
 			route.StopBoundary = dec.StopBoundary
-			route.ReadOnly = dec.ReadOnly
-			route.PolicyDowngraded = dec.Downgraded
-			route.PolicyReason = dec.ReasonCode
-			if dec.Downgraded && strings.TrimSpace(route.Action) == "" {
-				route.Action = guard.IntentTriage
-			}
+		}
+		if dec.ReadOnly != nil {
+			route.ReadOnly = *dec.ReadOnly
+		}
+		if dec.PolicyDowngraded != nil {
+			route.PolicyDowngraded = *dec.PolicyDowngraded
+		}
+		if dec.PolicyReason != "" {
+			route.PolicyReason = dec.PolicyReason
+		}
+		if dec.RouteAction != "" && strings.TrimSpace(route.Action) == "" {
+			route.Action = dec.RouteAction
 		}
 	}
-	if meta != nil && dec.RequestedIntent == guard.IntentCodeFix {
-		meta["intent"] = dec.EffectiveIntent
-		meta[guard.MetaKeyCodeFixPolicyReason] = dec.ReasonCode
-		if dec.Downgraded {
-			meta[guard.MetaKeyCodeFixDowngraded] = guard.MetaFlagTrue
-			meta[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
-			delete(meta, guard.MetaKeyStopBoundary)
-			delete(meta, guard.MetaKeyAutoFixStopBoundary)
-		} else if dec.StopBoundary != "" {
-			meta[guard.MetaKeyStopBoundary] = dec.StopBoundary
-			meta[guard.MetaKeyAutoFixStopBoundary] = dec.StopBoundary
-			delete(meta, guard.MetaKeyReadOnly)
-			delete(meta, guard.MetaKeyCodeFixDowngraded)
+	if meta != nil {
+		for k, v := range dec.MetaSet {
+			meta[k] = v
+		}
+		for _, k := range dec.MetaDelete {
+			delete(meta, k)
 		}
 	}
-	return dec
-}
-
-// CheckOpsEnv enforces allowed_ops_envs and rejects prod/production automated ops mutations.
-func (r *Router) CheckOpsEnv(ev sdk.Event, agentName, requestedEnv string) guard.OpsGuardDecision {
-	var cfg *config.Config
-	if r != nil {
-		r.mu.Lock()
-		cfg = r.baseCfg
-		r.mu.Unlock()
-	}
-	return guard.EvaluateOpsEnvGuard(cfg, agentName, ev, requestedEnv)
 }
 
 // RouteMandateFingerprint computes the live Mandate fingerprint for agentName.
@@ -1021,9 +1216,7 @@ func (r *Router) finalizeAgentRoute(ev sdk.Event, utterance string, res RouteRes
 			res.ResolvedEnv = resolvedEnv
 		}
 	}
-	if guard.DetectCodeFixRequest(utterance, ev.Metadata) {
-		r.ApplyCodeFixPolicy(ev, &res, nil, guard.IntentCodeFix)
-	}
+	r.ApplySyncDispatchPolicies(ev, &res, nil, sdk.DispatchPolicyStageRoute, utterance, "")
 	return res
 }
 
@@ -1093,6 +1286,30 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 			Cleaned: cleaned,
 		}, true
 	}
+	if m := reUnsubscribe.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionUnsubscribe,
+			Arg:     strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reStop.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionStop,
+			Arg:     strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reAbort.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionAbort,
+			Arg:     strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
 	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))
 		if isStatusSubcommand(sub) {
@@ -1125,6 +1342,11 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 
 func isStatusSubcommand(sub string) bool {
 	return sub == "" || sub == ActionStatus || sub == "get"
+}
+
+// IsDirectMessageEvent reports whether ev originates from a 1:1 direct message surface.
+func IsDirectMessageEvent(ev sdk.Event) bool {
+	return isDirectMessageEvent(ev)
 }
 
 func isDirectMessageEvent(ev sdk.Event) bool {

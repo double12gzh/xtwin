@@ -51,8 +51,12 @@ func parseRememberNote(raw string) (title, body string) {
 }
 
 func (e *Engine) formattedAgentRoutes() string {
-	prefixes := make([]string, 0, len(e.cfg.Agents))
-	for _, agent := range e.cfg.Agents {
+	cfg := e.currentConfig()
+	if cfg == nil {
+		return ""
+	}
+	prefixes := make([]string, 0, len(cfg.Agents))
+	for _, agent := range cfg.Agents {
 		if p := strings.TrimSpace(agent.RoutePrefix); p != "" {
 			prefixes = append(prefixes, p)
 		}
@@ -67,11 +71,21 @@ func (e *Engine) formattedAgentRoutes() string {
 func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time) (HandleResult, error) {
 	authorized := e.Radar().IsConfiguredOwner(ev.ActorID) ||
 		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == guard.ControlChannelWeb || ev.Channel == guard.ControlChannelCLI))
+	if !authorized && (route.Action == intake.ActionUnsubscribe || route.Action == intake.ActionStop) {
+		authorized = e.canThreadParticipantRevokeSubscription(ctx, ev)
+	}
 	if route.Action != intake.ActionStatus && route.Action != intake.ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrUnauthorized
 	}
 
+	cfg := e.currentConfig()
+	replyPrefix := ""
+	cfgExecType := ""
+	if cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+		cfgExecType = cfg.Executor.Type
+	}
 	var (
 		gate  store.GateState
 		reply string
@@ -83,9 +97,9 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		if err != nil {
 			return HandleResult{}, err
 		}
-		activeExec := guard.NonEmpty(gate.ExecutorType, e.cfg.Executor.Type)
+		activeExec := guard.NonEmpty(gate.ExecutorType, cfgExecType)
 		radar := guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)
-		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", e.cfg.Identity.ReplyPrefix, gate.Mode, gate.Paused, activeExec, radar)
+		reply = fmt.Sprintf("%s gate=%s paused=%v executor=%s radar=%s", replyPrefix, gate.Mode, gate.Paused, activeExec, radar)
 	case intake.ActionHelp:
 		if authorized && ev.Channel != guard.ControlChannelCLI && ev.Channel != guard.ControlChannelWeb {
 			if _, isIC := e.Radar().ResolveChannelWithContext(ctx, ev.Channel).(sdk.InteractiveChannel); isIC {
@@ -96,11 +110,11 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		reply = fmt.Sprintf(
 			"%s commands:\n"+
 				"- `/menu` / `/help` — interactive control menu\n"+
-				"- `/status` | `/digest` | `/pause` | `/resume` | `/reset`\n"+
+				"- `/status` | `/digest` | `/pause` | `/resume` | `/reset` | `/unsubscribe` | `/stop`\n"+
 				"- `/approve <APR-ID>` | `/reject <APR-ID>` | `/reply <APR-ID> <text>` | `/edit <APR-ID> <reply>`\n"+
 				"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/engine <name>`\n"+
 				"- `/remember <note>`%s",
-			e.cfg.Identity.ReplyPrefix,
+			replyPrefix,
 			strings.Replace(routes, " | agents: ", "\n- agents: ", 1),
 		)
 	case intake.ActionMenu:
@@ -109,7 +123,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		if e.store != nil {
 			gate, _ = e.store.GetGateState(ctx)
 		}
-		reply, _, err = BuildApprovalDigest(ctx, e.cfg.Identity.ReplyPrefix, e.store)
+		reply, _, err = BuildApprovalDigest(ctx, replyPrefix, e.store)
 		if err != nil {
 			return HandleResult{}, err
 		}
@@ -119,11 +133,12 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 			return HandleResult{}, err
 		}
 		e.InvalidateMenuCache()
-		reply = fmt.Sprintf("%s gate mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.Mode)
+		reply = fmt.Sprintf("%s gate mode updated to %s", replyPrefix, gate.Mode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_mode", gate.Mode, "ok", reply, time.Since(start).Milliseconds())
+		e.NotifyPolicyChanged(ctx, "gate.set_mode")
 	case intake.ActionEngineSet:
-		if e.plugins != nil {
-			if _, ok := e.plugins.ResolveExecutor(route.ExecutorType); !ok {
+		if plugins := e.currentPlugins(); plugins != nil {
+			if _, ok := plugins.ResolveExecutor(route.ExecutorType); !ok {
 				return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("executor %q is not registered", route.ExecutorType))
 			}
 		}
@@ -132,7 +147,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 			return HandleResult{}, err
 		}
 		e.InvalidateMenuCache()
-		reply = fmt.Sprintf("%s active executor switched to %s", e.cfg.Identity.ReplyPrefix, gate.ExecutorType)
+		reply = fmt.Sprintf("%s active executor switched to %s", replyPrefix, gate.ExecutorType)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_executor", gate.ExecutorType, "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionRadarSet:
 		gate, err = e.store.SetRadarMode(ctx, route.RadarMode, ev.ActorID)
@@ -140,46 +155,51 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 			return HandleResult{}, err
 		}
 		e.InvalidateMenuCache()
-		reply = fmt.Sprintf("%s mention radar mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.RadarMode)
+		reply = fmt.Sprintf("%s mention radar mode updated to %s", replyPrefix, gate.RadarMode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_radar", gate.RadarMode, "ok", reply, time.Since(start).Milliseconds())
+		e.NotifyPolicyChanged(ctx, "gate.set_radar")
 	case intake.ActionPause:
-		gate, err = e.store.SetPaused(ctx, true, ev.ActorID)
+		gate, err = e.setWorkspacePaused(ctx, true, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
 		}
 		e.InvalidateMenuCache()
-		reply = fmt.Sprintf("%s workspace paused", e.cfg.Identity.ReplyPrefix)
+		reply = fmt.Sprintf("%s workspace paused", replyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.pause", "workspace", "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionResume:
-		gate, err = e.store.SetPaused(ctx, false, ev.ActorID)
+		gate, err = e.setWorkspacePaused(ctx, false, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
 		}
 		e.InvalidateMenuCache()
-		reply = fmt.Sprintf("%s workspace resumed", e.cfg.Identity.ReplyPrefix)
+		reply = fmt.Sprintf("%s workspace resumed", replyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.resume", "workspace", "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionReset:
-		cleared, resetErr := e.store.DeleteSessionsByThread(ctx, guard.NonEmpty(ev.Channel, "default"), ev.ThreadID)
-		if resetErr != nil {
-			return HandleResult{}, resetErr
+		var cleared int64
+		if e.store != nil {
+			var resetErr error
+			cleared, resetErr = e.store.DeleteSessionsByThread(ctx, guard.NonEmpty(ev.Channel, "default"), ev.ThreadID)
+			if resetErr != nil {
+				return HandleResult{}, resetErr
+			}
+			gate, _ = e.store.GetGateState(ctx)
 		}
-		gate, _ = e.store.GetGateState(ctx)
 		if cleared > 0 {
-			reply = fmt.Sprintf("%s cleared %d active session(s) for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix, cleared)
+			reply = fmt.Sprintf("%s cleared %d active session(s) for this thread; next message starts fresh", replyPrefix, cleared)
 		} else {
-			reply = fmt.Sprintf("%s no active session found for this thread; next message starts fresh", e.cfg.Identity.ReplyPrefix)
+			reply = fmt.Sprintf("%s no active session found for this thread; next message starts fresh", replyPrefix)
 		}
 		e.recordAudit(ctx, ev.ActorID, "session.reset", guard.NonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionRemember:
 		gate, _ = e.store.GetGateState(ctx)
 		note := strings.TrimSpace(route.Body)
 		if note == "" {
-			reply = fmt.Sprintf("%s usage: /remember <note> or /remember <title> | <body...>", e.cfg.Identity.ReplyPrefix)
+			reply = fmt.Sprintf("%s usage: /remember <note> or /remember <title> | <body...>", replyPrefix)
 			break
 		}
 		proposer := e.getKBDraftProposer()
 		if proposer == nil {
-			reply = fmt.Sprintf("%s knowledge base is not enabled; set knowledge.enabled: true in config.yaml to use /remember", e.cfg.Identity.ReplyPrefix)
+			reply = fmt.Sprintf("%s knowledge base is not enabled; set knowledge.enabled: true in config.yaml to use /remember", replyPrefix)
 			break
 		}
 		title, body := parseRememberNote(note)
@@ -197,7 +217,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 			overlapNote = fmt.Sprintf(" (overlap_candidates=%d)", draftRes.OverlapCount)
 		}
 		reply = fmt.Sprintf("%s captured knowledge draft %s (%s -> %s); approval=%s%s",
-			e.cfg.Identity.ReplyPrefix, draftRes.DraftID, draftRes.DraftRelPath, draftRes.TargetRelPath, guard.NonEmpty(draftRes.ApprovalID, "-"), overlapNote)
+			replyPrefix, draftRes.DraftID, draftRes.DraftRelPath, draftRes.TargetRelPath, guard.NonEmpty(draftRes.ApprovalID, "-"), overlapNote)
 		e.recordAudit(ctx, ev.ActorID, "kb.remember", draftRes.DraftID, "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionEditDraft:
 		aprID := strings.TrimSpace(route.Arg)
@@ -229,7 +249,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		}
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
-		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+		reply = fmt.Sprintf("%s %s (%s)", replyPrefix, outcome.Title, outcome.Status)
 	case intake.ActionApprove:
 		if e.store == nil {
 			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /approve")
@@ -260,7 +280,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		}
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
-		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+		reply = fmt.Sprintf("%s %s (%s)", replyPrefix, outcome.Title, outcome.Status)
 	case intake.ActionReject:
 		if e.store == nil {
 			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /reject")
@@ -286,7 +306,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		}
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
-		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+		reply = fmt.Sprintf("%s %s (%s)", replyPrefix, outcome.Title, outcome.Status)
 	case intake.ActionReply:
 		if e.store == nil {
 			return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /reply")
@@ -316,7 +336,35 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		}
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
-		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+		reply = fmt.Sprintf("%s %s (%s)", replyPrefix, outcome.Title, outcome.Status)
+	case intake.ActionUnsubscribe:
+		removed, unsubErr := e.unsubscribeThreadControl(ctx, ev, route.Arg)
+		if unsubErr != nil {
+			return HandleResult{}, unsubErr
+		}
+		if e.store != nil {
+			gate, _ = e.store.GetGateState(ctx)
+		}
+		if removed > 0 {
+			reply = fmt.Sprintf("%s unsubscribed thread %s (%d subscription(s) removed); future messages will use normal gating", replyPrefix, guard.NonEmpty(ev.ThreadID, "-"), removed)
+		} else {
+			reply = fmt.Sprintf("%s no active subscription found for thread %s", replyPrefix, guard.NonEmpty(ev.ThreadID, "-"))
+		}
+		e.recordAudit(ctx, ev.ActorID, "subscription.unsubscribe", guard.NonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
+	case intake.ActionStop:
+		stopped, stopErr := e.stopThreadSubscriptionsControl(ctx, ev, route.Arg)
+		if stopErr != nil {
+			return HandleResult{}, stopErr
+		}
+		if e.store != nil {
+			gate, _ = e.store.GetGateState(ctx)
+		}
+		if stopped > 0 {
+			reply = fmt.Sprintf("%s permanently stopped auto-continuation for thread %s (%d subscription(s) revoked)", replyPrefix, guard.NonEmpty(ev.ThreadID, "-"), stopped)
+		} else {
+			reply = fmt.Sprintf("%s no active subscription found to stop for thread %s", replyPrefix, guard.NonEmpty(ev.ThreadID, "-"))
+		}
+		e.recordAudit(ctx, ev.ActorID, "subscription.stop", guard.NonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
 	default:
 		return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown control argument %q", route.Arg))
 	}

@@ -1,9 +1,11 @@
 package guard_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
@@ -23,6 +25,7 @@ func TestCodeFixAllowlistDowngradeAndDraftMRBoundary(t *testing.T) {
 		},
 	}
 	router := intake.NewRouter(cfg)
+	router.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
 
 	// 1. External group actor NOT in code_fix_allowlist requesting code_fix -> downgraded to read-only triage.
 	unauthEv := sdk.Event{
@@ -81,8 +84,8 @@ func TestCodeFixAllowlistDowngradeAndDraftMRBoundary(t *testing.T) {
 	}
 	route := router.RouteEvent(ownerEv)
 	dispatchMeta := map[string]string{}
-	dec := router.ApplyCodeFixPolicy(ownerEv, &route, dispatchMeta, guard.IntentCodeFix)
-	if !dec.Authorized || dec.StopBoundary != guard.StopBoundaryDraftMR || dispatchMeta[guard.MetaKeyStopBoundary] != guard.StopBoundaryDraftMR {
+	dec, handled := router.ApplyDispatchPolicies(context.Background(), ownerEv, &route, dispatchMeta, sdk.DispatchPolicyStagePostClassify, ownerEv.Text, guard.IntentCodeFix)
+	if !handled || dec.StopBoundary != guard.StopBoundaryDraftMR || dispatchMeta[guard.MetaKeyStopBoundary] != guard.StopBoundaryDraftMR {
 		t.Fatalf("expected configured owner authorized with stop_boundary=draft_mr, got dec=%+v meta=%+v", dec, dispatchMeta)
 	}
 }
@@ -93,12 +96,17 @@ func TestOpsEnvironmentGuardRejectsProdHardCheck(t *testing.T) {
 			Mode:           config.GateAuto,
 			AllowedOpsEnvs: []string{"dev", "test", "uat", "prod"}, // even if misconfigured, prod MUST be blocked
 		},
+		OpsPolicy: config.OpsPolicyConfig{
+			Enabled:         true,
+			ProdEnvKeywords: []string{"prod", "production", "prd", "生产", "生产环境", "线上", "线上环境"},
+		},
 		Roles: config.RolesConfig{Default: "ops-bot"},
 		Agents: map[string]config.AgentConfig{
 			"ops-bot": {RoutePrefix: "/ops"},
 		},
 	}
 	router := intake.NewRouter(cfg)
+	router.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
 	adm, err := intake.NewAdmissionFilter(config.AdmissionConfig{Enabled: true}, router)
 	if err != nil {
 		t.Fatalf("NewAdmissionFilter: %v", err)
@@ -144,21 +152,21 @@ func TestOpsEnvironmentGuardRejectsProdHardCheck(t *testing.T) {
 	}
 
 	// 2. Non-allowlisted non-prod env (staging when only dev/test/uat allowed) is rejected.
-	stagingDec := router.CheckOpsEnv(sdk.Event{Text: "/ops deploy order-api --env staging"}, "ops-bot", "")
+	stagingDec := adm.EvaluateOpsEnv(sdk.Event{Text: "/ops deploy order-api --env staging"}, "")
 	if stagingDec.Allowed || !stagingDec.Rejected || stagingDec.ReasonCode != guard.ReasonOpsEnvNotAllowlist {
 		t.Fatalf("expected staging rejected against [dev test uat], got %+v", stagingDec)
 	}
 
 	// 3. Allowed dev / test / uat mutations succeed.
 	for _, env := range []string{"dev", "test", "uat"} {
-		okDec := router.CheckOpsEnv(sdk.Event{Text: "/ops deploy order-api --env " + env}, "ops-bot", "")
+		okDec := adm.EvaluateOpsEnv(sdk.Event{Text: "/ops deploy order-api --env " + env}, "")
 		if !okDec.Allowed || okDec.Rejected {
 			t.Fatalf("expected env %q allowed, got %+v", env, okDec)
 		}
 	}
 
 	// 4. Incident triage reports mentioning prod ("timeout on prod", "CrashLoop after deploy") are NOT ops mutations.
-	incidentDec := router.CheckOpsEnv(sdk.Event{Text: "upstream database timeout on prod"}, "ops-bot", "")
+	incidentDec := adm.EvaluateOpsEnv(sdk.Event{Text: "upstream database timeout on prod"}, "")
 	if !incidentDec.Allowed || incidentDec.Rejected {
 		t.Fatalf("expected incident report mentioning prod not to be blocked as ops mutation, got %+v", incidentDec)
 	}
@@ -182,7 +190,7 @@ func TestEvaluateOpsEnvGuardGroupEnvMapAndCompoundEnvs(t *testing.T) {
 	}
 
 	// 1. Ops mutation inside group mapped to "prod" without --env must be deterministically rejected.
-	prodOps := guard.EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
+	prodOps := rdpolicy.EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
 		Text: "please restart worker pod",
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,
@@ -194,7 +202,7 @@ func TestEvaluateOpsEnvGuardGroupEnvMapAndCompoundEnvs(t *testing.T) {
 	}
 
 	// 2. Non-ops read-only troubleshooting message in "prod" group must NOT be blocked by EvaluateOpsEnvGuard.
-	prodReadOnly := guard.EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
+	prodReadOnly := rdpolicy.EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
 		Text: "worker returned 502 error on trace_id=abc",
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,
@@ -206,7 +214,7 @@ func TestEvaluateOpsEnvGuardGroupEnvMapAndCompoundEnvs(t *testing.T) {
 	}
 
 	// 3. Compound allowed label "test/dev" satisfies allowed_ops_envs=["dev","test","uat"].
-	stagingOps := guard.EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
+	stagingOps := rdpolicy.EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
 		Text: "deploy gateway fix",
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:   sdk.ChatTypeGroup,

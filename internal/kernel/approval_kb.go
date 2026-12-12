@@ -34,8 +34,8 @@ const (
 
 func (e *Engine) buildKBPromoteRequest(apr store.Approval, payload ApprovalPayload, actorID, selectedOption string, allowOverwrite bool) KBPromoteRequest {
 	pluginsDir := ""
-	if e != nil && e.cfg != nil {
-		pluginsDir = strings.TrimSpace(e.cfg.Workspace.PluginsDir)
+	if cfg := e.currentConfig(); cfg != nil {
+		pluginsDir = strings.TrimSpace(cfg.Workspace.PluginsDir)
 	}
 	return KBPromoteRequest{
 		ApprovalID:        apr.ID,
@@ -161,8 +161,8 @@ func (e *Engine) executeKBPromote(ctx context.Context, apr store.Approval, paylo
 
 func (e *Engine) buildKBGraduateRequest(apr store.Approval, payload ApprovalPayload, actorID, selectedOption string, allowOverwrite bool) KBGraduateRequest {
 	pluginsDir := ""
-	if e != nil && e.cfg != nil {
-		pluginsDir = strings.TrimSpace(e.cfg.Workspace.PluginsDir)
+	if cfg := e.currentConfig(); cfg != nil {
+		pluginsDir = strings.TrimSpace(cfg.Workspace.PluginsDir)
 	}
 	return KBGraduateRequest{
 		ApprovalID:     apr.ID,
@@ -382,14 +382,15 @@ func (e *Engine) DeliverKBApprovalCard(ctx context.Context, apr *store.Approval,
 		return "", errcode.ErrConfigInvalid.WithMsg("no channel mounted to deliver KB approval card")
 	}
 	dmThread := e.Radar().ResolveOwnerDMThread(ctx, ch.Name())
-	if dmThread == "" && e.cfg != nil && len(e.cfg.Gate.OwnerIDs) > 0 {
-		dmThread = strings.TrimSpace(e.cfg.Gate.OwnerIDs[0])
+	cfg := e.currentConfig()
+	if dmThread == "" && cfg != nil && len(cfg.Gate.OwnerIDs) > 0 {
+		dmThread = strings.TrimSpace(cfg.Gate.OwnerIDs[0])
 	}
 	if dmThread == "" {
 		return "", errcode.ErrConfigInvalid.WithMsg("owner DM thread is not configured")
 	}
 	card := BuildKBApprovalCard(*apr, payload, e.MintActionConfirmURL(*apr))
-	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+	if ic, ok := channelAsInteractive(ch); ok {
 		ref, err := e.sendApprovalCardWithOutbox(ctx, ic, dmThread, card)
 		if err != nil {
 			logger.Warn(ctx, "failed delivering KB approval card to owner DM",
@@ -406,8 +407,12 @@ func (e *Engine) DeliverKBApprovalCard(ctx context.Context, apr *store.Approval,
 		return ref, nil
 	}
 
+	replyPrefix := ""
+	if cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+	}
 	lines := []string{
-		fmt.Sprintf("%s %s", e.cfg.Identity.ReplyPrefix, card.Title),
+		fmt.Sprintf("%s %s", replyPrefix, card.Title),
 		fmt.Sprintf("Subject: %s", card.Subject),
 	}
 	if card.Summary != "" {

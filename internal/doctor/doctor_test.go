@@ -3,6 +3,8 @@ package doctor
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -782,5 +784,276 @@ func TestDoctorModelRuntimeAbnormalTelemetryAndConfigOverride(t *testing.T) {
 	}
 	if strings.Contains(rep.Detail, "acme/low-vol") {
 		t.Fatalf("did not expect low-volume model (<10 calls) to trigger error rate alert: %#v", rep)
+	}
+}
+
+type legacyDoctorTestExecutor struct{ name string }
+
+func (l legacyDoctorTestExecutor) Name() string { return l.name }
+func (l legacyDoctorTestExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	return sdk.DispatchResult{Executor: l.name, AgentName: req.AgentName, Output: "ok"}, nil
+}
+func (l legacyDoctorTestExecutor) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: l.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy, Detail: "legacy ok"}
+}
+
+func TestDoctorSurfacesExecutorCapabilities(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Preset:     config.PresetTeam,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-caps-doc",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:  config.GateConfig{Mode: config.GateAuto},
+		Roles: config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {Executor: "openai"},
+			"runner":    {Executor: "cli"},
+			"legacy":    {Executor: "legacy-l3"},
+		},
+		Executor: config.ExecutorConfig{
+			Type:    "echo",
+			Model:   "gpt-4o-mini",
+			BaseURL: "http://127.0.0.1:11434/v1",
+			Command: []string{"sh"},
+		},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := sdk.NewRegistry()
+	if err := reg.RegisterExecutor(legacyDoctorTestExecutor{name: "legacy-l3"}); err != nil {
+		t.Fatal(err)
+	}
+	host, err := pluginhost.Load(cfg, reg, builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy summary, got %#v", sum)
+	}
+	if len(sum.ExecutorCapabilities) != 4 {
+		t.Fatalf("expected 4 active executor capabilities entries, got %#v", sum.ExecutorCapabilities)
+	}
+	if sum.ExecutorCapabilities["echo"] != (sdk.ExecutorCapabilities{}) {
+		t.Fatalf("unexpected echo capabilities: %+v", sum.ExecutorCapabilities["echo"])
+	}
+	if !sum.ExecutorCapabilities["openai"].SupportsSessions || !sum.ExecutorCapabilities["openai"].SupportsStreaming || !sum.ExecutorCapabilities["openai"].SupportsSystemPrompt || !sum.ExecutorCapabilities["openai"].SupportsToolsAllowlist {
+		t.Fatalf("unexpected openai capabilities: %+v", sum.ExecutorCapabilities["openai"])
+	}
+	if !sum.ExecutorCapabilities["cli"].SupportsCWD || !sum.ExecutorCapabilities["cli"].RequiresSubprocess {
+		t.Fatalf("unexpected cli capabilities: %+v", sum.ExecutorCapabilities["cli"])
+	}
+	if sum.ExecutorCapabilities["legacy-l3"] != (sdk.ExecutorCapabilities{}) {
+		t.Fatalf("expected conservative zero defaults for legacy-l3, got %+v", sum.ExecutorCapabilities["legacy-l3"])
+	}
+
+	openaiChk := findDoctorCheck(t, sum, "openai")
+	if !strings.Contains(openaiChk.Detail, "[capabilities: sessions,streaming,tools_allowlist,system_prompt,usage_metrics]") {
+		t.Fatalf("expected capabilities summary in openai health detail, got %q", openaiChk.Detail)
+	}
+	echoChk := findDoctorCheck(t, sum, "echo")
+	if !strings.Contains(echoChk.Detail, "[capabilities: none]") {
+		t.Fatalf("expected [capabilities: none] in echo health detail, got %q", echoChk.Detail)
+	}
+}
+
+type legacyDoctorTestChannel struct{ name string }
+
+func (c legacyDoctorTestChannel) Name() string { return c.name }
+func (c legacyDoctorTestChannel) Send(_ context.Context, _, _ string, _ map[string]string) error {
+	return nil
+}
+func (c legacyDoctorTestChannel) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: c.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy, Detail: "legacy channel ok"}
+}
+
+type capDoctorTestChannel struct {
+	legacyDoctorTestChannel
+	caps sdk.ChannelCapabilities
+}
+
+func (c capDoctorTestChannel) ChannelCapabilities() sdk.ChannelCapabilities { return c.caps }
+
+func TestDoctorSurfacesChannelCapabilities(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Preset:     config.PresetTeam,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-channel-caps-doc",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Executor: "echo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := sdk.NewRegistry()
+	if err := reg.RegisterChannel(legacyDoctorTestChannel{name: "legacy-ch"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterChannel(capDoctorTestChannel{
+		legacyDoctorTestChannel: legacyDoctorTestChannel{name: "rich-ch"},
+		caps: sdk.ChannelCapabilities{
+			SupportsInboundListen:    true,
+			SupportsInteractiveCards: true,
+			SupportsAttachments:      true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host, err := pluginhost.Load(cfg, reg, builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy summary, got %#v", sum)
+	}
+	if len(sum.ChannelCapabilities) != 2 {
+		t.Fatalf("expected 2 channel capabilities entries, got %#v", sum.ChannelCapabilities)
+	}
+	if sum.ChannelCapabilities["legacy-ch"] != (sdk.ChannelCapabilities{}) {
+		t.Fatalf("unexpected legacy-ch capabilities: %+v", sum.ChannelCapabilities["legacy-ch"])
+	}
+	wantRich := sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsInteractiveCards: true,
+		SupportsAttachments:      true,
+	}
+	if sum.ChannelCapabilities["rich-ch"] != wantRich {
+		t.Fatalf("unexpected rich-ch capabilities: %+v", sum.ChannelCapabilities["rich-ch"])
+	}
+
+	richChk := findDoctorCheck(t, sum, "rich-ch")
+	if !strings.Contains(richChk.Detail, "[capabilities: inbound_listen,interactive_cards,attachments]") {
+		t.Fatalf("expected capabilities summary in rich-ch health detail, got %q", richChk.Detail)
+	}
+	legacyChk := findDoctorCheck(t, sum, "legacy-ch")
+	if !strings.Contains(legacyChk.Detail, "[capabilities: none]") {
+		t.Fatalf("expected [capabilities: none] in legacy-ch health detail, got %q", legacyChk.Detail)
+	}
+}
+
+func TestDoctorProbesAllL2PluginKinds(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"state":"healthy","detail":"l2 service ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	pluginsDir := filepath.Join(ws, "plugins")
+	jobDir := filepath.Join(pluginsDir, "l2-stdio-job")
+	if err := os.MkdirAll(jobDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	jobScript := "#!/bin/sh\ncat >/dev/null\nprintf '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"state\":\"healthy\",\"detail\":\"stdio job ready\"}}\\n'\n"
+	if err := os.WriteFile(filepath.Join(jobDir, "job.sh"), []byte(jobScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jobManifest := "api_version: xtwin.io/v1alpha1\nname: l2-stdio-job\nversion: 0.1.0\nkind: job\ntransport: stdio\ncommand: [\"sh\", \"job.sh\"]\ninterval: 2m\n"
+	if err := os.WriteFile(filepath.Join(jobDir, "plugin.yaml"), []byte(jobManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Preset:     config.PresetTeam,
+		ConfigPath: filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-l2-doc",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   pluginsDir,
+		},
+		Gate:     config.GateConfig{Mode: config.GateAuto},
+		Roles:    config.RolesConfig{Default: "assistant"},
+		Agents:   map[string]config.AgentConfig{"assistant": {Executor: "echo"}},
+		Executor: config.ExecutorConfig{Type: "echo"},
+		Plugins: []sdk.PluginManifest{
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "l2-wh-ch",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindChannel,
+				Transport:  sdk.TransportWebhook,
+				Endpoint:   srv.URL + "/channel",
+				Env:        map[string]string{"XTWIN_CHANNEL_CAPABILITIES": "inbound_listen,interactive_cards"},
+			},
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "l2-wh-tr",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindTracker,
+				Transport:  sdk.TransportWebhook,
+				Endpoint:   srv.URL + "/tracker",
+			},
+			{
+				APIVersion: "xtwin.io/v1alpha1",
+				Name:       "l2-wh-fg",
+				Version:    "0.1.0",
+				Kind:       sdk.PluginKindForge,
+				Transport:  sdk.TransportWebhook,
+				Endpoint:   srv.URL + "/forge",
+			},
+		},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+	if !sum.OK || sum.OverallState != sdk.HealthHealthy {
+		t.Fatalf("expected healthy summary for L2 plugins, got %#v", sum)
+	}
+	if caps, ok := sum.ChannelCapabilities["l2-wh-ch"]; !ok || !caps.SupportsInboundListen || !caps.SupportsInteractiveCards {
+		t.Fatalf("expected l2-wh-ch capabilities surfaced in doctor summary, got %#v", sum.ChannelCapabilities)
+	}
+	chChk := findDoctorCheck(t, sum, "l2-wh-ch")
+	if !strings.Contains(chChk.Detail, "[capabilities: inbound_listen,interactive_cards]") {
+		t.Fatalf("expected capabilities in l2-wh-ch health detail, got %q", chChk.Detail)
+	}
+	if chk := findDoctorCheck(t, sum, "l2-wh-tr"); chk.Kind != string(sdk.PluginKindTracker) || chk.State != sdk.HealthHealthy {
+		t.Fatalf("unexpected l2-wh-tr check: %#v", chk)
+	}
+	if chk := findDoctorCheck(t, sum, "l2-wh-fg"); chk.Kind != string(sdk.PluginKindForge) || chk.State != sdk.HealthHealthy {
+		t.Fatalf("unexpected l2-wh-fg check: %#v", chk)
+	}
+	if chk := findDoctorCheck(t, sum, "l2-stdio-job"); chk.Kind != string(sdk.PluginKindJob) || chk.State != sdk.HealthHealthy {
+		t.Fatalf("unexpected l2-stdio-job check: %#v", chk)
 	}
 }

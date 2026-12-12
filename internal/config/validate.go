@@ -25,6 +25,9 @@ func (c *Config) Validate() error {
 	default:
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.render_mode %q is invalid (expected markdown or compact)", c.Executor.RenderMode))
 	}
+	if err := c.validatePrimaryAndFallbackExecutors(); err != nil {
+		return err
+	}
 	if len(c.Agents) == 0 {
 		return errcode.ErrConfigInvalid.WithMsg("at least one agent must be configured under agents")
 	}
@@ -84,6 +87,9 @@ func (c *Config) Validate() error {
 	if err := validatePositiveDuration("scheduler.radar_auto_resolve_interval", c.Scheduler.RadarAutoResolveInterval); err != nil {
 		return err
 	}
+	if err := validatePositiveDuration("serve.drain_timeout", c.Serve.DrainTimeout); err != nil {
+		return err
+	}
 	for i, raw := range c.Scheduler.SLAReminderIntervals {
 		field := fmt.Sprintf("scheduler.sla_reminder_intervals[%d]", i)
 		if strings.TrimSpace(raw) == "" {
@@ -94,9 +100,8 @@ func (c *Config) Validate() error {
 		}
 	}
 	if pubURL := strings.TrimSpace(c.Web.PublicURL); pubURL != "" {
-		u, uErr := url.Parse(pubURL)
-		if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("web.public_url %q must be a valid http:// or https:// URL", c.Web.PublicURL))
+		if err := validateHTTPBaseURL("web.public_url", c.Web.PublicURL); err != nil {
+			return err
 		}
 	}
 	for i, h := range c.Web.ExpectedHosts {
@@ -113,8 +118,12 @@ func (c *Config) Validate() error {
 	}
 	for nodeName, rn := range c.RemoteNodes {
 		hasRoots := strings.TrimSpace(rn.AllowedRoot) != "" || rn.HasDualRoots()
-		if !hasRoots && len(rn.Command) == 0 {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root or allowed_repo_roots/allowed_worktree_roots", nodeName))
+		hasUnixSocket := strings.TrimSpace(rn.UnixSocket) != ""
+		if !hasRoots && len(rn.Command) == 0 && !hasUnixSocket {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root, allowed_repo_roots/allowed_worktree_roots, or unix_socket", nodeName))
+		}
+		if hasUnixSocket && (strings.HasPrefix(strings.TrimSpace(rn.UnixSocket), "-") || strings.ContainsAny(rn.UnixSocket, "\x00\r\n")) {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.unix_socket must be a valid local socket path", nodeName))
 		}
 		if strings.HasPrefix(strings.TrimSpace(rn.Host), "-") || strings.HasPrefix(strings.TrimSpace(rn.User), "-") {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not start with '-'", nodeName))
@@ -123,10 +132,99 @@ func (c *Config) Validate() error {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.control_path must not start with '-'", nodeName))
 		}
 	}
+	if err := c.validateExecutors(); err != nil {
+		return err
+	}
 	if err := c.validateStore(); err != nil {
 		return err
 	}
 	return c.validateKnowledge()
+}
+
+func validateHTTPBaseURL(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %q must be a valid http:// or https:// URL", field, raw))
+	}
+	return nil
+}
+
+func (c *Config) validatePrimaryAndFallbackExecutors() error {
+	if err := validatePositiveDuration("executor.timeout", c.Executor.Timeout); err != nil {
+		return err
+	}
+	if c.Executor.FailureThreshold < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("executor.failure_threshold must be >= 0")
+	}
+	if err := validateOptionalStreamDuration("executor.cooldown", c.Executor.Cooldown); err != nil {
+		return err
+	}
+	if c.Executor.Cooldown != "" && !isDisabledDurationToken(strings.ToLower(strings.TrimSpace(c.Executor.Cooldown))) {
+		if err := validatePositiveDuration("executor.cooldown", c.Executor.Cooldown); err != nil {
+			return err
+		}
+	}
+	if envName := strings.TrimSpace(c.Executor.APIKeyEnv); envName != "" && strings.ContainsAny(envName, " \t\r\n=") {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.api_key_env %q must be a valid environment variable name", c.Executor.APIKeyEnv))
+	}
+	if nodeHost := strings.TrimSpace(c.Executor.NodeHost); nodeHost != "" {
+		if _, ok := c.RemoteNodes[nodeHost]; !ok {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.node_host %q does not exist in remote_nodes", nodeHost))
+		}
+	}
+	if base := strings.TrimSpace(c.Executor.BaseURL); base != "" && !strings.HasPrefix(base, "${") {
+		if err := validateHTTPBaseURL("executor.base_url", c.Executor.BaseURL); err != nil {
+			return err
+		}
+	}
+	for i, fb := range c.Executor.Fallbacks {
+		prefix := fmt.Sprintf("executor.fallbacks[%d]", i)
+		if strings.TrimSpace(fb.Model) == "" && strings.TrimSpace(fb.BaseURL) == "" {
+			return errcode.ErrConfigInvalid.WithMsg(prefix + " requires at least model or base_url")
+		}
+		if base := strings.TrimSpace(fb.BaseURL); base != "" && !strings.HasPrefix(base, "${") {
+			if err := validateHTTPBaseURL(prefix+".base_url", fb.BaseURL); err != nil {
+				return err
+			}
+		}
+		if envName := strings.TrimSpace(fb.APIKeyEnv); envName != "" && strings.ContainsAny(envName, " \t\r\n=") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s.api_key_env %q must be a valid environment variable name", prefix, fb.APIKeyEnv))
+		}
+		if err := validatePositiveDuration(prefix+".timeout", fb.Timeout); err != nil {
+			return err
+		}
+		if fb.FailureThreshold < 0 {
+			return errcode.ErrConfigInvalid.WithMsg(prefix + ".failure_threshold must be >= 0")
+		}
+		if err := validateOptionalStreamDuration(prefix+".cooldown", fb.Cooldown); err != nil {
+			return err
+		}
+		if fb.Cooldown != "" && !isDisabledDurationToken(strings.ToLower(strings.TrimSpace(fb.Cooldown))) {
+			if err := validatePositiveDuration(prefix+".cooldown", fb.Cooldown); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateExecutors() error {
+	if c.Executors.ACP == nil {
+		return nil
+	}
+	if err := validatePositiveDuration("executors.acp.timeout", c.Executors.ACP.Timeout); err != nil {
+		return err
+	}
+	if err := validatePositiveDuration("executors.acp.session_ttl", c.Executors.ACP.SessionTTL); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Executors.ACP.ApprovalMode)) {
+	case "", "auto", "read_only", "read-only", "deny_all", "deny-all", "deny", "interactive", "always-ask", "write":
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executors.acp.approval_mode %q is invalid", c.Executors.ACP.ApprovalMode))
+	}
+	return nil
 }
 
 var reSQLIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -160,6 +258,21 @@ func (c *Config) validateAdmission() error {
 		if _, err := time.ParseDuration(sw); err != nil {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.storm_window invalid duration %q: %v", c.Admission.StormWindow, err)).Wrap(err)
 		}
+	}
+	if tw := strings.ToLower(strings.TrimSpace(c.Admission.ThreadBatchWindow)); tw != "" && !isDisabledDurationToken(tw) {
+		d, err := time.ParseDuration(tw)
+		if err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.thread_batch_window invalid duration %q: %v", c.Admission.ThreadBatchWindow, err)).Wrap(err)
+		}
+		if d < 0 {
+			return errcode.ErrConfigInvalid.WithMsg("admission.thread_batch_window must be >= 0")
+		}
+	}
+	if c.Admission.ThreadBatchMaxMessages < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.thread_batch_max_messages must be >= 0")
+	}
+	if c.Admission.WorkWorkers < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.work_workers must be >= 0")
 	}
 	for i, pat := range c.Admission.IgnorePatterns {
 		if _, err := regexp.Compile(pat); err != nil {

@@ -42,3 +42,9 @@ type metricsState struct {
 	admissionDrops   map[string]int64
 	observeShadow    int64
 }
+
+// contextOnlyNotesState stores bounded recent background snippets from context_only threads keyed by task_id.
+type contextOnlyNotesState struct {
+	mu    sync.Mutex
+	notes map[string][]string
+}

@@ -27,6 +27,11 @@ func TestEmbeddedMigrationsTrackedAndIdempotent(t *testing.T) {
 		migrationReviewVerdict,
 		migrationScheduledActionExpiry,
 		migrationTasksAuditFTS5,
+		migrationSessionsInstructionsHash,
+		migrationThreadSubscriptions,
+		migrationSessionMemory,
+		migrationMandatePause,
+		migrationDeferredNotBefore,
 	}
 	if !reflect.DeepEqual(embedded, wantFiles) {
 		t.Fatalf("embedded migration files mismatch: got %v, want %v", embedded, wantFiles)
@@ -129,5 +134,85 @@ VALUES ('T-001', 'Legacy task', 'assistant', 'open', '2026-11-01T00:00:00Z', '20
 	}
 	if len(tasks) != 1 || tasks[0].ID != "T-001" || tasks[0].Repo != "org/repo" || tasks[0].PRNumber != 42 {
 		t.Fatalf("unexpected upgraded tasks: %+v", tasks)
+	}
+}
+
+func TestLegacySessionsSchemaUpgradesInstructionsHash(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "xtwin.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version TEXT PRIMARY KEY,
+	applied_at TEXT NOT NULL
+);
+INSERT INTO schema_migrations (version, applied_at) VALUES ('004_sessions.sql', '2026-11-01T00:00:00Z');
+
+CREATE TABLE agent_sessions (
+	session_key TEXT PRIMARY KEY,
+	executor TEXT NOT NULL,
+	agent_name TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	cwd TEXT NOT NULL DEFAULT '',
+	turn_count INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO agent_sessions (session_key, executor, agent_name, session_id, cwd, turn_count, updated_at)
+VALUES ('pi:cli:t1:dev', 'pi', 'dev', 'sess-legacy-1', '/tmp/ws', 3, '2026-11-01T00:00:00Z');
+`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy agent_sessions DB: %v", err)
+	}
+
+	st, err := Open(ctx, dataDir, "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("Open legacy sessions DB failed: %v", err)
+	}
+
+	legacy, found, err := st.GetSession(ctx, "pi:cli:t1:dev")
+	if err != nil || !found {
+		_ = st.Close()
+		t.Fatalf("GetSession on upgraded legacy row failed: found=%v err=%v", found, err)
+	}
+	if legacy.SessionID != "sess-legacy-1" || legacy.TurnCount != 3 || legacy.InstructionsHash != "" {
+		_ = st.Close()
+		t.Fatalf("unexpected upgraded legacy session: %+v", legacy)
+	}
+
+	if err := st.UpsertSession(ctx, AgentSession{
+		SessionKey:       "pi:cli:t1:dev",
+		Executor:         "pi",
+		AgentName:        "dev",
+		SessionID:        "sess-legacy-1",
+		CWD:              "/tmp/ws",
+		InstructionsHash: "abc123",
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("UpsertSession with instructions_hash failed: %v", err)
+	}
+	updated, found, err := st.GetSession(ctx, "pi:cli:t1:dev")
+	if err != nil || !found || updated.InstructionsHash != "abc123" || updated.TurnCount != 4 {
+		_ = st.Close()
+		t.Fatalf("unexpected updated session: %+v found=%v err=%v", updated, found, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Re-opening must remain idempotent and preserve instructions_hash.
+	st2, err := Open(ctx, dataDir, "T", "AUTO", "pi")
+	if err != nil {
+		t.Fatalf("re-Open failed: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	afterReopen, found, err := st2.GetSession(ctx, "pi:cli:t1:dev")
+	if err != nil || !found || afterReopen.InstructionsHash != "abc123" {
+		t.Fatalf("expected persisted instructions_hash after re-Open, got %+v found=%v err=%v", afterReopen, found, err)
 	}
 }

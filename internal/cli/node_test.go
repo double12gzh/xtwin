@@ -2,11 +2,18 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/node"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
 func TestNodeCLIValidationAndStdioRoundTrip(t *testing.T) {
@@ -151,5 +158,88 @@ func TestApprovalCLIStructuredOptionsAndValidation(t *testing.T) {
 	}
 	if !strings.Contains(decideOut, `"status":"approved"`) && !strings.Contains(decideOut, `"status": "approved"`) {
 		t.Fatalf("expected approved status in decide output: %s", decideOut)
+	}
+}
+
+func TestNodeCommandUnixSocketAndValidation(t *testing.T) {
+	// 1. Missing both --stdio and --unix-socket -> ErrParamMissing.
+	cmdMissing := NewRootCmd()
+	cmdMissing.SetArgs([]string{"node", "--allowed-root", t.TempDir()})
+	if err := cmdMissing.Execute(); !errors.Is(err, errcode.ErrParamMissing) {
+		t.Fatalf("expected ErrParamMissing when transport flag omitted, got %v", err)
+	}
+
+	// 2. Both --stdio and --unix-socket -> ErrParamInvalid.
+	cmdBoth := NewRootCmd()
+	cmdBoth.SetArgs([]string{"node", "--stdio", "--unix-socket", "/tmp/x.sock", "--allowed-root", t.TempDir()})
+	if err := cmdBoth.Execute(); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid when both --stdio and --unix-socket passed, got %v", err)
+	}
+
+	// 3. Valid --unix-socket serves NDJSON-RPC over 0600 socket cleanly.
+	root := t.TempDir()
+	sockDir, err := os.MkdirTemp("", "xtcli-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(sockDir)
+	})
+	sockPath := filepath.Join(sockDir, "cli.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := NewRootCmd()
+	cmd.SetArgs([]string{"node", "--unix-socket", sockPath, "--allowed-root", root, "--readonly"})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(ctx)
+	}()
+
+	cli, err := node.NewClient("cli-sock", config.RemoteNodeConfig{UnixSocket: sockPath, Readonly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	var pingRes node.PingResult
+	var pingErr error
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Lstat(sockPath); statErr == nil {
+			pCtx, pCancel := context.WithTimeout(ctx, time.Second)
+			pingRes, pingErr = cli.Ping(pCtx)
+			pCancel()
+			if pingErr == nil {
+				break
+			}
+		}
+		select {
+		case execErr := <-errCh:
+			t.Fatalf("node command exited unexpectedly: %v", execErr)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if pingErr != nil || !pingRes.OK || pingRes.Transport != "unix" || !pingRes.Readonly {
+		t.Fatalf("unexpected Ping over CLI unix socket: res=%+v err=%v", pingRes, pingErr)
+	}
+
+	fi, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 socket permissions, got %#o", fi.Mode().Perm())
+	}
+
+	cancel()
+	select {
+	case execErr := <-errCh:
+		if execErr != nil && !errors.Is(execErr, context.Canceled) {
+			t.Fatalf("node command shutdown error: %v", execErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for node --unix-socket command shutdown")
 	}
 }

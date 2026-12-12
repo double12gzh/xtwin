@@ -12,7 +12,8 @@ import (
 )
 
 func (s *Server) requireKnowledgeEnabled() error {
-	if s.opts.Config == nil || !s.opts.Config.Knowledge.Enabled {
+	cfg := s.currentConfig()
+	if cfg == nil || !cfg.Knowledge.Enabled {
 		return errcode.ErrConfigInvalid.
 			WithMsg("knowledge engine is disabled in workspace config").
 			WithHint("set knowledge.enabled: true and configure knowledge.vaults in config.yaml")
@@ -24,10 +25,11 @@ func (s *Server) buildKnowledgeVaults(rawVaultID string) ([]knowledge.VaultProvi
 	if err := s.requireKnowledgeEnabled(); err != nil {
 		return nil, nil, "", err
 	}
+	cfg := s.currentConfig()
 	allVaults, _, err := knowledge.BuildVaults(
-		s.opts.Config.Knowledge,
+		cfg.Knowledge,
 		knowledge.WithGitStore(s.opts.Store),
-		knowledge.WithGitDataDir(s.opts.Config.Workspace.DataDir),
+		knowledge.WithGitDataDir(cfg.Workspace.DataDir),
 	)
 	if err != nil {
 		return nil, nil, "", err
@@ -85,8 +87,9 @@ func (s *Server) handleKBSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	searcher := knowledge.NewConfiguredSearcher(s.opts.Store, s.opts.Config.Knowledge, allVaults...)
-	searcher.SetCodeRoots(s.opts.Config.CodeRoots()...)
+	cfg := s.currentConfig()
+	searcher := knowledge.NewConfiguredSearcher(s.opts.Store, cfg.Knowledge, allVaults...)
+	searcher.SetCodeRoots(cfg.CodeRoots()...)
 	res, err := searcher.Search(ctx, knowledge.SearchRequest{
 		Query:           query,
 		VaultID:         vaultID,
@@ -134,7 +137,7 @@ func (s *Server) handleKBSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	syncer := knowledge.NewConfiguredSyncer(s.opts.Store, s.opts.Config.Knowledge)
+	syncer := knowledge.NewConfiguredSyncer(s.opts.Store, s.currentConfig().Knowledge)
 	results := make([]knowledge.SyncStats, 0, len(selected))
 	var (
 		totalScanned  int
@@ -209,7 +212,7 @@ func (s *Server) handleKBLint(w http.ResponseWriter, r *http.Request) {
 		s.opts.Store,
 		knowledge.WithLintVaults(selected...),
 		knowledge.WithLintStaleDays(staleDays),
-		knowledge.WithLintCodeRoots(s.opts.Config.CodeRoots()...),
+		knowledge.WithLintCodeRoots(s.currentConfig().CodeRoots()...),
 	)
 	report, err := linter.Run(ctx, vaultID)
 	if err != nil {

@@ -290,6 +290,7 @@ type SLAAlertEvaluator interface {
 type TaskSLAReminderJob struct {
 	cfg       *config.Config
 	evaluator SLAAlertEvaluator
+	gateStore store.GateStore
 	interval  time.Duration
 }
 
@@ -302,6 +303,17 @@ func NewTaskSLAReminderJob(cfg *config.Config, evaluator SLAAlertEvaluator) *Tas
 	}
 }
 
+// SetGateStore attaches a GateStore so TaskSLAReminderJob skips SLA scans while the workspace is paused.
+func (j *TaskSLAReminderJob) SetGateStore(gs store.GateStore) {
+	if j == nil {
+		return
+	}
+	if store.IsNil(gs) {
+		gs = nil
+	}
+	j.gateStore = gs
+}
+
 // Name returns "task_sla_reminder".
 func (j *TaskSLAReminderJob) Name() string { return JobTaskSLAReminder }
 
@@ -312,6 +324,9 @@ func (j *TaskSLAReminderJob) Interval() time.Duration { return j.interval }
 func (j *TaskSLAReminderJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
 	if j.evaluator == nil {
 		return sdk.JobResult{Summary: "sla evaluator not configured"}, nil
+	}
+	if isWorkspacePaused(ctx, j.gateStore) {
+		return sdk.JobResult{Summary: "skipped SLA check: workspace is paused"}, nil
 	}
 	if dryRun {
 		return sdk.JobResult{
