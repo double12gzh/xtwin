@@ -97,30 +97,69 @@ func (g GateConfig) EffectiveMaxHandoffHops() int {
 }
 
 var defaultAllowedOpsEnvs = []string{"dev", "test", "uat"}
+var defaultProdEnvKeywords = []string{"prod", "production", "prd"}
 
 var reProdEnvSegment = regexp.MustCompile(`(?i)(?:^|[-_.:/])(prod|production|prd)(?:$|[-_.:/])`)
 
-// IsProductionOpsEnv reports whether env designates a production environment that must be
-// protected against automated ops/deploy mutations.
+// OpsPolicyConfig configures domain-specific operational policy guardrails and vocabularies.
+type OpsPolicyConfig struct {
+	Enabled         bool     `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	ProdEnvKeywords []string `json:"prod_env_keywords,omitempty" yaml:"prod_env_keywords,omitempty"`
+	DecisionOptions []string `json:"decision_options,omitempty" yaml:"decision_options,omitempty"`
+}
+
+// DefaultProdEnvKeywords returns the safe ASCII production environment keywords.
+func DefaultProdEnvKeywords() []string {
+	out := make([]string, len(defaultProdEnvKeywords))
+	copy(out, defaultProdEnvKeywords)
+	return out
+}
+
+// IsProductionOpsEnv reports whether env designates a production environment using
+// safe ASCII defaults that must be protected against automated ops/deploy mutations.
 func IsProductionOpsEnv(env string) bool {
+	return IsProductionOpsEnvWithKeywords(env, nil)
+}
+
+// IsProductionOpsEnvWithKeywords reports whether env designates a production environment
+// against the safe ASCII defaults plus any configured preset/policy keywords.
+func IsProductionOpsEnvWithKeywords(env string, extraKeywords []string) bool {
 	norm := strings.ToLower(strings.TrimSpace(env))
 	if norm == "" {
 		return false
 	}
 	switch norm {
-	case "prod", "production", "prd", "生产", "生产环境", "线上", "线上环境":
+	case "prod", "production", "prd":
 		return true
 	}
-	return reProdEnvSegment.MatchString(norm)
+	if reProdEnvSegment.MatchString(norm) {
+		return true
+	}
+	for _, rawKW := range extraKeywords {
+		kw := strings.ToLower(strings.TrimSpace(rawKW))
+		if kw == "" {
+			continue
+		}
+		if norm == kw || strings.Contains(norm, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectiveAllowedOpsEnvs returns normalized non-production ops environments from g.AllowedOpsEnvs,
 // defaulting to ["dev", "test", "uat"] when unset and always stripping production aliases.
 func (g GateConfig) EffectiveAllowedOpsEnvs() []string {
-	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs)
+	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs, nil)
 }
 
-func normalizeAllowedOpsEnvs(raw []string) []string {
+// EffectiveAllowedOpsEnvsWithKeywords returns normalized non-production ops environments from
+// g.AllowedOpsEnvs, stripping both ASCII defaults and extraProdKeywords.
+func (g GateConfig) EffectiveAllowedOpsEnvsWithKeywords(extraProdKeywords []string) []string {
+	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs, extraProdKeywords)
+}
+
+func normalizeAllowedOpsEnvs(raw, extraProdKeywords []string) []string {
 	if len(raw) == 0 {
 		out := make([]string, len(defaultAllowedOpsEnvs))
 		copy(out, defaultAllowedOpsEnvs)
@@ -130,7 +169,7 @@ func normalizeAllowedOpsEnvs(raw []string) []string {
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
 		norm := strings.ToLower(strings.TrimSpace(item))
-		if norm == "" || IsProductionOpsEnv(norm) {
+		if norm == "" || IsProductionOpsEnvWithKeywords(norm, extraProdKeywords) {
 			continue
 		}
 		if _, dup := seen[norm]; dup {
@@ -150,32 +189,34 @@ type RolesConfig struct {
 
 // AgentConfig defines one specialist or personal twin persona.
 type AgentConfig struct {
-	Description        string            `json:"description,omitempty" yaml:"description,omitempty"`
-	SoulFile           string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
-	MemoryFile         string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
-	RoutePrefix        string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
-	RouteLabel         string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
-	MentionAliases     []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
-	MatchChannels      []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
-	MatchThreads       []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
-	MatchThreadNames   []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
-	MatchKeywords      []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
-	ExclusiveThread    bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
-	Executor           string            `json:"executor,omitempty" yaml:"executor,omitempty"`
-	OrchestratorTarget map[string]string `json:"orchestrator_target,omitempty" yaml:"orchestrator_target,omitempty"`
-	AdmissionMode      string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
-	IsolateWorktree    bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
-	CWD                string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
-	Model              string            `json:"model,omitempty" yaml:"model,omitempty"`
-	Tools              []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
-	MaxConcurrent      int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
-	CodeFixAllowlist   []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
-	AllowedOpsEnvs     []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
-	GroupEnvMap        map[string]string `json:"group_env_map,omitempty" yaml:"group_env_map,omitempty"`
-	MissingCluePrompt  string            `json:"missing_clue_prompt,omitempty" yaml:"missing_clue_prompt,omitempty"`
-	StormKeywords      []string          `json:"storm_keywords,omitempty" yaml:"storm_keywords,omitempty"`
-	AutoReply          *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
-	Env                map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Description          string            `json:"description,omitempty" yaml:"description,omitempty"`
+	SoulFile             string            `json:"soul_file,omitempty" yaml:"soul_file,omitempty"`
+	MemoryFile           string            `json:"memory_file,omitempty" yaml:"memory_file,omitempty"`
+	RoutePrefix          string            `json:"route_prefix,omitempty" yaml:"route_prefix,omitempty"`
+	RouteLabel           string            `json:"route_label,omitempty" yaml:"route_label,omitempty"`
+	MentionAliases       []string          `json:"mention_aliases,omitempty" yaml:"mention_aliases,omitempty"`
+	MatchChannels        []string          `json:"match_channels,omitempty" yaml:"match_channels,omitempty"`
+	MatchThreads         []string          `json:"match_threads,omitempty" yaml:"match_threads,omitempty"`
+	MatchThreadNames     []string          `json:"match_thread_names,omitempty" yaml:"match_thread_names,omitempty"`
+	MatchKeywords        []string          `json:"match_keywords,omitempty" yaml:"match_keywords,omitempty"`
+	ExclusiveThread      bool              `json:"exclusive_thread,omitempty" yaml:"exclusive_thread,omitempty"`
+	Executor             string            `json:"executor,omitempty" yaml:"executor,omitempty"`
+	OrchestratorTarget   map[string]string `json:"orchestrator_target,omitempty" yaml:"orchestrator_target,omitempty"`
+	AdmissionMode        string            `json:"admission_mode,omitempty" yaml:"admission_mode,omitempty"` // auto | observe
+	IsolateWorktree      bool              `json:"isolate_worktree,omitempty" yaml:"isolate_worktree,omitempty"`
+	CWD                  string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	Model                string            `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools                []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	RequireApprovalTools []string          `json:"require_approval_tools,omitempty" yaml:"require_approval_tools,omitempty"`
+	MaxConcurrent        int               `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
+	HumanExpressSlot     *bool             `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
+	CodeFixAllowlist     []string          `json:"code_fix_allowlist,omitempty" yaml:"code_fix_allowlist,omitempty"`
+	AllowedOpsEnvs       []string          `json:"allowed_ops_envs,omitempty" yaml:"allowed_ops_envs,omitempty"`
+	GroupEnvMap          map[string]string `json:"group_env_map,omitempty" yaml:"group_env_map,omitempty"`
+	MissingCluePrompt    string            `json:"missing_clue_prompt,omitempty" yaml:"missing_clue_prompt,omitempty"`
+	StormKeywords        []string          `json:"storm_keywords,omitempty" yaml:"storm_keywords,omitempty"`
+	AutoReply            *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
+	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
 // IsAutoReplyEnabled reports whether automatic reply is permitted for this route (defaults to true when unset).
@@ -194,10 +235,16 @@ func (a AgentConfig) AutoReplyOverride() (allowed bool, explicit bool) {
 // EffectiveAllowedOpsEnvs returns the route's permitted non-production ops environments,
 // falling back to global GateConfig.EffectiveAllowedOpsEnvs when unset on the agent.
 func (a AgentConfig) EffectiveAllowedOpsEnvs(global GateConfig) []string {
+	return a.EffectiveAllowedOpsEnvsWithKeywords(global, nil)
+}
+
+// EffectiveAllowedOpsEnvsWithKeywords returns the route's permitted non-production ops environments,
+// stripping both ASCII defaults and extraProdKeywords.
+func (a AgentConfig) EffectiveAllowedOpsEnvsWithKeywords(global GateConfig, extraProdKeywords []string) []string {
 	if len(a.AllowedOpsEnvs) > 0 {
-		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs)
+		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs, extraProdKeywords)
 	}
-	return global.EffectiveAllowedOpsEnvs()
+	return global.EffectiveAllowedOpsEnvsWithKeywords(extraProdKeywords)
 }
 
 // ResolveThreadEnv resolves a configured environment label from GroupEnvMap using an exact
@@ -332,12 +379,14 @@ type WebhookSourceConfig struct {
 	ChannelLabel  string `json:"channel_label,omitempty" yaml:"channel_label,omitempty"`
 }
 
-// RemoteNodeConfig configures a controlled SSH or subprocess `xtwin node --stdio` remote node.
+// RemoteNodeConfig configures a controlled SSH, subprocess `xtwin node --stdio`,
+// or local Unix domain socket `xtwin node --unix-socket` execution host.
 type RemoteNodeConfig struct {
 	Host                 string   `json:"host,omitempty" yaml:"host,omitempty"`
 	User                 string   `json:"user,omitempty" yaml:"user,omitempty"`
 	Port                 int      `json:"port,omitempty" yaml:"port,omitempty"`
 	IdentityFile         string   `json:"identity_file,omitempty" yaml:"identity_file,omitempty"`
+	UnixSocket           string   `json:"unix_socket,omitempty" yaml:"unix_socket,omitempty"`
 	AllowedRoot          string   `json:"allowed_root,omitempty" yaml:"allowed_root,omitempty"`
 	AllowedRepoRoots     []string `json:"allowed_repo_roots,omitempty" yaml:"allowed_repo_roots,omitempty"`
 	AllowedWorktreeRoots []string `json:"allowed_worktree_roots,omitempty" yaml:"allowed_worktree_roots,omitempty"`
@@ -502,6 +551,7 @@ func (r RepoConfig) ShouldBlockQuickActions() bool {
 const (
 	defaultAdmissionMinLength            = 2
 	defaultAdmissionStormWindow          = 300 * time.Second
+	defaultThreadBatchMaxMessages        = 8
 	defaultClassifierTimeout             = 5 * time.Second
 	maxClassifierTimeout                 = 10 * time.Second
 	defaultClassifierConfidenceThreshold = 0.75
@@ -510,7 +560,20 @@ const (
 	defaultVisionMaxImages               = 3
 	defaultVisionMaxImageBytes           = int64(6 * 1024 * 1024)
 	defaultVisionTimeout                 = 15 * time.Second
+	// DefaultServeDrainTimeout is the default graceful maintenance/shutdown drain window for `xtwin serve`.
+	DefaultServeDrainTimeout = 20 * time.Second
 )
+
+// ServeConfig configures `xtwin serve` daemon lifecycle and maintenance draining behavior.
+type ServeConfig struct {
+	DrainTimeout      string `json:"drain_timeout,omitempty" yaml:"drain_timeout,omitempty"`
+	MaintenanceNotice string `json:"maintenance_notice,omitempty" yaml:"maintenance_notice,omitempty"`
+}
+
+// DrainTimeoutDuration parses ServeConfig.DrainTimeout with a 20s fallback.
+func (s ServeConfig) DrainTimeoutDuration() time.Duration {
+	return ParseDurationOr(s.DrainTimeout, DefaultServeDrainTimeout)
+}
 
 // Stage-2 IntentClassifier HTTP protocol constants.
 const (
@@ -661,17 +724,21 @@ func (c IntentClassifierConfig) EffectiveConfidenceThreshold() float64 {
 
 // AdmissionConfig configures the Stage-1 deterministic inbound noise filter and optional Stage-2 intent gate.
 type AdmissionConfig struct {
-	Enabled               bool                   `json:"enabled" yaml:"enabled"`
-	FilterPureAck         *bool                  `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
-	FilterPureCC          bool                   `json:"filter_pure_cc,omitempty" yaml:"filter_pure_cc,omitempty"`
-	FilterDeferredProvide bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
-	MinLength             *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
-	MaxInlineChars        int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
-	MaxOtherMentions      int                    `json:"max_other_mentions,omitempty" yaml:"max_other_mentions,omitempty"`
-	StormWindow           string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
-	IgnorePatterns        []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
-	Classifier            IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
-	Vision                *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
+	Enabled                bool                   `json:"enabled" yaml:"enabled"`
+	FilterPureAck          *bool                  `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
+	FilterPureCC           bool                   `json:"filter_pure_cc,omitempty" yaml:"filter_pure_cc,omitempty"`
+	FilterDeferredProvide  bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
+	MinLength              *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
+	MaxInlineChars         int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
+	MaxOtherMentions       int                    `json:"max_other_mentions,omitempty" yaml:"max_other_mentions,omitempty"`
+	StormWindow            string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
+	ThreadBatchWindow      string                 `json:"thread_batch_window,omitempty" yaml:"thread_batch_window,omitempty"`
+	ThreadBatchMaxMessages int                    `json:"thread_batch_max_messages,omitempty" yaml:"thread_batch_max_messages,omitempty"`
+	WorkWorkers            int                    `json:"work_workers,omitempty" yaml:"work_workers,omitempty"`
+	HumanExpressSlot       *bool                  `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
+	IgnorePatterns         []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
+	Classifier             IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
+	Vision                 *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
 }
 
 // StormWindowDuration parses AdmissionConfig.StormWindow (default 300s; disabled <= 0 when set to 0/off/negative).
@@ -691,6 +758,51 @@ func (a AdmissionConfig) StormWindowDuration() time.Duration {
 		return 0
 	}
 	return d
+}
+
+// ThreadBatchWindowDuration parses AdmissionConfig.ThreadBatchWindow.
+// It defaults to 0 (disabled) so zero-config workspaces retain immediate dispatch,
+// and returns 0 when set to 0/off/false/disabled/none or a non-positive duration.
+func (a AdmissionConfig) ThreadBatchWindowDuration() time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(a.ThreadBatchWindow))
+	if raw == "" || isDisabledDurationToken(raw) {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// ThreadBatchMaxMessagesValue returns the per-thread debounce batch cap (defaults to 8 when <= 0).
+func (a AdmissionConfig) ThreadBatchMaxMessagesValue() int {
+	if a.ThreadBatchMaxMessages <= 0 {
+		return defaultThreadBatchMaxMessages
+	}
+	return a.ThreadBatchMaxMessages
+}
+
+// WorkWorkersValue returns the regular work-lane worker concurrency (defaults to DefaultWorkWorkers when <= 0).
+func (a AdmissionConfig) WorkWorkersValue() int {
+	if a.WorkWorkers <= 0 {
+		return DefaultWorkWorkers
+	}
+	return a.WorkWorkers
+}
+
+// HumanExpressSlotEnabled reports whether the +1 human-priority express slot is enabled
+// for ingress work scheduling and default agent concurrency (defaults to true when unset).
+func (a AdmissionConfig) HumanExpressSlotEnabled() bool {
+	return a.HumanExpressSlot == nil || *a.HumanExpressSlot
+}
+
+// HumanExpressSlotsValue returns DefaultHumanExpressSlots (1) when enabled, or 0 when disabled.
+func (a AdmissionConfig) HumanExpressSlotsValue() int {
+	if a.HumanExpressSlotEnabled() {
+		return DefaultHumanExpressSlots
+	}
+	return 0
 }
 
 // PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).
@@ -724,6 +836,12 @@ func (o OutboxConfig) DeferredTTLDuration() time.Duration {
 	return ParseDurationOr(o.DeferredTTL, 24*time.Hour)
 }
 
+// SecurityConfig configures load-time plugin/skill verification and security gating.
+type SecurityConfig struct {
+	EnforceOnLoad bool   `json:"enforce_on_load,omitempty" yaml:"enforce_on_load,omitempty"`
+	LockfilePath  string `json:"lockfile_path,omitempty" yaml:"lockfile_path,omitempty"`
+}
+
 // Config is the resolved runtime configuration for an XTwin workspace.
 type Config struct {
 	Version       string                      `json:"version" yaml:"version"`
@@ -732,6 +850,7 @@ type Config struct {
 	Store         StoreConfig                 `json:"store,omitempty" yaml:"store,omitempty"`
 	Identity      IdentityConfig              `json:"identity" yaml:"identity"`
 	Gate          GateConfig                  `json:"gate" yaml:"gate"`
+	OpsPolicy     OpsPolicyConfig             `json:"ops_policy,omitempty" yaml:"ops_policy,omitempty"`
 	Roles         RolesConfig                 `json:"roles" yaml:"roles"`
 	Router        RouterConfig                `json:"router,omitempty" yaml:"router,omitempty"`
 	Agents        map[string]AgentConfig      `json:"agents" yaml:"agents"`
@@ -744,6 +863,8 @@ type Config struct {
 	Vision        VisionConfig                `json:"vision,omitempty" yaml:"vision,omitempty"`
 	Outbox        OutboxConfig                `json:"outbox,omitempty" yaml:"outbox,omitempty"`
 	Knowledge     KnowledgeConfig             `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
+	Security      SecurityConfig              `json:"security,omitempty" yaml:"security,omitempty"`
+	Serve         ServeConfig                 `json:"serve,omitempty" yaml:"serve,omitempty"`
 	Web           WebConfig                   `json:"web,omitempty" yaml:"web,omitempty"`
 	Budget        BudgetConfig                `json:"budget,omitempty" yaml:"budget,omitempty"`
 	Repos         map[string]RepoConfig       `json:"repos,omitempty" yaml:"repos,omitempty"`
@@ -767,6 +888,54 @@ func (c *Config) EffectiveVision() VisionConfig {
 		return *c.Admission.Vision
 	}
 	return c.Vision
+}
+
+// EffectiveProdEnvKeywords returns the merged list of ASCII default production keywords
+// and configured OpsPolicy.ProdEnvKeywords.
+func (c *Config) EffectiveProdEnvKeywords() []string {
+	if c == nil || len(c.OpsPolicy.ProdEnvKeywords) == 0 {
+		return DefaultProdEnvKeywords()
+	}
+	seen := make(map[string]struct{}, len(defaultProdEnvKeywords)+len(c.OpsPolicy.ProdEnvKeywords))
+	out := make([]string, 0, len(defaultProdEnvKeywords)+len(c.OpsPolicy.ProdEnvKeywords))
+	for _, kw := range append(DefaultProdEnvKeywords(), c.OpsPolicy.ProdEnvKeywords...) {
+		norm := strings.ToLower(strings.TrimSpace(kw))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+// IsRDPolicyEnabled reports whether R&D dispatch/approval policy extensions should be mounted.
+func (c *Config) IsRDPolicyEnabled() bool {
+	if c == nil {
+		return false
+	}
+	if c.OpsPolicy.Enabled {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Preset), "rd-team") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Preset), PresetSolo) {
+		return false
+	}
+	if len(c.OpsPolicy.ProdEnvKeywords) > 0 || len(c.OpsPolicy.DecisionOptions) > 0 ||
+		len(c.Repos) > 0 || len(c.Gate.AllowedOpsEnvs) > 0 {
+		return true
+	}
+	for _, ag := range c.Agents {
+		if len(ag.CodeFixAllowlist) > 0 || len(ag.AllowedOpsEnvs) > 0 || len(ag.GroupEnvMap) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Load resolves workspaceRoot/configPath, loads .env without overwriting existing process env vars,
@@ -846,6 +1015,11 @@ func (c *Config) EventTimeoutDuration() time.Duration {
 	}
 	if c.Executors.Pi != nil && (c.Executors.Pi.Enabled || c.Executor.Type == "pi" || c.HasAgentUsingExecutor("pi")) {
 		if d := c.Executors.Pi.TimeoutDuration(); d > best {
+			best = d
+		}
+	}
+	if c.Executors.ACP != nil && (c.Executors.ACP.Enabled || c.Executor.Type == "acp" || c.HasAgentUsingExecutor("acp")) {
+		if d := c.Executors.ACP.TimeoutDuration(); d > best {
 			best = d
 		}
 	}
@@ -943,6 +1117,11 @@ func (c *Config) CodeRoots() []string {
 	}
 	if c.Executors.Pi != nil {
 		if p := strings.TrimSpace(c.Executors.Pi.CWD); p != "" {
+			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
+		}
+	}
+	if c.Executors.ACP != nil {
+		if p := strings.TrimSpace(c.Executors.ACP.CWD); p != "" {
 			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
 		}
 	}

@@ -65,11 +65,8 @@ const (
 	menuAgentModeObserve = config.AdmissionModeObserve
 )
 
-// StreamStatusChannel is an optional Channel extension reporting live stream connectivity
-// purely from in-memory atomic state without spawning a child subprocess.
-type StreamStatusChannel interface {
-	IsStreamConnected() bool
-}
+// StreamStatusChannel is an alias for sdk.StreamStatusChannel preserved for internal callers.
+type StreamStatusChannel = sdk.StreamStatusChannel
 
 // MenuIntent captures a server-side action bound to an opaque `mnu_<random12>` token.
 type MenuIntent struct {

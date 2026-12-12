@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -98,20 +99,20 @@ func ParseDocument(raw []byte) (Document, error) {
 	}
 	if !found {
 		doc.HasFrontmatter = false
-		doc.Body = string(work)
+		doc.Body = guard.SanitizeInvisibleUnicode(string(work))
 		return doc, nil
 	}
 
 	doc.HasFrontmatter = true
-	doc.RawYAML = string(work[fmStart:fmEnd])
-	doc.Body = string(work[bodyStart:])
+	doc.RawYAML = guard.SanitizeInvisibleUnicode(string(work[fmStart:fmEnd]))
+	doc.Body = guard.SanitizeInvisibleUnicode(string(work[bodyStart:]))
 
 	var root yaml.Node
 	if strings.TrimSpace(doc.RawYAML) == "" {
 		doc.docNode = newEmptyDocNode()
 		return doc, nil
 	}
-	if err := yaml.Unmarshal(work[fmStart:fmEnd], &root); err != nil {
+	if err := yaml.Unmarshal([]byte(doc.RawYAML), &root); err != nil {
 		return Document{}, errcode.ErrParamInvalid.WithMsg("invalid YAML frontmatter").Wrap(err)
 	}
 	if root.Kind == 0 {
@@ -126,6 +127,7 @@ func ParseDocument(raw []byte) (Document, error) {
 		return Document{}, errcode.ErrParamInvalid.WithMsg("frontmatter root must be a YAML mapping")
 	}
 
+	sanitizeYAMLNode(&root)
 	doc.docNode = &root
 	fm, err := extractFrontmatter(root.Content[0])
 	if err != nil {
@@ -137,7 +139,7 @@ func ParseDocument(raw []byte) (Document, error) {
 
 // SetField updates or appends a single frontmatter field in-place on the underlying yaml.Node AST.
 func (d *Document) SetField(key string, value any) error {
-	k := strings.TrimSpace(key)
+	k := strings.TrimSpace(guard.SanitizeInvisibleUnicode(key))
 	if k == "" {
 		return errcode.ErrParamMissing.WithMsg("frontmatter key is required")
 	}
@@ -150,16 +152,17 @@ func (d *Document) SetField(key string, value any) error {
 	}
 	d.HasFrontmatter = true
 
-	if err := validateStandardField(k, value); err != nil {
+	cleanValue := sanitizeFrontmatterValue(value)
+	if err := validateStandardField(k, cleanValue); err != nil {
 		return err
 	}
 
-	valNode, err := buildScalarOrSeqNode(value)
+	valNode, err := buildScalarOrSeqNode(cleanValue)
 	if err != nil {
 		return err
 	}
 	upsertMappingNode(mapping, k, valNode)
-	syncStructField(&d.Frontmatter, k, value)
+	syncStructField(&d.Frontmatter, k, cleanValue)
 	return nil
 }
 
@@ -864,10 +867,38 @@ func parseWikiLinkInner(raw, inner string, embed bool) (wl WikiLink, rawTarget s
 }
 
 func normalizeWikiTarget(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := strings.TrimSpace(guard.SanitizeInvisibleUnicode(raw))
 	s = strings.ReplaceAll(s, `\`, "/")
 	for strings.HasPrefix(s, "./") {
 		s = strings.TrimPrefix(s, "./")
 	}
 	return trimMarkdownExtension(strings.TrimSpace(s))
+}
+
+func sanitizeYAMLNode(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	n.Value = guard.SanitizeInvisibleUnicode(n.Value)
+	n.HeadComment = guard.SanitizeInvisibleUnicode(n.HeadComment)
+	n.LineComment = guard.SanitizeInvisibleUnicode(n.LineComment)
+	n.FootComment = guard.SanitizeInvisibleUnicode(n.FootComment)
+	for _, child := range n.Content {
+		sanitizeYAMLNode(child)
+	}
+}
+
+func sanitizeFrontmatterValue(value any) any {
+	switch v := value.(type) {
+	case string:
+		return guard.SanitizeInvisibleUnicode(v)
+	case []string:
+		out := make([]string, len(v))
+		for i, item := range v {
+			out[i] = guard.SanitizeInvisibleUnicode(item)
+		}
+		return out
+	default:
+		return value
+	}
 }

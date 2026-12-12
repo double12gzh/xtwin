@@ -1,6 +1,7 @@
 package gitutil
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -222,4 +223,126 @@ func TestScanDangerousRepoConfigDetectsDirectivesSubdirsAndWorktrees(t *testing.
 	if scanErr := ScanDangerousRepoConfig(unconfinedRepo); !errors.Is(scanErr, errcode.ErrSecurityHighRisk) {
 		t.Fatalf("expected unconfined [includeIf] path outside repo to be rejected, got %v", scanErr)
 	}
+}
+
+func TestResolveMainCheckout(t *testing.T) {
+	ctx := context.Background()
+
+	if got := ResolveMainCheckout(ctx, "   "); got != "" {
+		t.Fatalf("expected empty string for blank repoPath, got %q", got)
+	}
+
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist", "nested")
+	if got := ResolveMainCheckout(ctx, missingPath); got != filepath.Clean(missingPath) {
+		t.Fatalf("expected cleaned fallback for missing dir %q, got %q", missingPath, got)
+	}
+
+	plainDir := t.TempDir()
+	if got := ResolveMainCheckout(ctx, plainDir); got != filepath.Clean(plainDir) {
+		t.Fatalf("expected plain non-git dir to fall back to %q, got %q", plainDir, got)
+	}
+
+	// Normal repo, nested subdirectory, linked worktree, and worktree subdir all resolve identically.
+	mainRepo := initTempGitRepo(t)
+	evalMain, err := filepath.EvalSymlinks(mainRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evalMain = filepath.Clean(evalMain)
+
+	subDir := filepath.Join(mainRepo, "internal", "service")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	wtDir := filepath.Join(t.TempDir(), "linked-wt")
+	runGit(t, mainRepo, "worktree", "add", "-b", "feat/normalize", wtDir)
+	wtSubDir := filepath.Join(wtDir, "internal", "service")
+	if err := os.MkdirAll(wtSubDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "main_repo", path: mainRepo},
+		{name: "main_subdir", path: subDir},
+		{name: "linked_worktree", path: wtDir},
+		{name: "worktree_subdir", path: wtSubDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveMainCheckout(ctx, tc.path); got != evalMain {
+				t.Fatalf("%s: ResolveMainCheckout(%q) = %q, want %q", tc.name, tc.path, got, evalMain)
+			}
+			// Verify fallback when --path-format=absolute is disabled.
+			if gotFallback := resolveMainCheckout(ctx, tc.path, false); gotFallback != evalMain {
+				t.Fatalf("%s: fallback resolveMainCheckout(%q) = %q, want %q", tc.name, tc.path, gotFallback, evalMain)
+			}
+		})
+	}
+
+	// Host git environment contamination must not hijack attribution.
+	t.Run("strips_host_git_env", func(t *testing.T) {
+		otherRepo := initTempGitRepo(t)
+		t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+		t.Setenv("GIT_COMMON_DIR", filepath.Join(otherRepo, ".git"))
+		t.Setenv("GIT_WORK_TREE", otherRepo)
+		if got := ResolveMainCheckout(ctx, wtDir); got != evalMain {
+			t.Fatalf("expected ResolveMainCheckout to ignore host git env, got %q want %q", got, evalMain)
+		}
+	})
+
+	// Bare repositories and worktrees attached to bare repositories must return the bare repo root itself.
+	t.Run("bare_repo_and_worktree", func(t *testing.T) {
+		bareDir := filepath.Join(t.TempDir(), "mirror.git")
+		cmd := exec.Command("git", "init", "--bare", bareDir)
+		if out, initErr := cmd.CombinedOutput(); initErr != nil {
+			t.Fatalf("git init --bare failed: %v\n%s", initErr, string(out))
+		}
+		runGit(t, mainRepo, "push", bareDir, "HEAD:refs/heads/main")
+		bareWT := filepath.Join(t.TempDir(), "bare-wt")
+		runGit(t, bareDir, "worktree", "add", bareWT, "main")
+
+		evalBare, evalErr := filepath.EvalSymlinks(bareDir)
+		if evalErr != nil {
+			t.Fatal(evalErr)
+		}
+		evalBare = filepath.Clean(evalBare)
+
+		if got := ResolveMainCheckout(ctx, bareDir); got != evalBare {
+			t.Fatalf("bare repo ResolveMainCheckout = %q, want %q", got, evalBare)
+		}
+		if got := ResolveMainCheckout(ctx, bareWT); got != evalBare {
+			t.Fatalf("bare worktree ResolveMainCheckout = %q, want %q", got, evalBare)
+		}
+		if got := resolveMainCheckout(ctx, bareDir, false); got != evalBare {
+			t.Fatalf("bare fallback resolveMainCheckout = %q, want %q", got, evalBare)
+		}
+
+		// Even a bare repository directory literally named ".git" must not strip to its parent.
+		bareDotGit := filepath.Join(t.TempDir(), ".git")
+		cmdDot := exec.Command("git", "init", "--bare", bareDotGit)
+		if out, dotErr := cmdDot.CombinedOutput(); dotErr != nil {
+			t.Fatalf("git init --bare .git failed: %v\n%s", dotErr, string(out))
+		}
+		evalBareDotGit, evalDotErr := filepath.EvalSymlinks(bareDotGit)
+		if evalDotErr != nil {
+			t.Fatal(evalDotErr)
+		}
+		evalBareDotGit = filepath.Clean(evalBareDotGit)
+		if got := ResolveMainCheckout(ctx, bareDotGit); got != evalBareDotGit {
+			t.Fatalf("bare .git repo ResolveMainCheckout = %q, want %q", got, evalBareDotGit)
+		}
+	})
+
+	// Relative path resolution & normalization helper edge cases.
+	t.Run("normalize_relative_common_dir", func(t *testing.T) {
+		if got := normalizeCommonDirToMainCheckout(subDir, "../../.git", false); got != evalMain {
+			t.Fatalf("relative ../../.git normalized to %q, want %q", got, evalMain)
+		}
+		if got := normalizeCommonDirToMainCheckout(mainRepo, ".git", false); got != evalMain {
+			t.Fatalf("relative .git normalized to %q, want %q", got, evalMain)
+		}
+	})
 }

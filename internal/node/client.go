@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -169,7 +171,9 @@ func isReadonlyMethod(method string) bool {
 		MethodGitDiff,
 		MethodGitLog,
 		MethodGitCheckCommits,
-		MethodRepoInventory:
+		MethodRepoInventory,
+		MethodTaskAttach,
+		MethodTaskStatus:
 		return true
 	default:
 		return false
@@ -180,7 +184,7 @@ func isReadonlyMethod(method string) bool {
 type RemoteNodeClient = Client
 
 // Client manages separate read-only and read-write persistent NDJSON-RPC sessions
-// to a local subprocess or SSH `xtwin node --stdio` server.
+// to a local subprocess, SSH `xtwin node --stdio`, or local Unix socket `xtwin node --unix-socket` server.
 type Client struct {
 	name string
 	cfg  config.RemoteNodeConfig
@@ -196,15 +200,22 @@ type rpcSession struct {
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
-	stdin  io.WriteCloser
+	conn   net.Conn
+	writer io.WriteCloser
 	reader *bufio.Reader
 	seq    atomic.Int64
 }
 
 // NewClient validates cfg and returns a lazy-connecting split-session RemoteNodeClient.
 func NewClient(name string, cfg config.RemoteNodeConfig) (*Client, error) {
-	if len(cfg.Command) == 0 {
+	hasUnix := strings.TrimSpace(cfg.UnixSocket) != ""
+	if len(cfg.Command) == 0 && !hasUnix {
 		if _, err := BuildSSHArgsForMode(cfg, true); err != nil {
+			return nil, err
+		}
+	}
+	if len(cfg.Command) == 0 && hasUnix {
+		if _, err := validateSocketPathFormat(cfg.UnixSocket); err != nil {
 			return nil, err
 		}
 	}
@@ -248,10 +259,21 @@ func (s *rpcSession) ensureControlDir() {
 	_ = os.Chmod(dir, 0o700)
 }
 
-func (s *rpcSession) ensureStartedLocked() error {
-	if s.cmd != nil && s.stdin != nil && s.reader != nil {
+func (s *rpcSession) ensureStartedLocked(ctx context.Context) error {
+	if s.writer != nil && s.reader != nil {
 		return nil
 	}
+	if len(s.cfg.Command) == 0 && strings.TrimSpace(s.cfg.UnixSocket) != "" {
+		conn, err := dialVerifiedUnixSocket(ctx, s.cfg.UnixSocket)
+		if err != nil {
+			return err
+		}
+		s.conn = conn
+		s.writer = conn
+		s.reader = bufio.NewReaderSize(conn, maxRPCLineBytes)
+		return nil
+	}
+
 	var (
 		bin  string
 		args []string
@@ -285,15 +307,19 @@ func (s *rpcSession) ensureStartedLocked() error {
 		return err
 	}
 	s.cmd = cmd
-	s.stdin = stdinPipe
+	s.writer = stdinPipe
 	s.reader = bufio.NewReaderSize(stdoutPipe, maxRPCLineBytes)
 	return nil
 }
 
 func (s *rpcSession) resetLocked() {
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
+	if s.writer != nil {
+		_ = s.writer.Close()
+		s.writer = nil
+	}
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
 	}
 	if s.cmd != nil {
 		if s.cmd.Process != nil {
@@ -316,11 +342,19 @@ func (s *rpcSession) call(ctx context.Context, method string, params any, dst an
 
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
-		if err := s.ensureStartedLocked(); err != nil {
-			startErr := errcode.ErrExecutorFailed.
-				WithMsg(fmt.Sprintf("failed starting remote node %q: %s", s.name, logger.RedactSecrets(err.Error()))).
-				Wrap(errcode.ErrEffectRejected)
-			if s.readonly && attempt+1 < attempts {
+		if err := s.ensureStartedLocked(ctx); err != nil {
+			var ec *errcode.ErrCode
+			var startErr error
+			if errors.As(err, &ec) && ec != nil {
+				startErr = errcode.ErrExecutorFailed.
+					WithMsg(fmt.Sprintf("failed starting remote node %q: %s", s.name, logger.RedactSecrets(err.Error()))).
+					Wrap(err)
+			} else {
+				startErr = errcode.ErrExecutorFailed.
+					WithMsg(fmt.Sprintf("failed starting remote node %q: %s", s.name, logger.RedactSecrets(err.Error()))).
+					Wrap(errcode.ErrEffectRejected)
+			}
+			if s.readonly && attempt+1 < attempts && !errors.Is(err, errcode.ErrSecurityHighRisk) && !errors.Is(err, errcode.ErrUnauthorized) {
 				s.resetLocked()
 				lastErr = startErr
 				continue
@@ -367,10 +401,10 @@ func (s *rpcSession) callOnceLocked(ctx context.Context, method string, params a
 		err  error
 	}
 	done := make(chan readResult, 1)
-	stdin := s.stdin
+	writer := s.writer
 	reader := s.reader
 	go func() {
-		if _, wErr := stdin.Write(reqBytes); wErr != nil {
+		if _, wErr := writer.Write(reqBytes); wErr != nil {
 			done <- readResult{err: wErr}
 			return
 		}
@@ -442,6 +476,8 @@ func decodeRPCError(re *rpcError) error {
 		return errcode.ErrParamMissing.WithMsg(msg)
 	case catConfigInvalid:
 		return errcode.ErrConfigInvalid.WithMsg(msg)
+	case catTaskNotFound:
+		return errcode.ErrTaskNotFound.WithMsg(msg)
 	default:
 		return errcode.ErrExecutorFailed.WithMsg(msg)
 	}
@@ -580,5 +616,33 @@ func (c *Client) GitPush(ctx context.Context, params GitPushParams) (GitPushResu
 func (c *Client) RepoInventory(ctx context.Context, params RepoInventoryParams) (RepoInventoryResult, error) {
 	var res RepoInventoryResult
 	err := c.call(ctx, MethodRepoInventory, params, &res)
+	return res, err
+}
+
+// TaskStart launches a detached subprocess on the node host and returns its handle.
+func (c *Client) TaskStart(ctx context.Context, params TaskStartParams) (TaskStartResult, error) {
+	var res TaskStartResult
+	err := c.call(ctx, MethodTaskStart, params, &res)
+	return res, err
+}
+
+// TaskAttach drains buffered output chunks since AfterSeq and returns completion status and usage.
+func (c *Client) TaskAttach(ctx context.Context, params TaskAttachParams) (TaskAttachResult, error) {
+	var res TaskAttachResult
+	err := c.call(ctx, MethodTaskAttach, params, &res)
+	return res, err
+}
+
+// TaskStatus queries the current execution status, ring-buffer watermarks, and usage of a detached task.
+func (c *Client) TaskStatus(ctx context.Context, handle string) (TaskStatusResult, error) {
+	var res TaskStatusResult
+	err := c.call(ctx, MethodTaskStatus, TaskStatusParams{Handle: handle}, &res)
+	return res, err
+}
+
+// TaskCancel terminates a running detached task handle on the write session.
+func (c *Client) TaskCancel(ctx context.Context, params TaskCancelParams) (TaskCancelResult, error) {
+	var res TaskCancelResult
+	err := c.call(ctx, MethodTaskCancel, params, &res)
 	return res, err
 }

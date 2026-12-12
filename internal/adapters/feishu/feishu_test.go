@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -245,6 +246,13 @@ func TestFeishuCommentNoticeDocEnrichmentAndProgressCards(t *testing.T) {
 		t.Fatalf("unexpected StartProgress call=%q payload=%q", calls[0], payloads[0])
 	}
 
+	if updErr := ch.UpdateProgress(ctx, progressEv, cardRef, "worker", "Round 1: running tool kb__search"); updErr != nil {
+		t.Fatalf("UpdateProgress failed: %v", updErr)
+	}
+	if !strings.Contains(calls[1], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[1], "kb__search") {
+		t.Fatalf("unexpected UpdateProgress call=%q payload=%q", calls[1], payloads[1])
+	}
+
 	err = ch.FinishProgress(ctx, progressEv, cardRef, "worker", sdk.DispatchResult{
 		Executor:   "multica",
 		ExternalID: "ACME-9",
@@ -254,16 +262,16 @@ func TestFeishuCommentNoticeDocEnrichmentAndProgressCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FinishProgress success failed: %v", err)
 	}
-	if !strings.Contains(calls[1], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[1], `\"template\":\"green\"`) || !strings.Contains(payloads[1], "ACME-9") {
-		t.Fatalf("unexpected FinishProgress success call=%q payload=%q", calls[1], payloads[1])
+	if !strings.Contains(calls[2], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[2], `\"template\":\"green\"`) || !strings.Contains(payloads[2], "ACME-9") {
+		t.Fatalf("unexpected FinishProgress success call=%q payload=%q", calls[2], payloads[2])
 	}
 
 	err = ch.FinishProgress(ctx, progressEv, cardRef, "worker", sdk.DispatchResult{}, errors.New("gate blocked"))
 	if err != nil {
 		t.Fatalf("FinishProgress error failed: %v", err)
 	}
-	if !strings.Contains(calls[2], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[2], `\"template\":\"red\"`) || !strings.Contains(payloads[2], "gate blocked") {
-		t.Fatalf("unexpected FinishProgress error call=%q payload=%q", calls[2], payloads[2])
+	if !strings.Contains(calls[3], "PATCH /open-apis/im/v1/messages/om_card_1") || !strings.Contains(payloads[3], `\"template\":\"red\"`) || !strings.Contains(payloads[3], "gate blocked") {
+		t.Fatalf("unexpected FinishProgress error call=%q payload=%q", calls[3], payloads[3])
 	}
 }
 
@@ -888,5 +896,37 @@ func TestFeishuChannelSeams(t *testing.T) {
 	}
 	if got := ch.ResolveCallbackRef(" ref ", "thread"); got != "ref" {
 		t.Fatalf("expected identity callback ref, got %q", got)
+	}
+}
+
+func TestFeishuChannelCapabilitiesContract(t *testing.T) {
+	ch := NewChannel(config.FeishuChannelConfig{Enabled: true})
+	got := sdk.ResolveChannelCapabilities(ch)
+	want := sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsProgressCards:    true,
+		SupportsEventEnrichment:  true,
+		SupportsAttachments:      true,
+		SupportsCommentReplies:   true,
+		SupportsThreadActivity:   true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Feishu ChannelCapabilities mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
+	if _, ok := any(ch).(sdk.MessagingChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.MessagingChannel")
+	}
+	if _, ok := any(ch).(sdk.InteractiveCardChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.InteractiveCardChannel")
+	}
+	if _, ok := any(ch).(sdk.MediaEnrichmentChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.MediaEnrichmentChannel")
+	}
+	if _, ok := any(ch).(sdk.ThreadContextChannel); !ok {
+		t.Fatal("expected feishu Channel to satisfy sdk.ThreadContextChannel")
 	}
 }

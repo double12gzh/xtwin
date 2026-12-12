@@ -30,18 +30,20 @@ const (
 
 // Summary is the full JSON health diagnosis returned by `xtwin doctor`.
 type Summary struct {
-	OK           bool               `json:"ok"`
-	ExitCode     int                `json:"exit_code"`
-	OverallState sdk.HealthState    `json:"overall_state"`
-	Workspace    string             `json:"workspace"`
-	Preset       string             `json:"preset"`
-	ExecutorType string             `json:"executor_type"`
-	GateMode     string             `json:"gate_mode"`
-	Paused       bool               `json:"paused"`
-	Checks       []sdk.HealthReport `json:"checks"`
-	PluginCount  int                `json:"plugin_count"`
-	MCPCount     int                `json:"mcp_count"`
-	CheckedAt    string             `json:"checked_at"`
+	OK                   bool                                `json:"ok"`
+	ExitCode             int                                 `json:"exit_code"`
+	OverallState         sdk.HealthState                     `json:"overall_state"`
+	Workspace            string                              `json:"workspace"`
+	Preset               string                              `json:"preset"`
+	ExecutorType         string                              `json:"executor_type"`
+	ExecutorCapabilities map[string]sdk.ExecutorCapabilities `json:"executor_capabilities,omitempty"`
+	ChannelCapabilities  map[string]sdk.ChannelCapabilities  `json:"channel_capabilities,omitempty"`
+	GateMode             string                              `json:"gate_mode"`
+	Paused               bool                                `json:"paused"`
+	Checks               []sdk.HealthReport                  `json:"checks"`
+	PluginCount          int                                 `json:"plugin_count"`
+	MCPCount             int                                 `json:"mcp_count"`
+	CheckedAt            string                              `json:"checked_at"`
 }
 
 // Store defines the persistence contract inspected by workspace health diagnostics.
@@ -119,6 +121,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	// 3. Primary store & gate check.
 	gateMode := cfg.Gate.Mode
 	paused := cfg.Gate.Paused
+	storeExecType := ""
 	var (
 		uncertainEffectsCount   int
 		deadLetterDeferredCount int
@@ -144,6 +147,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		} else if gs, err := st.GetGateState(ctx); err == nil {
 			gateMode = gs.Mode
 			paused = gs.Paused
+			storeExecType = gs.ExecutorType
 			checks = append(checks, sdk.HealthReport{
 				Name:   storeCheckName,
 				Kind:   "store",
@@ -174,14 +178,24 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	}
 
 	// 4. Active workspace & per-agent executors + external hook plugins check.
+	var (
+		execCaps    map[string]sdk.ExecutorCapabilities
+		channelCaps map[string]sdk.ChannelCapabilities
+	)
 	if host != nil {
-		checkedExecutors := make(map[string]struct{}, len(cfg.Agents)+1)
-		executorNames := make([]string, 0, len(cfg.Agents)+1)
+		checkedExecutors := make(map[string]struct{}, len(cfg.Agents)+2)
+		executorNames := make([]string, 0, len(cfg.Agents)+2)
 		if defExec := strings.ToLower(strings.TrimSpace(cfg.Executor.Type)); defExec != "" {
 			checkedExecutors[defExec] = struct{}{}
 			executorNames = append(executorNames, defExec)
 		}
-		extraExecs := make([]string, 0, len(cfg.Agents))
+		var extraExecs []string
+		if storeExec := strings.ToLower(strings.TrimSpace(storeExecType)); storeExec != "" {
+			if _, seen := checkedExecutors[storeExec]; !seen {
+				checkedExecutors[storeExec] = struct{}{}
+				extraExecs = append(extraExecs, storeExec)
+			}
+		}
 		for _, agent := range cfg.Agents {
 			if ae := strings.ToLower(strings.TrimSpace(agent.Executor)); ae != "" {
 				if _, seen := checkedExecutors[ae]; !seen {
@@ -193,22 +207,45 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		sort.Strings(extraExecs)
 		executorNames = append(executorNames, extraExecs...)
 
+		if len(executorNames) > 0 {
+			execCaps = make(map[string]sdk.ExecutorCapabilities, len(executorNames))
+		}
 		for _, execName := range executorNames {
 			if ex, ok := host.ResolveExecutor(execName); ok {
-				checks = append(checks, ex.Health(ctx))
+				caps := sdk.ResolveExecutorCapabilities(ex)
+				execCaps[execName] = caps
+				rep := ex.Health(ctx)
+				rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
+				checks = append(checks, rep)
 			} else {
 				checks = append(checks, sdk.HealthReport{
 					Name:       "executor:" + execName,
 					Kind:       "executor",
 					State:      sdk.HealthDanger,
 					Detail:     fmt.Sprintf("configured executor %q is not registered", execName),
-					ActionHint: "set executor.type / agents.<name>.executor to echo, openai, cli, pi, or install the matching plugin",
+					ActionHint: "set executor.type / agents.<name>.executor to a registered executor or install the matching plugin",
 				})
+			}
+		}
+		if channels := host.Channels(); len(channels) > 0 {
+			channelCaps = make(map[string]sdk.ChannelCapabilities, len(channels))
+			for _, ch := range channels {
+				if ch == nil {
+					continue
+				}
+				if key := strings.ToLower(strings.TrimSpace(ch.Name())); key != "" {
+					channelCaps[key] = sdk.ResolveChannelCapabilities(ch)
+				}
 			}
 		}
 		for _, rep := range host.HealthReports(ctx) {
 			if rep.Kind == string(sdk.PluginKindExecutor) {
 				continue // Active executors already checked above; avoid flagging unused built-ins.
+			}
+			if rep.Kind == string(sdk.PluginKindChannel) {
+				if caps, ok := channelCaps[strings.ToLower(strings.TrimSpace(rep.Name))]; ok {
+					rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
+				}
 			}
 			checks = append(checks, rep)
 		}
@@ -259,19 +296,33 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 	}
 
 	return Summary{
-		OK:           overall != sdk.HealthDanger,
-		ExitCode:     exitCode,
-		OverallState: overall,
-		Workspace:    cfg.Workspace.Name,
-		Preset:       cfg.Preset,
-		ExecutorType: cfg.Executor.Type,
-		GateMode:     gateMode,
-		Paused:       paused,
-		Checks:       checks,
-		PluginCount:  pluginCount,
-		MCPCount:     len(cfg.MCPServers),
-		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
+		OK:                   overall != sdk.HealthDanger,
+		ExitCode:             exitCode,
+		OverallState:         overall,
+		Workspace:            cfg.Workspace.Name,
+		Preset:               cfg.Preset,
+		ExecutorType:         cfg.Executor.Type,
+		ExecutorCapabilities: execCaps,
+		ChannelCapabilities:  channelCaps,
+		GateMode:             gateMode,
+		Paused:               paused,
+		Checks:               checks,
+		PluginCount:          pluginCount,
+		MCPCount:             len(cfg.MCPServers),
+		CheckedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
+}
+
+func appendCapabilitiesDetail(detail string, enabled []string) string {
+	capLabel := "none"
+	if len(enabled) > 0 {
+		capLabel = strings.Join(enabled, ",")
+	}
+	trimmed := strings.TrimSpace(detail)
+	if trimmed == "" {
+		return fmt.Sprintf("[capabilities: %s]", capLabel)
+	}
+	return fmt.Sprintf("%s [capabilities: %s]", trimmed, capLabel)
 }
 
 func checkCursorFreshness(ctx context.Context, st Store) sdk.HealthReport {

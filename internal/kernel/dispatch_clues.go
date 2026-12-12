@@ -74,7 +74,11 @@ func (e *Engine) handleMissingClueGate(
 			agentHint = strings.TrimSpace(agCfg.MissingCluePrompt)
 		}
 	}
-	promptText := buildMissingCluePrompt(e.cfg.Identity.ReplyPrefix, verdict.MissingClues, agentHint)
+	replyPrefix := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+	}
+	promptText := buildMissingCluePrompt(replyPrefix, verdict.MissingClues, agentHint)
 	if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 		return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, promptText, meta, "missing_clue_dm_draft", start)
 	}
@@ -173,8 +177,8 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 				targetAgent = resolvedName
 				label = resolvedLabel
 			}
-		} else if e.cfg != nil {
-			targetAgent = e.cfg.Roles.Default
+		} else if cfg := e.currentConfig(); cfg != nil {
+			targetAgent = cfg.Roles.Default
 			label = targetAgent
 		}
 		route.Mode = intake.RouteModeDirect
@@ -281,19 +285,20 @@ func (e *Engine) boundTargetRepoHints(route intake.RouteResult, meta map[string]
 	if meta != nil {
 		bound = strings.TrimSpace(guard.NonEmpty(meta["target_repo"], meta[sdk.MetaKeyOrchestratorTargetPrefix+"repo"]))
 	}
-	if e == nil || e.cfg == nil {
+	cfg := e.currentConfig()
+	if e == nil || cfg == nil {
 		return bound, nil
 	}
 	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
 	if bound == "" && len(agentCfg.OrchestratorTarget) > 0 {
 		bound = strings.TrimSpace(guard.NonEmpty(agentCfg.OrchestratorTarget["repo"], agentCfg.OrchestratorTarget["project"]))
 	}
-	if len(e.cfg.Repos) == 0 {
+	if len(cfg.Repos) == 0 {
 		return bound, nil
 	}
 
-	keys := make([]string, 0, len(e.cfg.Repos))
-	for k := range e.cfg.Repos {
+	keys := make([]string, 0, len(cfg.Repos))
+	for k := range cfg.Repos {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -304,7 +309,7 @@ func (e *Engine) boundTargetRepoHints(route intake.RouteResult, meta map[string]
 		cleanAgentCWD = filepath.Clean(agentCfg.CWD)
 	}
 	for _, repoID := range keys {
-		rc := e.cfg.Repos[repoID]
+		rc := cfg.Repos[repoID]
 		label := repoID
 		if strings.TrimSpace(rc.Repo) != "" {
 			label = fmt.Sprintf("%s (%s)", repoID, strings.TrimSpace(rc.Repo))

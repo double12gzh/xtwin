@@ -9,24 +9,28 @@ import (
 
 // Registry stores L3 compile-time Go plugins registered without modifying XTwin core code.
 type Registry struct {
-	mu        sync.RWMutex
-	executors map[string]Executor
-	hooks     map[string]Hook
-	channels  map[string]Channel
-	trackers  map[string]Tracker
-	forges    map[string]Forge
-	jobs      map[string]Job
+	mu               sync.RWMutex
+	executors        map[string]Executor
+	hooks            map[string]Hook
+	channels         map[string]Channel
+	trackers         map[string]Tracker
+	forges           map[string]Forge
+	jobs             map[string]Job
+	approvalHandlers map[string]ApprovalHandler
+	dispatchPolicies map[string]DispatchPolicy
 }
 
 // NewRegistry creates an isolated Registry instance.
 func NewRegistry() *Registry {
 	return &Registry{
-		executors: make(map[string]Executor),
-		hooks:     make(map[string]Hook),
-		channels:  make(map[string]Channel),
-		trackers:  make(map[string]Tracker),
-		forges:    make(map[string]Forge),
-		jobs:      make(map[string]Job),
+		executors:        make(map[string]Executor),
+		hooks:            make(map[string]Hook),
+		channels:         make(map[string]Channel),
+		trackers:         make(map[string]Tracker),
+		forges:           make(map[string]Forge),
+		jobs:             make(map[string]Job),
+		approvalHandlers: make(map[string]ApprovalHandler),
+		dispatchPolicies: make(map[string]DispatchPolicy),
 	}
 }
 
@@ -145,6 +149,74 @@ func (r *Registry) RegisterJob(j Job) error {
 	return nil
 }
 
+// RegisterApprovalHandler registers an ApprovalHandler in r.
+func (r *Registry) RegisterApprovalHandler(h ApprovalHandler) error {
+	if h == nil {
+		return fmt.Errorf("approval handler must not be nil")
+	}
+	name := strings.ToLower(strings.TrimSpace(h.Name()))
+	if name == "" {
+		return fmt.Errorf("approval handler name must not be empty")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.approvalHandlers[name]; exists {
+		return fmt.Errorf("approval handler %q already registered", name)
+	}
+	r.approvalHandlers[name] = h
+	return nil
+}
+
+// RegisterDispatchPolicy registers a DispatchPolicy in r.
+func (r *Registry) RegisterDispatchPolicy(p DispatchPolicy) error {
+	if p == nil {
+		return fmt.Errorf("dispatch policy must not be nil")
+	}
+	name := strings.ToLower(strings.TrimSpace(p.Name()))
+	if name == "" {
+		return fmt.Errorf("dispatch policy name must not be empty")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.dispatchPolicies[name]; exists {
+		return fmt.Errorf("dispatch policy %q already registered", name)
+	}
+	r.dispatchPolicies[name] = p
+	return nil
+}
+
+// ApprovalHandlers returns all registered ApprovalHandlers sorted by name.
+func (r *Registry) ApprovalHandlers() []ApprovalHandler {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.approvalHandlers))
+	for name := range r.approvalHandlers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]ApprovalHandler, 0, len(names))
+	for _, name := range names {
+		out = append(out, r.approvalHandlers[name])
+	}
+	return out
+}
+
+// DispatchPolicies returns all registered DispatchPolicies sorted by name.
+func (r *Registry) DispatchPolicies() []DispatchPolicy {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.dispatchPolicies))
+	for name := range r.dispatchPolicies {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]DispatchPolicy, 0, len(names))
+	for _, name := range names {
+		out = append(out, r.dispatchPolicies[name])
+	}
+	return out
+}
+
 // Jobs returns all registered Jobs sorted by name.
 func (r *Registry) Jobs() []Job {
 	r.mu.RLock()
@@ -191,6 +263,11 @@ func (r *Registry) Executor(name string) (Executor, bool) {
 	defer r.mu.RUnlock()
 	e, ok := r.executors[strings.ToLower(strings.TrimSpace(name))]
 	return e, ok
+}
+
+// ResolveExecutor implements ExecutorResolver for Registry.
+func (r *Registry) ResolveExecutor(name string) (Executor, bool) {
+	return r.Executor(name)
 }
 
 // Hooks returns all registered Hooks sorted by name.
@@ -295,6 +372,20 @@ func MustRegisterForge(fg Forge) {
 // MustRegisterJob registers a background Job on DefaultRegistry and panics on error.
 func MustRegisterJob(j Job) {
 	if err := defaultRegistry.RegisterJob(j); err != nil {
+		panic(err)
+	}
+}
+
+// MustRegisterApprovalHandler registers an ApprovalHandler on DefaultRegistry and panics on error.
+func MustRegisterApprovalHandler(h ApprovalHandler) {
+	if err := defaultRegistry.RegisterApprovalHandler(h); err != nil {
+		panic(err)
+	}
+}
+
+// MustRegisterDispatchPolicy registers a DispatchPolicy on DefaultRegistry and panics on error.
+func MustRegisterDispatchPolicy(p DispatchPolicy) {
+	if err := defaultRegistry.RegisterDispatchPolicy(p); err != nil {
 		panic(err)
 	}
 }

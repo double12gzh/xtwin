@@ -21,8 +21,10 @@ func (s *Server) handleJobsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs := s.opts.Scheduler.List()
+	cfg := s.currentConfig()
+	enabled := cfg != nil && cfg.Scheduler.Enabled
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"enabled": s.opts.Config.Scheduler.Enabled,
+		"enabled": enabled,
 		"jobs":    jobs,
 	})
 }
@@ -154,7 +156,7 @@ func (s *Server) handleDeferredReplay(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Scheduler != nil {
 		res, err = s.opts.Scheduler.RunOnce(ctx, scheduler.JobDeferredReplayer, req.DryRun)
 	} else {
-		job := scheduler.NewDeferredReplayerJob(s.opts.Config, s.opts.Store, s.opts.Host, func(runCtx context.Context, ev sdk.Event) error {
+		job := scheduler.NewDeferredReplayerJob(s.currentConfig(), s.opts.Store, s.currentHost(), func(runCtx context.Context, ev sdk.Event) error {
 			_, handleErr := s.opts.Engine.HandleEvent(runCtx, ev)
 			return handleErr
 		})

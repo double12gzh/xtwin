@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 const (
@@ -31,6 +32,13 @@ const (
 	// DefaultAgentMaxConcurrent is the default per-agent concurrency cap for long-running
 	// coding sessions (such as pi or omp) when agents.<name>.max_concurrent is unset or <= 0.
 	DefaultAgentMaxConcurrent = 4
+
+	// DefaultHumanExpressSlots is the default +1 express slot reserved above regular
+	// concurrency limits for human-priority wakeups and interactive user requests.
+	DefaultHumanExpressSlots = 1
+
+	// DefaultWorkWorkers is the default worker concurrency for the regular work ingress lane.
+	DefaultWorkWorkers = 4
 
 	// DefaultCommandGuardExitCode is the default exit code returned when a shimmed command
 	// is blocked for lacking kernel Outbox authorization.
@@ -87,6 +95,33 @@ func (a AgentConfig) EffectiveMaxConcurrent() int {
 		return a.MaxConcurrent
 	}
 	return DefaultAgentMaxConcurrent
+}
+
+// HumanExpressSlotEnabled reports whether the +1 human-priority express slot is enabled
+// for this agent (defaults to true when unset).
+func (a AgentConfig) HumanExpressSlotEnabled() bool {
+	return a.HumanExpressSlot == nil || *a.HumanExpressSlot
+}
+
+// EffectiveHumanExpressSlots returns the +1 express slot count for this agent, honoring
+// per-agent overrides when explicitly set or falling back to globalEnabled otherwise.
+func (a AgentConfig) EffectiveHumanExpressSlots(globalEnabled bool) int {
+	if a.HumanExpressSlot != nil {
+		if *a.HumanExpressSlot {
+			return DefaultHumanExpressSlots
+		}
+		return 0
+	}
+	if globalEnabled {
+		return DefaultHumanExpressSlots
+	}
+	return 0
+}
+
+// EffectiveMaxConcurrentWithExpress returns EffectiveMaxConcurrent plus the agent's
+// express slot allowance when enabled.
+func (a AgentConfig) EffectiveMaxConcurrentWithExpress() int {
+	return a.EffectiveMaxConcurrent() + a.EffectiveHumanExpressSlots(true)
 }
 
 // DefaultCommandGuards returns the built-in zero-tenant-hardcoding guard rules
@@ -403,4 +438,36 @@ func AcquireAgentConcurrency(ctx context.Context, agentName string) (func(), err
 		return noop, nil
 	}
 	return sync.OnceFunc(rel), nil
+}
+
+type humanPriorityContextKey struct{}
+
+// WithHumanPriority marks ctx as carrying human-interactive priority (or explicitly
+// background when priority is false) for express-slot concurrency scheduling.
+func WithHumanPriority(ctx context.Context, priority bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, humanPriorityContextKey{}, priority)
+}
+
+// HasHumanPriority reports whether WithHumanPriority was explicitly attached to ctx.
+func HasHumanPriority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(humanPriorityContextKey{}).(bool)
+	return ok
+}
+
+// IsHumanPriority reports whether ctx carries human-interactive priority, falling back
+// to sdk.IsInteractiveExecution(ctx) when WithHumanPriority was not explicitly attached.
+func IsHumanPriority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if v, ok := ctx.Value(humanPriorityContextKey{}).(bool); ok {
+		return v
+	}
+	return sdk.IsInteractiveExecution(ctx)
 }

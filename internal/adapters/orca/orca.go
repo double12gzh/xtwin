@@ -40,8 +40,21 @@ func New(cfg config.OrcaExecutorConfig) *Executor {
 	return &Executor{cfg: cfg}
 }
 
+var (
+	_ sdk.Executor           = (*Executor)(nil)
+	_ sdk.CapabilityExecutor = (*Executor)(nil)
+)
+
 // Name returns "orca".
 func (e *Executor) Name() string { return defaultOrcaName }
+
+// Capabilities declares the runtime capabilities supported by the Orca Executor.
+func (e *Executor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		RequiresSubprocess: true,
+		AsyncDispatch:      true,
+	}
+}
 
 // Execute writes RenderedPrompt to a temporary file and sends it via `orca orchestration send`.
 func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {

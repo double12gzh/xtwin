@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -54,16 +55,19 @@ var gitVaultMuRegistry = struct {
 	locks: make(map[string]*sync.Mutex),
 }
 
-func canonicalGitLockKey(absRoot string) string {
+func canonicalGitLockKey(ctx context.Context, absRoot string) string {
 	cleaned := filepath.Clean(absRoot)
 	if resolved, err := evalDeepestAncestor(cleaned); err == nil && strings.TrimSpace(resolved) != "" {
-		return filepath.Clean(resolved)
+		cleaned = filepath.Clean(resolved)
+	}
+	if mainCheckout := gitutil.ResolveMainCheckout(ctx, cleaned); strings.TrimSpace(mainCheckout) != "" {
+		return filepath.Clean(mainCheckout)
 	}
 	return cleaned
 }
 
-func sharedGitVaultMutex(absRoot string) *sync.Mutex {
-	key := canonicalGitLockKey(absRoot)
+func sharedGitVaultMutex(ctx context.Context, absRoot string) *sync.Mutex {
+	key := canonicalGitLockKey(ctx, absRoot)
 	gitVaultMuRegistry.mu.Lock()
 	defer gitVaultMuRegistry.mu.Unlock()
 	if m, ok := gitVaultMuRegistry.locks[key]; ok {
@@ -157,7 +161,6 @@ func WithGitDataDir(dataDir string) GitVaultOption {
 // GitVault implements Mode B Git-backed VaultProvider and InboundSyncer with headless Git safety,
 // isolated git worktree mutations, Outbox writebacks, and automatic direct_push conflict fallback.
 type GitVault struct {
-	mu                 *sync.Mutex
 	id                 string
 	absRoot            string
 	remoteURL          string
@@ -259,7 +262,6 @@ func NewGitVault(cfg config.VaultConfig, opts ...GitVaultOption) (*GitVault, err
 	}
 
 	return &GitVault{
-		mu:                 sharedGitVaultMutex(absRoot),
 		id:                 id,
 		absRoot:            absRoot,
 		remoteURL:          remoteURL,
@@ -276,18 +278,15 @@ func NewGitVault(cfg config.VaultConfig, opts ...GitVaultOption) (*GitVault, err
 	}, nil
 }
 
-func (v *GitVault) mutex() *sync.Mutex {
-	if v.mu != nil {
-		return v.mu
-	}
-	return sharedGitVaultMutex(v.absRoot)
+func (v *GitVault) mutex(ctx context.Context) *sync.Mutex {
+	return sharedGitVaultMutex(ctx, v.absRoot)
 }
 
 func (v *GitVault) lockRoot(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	m := v.mutex()
+	m := v.mutex(ctx)
 	for !m.TryLock() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -300,7 +299,7 @@ func (v *GitVault) lockRoot(ctx context.Context) (func(), error) {
 		case <-timer.C:
 		}
 	}
-	unlockProc, err := acquireGitVaultProcessLock(ctx, canonicalGitLockKey(v.absRoot))
+	unlockProc, err := acquireGitVaultProcessLock(ctx, canonicalGitLockKey(ctx, v.absRoot))
 	if err != nil {
 		m.Unlock()
 		return nil, err
@@ -321,6 +320,14 @@ func (v *GitVault) ID() string {
 // Mode returns config.VaultModeGit ("git").
 func (v *GitVault) Mode() string {
 	return config.VaultModeGit
+}
+
+// MainCheckout returns the canonical main repository root for this GitVault across worktrees.
+func (v *GitVault) MainCheckout(ctx context.Context) string {
+	if v == nil {
+		return ""
+	}
+	return gitutil.ResolveMainCheckout(ctx, v.absRoot)
 }
 
 // ListFiles ensures the local Git working clone is initialized and lists Markdown files via LocalVault's sandbox.

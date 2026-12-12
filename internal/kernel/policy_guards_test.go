@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
@@ -366,6 +367,8 @@ func TestEngineHandleEvent_PolicyGuardsEndToEnd(t *testing.T) {
 
 	capExec := &capturePromptExecutor{}
 	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec})
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 
 	// 1. Direct prefix code_fix by non-allowlisted group actor -> downgraded to read-only triage with audit.
 	resPrefixDowngrade, err := eng.HandleEvent(ctx, sdk.Event{

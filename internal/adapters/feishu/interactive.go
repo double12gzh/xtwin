@@ -455,8 +455,15 @@ func parseTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// Compile-time proof of the optional channel seams implemented by this adapter.
+// Compile-time proof of the optional channel seams and capability families implemented by this adapter.
 var (
+	_ sdk.CapabilityChannel      = (*Channel)(nil)
+	_ sdk.MessagingChannel       = (*Channel)(nil)
+	_ sdk.InteractiveCardChannel = (*Channel)(nil)
+	_ sdk.MediaEnrichmentChannel = (*Channel)(nil)
+	_ sdk.ThreadContextChannel   = (*Channel)(nil)
+	_ sdk.ProgressChannel        = (*Channel)(nil)
+	_ sdk.ProgressUpdateChannel  = (*Channel)(nil)
 	_ sdk.MenuCardContextChannel = (*Channel)(nil)
 	_ sdk.OwnerDMChannel         = (*Channel)(nil)
 	_ sdk.CardRefChannel         = (*Channel)(nil)

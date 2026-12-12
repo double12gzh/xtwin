@@ -477,6 +477,56 @@ func TestDeferredEventsLifecycleConcurrencyAndMaxItems(t *testing.T) {
 	}
 }
 
+func TestDeferredNotBeforeBackoffWindow(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := mustParseTime(t, "2026-12-12T10:00:00Z")
+	ev, created, err := st.enqueueDeferredEventAt(ctx, "openai", "rl-ev-1", `{"id":"rl-ev-1"}`, "HTTP 429", time.Hour, 10, t0)
+	if err != nil || !created {
+		t.Fatalf("enqueueDeferredEventAt failed: ev=%+v created=%v err=%v", ev, created, err)
+	}
+
+	// Schedule retry 60s in the future via ScheduleDeferredRetry.
+	notBefore := t0.Add(60 * time.Second)
+	if err := st.ScheduleDeferredRetry(ctx, ev.ID, "HTTP 429 Retry-After=60", notBefore); err != nil {
+		t.Fatalf("ScheduleDeferredRetry failed: %v", err)
+	}
+
+	// Before not_before_at (t0+30s): must NOT appear in pending list.
+	earlyPending, err := st.listPendingDeferredEventsAt(ctx, 10, t0.Add(30*time.Second))
+	if err != nil || len(earlyPending) != 0 {
+		t.Fatalf("expected 0 pending deferred events before not_before_at, got %+v err=%v", earlyPending, err)
+	}
+
+	// At/after not_before_at (t0+60s): MUST appear with attempts=1 and preserved not_before_at.
+	duePending, err := st.listPendingDeferredEventsAt(ctx, 10, t0.Add(60*time.Second))
+	if err != nil || len(duePending) != 1 {
+		t.Fatalf("expected 1 due deferred event at not_before_at, got %+v err=%v", duePending, err)
+	}
+	if duePending[0].ID != ev.ID || duePending[0].Attempts != 1 || duePending[0].NotBeforeAt != notBefore.Format(time.RFC3339) {
+		t.Fatalf("unexpected due deferred event metadata: %+v", duePending[0])
+	}
+
+	// SetDeferredNotBefore can push the retry window again without bumping attempts.
+	later := t0.Add(120 * time.Second)
+	if err := st.SetDeferredNotBefore(ctx, ev.ID, later); err != nil {
+		t.Fatalf("SetDeferredNotBefore failed: %v", err)
+	}
+	stillWaiting, err := st.listPendingDeferredEventsAt(ctx, 10, t0.Add(90*time.Second))
+	if err != nil || len(stillWaiting) != 0 {
+		t.Fatalf("expected 0 pending before updated not_before_at, got %+v err=%v", stillWaiting, err)
+	}
+	readyLater, err := st.listPendingDeferredEventsAt(ctx, 10, later)
+	if err != nil || len(readyLater) != 1 || readyLater[0].Attempts != 1 {
+		t.Fatalf("expected 1 ready deferred event at %s with attempts=1, got %+v err=%v", later, readyLater, err)
+	}
+}
+
 func TestMultiStoreHandleContention(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

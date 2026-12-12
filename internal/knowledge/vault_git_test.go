@@ -1237,7 +1237,7 @@ func TestGitVault_ConcurrentSeparateInstancesShareRootLock(t *testing.T) {
 	}
 
 	// 3. Cross-process advisory lock respects context cancellation and serializes holders.
-	canon := canonicalGitLockKey(vaultCfg.RootPath)
+	canon := canonicalGitLockKey(ctx, vaultCfg.RootPath)
 	unlock1, err := acquireGitVaultProcessLock(ctx, canon)
 	if err != nil {
 		t.Fatalf("acquireGitVaultProcessLock 1 failed: %v", err)
@@ -1283,5 +1283,86 @@ func TestGitVault_ConcurrentSeparateInstancesShareRootLock(t *testing.T) {
 	}
 	if gitAcquires.Load() == 0 || gitAcquires.Load() != gitReleases.Load() {
 		t.Fatalf("expected GitVault git commands to acquire and release subprocess slots equally, acquires=%d releases=%d", gitAcquires.Load(), gitReleases.Load())
+	}
+}
+
+func TestGitVault_MainCheckoutLockNormalizationAcrossWorktrees(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mainRepo := filepath.Join(ws, "kb-main")
+	if err := os.MkdirAll(mainRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(buildHeadlessGitEnv(os.Environ()),
+			"GIT_AUTHOR_NAME=XTwin",
+			"GIT_AUTHOR_EMAIL=xtwin@local",
+			"GIT_COMMITTER_NAME=XTwin",
+			"GIT_COMMITTER_EMAIL=xtwin@local",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit(mainRepo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("# KB\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "add", "README.md")
+	runGit(mainRepo, "commit", "-m", "initial commit")
+
+	subDir := filepath.Join(mainRepo, "01-Notes")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := filepath.Join(t.TempDir(), "kb-worktree")
+	runGit(mainRepo, "worktree", "add", "-b", "feat/kb-wt", wtDir)
+
+	keyMain := canonicalGitLockKey(ctx, mainRepo)
+	keySub := canonicalGitLockKey(ctx, subDir)
+	keyWT := canonicalGitLockKey(ctx, wtDir)
+	if keyMain == "" || keyMain != keySub || keyMain != keyWT {
+		t.Fatalf("expected identical canonical lock keys across main/subdir/worktree, got main=%q sub=%q wt=%q", keyMain, keySub, keyWT)
+	}
+
+	gvMain, err := NewGitVault(config.VaultConfig{
+		ID:           "kb-main",
+		Mode:         config.VaultModeGit,
+		RootPath:     mainRepo,
+		GitRemoteURL: "https://git.example.com/org/kb.git",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gvWT, err := NewGitVault(config.VaultConfig{
+		ID:           "kb-wt",
+		Mode:         config.VaultModeGit,
+		RootPath:     wtDir,
+		GitRemoteURL: "https://git.example.com/org/kb.git",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if gvMain.MainCheckout(ctx) != keyMain || gvWT.MainCheckout(ctx) != keyMain {
+		t.Fatalf("expected MainCheckout() to match %q, got main=%q wt=%q", keyMain, gvMain.MainCheckout(ctx), gvWT.MainCheckout(ctx))
+	}
+	if gvMain.mutex(ctx) != gvWT.mutex(ctx) {
+		t.Fatalf("expected GitVault instances for main repo and linked worktree to share the same mutex")
+	}
+
+	// Cross-process advisory lock acquired via mainRepo must block acquisition via wtDir.
+	unlockMain, err := acquireGitVaultProcessLock(ctx, canonicalGitLockKey(ctx, mainRepo))
+	if err != nil {
+		t.Fatalf("acquireGitVaultProcessLock(mainRepo) failed: %v", err)
+	}
+	defer unlockMain()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer cancel()
+	if _, err := acquireGitVaultProcessLock(shortCtx, canonicalGitLockKey(ctx, wtDir)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected cross-worktree process lock contention (DeadlineExceeded), got %v", err)
 	}
 }

@@ -18,12 +18,13 @@ WHERE id IN (
 	WHERE status = 'pending'
 	  AND replayed_at = ''
 	  AND expires_at > $2::text
+	  AND (not_before_at = '' OR not_before_at <= $2::text)
 	  AND (lease_until = '' OR lease_until <= $2::text)
 	ORDER BY created_at ASC, id ASC
 	LIMIT $3::integer
 	FOR UPDATE SKIP LOCKED
 )
-RETURNING id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at
+RETURNING id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at
 `
 
 type ClaimPendingDeferredEventsSkipLockedParams struct {
@@ -42,6 +43,7 @@ type ClaimPendingDeferredEventsSkipLockedRow struct {
 	MaxAttempts     int32
 	Attempts        int32
 	ExpiresAt       string
+	NotBeforeAt     string
 	ReplayedAt      string
 	CreatedAt       string
 }
@@ -65,6 +67,7 @@ func (q *Queries) ClaimPendingDeferredEventsSkipLocked(ctx context.Context, arg 
 			&i.MaxAttempts,
 			&i.Attempts,
 			&i.ExpiresAt,
+			&i.NotBeforeAt,
 			&i.ReplayedAt,
 			&i.CreatedAt,
 		); err != nil {
@@ -105,6 +108,7 @@ UPDATE deferred_events
 SET attempts = attempts + 1,
     defer_reason = $1,
     lease_until = '',
+    not_before_at = '',
     status = CASE
         WHEN (attempts + 1) >= (CASE WHEN max_attempts <= 0 THEN 12 ELSE max_attempts END)
         THEN 'dead_letter'
@@ -139,7 +143,7 @@ func (q *Queries) InsertWebLoginTicket(ctx context.Context, arg InsertWebLoginTi
 }
 
 const listDeadLetterDeferredEvents = `-- name: ListDeadLetterDeferredEvents :many
-SELECT id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at
+SELECT id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at
 FROM deferred_events
 WHERE status = 'dead_letter' AND expires_at > $1
 ORDER BY created_at ASC, id ASC
@@ -161,6 +165,7 @@ type ListDeadLetterDeferredEventsRow struct {
 	MaxAttempts     int32
 	Attempts        int32
 	ExpiresAt       string
+	NotBeforeAt     string
 	ReplayedAt      string
 	CreatedAt       string
 }
@@ -184,6 +189,7 @@ func (q *Queries) ListDeadLetterDeferredEvents(ctx context.Context, arg ListDead
 			&i.MaxAttempts,
 			&i.Attempts,
 			&i.ExpiresAt,
+			&i.NotBeforeAt,
 			&i.ReplayedAt,
 			&i.CreatedAt,
 		); err != nil {
@@ -201,9 +207,12 @@ func (q *Queries) ListDeadLetterDeferredEvents(ctx context.Context, arg ListDead
 }
 
 const listPendingDeferredEvents = `-- name: ListPendingDeferredEvents :many
-SELECT id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at
+SELECT id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at
 FROM deferred_events
-WHERE status = 'pending' AND replayed_at = '' AND expires_at > $1
+WHERE status = 'pending'
+  AND replayed_at = ''
+  AND expires_at > $1
+  AND (not_before_at = '' OR not_before_at <= $1)
 ORDER BY created_at ASC, id ASC
 LIMIT $2
 `
@@ -223,6 +232,7 @@ type ListPendingDeferredEventsRow struct {
 	MaxAttempts     int32
 	Attempts        int32
 	ExpiresAt       string
+	NotBeforeAt     string
 	ReplayedAt      string
 	CreatedAt       string
 }
@@ -246,6 +256,7 @@ func (q *Queries) ListPendingDeferredEvents(ctx context.Context, arg ListPending
 			&i.MaxAttempts,
 			&i.Attempts,
 			&i.ExpiresAt,
+			&i.NotBeforeAt,
 			&i.ReplayedAt,
 			&i.CreatedAt,
 		); err != nil {
@@ -264,7 +275,7 @@ func (q *Queries) ListPendingDeferredEvents(ctx context.Context, arg ListPending
 
 const markDeferredReplayed = `-- name: MarkDeferredReplayed :exec
 UPDATE deferred_events
-SET replayed_at = $1, status = 'replayed', lease_until = ''
+SET replayed_at = $1, status = 'replayed', lease_until = '', not_before_at = ''
 WHERE id = $2
 `
 

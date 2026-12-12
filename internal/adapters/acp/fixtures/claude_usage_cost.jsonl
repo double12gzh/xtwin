@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-acp","version":"1.2.1"},"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-usage-005"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-usage-005","update":{"sessionUpdate":"usage_update","used":450,"size":200000,"cost":{"amount":0.0042,"currency":"USD"},"inputTokens":200,"outputTokens":50,"cacheReadInputTokens":150,"cacheCreationInputTokens":50}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-usage-005","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Usage check complete."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","model":"claude-sonnet-4-5","usage":{"inputTokens":200,"outputTokens":50,"cacheReadInputTokens":150,"cacheCreationInputTokens":50,"totalTokens":450}}}

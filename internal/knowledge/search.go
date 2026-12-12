@@ -14,6 +14,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -210,7 +211,7 @@ func (s *Searcher) Search(ctx context.Context, req SearchRequest) (SearchResult,
 	if s == nil || s.store == nil {
 		return SearchResult{}, errcode.ErrParamMissing.WithMsg("searcher store is required")
 	}
-	trimmedQuery := strings.TrimSpace(req.Query)
+	trimmedQuery := strings.TrimSpace(guard.SanitizeInvisibleUnicode(req.Query))
 	if trimmedQuery == "" {
 		return SearchResult{}, errcode.ErrParamMissing.WithMsg("search query is required")
 	}
@@ -575,16 +576,22 @@ func (s *Searcher) buildSearchHit(ctx context.Context, query string, c *rrfCandi
 	if c.codeDrift {
 		codeDriftBanner = CodeDriftBanner
 	}
-	snippet := s.extractHitSnippet(ctx, query, note)
+	snippet := guard.SanitizeInvisibleUnicode(s.extractHitSnippet(ctx, query, note))
+	cleanTags := make([]string, 0, len(c.tags))
+	for _, t := range c.tags {
+		if ct := strings.TrimSpace(guard.SanitizeInvisibleUnicode(t)); ct != "" {
+			cleanTags = append(cleanTags, ct)
+		}
+	}
 	return SearchHit{
 		NoteID:          note.ID,
 		VaultID:         note.VaultID,
 		RelPath:         note.RelPath,
-		Title:           note.Title,
+		Title:           guard.SanitizeInvisibleUnicode(note.Title),
 		Status:          note.Status,
 		CurationTier:    note.CurationTier,
-		Tags:            c.tags,
-		Summary:         note.Summary,
+		Tags:            cleanTags,
+		Summary:         guard.SanitizeInvisibleUnicode(note.Summary),
 		Snippet:         snippet,
 		DeepLink:        deepLink,
 		DraftBanner:     draftBanner,
@@ -868,12 +875,12 @@ func normalizeDashLower(s string) string {
 }
 
 func buildSearchSnippet(note store.KBNote) string {
-	src := strings.TrimSpace(note.BodyPreview)
+	src := strings.TrimSpace(guard.SanitizeInvisibleUnicode(note.BodyPreview))
 	if src == "" {
-		src = strings.TrimSpace(note.Summary)
+		src = strings.TrimSpace(guard.SanitizeInvisibleUnicode(note.Summary))
 	}
 	if src == "" {
-		src = path.Base(note.RelPath)
+		src = guard.SanitizeInvisibleUnicode(path.Base(note.RelPath))
 	}
 	collapsed := strings.Join(strings.Fields(src), " ")
 	return truncateRunes(collapsed, maxSnippetRunes)
@@ -888,6 +895,7 @@ func (s *Searcher) extractHitSnippet(ctx context.Context, query string, note sto
 			} else {
 				bodyText = stripBrokenFrontmatter(string(vf.Content))
 			}
+			bodyText = guard.SanitizeInvisibleUnicode(bodyText)
 			if collapsed := strings.Join(strings.Fields(bodyText), " "); collapsed != "" {
 				if win, ok := extractQueryMatchWindow(collapsed, query, hitSnippetWindowRadius); ok {
 					return win

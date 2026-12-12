@@ -15,16 +15,21 @@ import (
 var embeddedMigrationsFS embed.FS
 
 const (
-	migrationCore                  = "001_core.sql"
-	migrationControlLoop           = "002_control_loop.sql"
-	migrationUsage                 = "003_usage.sql"
-	migrationSessions              = "004_sessions.sql"
-	migrationReliability           = "005_reliability.sql"
-	migrationKnowledge             = "006_knowledge.sql"
-	migrationAwaitingClues         = "007_awaiting_clues.sql"
-	migrationReviewVerdict         = "008_review_verdict.sql"
-	migrationScheduledActionExpiry = "009_scheduled_action_expiry.sql"
-	migrationTasksAuditFTS5        = "010_tasks_audit_fts5.sql"
+	migrationCore                     = "001_core.sql"
+	migrationControlLoop              = "002_control_loop.sql"
+	migrationUsage                    = "003_usage.sql"
+	migrationSessions                 = "004_sessions.sql"
+	migrationReliability              = "005_reliability.sql"
+	migrationKnowledge                = "006_knowledge.sql"
+	migrationAwaitingClues            = "007_awaiting_clues.sql"
+	migrationReviewVerdict            = "008_review_verdict.sql"
+	migrationScheduledActionExpiry    = "009_scheduled_action_expiry.sql"
+	migrationTasksAuditFTS5           = "010_tasks_audit_fts5.sql"
+	migrationSessionsInstructionsHash = "011_sessions_instructions_hash.sql"
+	migrationThreadSubscriptions      = "012_thread_subscriptions.sql"
+	migrationSessionMemory            = "013_session_memory.sql"
+	migrationMandatePause             = "014_mandate_pause.sql"
+	migrationDeferredNotBefore        = "015_deferred_not_before.sql"
 )
 
 const schemaMigrationsDDL = `

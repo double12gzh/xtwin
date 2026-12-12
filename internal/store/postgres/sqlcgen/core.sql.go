@@ -51,7 +51,7 @@ func (q *Queries) DeleteSlot(ctx context.Context, resource string) error {
 }
 
 const getGateState = `-- name: GetGateState :one
-SELECT mode, paused, executor_type, radar_mode, updated_at, updated_by
+SELECT mode, paused, paused_at, executor_type, radar_mode, updated_at, updated_by
 FROM gate_state
 WHERE id = 1
 `
@@ -59,6 +59,7 @@ WHERE id = 1
 type GetGateStateRow struct {
 	Mode         string
 	Paused       int32
+	PausedAt     string
 	ExecutorType string
 	RadarMode    string
 	UpdatedAt    string
@@ -71,6 +72,7 @@ func (q *Queries) GetGateState(ctx context.Context) (GetGateStateRow, error) {
 	err := row.Scan(
 		&i.Mode,
 		&i.Paused,
+		&i.PausedAt,
 		&i.ExecutorType,
 		&i.RadarMode,
 		&i.UpdatedAt,
@@ -110,7 +112,7 @@ func (q *Queries) GetSyncCursorForUpdate(ctx context.Context, key string) (GetSy
 }
 
 const getTask = `-- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict, policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, deadline_at
 FROM tasks
 WHERE id = $1
 `
@@ -138,6 +140,11 @@ func (q *Queries) GetTask(ctx context.Context, id string) (Task, error) {
 		&i.ReviewedBy,
 		&i.ReviewSha,
 		&i.ReviewVerdict,
+		&i.PolicyVersion,
+		&i.MandateBasisJson,
+		&i.PausedAt,
+		&i.PauseAccumulatedMs,
+		&i.DeadlineAt,
 	)
 	return i, err
 }
@@ -298,7 +305,7 @@ func (q *Queries) ListTaskIDs(ctx context.Context) ([]string, error) {
 }
 
 const listTasks = `-- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict, policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, deadline_at
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT $1
@@ -333,6 +340,11 @@ func (q *Queries) ListTasks(ctx context.Context, limit int32) ([]Task, error) {
 			&i.ReviewedBy,
 			&i.ReviewSha,
 			&i.ReviewVerdict,
+			&i.PolicyVersion,
+			&i.MandateBasisJson,
+			&i.PausedAt,
+			&i.PauseAccumulatedMs,
+			&i.DeadlineAt,
 		); err != nil {
 			return nil, err
 		}
@@ -348,7 +360,7 @@ func (q *Queries) ListTasks(ctx context.Context, limit int32) ([]Task, error) {
 }
 
 const listTasksByStatus = `-- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, created_at, updated_at, hop_count, coder_agent, reviewed_by, review_sha, review_verdict, policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, deadline_at
 FROM tasks
 WHERE status = $1
 ORDER BY updated_at ASC
@@ -389,6 +401,11 @@ func (q *Queries) ListTasksByStatus(ctx context.Context, arg ListTasksByStatusPa
 			&i.ReviewedBy,
 			&i.ReviewSha,
 			&i.ReviewVerdict,
+			&i.PolicyVersion,
+			&i.MandateBasisJson,
+			&i.PausedAt,
+			&i.PauseAccumulatedMs,
+			&i.DeadlineAt,
 		); err != nil {
 			return nil, err
 		}
@@ -456,18 +473,24 @@ func (q *Queries) UpdateGateMode(ctx context.Context, arg UpdateGateModeParams) 
 
 const updateGatePaused = `-- name: UpdateGatePaused :exec
 UPDATE gate_state
-SET paused = $1, updated_at = $2, updated_by = $3
+SET paused = $1, paused_at = $2, updated_at = $3, updated_by = $4
 WHERE id = 1
 `
 
 type UpdateGatePausedParams struct {
 	Paused    int32
+	PausedAt  string
 	UpdatedAt string
 	UpdatedBy string
 }
 
 func (q *Queries) UpdateGatePaused(ctx context.Context, arg UpdateGatePausedParams) error {
-	_, err := q.db.ExecContext(ctx, updateGatePaused, arg.Paused, arg.UpdatedAt, arg.UpdatedBy)
+	_, err := q.db.ExecContext(ctx, updateGatePaused,
+		arg.Paused,
+		arg.PausedAt,
+		arg.UpdatedAt,
+		arg.UpdatedBy,
+	)
 	return err
 }
 
@@ -526,27 +549,40 @@ SET agent_name = CASE WHEN $1::text != '' THEN $1::text ELSE agent_name END,
     reviewed_by = CASE WHEN $12::text != '' THEN $12::text ELSE reviewed_by END,
     review_sha = CASE WHEN $13::text != '' THEN $13::text ELSE review_sha END,
     review_verdict = CASE WHEN $14::text != '' THEN $14::text ELSE review_verdict END,
-    updated_at = $15::text
-WHERE id = $16::text
+    policy_version = CASE WHEN BTRIM(policy_version) = '' AND $15::text != '' THEN $15::text ELSE policy_version END,
+    mandate_basis_json = CASE WHEN BTRIM(mandate_basis_json) = '' AND $16::text != '' THEN $16::text ELSE mandate_basis_json END,
+    paused_at = CASE WHEN $17::integer != 0 THEN $18::text ELSE paused_at END,
+    pause_accumulated_ms = CASE WHEN $19::integer != 0 THEN $20::bigint ELSE pause_accumulated_ms END,
+    deadline_at = CASE WHEN $21::integer != 0 THEN $22::text ELSE deadline_at END,
+    updated_at = $23::text
+WHERE id = $24::text
 `
 
 type UpdateTaskMetadataParams struct {
-	AgentName     string
-	Status        string
-	Repo          string
-	PrNumber      int32
-	PrUrl         string
-	Worktree      string
-	SourceRef     string
-	ExternalID    string
-	SetHopCount   int32
-	HopCount      int32
-	CoderAgent    string
-	ReviewedBy    string
-	ReviewSha     string
-	ReviewVerdict string
-	UpdatedAt     string
-	ID            string
+	AgentName             string
+	Status                string
+	Repo                  string
+	PrNumber              int32
+	PrUrl                 string
+	Worktree              string
+	SourceRef             string
+	ExternalID            string
+	SetHopCount           int32
+	HopCount              int32
+	CoderAgent            string
+	ReviewedBy            string
+	ReviewSha             string
+	ReviewVerdict         string
+	PolicyVersion         string
+	MandateBasisJson      string
+	SetPausedAt           int32
+	PausedAt              string
+	SetPauseAccumulatedMs int32
+	PauseAccumulatedMs    int64
+	SetDeadlineAt         int32
+	DeadlineAt            string
+	UpdatedAt             string
+	ID                    string
 }
 
 func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadataParams) (int64, error) {
@@ -565,6 +601,14 @@ func (q *Queries) UpdateTaskMetadata(ctx context.Context, arg UpdateTaskMetadata
 		arg.ReviewedBy,
 		arg.ReviewSha,
 		arg.ReviewVerdict,
+		arg.PolicyVersion,
+		arg.MandateBasisJson,
+		arg.SetPausedAt,
+		arg.PausedAt,
+		arg.SetPauseAccumulatedMs,
+		arg.PauseAccumulatedMs,
+		arg.SetDeadlineAt,
+		arg.DeadlineAt,
 		arg.UpdatedAt,
 		arg.ID,
 	)

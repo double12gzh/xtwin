@@ -62,6 +62,12 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	t.Run("awaiting_clues_short_window_and_atomic_claim", func(t *testing.T) {
 		testAwaitingCluesConformance(ctx, t, repo)
 	})
+	t.Run("thread_subscriptions_lifecycle_and_stop", func(t *testing.T) {
+		testThreadSubscriptionsConformance(ctx, t, repo)
+	})
+	t.Run("mandate_snapshot_and_pause_deadline_shift", func(t *testing.T) {
+		testMandateSnapshotAndPauseConformance(ctx, t, repo)
+	})
 	if ftsRepo, ok := repo.(store.TaskAuditSearchStore); ok {
 		t.Run("tasks_and_audit_fts_search", func(t *testing.T) {
 			testTasksAndAuditFTSConformance(ctx, t, repo, ftsRepo)
@@ -287,28 +293,30 @@ func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Reposito
 	}
 
 	if err := repo.UpsertSession(ctx, store.AgentSession{
-		SessionKey: "feishu:thread-1:dev",
-		Executor:   "pi",
-		AgentName:  "dev",
-		SessionID:  "sess-1",
-		CWD:        "/tmp",
+		SessionKey:       "feishu:thread-1:dev",
+		Executor:         "pi",
+		AgentName:        "dev",
+		SessionID:        "sess-1",
+		CWD:              "/tmp",
+		InstructionsHash: "hash-v1",
 	}); err != nil {
 		t.Fatalf("UpsertSession 1 failed: %v", err)
 	}
 	if err := repo.UpsertSession(ctx, store.AgentSession{
-		SessionKey: "feishu:thread-1:dev",
-		Executor:   "pi",
-		AgentName:  "dev",
-		SessionID:  "sess-2",
-		CWD:        "/tmp",
+		SessionKey:       "feishu:thread-1:dev",
+		Executor:         "pi",
+		AgentName:        "dev",
+		SessionID:        "sess-2",
+		CWD:              "/tmp",
+		InstructionsHash: "hash-v2",
 	}); err != nil {
 		t.Fatalf("UpsertSession 2 failed: %v", err)
 	}
 	sess, found, err := repo.GetSession(ctx, "feishu:thread-1:dev")
-	if err != nil || !found || sess.TurnCount != 2 || sess.SessionID != "sess-2" {
+	if err != nil || !found || sess.TurnCount != 2 || sess.SessionID != "sess-2" || sess.InstructionsHash != "hash-v2" {
 		t.Fatalf("unexpected session: %+v found=%v err=%v", sess, found, err)
 	}
-	if list, err := repo.ListSessions(ctx, 10); err != nil || len(list) == 0 {
+	if list, err := repo.ListSessions(ctx, 10); err != nil || len(list) == 0 || list[0].InstructionsHash != "hash-v2" {
 		t.Fatalf("ListSessions failed: %+v err=%v", list, err)
 	}
 	deleted, err := repo.DeleteSessionsByThread(ctx, "feishu", "thread-1")
@@ -371,6 +379,60 @@ func testUsageAndSessions(ctx context.Context, t *testing.T, repo store.Reposito
 	}
 	if _, foundLower, _ := repo.GetSession(ctx, "pi:dingtalk:cidabc:dev"); !foundLower {
 		t.Fatal("DeleteSessionsByThread(cidAbC) wrongly deleted case-distinct cidabc session")
+	}
+
+	// Verify bounded multi-turn session message history, rolling compaction summary, and openai: prefix reset.
+	openAIKey := "openai:feishu:th-mem-1:assistant"
+	if err := repo.UpsertSession(ctx, store.AgentSession{
+		SessionKey:       openAIKey,
+		Executor:         "openai",
+		AgentName:        "assistant",
+		SessionID:        "cmpl-1",
+		InstructionsHash: "hash-a",
+	}); err != nil {
+		t.Fatalf("UpsertSession(openai) failed: %v", err)
+	}
+	if err := repo.AppendSessionMessages(ctx, openAIKey, []store.SessionMessage{
+		{Role: "user", Content: "m1"},
+		{Role: "assistant", Content: "a1"},
+		{Role: "user", Content: "m2"},
+		{Role: "assistant", Content: "a2"},
+		{Role: "user", Content: "m3"},
+		{Role: "assistant", Content: "a3"},
+	}, 4); err != nil {
+		t.Fatalf("AppendSessionMessages failed: %v", err)
+	}
+	mem, err := repo.GetSessionMemory(ctx, openAIKey, 10)
+	if err != nil {
+		t.Fatalf("GetSessionMemory failed: %v", err)
+	}
+	if len(mem.Messages) != 4 || mem.Messages[0].Content != "m2" || mem.Messages[3].Content != "a3" {
+		t.Fatalf("expected maxMessages=4 to retain [m2 a2 m3 a3], got %+v", mem.Messages)
+	}
+	keepFromID := mem.Messages[2].ID // Keep [m3, a3]
+	if err := repo.CompactSessionMemory(ctx, openAIKey, "Earlier user asked m2 -> a2", keepFromID, 2); err != nil {
+		t.Fatalf("CompactSessionMemory failed: %v", err)
+	}
+	compacted, err := repo.GetSessionMemory(ctx, openAIKey, 10)
+	if err != nil {
+		t.Fatalf("GetSessionMemory after compact failed: %v", err)
+	}
+	if compacted.Summary != "Earlier user asked m2 -> a2" || compacted.CompactedTurns != 2 {
+		t.Fatalf("unexpected compacted summary state: %+v", compacted)
+	}
+	if len(compacted.Messages) != 2 || compacted.Messages[0].Content != "m3" || compacted.Messages[1].Content != "a3" {
+		t.Fatalf("expected [m3 a3] after compaction, got %+v", compacted.Messages)
+	}
+	delOpenAI, err := repo.DeleteSessionsByThread(ctx, "feishu", "th-mem-1")
+	if err != nil || delOpenAI != 1 {
+		t.Fatalf("DeleteSessionsByThread(feishu, th-mem-1) failed: deleted=%d err=%v", delOpenAI, err)
+	}
+	clearedMem, err := repo.GetSessionMemory(ctx, openAIKey, 10)
+	if err != nil {
+		t.Fatalf("GetSessionMemory after delete failed: %v", err)
+	}
+	if clearedMem.Summary != "" || len(clearedMem.Messages) != 0 {
+		t.Fatalf("expected summary and messages cleared after DeleteSessionsByThread, got %+v", clearedMem)
 	}
 }
 
@@ -629,6 +691,34 @@ func testDeferredEventsAndLease(ctx context.Context, t *testing.T, repo store.Re
 	deadLetters, err := repo.ListDeadLetterDeferredEvents(ctx, 10)
 	if err != nil || len(deadLetters) != 1 || deadLetters[0].ID != poison.ID || deadLetters[0].Status != store.DeferredStatusDeadLetter || deadLetters[0].Attempts != store.DefaultDeferredMaxAttempts {
 		t.Fatalf("expected 1 dead_letter deferred event with attempts=12, got %+v err=%v", deadLetters, err)
+	}
+
+	// Verify DeferredBackoffStore (not_before_at) excludes future-backed-off events until window elapses.
+	if backoffStore, ok := repo.(store.DeferredBackoffStore); ok {
+		rlEv, rlCreated, rlErr := repo.EnqueueDeferredEvent(ctx, "openai", "rl-conf-1", `{"text":"rate limited"}`, "HTTP 429", time.Hour, 10)
+		if rlErr != nil || !rlCreated {
+			t.Fatalf("EnqueueDeferredEvent(rl-conf-1) failed: %+v created=%v err=%v", rlEv, rlCreated, rlErr)
+		}
+		if err := backoffStore.ScheduleDeferredRetry(ctx, rlEv.ID, "HTTP 429 Retry-After=3600", time.Now().UTC().Add(time.Hour)); err != nil {
+			t.Fatalf("ScheduleDeferredRetry future failed: %v", err)
+		}
+		if pending, pErr := repo.ListPendingDeferredEvents(ctx, 10); pErr != nil || len(pending) != 0 {
+			t.Fatalf("expected future not_before_at excluded from ListPendingDeferredEvents, got %+v err=%v", pending, pErr)
+		}
+		if claimer, isClaimer := repo.(store.DistributedDeferredClaimer); isClaimer {
+			if claimed, cErr := claimer.ClaimPendingDeferredEvents(ctx, 10); cErr != nil || len(claimed) != 0 {
+				t.Fatalf("expected future not_before_at excluded from ClaimPendingDeferredEvents, got %+v err=%v", claimed, cErr)
+			}
+		}
+		if err := backoffStore.SetDeferredNotBefore(ctx, rlEv.ID, time.Now().UTC().Add(-time.Second)); err != nil {
+			t.Fatalf("SetDeferredNotBefore past failed: %v", err)
+		}
+		if pending, pErr := repo.ListPendingDeferredEvents(ctx, 10); pErr != nil || len(pending) != 1 || pending[0].ID != rlEv.ID {
+			t.Fatalf("expected elapsed not_before_at returned by ListPendingDeferredEvents, got %+v err=%v", pending, pErr)
+		}
+		if err := repo.MarkDeferredReplayed(ctx, rlEv.ID); err != nil {
+			t.Fatalf("MarkDeferredReplayed(rl-conf-1) failed: %v", err)
+		}
 	}
 }
 
@@ -1403,5 +1493,172 @@ func testTasksAndAuditFTSConformance(ctx context.Context, t *testing.T, repo sto
 	punctAudits, err := fts.SearchAuditsFTS(ctx, "/// *** ---", store.AuditSearchFilter{Limit: 5})
 	if err != nil || len(punctAudits) != 0 {
 		t.Fatalf("expected empty result on punctuation-only audit search, got %+v err=%v", punctAudits, err)
+	}
+}
+
+func testThreadSubscriptionsConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+
+	// Invalid role must fail with ErrParamInvalid.
+	if _, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:  "feishu",
+		ThreadID: "oc_sub_1",
+		TaskID:   "T-SUB-1",
+		Role:     "admin",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for invalid role, got %v", err)
+	}
+
+	// Empty role defaults to owner; upsert is idempotent.
+	ownerSub, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:   "feishu",
+		ThreadID:  "oc_sub_1",
+		TaskID:    "T-SUB-1",
+		AgentName: "triage",
+	})
+	if err != nil || ownerSub.Role != store.ThreadSubscriptionRoleOwner || ownerSub.StoppedByHuman {
+		t.Fatalf("unexpected UpsertThreadSubscription owner result: %+v err=%v", ownerSub, err)
+	}
+
+	ctxSub, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:   "feishu",
+		ThreadID:  "oc_sub_ctx",
+		TaskID:    "T-SUB-1",
+		Role:      store.ThreadSubscriptionRoleContextOnly,
+		AgentName: "triage",
+	})
+	if err != nil || ctxSub.Role != store.ThreadSubscriptionRoleContextOnly {
+		t.Fatalf("unexpected UpsertThreadSubscription context_only result: %+v err=%v", ctxSub, err)
+	}
+
+	got, found, err := repo.GetThreadSubscription(ctx, "feishu", "oc_sub_1", "T-SUB-1")
+	if err != nil || !found || got.AgentName != "triage" {
+		t.Fatalf("GetThreadSubscription failed: got=%+v found=%v err=%v", got, found, err)
+	}
+
+	byTask, err := repo.ListThreadSubscriptionsByTask(ctx, "T-SUB-1")
+	if err != nil || len(byTask) != 2 {
+		t.Fatalf("expected 2 subscriptions for T-SUB-1, got %+v err=%v", byTask, err)
+	}
+
+	// Permanent /stop revocation sets stopped_by_human=true and survives subsequent upserts and deletes.
+	stoppedCount, err := repo.StopThreadSubscriptions(ctx, "feishu", "oc_sub_1", "")
+	if err != nil || stoppedCount != 1 {
+		t.Fatalf("StopThreadSubscriptions failed: count=%d err=%v", stoppedCount, err)
+	}
+	reupserted, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:        "feishu",
+		ThreadID:       "oc_sub_1",
+		TaskID:         "T-SUB-1",
+		Role:           store.ThreadSubscriptionRoleOwner,
+		AgentName:      "triage",
+		StoppedByHuman: false,
+	})
+	if err != nil || !reupserted.StoppedByHuman {
+		t.Fatalf("expected stopped_by_human=true to remain permanent across upserts, got %+v err=%v", reupserted, err)
+	}
+
+	// DeleteThreadSubscription must preserve stopped_by_human=true rows while deleting active ones.
+	delStopped, err := repo.DeleteThreadSubscription(ctx, "feishu", "oc_sub_1", "T-SUB-1")
+	if err != nil || delStopped != 0 {
+		t.Fatalf("expected DeleteThreadSubscription not to erase stopped row, got del=%d err=%v", delStopped, err)
+	}
+	delCtx, err := repo.DeleteThreadSubscription(ctx, "feishu", "oc_sub_ctx", "")
+	if err != nil || delCtx != 1 {
+		t.Fatalf("expected DeleteThreadSubscription to remove active context_only row, got del=%d err=%v", delCtx, err)
+	}
+	remainingCtx, err := repo.ListThreadSubscriptions(ctx, "feishu", "oc_sub_ctx")
+	if err != nil || len(remainingCtx) != 0 {
+		t.Fatalf("expected 0 remaining subs in oc_sub_ctx, got %+v err=%v", remainingCtx, err)
+	}
+
+	// Concurrent upserts & reads under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tid := fmt.Sprintf("T-RACE-%d", idx%2)
+			_, _ = repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+				Channel:   "dingtalk",
+				ThreadID:  "cid_sub_race",
+				TaskID:    tid,
+				Role:      store.ThreadSubscriptionRoleOwner,
+				AgentName: "ops",
+			})
+			_, _ = repo.ListThreadSubscriptions(ctx, "dingtalk", "cid_sub_race")
+		}(i)
+	}
+	wg.Wait()
+}
+
+func testMandateSnapshotAndPauseConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	pauseRepo, ok := repo.(store.PauseLifecycleStore)
+	if !ok {
+		return
+	}
+	expRepo, hasExp := repo.(store.DeadlineExpiryStore)
+
+	const polConf1 = "pol-conf1"
+	base := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+	task, err := repo.CreateTask(ctx, "Conformance mandate task", "coder", store.TaskStatusInProgress, "feishu", "ext-conf-1", "req-conf-mp")
+	if err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+	dl := store.FormatTimestampFlexible(base.Add(10 * time.Minute))
+	task, err = repo.UpdateTask(ctx, task.ID, store.TaskPatch{
+		PolicyVersion:    polConf1,
+		MandateBasisJSON: `{"policy_version":"` + polConf1 + `","actor_id":"alice"}`,
+		DeadlineAt:       &dl,
+	})
+	if err != nil || task.PolicyVersion != polConf1 || task.DeadlineAt != dl {
+		t.Fatalf("UpdateTask mandate snapshot failed: %+v err=%v", task, err)
+	}
+	// Immutable snapshot cannot be overwritten.
+	task2, err := repo.UpdateTask(ctx, task.ID, store.TaskPatch{
+		PolicyVersion:    "pol-conf2",
+		MandateBasisJSON: `{"policy_version":"pol-conf2"}`,
+	})
+	if err != nil || task2.PolicyVersion != polConf1 {
+		t.Fatalf("expected immutable policy_version preserved, got %+v err=%v", task2, err)
+	}
+
+	apr, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:             store.ApprovalKindTaskDispatch,
+		TargetAgent:      "coder",
+		Subject:          "Conformance approval",
+		PayloadJSON:      `{"task_id":"` + task.ID + `","prompt":"check"}`,
+		PolicyVersion:    polConf1,
+		MandateBasisJSON: `{"policy_version":"` + polConf1 + `"}`,
+		ExpiresAt:        dl,
+	})
+	if err != nil || apr.PolicyVersion != polConf1 || apr.ExpiresAt != dl {
+		t.Fatalf("CreateApproval mandate snapshot failed: %+v err=%v", apr, err)
+	}
+
+	if _, err := pauseRepo.SetPausedAt(ctx, true, "tester", base.Add(2*time.Minute)); err != nil {
+		t.Fatalf("SetPausedAt(true) failed: %v", err)
+	}
+	if hasExp {
+		if n, err := expRepo.ExpireOverdueTasks(ctx, base.Add(20*time.Minute)); err != nil || n != 0 {
+			t.Fatalf("expected 0 expired tasks while paused, got %d err=%v", n, err)
+		}
+		if n, err := expRepo.ExpireOverdueApprovals(ctx, base.Add(20*time.Minute)); err != nil || n != 0 {
+			t.Fatalf("expected 0 expired approvals while paused, got %d err=%v", n, err)
+		}
+	}
+	if _, err := pauseRepo.SetPausedAt(ctx, false, "tester", base.Add(7*time.Minute)); err != nil {
+		t.Fatalf("SetPausedAt(false) failed: %v", err)
+	}
+
+	wantShifted := store.FormatTimestampFlexible(base.Add(15 * time.Minute))
+	gotTask, err := repo.GetTask(ctx, task.ID)
+	if err != nil || gotTask.DeadlineAt != wantShifted || gotTask.PauseAccumulatedMS != 300000 {
+		t.Fatalf("unexpected task after resume shift: %+v err=%v", gotTask, err)
+	}
+	gotApr, err := repo.GetApproval(ctx, apr.ID)
+	if err != nil || gotApr.ExpiresAt != wantShifted || gotApr.PauseAccumulatedMS != 300000 {
+		t.Fatalf("unexpected approval after resume shift: %+v err=%v", gotApr, err)
 	}
 }

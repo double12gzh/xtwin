@@ -121,7 +121,8 @@ func classifyMetricRoute(rawPath string) string {
 		"/api/approvals", "/api/usage", "/api/security/scan", "/api/audit", "/api/jobs",
 		routeV1Effects, routeV1Deferred, "/api/v1/deferred/replay",
 		routeV1ScheduledActions, routeV1Tasks,
-		routeV1KBSearch, routeV1KBSync, routeV1KBLint, routeV1KBDrafts:
+		routeV1KBSearch, routeV1KBSync, routeV1KBLint, routeV1KBDrafts,
+		routeV1RuntimeDrain:
 		return rawPath
 	}
 	switch {

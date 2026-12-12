@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -29,6 +30,28 @@ type JobInfo struct {
 	Interval string `json:"interval"`
 	Cron     string `json:"cron,omitempty"`
 	Timezone string `json:"timezone,omitempty"`
+}
+
+// ExpiryCheckJob is an optional interface implemented by background jobs that scan and
+// expire overdue records (tasks, approvals, scheduled actions, retention records).
+// Runner exempts ExpiryCheckJobs while the workspace gate is paused.
+type ExpiryCheckJob interface {
+	IsExpiryCheckJob() bool
+}
+
+func isWorkspacePaused(ctx context.Context, st any) bool {
+	if st == nil {
+		return false
+	}
+	gs, ok := st.(store.GateStore)
+	if !ok || store.IsNil(gs) {
+		return false
+	}
+	gate, err := gs.GetGateState(ctx)
+	if err != nil {
+		return false
+	}
+	return gate.Paused
 }
 
 // OverlapGuard provides non-blocking per-key mutual exclusion so overlapping
@@ -153,6 +176,16 @@ func (r *Runner) Register(j sdk.Job) {
 	r.mu.Unlock()
 }
 
+// RegisterHostJobs registers all L2 and L3 jobs mounted on host onto the Runner.
+func (r *Runner) RegisterHostJobs(host *pluginhost.Host) {
+	if r == nil || host == nil {
+		return
+	}
+	for _, j := range host.Jobs() {
+		r.Register(j)
+	}
+}
+
 // RegisterCron validates and registers a 5-field timezone-aware cron job on Runner.
 func (r *Runner) RegisterCron(spec CronJobSpec) error {
 	if r == nil {
@@ -246,6 +279,20 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 
 	start := time.Now()
 	jobCtx, reqID := logger.EnsureRequestID(r.backgroundJobContext(ctx), "job-"+key)
+
+	if ej, isExpiry := job.(ExpiryCheckJob); isExpiry && ej.IsExpiryCheckJob() && isWorkspacePaused(jobCtx, r.store) {
+		res := sdk.JobResult{
+			JobName:    key,
+			DryRun:     dryRun,
+			Summary:    "skipped: workspace is paused",
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+		if r.store != nil && !dryRun {
+			_, _ = r.store.AdvanceCursor(jobCtx, "job:"+key, time.Now().UTC().Format(time.RFC3339), reqID)
+		}
+		return res, nil
+	}
+
 	res, err := runJobSafely(jobCtx, job, dryRun)
 	res.JobName = key
 	res.DryRun = dryRun

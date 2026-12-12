@@ -81,6 +81,18 @@ func NewChannel(cfg config.TelegramChannelConfig) *Channel {
 // Name returns "telegram".
 func (c *Channel) Name() string { return "telegram" }
 
+// ChannelCapabilities declares the converged capability profile supported by Telegram.
+func (c *Channel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsAttachments:      true,
+	}
+}
+
 func (c *Channel) resolveToken() string {
 	return strings.TrimSpace(os.Getenv(c.cfg.TokenEnv))
 }
@@ -471,8 +483,12 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 	return "", nil
 }
 
-// Compile-time proof of the optional channel seams implemented by this adapter.
+// Compile-time proof of the optional channel seams and capability families implemented by this adapter.
 var (
+	_ sdk.CapabilityChannel      = (*Channel)(nil)
+	_ sdk.MessagingChannel       = (*Channel)(nil)
+	_ sdk.InteractiveCardChannel = (*Channel)(nil)
+	_ sdk.AttachmentDownloader   = (*Channel)(nil)
 	_ sdk.MenuCardContextChannel = (*Channel)(nil)
 	_ sdk.OwnerDMChannel         = (*Channel)(nil)
 	_ sdk.CardRefChannel         = (*Channel)(nil)

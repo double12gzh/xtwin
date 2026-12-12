@@ -17,10 +17,11 @@ import (
 
 // ServeStdio runs a pure-Go NDJSON-RPC 2.0 server loop over in and out strictly confined to configured roots.
 func ServeStdio(ctx context.Context, in io.Reader, out io.Writer, opts ServerOptions) error {
-	srv, err := buildStdioServer(opts)
+	srv, err := buildServer(ctx, "stdio", opts)
 	if err != nil {
 		return err
 	}
+	defer srv.tasks.CloseAndWait()
 
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxRPCLineBytes)
@@ -49,6 +50,16 @@ func ServeStdio(ctx context.Context, in io.Reader, out io.Writer, opts ServerOpt
 		}
 	}
 	return scanner.Err()
+}
+
+func buildServer(ctx context.Context, transport string, opts ServerOptions) (*stdioServer, error) {
+	srv, err := buildStdioServer(opts)
+	if err != nil {
+		return nil, err
+	}
+	srv.transport = transport
+	srv.tasks = newTaskManager(ctx, opts)
+	return srv, nil
 }
 
 func buildStdioServer(opts ServerOptions) (*stdioServer, error) {
@@ -242,11 +253,13 @@ func mergeUniqueStrings(groups ...[]string) []string {
 }
 
 type stdioServer struct {
+	transport     string
 	allowedRoot   string
 	repoRoots     []string
 	worktreeRoots []string
 	combinedRoots []string
 	readonly      bool
+	tasks         *taskManager
 }
 
 func (s *stdioServer) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
@@ -258,6 +271,7 @@ func (s *stdioServer) dispatch(ctx context.Context, req rpcRequest) rpcResponse 
 	case MethodPing:
 		res = PingResult{
 			OK:                   true,
+			Transport:            s.transport,
 			AllowedRoot:          s.allowedRoot,
 			AllowedRepoRoots:     slicesClone(s.repoRoots),
 			AllowedWorktreeRoots: slicesClone(s.worktreeRoots),
@@ -287,6 +301,14 @@ func (s *stdioServer) dispatch(ctx context.Context, req rpcRequest) rpcResponse 
 		res, err = s.handleGitPush(ctx, req.Params)
 	case MethodRepoInventory:
 		res, err = s.handleRepoInventory(ctx, req.Params)
+	case MethodTaskStart:
+		res, err = s.handleTaskStart(req.Params) //nolint:contextcheck // detached task binds to server lifetime context so client disconnect does not kill subprocess
+	case MethodTaskAttach:
+		res, err = s.handleTaskAttach(ctx, req.Params)
+	case MethodTaskStatus:
+		res, err = s.handleTaskStatus(req.Params)
+	case MethodTaskCancel:
+		res, err = s.handleTaskCancel(req.Params)
 	default:
 		return rpcResponse{
 			JSONRPC: "2.0",

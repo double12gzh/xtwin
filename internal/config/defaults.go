@@ -129,6 +129,9 @@ func applyDefaults(cfg *Config) {
 			cfg.Executors.Pi.SessionDir = filepath.Join(cfg.Workspace.DataDir, "pi-sessions")
 		}
 	}
+	if cfg.Executors.ACP != nil && cfg.Executors.ACP.CWD != "" {
+		cfg.Executors.ACP.CWD = resolveRelPath(cfg.WorkspaceRoot, cfg.Executors.ACP.CWD, "")
+	}
 	if cfg.Roles.Default == "" {
 		for name := range cfg.Agents {
 			cfg.Roles.Default = name
@@ -152,6 +155,10 @@ func applyDefaults(cfg *Config) {
 			}
 		}
 		cfg.Web.ExpectedHosts = cleaned
+	}
+
+	if strings.TrimSpace(cfg.Security.LockfilePath) != "" {
+		cfg.Security.LockfilePath = resolveRelPath(cfg.WorkspaceRoot, cfg.Security.LockfilePath, "")
 	}
 
 	applyReliabilityAndKnowledgeDefaults(cfg)

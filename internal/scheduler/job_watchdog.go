@@ -3,9 +3,13 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -77,10 +81,16 @@ const (
 	JobDeferredReplayer = "deferred_replayer"
 	// JobDataRetentionPruner is the registered name of the reliability data retention pruner job.
 	JobDataRetentionPruner = "data_retention_pruner"
+	// JobDeadlineExpiry is the registered name of the task & approval deadline expiry job.
+	JobDeadlineExpiry = "deadline_expiry"
 
-	defaultRetentionDays       = 30
-	defaultDeferredBatchLimit  = 200
-	defaultDeferredReplayEvery = 2 * time.Minute
+	defaultRetentionDays         = 30
+	defaultDeferredBatchLimit    = 200
+	defaultDeferredReplayEvery   = 2 * time.Minute
+	defaultDeadlineExpiryEvery   = 1 * time.Minute
+	defaultRateLimitBackoffBase  = 15 * time.Second
+	maxDeferredRateLimitBackoff  = 15 * time.Minute
+	maxExplicitRetryAfterBackoff = 1 * time.Hour
 	// Keep <= 60m so sync_cursors["job:data_retention_pruner"] does not trip doctor's >60m freshness check.
 	defaultRetentionPruneEvery = 30 * time.Minute
 )
@@ -102,6 +112,7 @@ type DeferredReplayerJob struct {
 	sink        TrackerEventSink
 	interval    time.Duration
 	healthCheck SourceHealthFunc
+	nowFunc     func() time.Time
 }
 
 // NewDeferredReplayerJob builds the 0-Token deferred event replay job.
@@ -115,7 +126,23 @@ func NewDeferredReplayerJob(cfg *config.Config, st DeferredReplayerStore, host *
 		host:     host,
 		sink:     sink,
 		interval: defaultDeferredReplayEvery,
+		nowFunc:  func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// SetNowFunc overrides the reference clock used when scheduling retry backoff timestamps.
+func (j *DeferredReplayerJob) SetNowFunc(fn func() time.Time) {
+	if j == nil {
+		return
+	}
+	j.nowFunc = fn
+}
+
+func (j *DeferredReplayerJob) now() time.Time {
+	if j != nil && j.nowFunc != nil {
+		return j.nowFunc().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Name returns "deferred_replayer".
@@ -169,7 +196,7 @@ func (j *DeferredReplayerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 				if strings.TrimSpace(reason) == "" {
 					reason = "dependency unhealthy"
 				}
-				_ = j.store.IncrementDeferredAttempt(ctx, def.ID, reason)
+				_ = j.recordReplayFailure(ctx, def, reason, errors.New(reason))
 			}
 			continue
 		}
@@ -198,7 +225,7 @@ func (j *DeferredReplayerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 		}
 		replayCtx := guard.WithDeferredReplay(ctx)
 		if sinkErr := j.sink(replayCtx, ev); sinkErr != nil {
-			_ = j.store.IncrementDeferredAttempt(ctx, def.ID, sinkErr.Error())
+			_ = j.recordReplayFailure(ctx, def, sinkErr.Error(), sinkErr)
 			continue
 		}
 		if markErr := j.store.MarkDeferredReplayed(ctx, def.ID); markErr != nil {
@@ -219,6 +246,102 @@ func (j *DeferredReplayerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResu
 type sourceHealthResult struct {
 	healthy bool
 	reason  string
+}
+
+type retryAfterError interface {
+	RetryAfter() time.Duration
+}
+
+var reRetryAfterToken = regexp.MustCompile(`(?i)\bretry[-_ ]after\s*[:=]\s*(\d+(?:[a-z]+)?)\b`)
+
+func (j *DeferredReplayerJob) recordReplayFailure(ctx context.Context, def store.DeferredEvent, reason string, err error) error {
+	if bs, ok := j.store.(store.DeferredBackoffStore); ok && !store.IsNil(bs) {
+		now := j.now()
+		if backoff, isRateLimited := computeDeferredRetryBackoff(def.Attempts, err, now); isRateLimited && backoff > 0 {
+			return bs.ScheduleDeferredRetry(ctx, def.ID, reason, now.Add(backoff))
+		}
+	}
+	return j.store.IncrementDeferredAttempt(ctx, def.ID, reason)
+}
+
+func computeDeferredRetryBackoff(attempts int, err error, now time.Time) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var ra retryAfterError
+	if errors.As(err, &ra) {
+		if d := ra.RetryAfter(); d > 0 {
+			return clampDeferredBackoff(d, maxExplicitRetryAfterBackoff), true
+		}
+	}
+	msg := err.Error()
+	if d := parseRetryAfterFromText(msg, now); d > 0 {
+		return clampDeferredBackoff(d, maxExplicitRetryAfterBackoff), true
+	}
+	if isRateLimitErrorMessage(msg) {
+		shift := attempts
+		if shift < 0 {
+			shift = 0
+		}
+		if shift > 6 {
+			shift = 6
+		}
+		backoff := defaultRateLimitBackoffBase << shift
+		return clampDeferredBackoff(backoff, maxDeferredRateLimitBackoff), true
+	}
+	return 0, false
+}
+
+func clampDeferredBackoff(d, maxDur time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if d < time.Second {
+		d = time.Second
+	}
+	if maxDur > 0 && d > maxDur {
+		d = maxDur
+	}
+	return d
+}
+
+func parseRetryAfterFromText(msg string, now time.Time) time.Duration {
+	m := reRetryAfterToken.FindStringSubmatch(msg)
+	if len(m) == 2 {
+		raw := strings.TrimSpace(m[1])
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	// Also support HTTP-date style "Retry-After: Wed, 21 Oct 2015 07:28:00 GMT".
+	lower := strings.ToLower(msg)
+	if idx := strings.Index(lower, "retry-after:"); idx >= 0 {
+		rest := strings.TrimSpace(msg[idx+len("retry-after:"):])
+		if len(rest) >= 29 {
+			if ts, err := http.ParseTime(rest[:29]); err == nil {
+				if now.IsZero() {
+					now = time.Now().UTC()
+				}
+				if d := ts.UTC().Sub(now.UTC()); d > 0 {
+					return d
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func isRateLimitErrorMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "http 429") ||
+		strings.Contains(lower, "status 429") ||
+		strings.Contains(lower, "429 too many requests") ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "too many requests")
 }
 
 func (j *DeferredReplayerJob) probeSourceHealth(ctx context.Context, source string) (bool, string) {
@@ -292,8 +415,15 @@ func (j *DataRetentionPrunerJob) Name() string { return JobDataRetentionPruner }
 // Interval returns the polling period (<= 60m to preserve sync_freshness).
 func (j *DataRetentionPrunerJob) Interval() time.Duration { return j.interval }
 
+// IsExpiryCheckJob reports that DataRetentionPrunerJob performs TTL expiry pruning and must be
+// exempted while the workspace gate is paused.
+func (j *DataRetentionPrunerJob) IsExpiryCheckJob() bool { return true }
+
 // Run prunes expired dedup keys, expired deferred events, and aged terminal effects.
 func (j *DataRetentionPrunerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if isWorkspacePaused(ctx, j.store) {
+		return sdk.JobResult{Summary: "skipped expiry pruning: workspace is paused"}, nil
+	}
 	retentionDays := defaultRetentionDays
 	if j.cfg != nil && j.cfg.Outbox.RetentionDays > 0 {
 		retentionDays = j.cfg.Outbox.RetentionDays
@@ -387,4 +517,88 @@ func pruneExpiredResourceFiles(dataDir string, olderThan time.Duration, now time
 		}
 	}
 	return deleted
+}
+
+// DeadlineExpiryJob scans active tasks and pending approvals with explicit deadlines and
+// transitions overdue items to `expired` when the workspace is not paused.
+type DeadlineExpiryJob struct {
+	cfg      *config.Config
+	store    store.DeadlineExpiryStore
+	interval time.Duration
+	nowFunc  func() time.Time
+}
+
+// NewDeadlineExpiryJob builds the 0-Token task & approval deadline expiry background job.
+func NewDeadlineExpiryJob(cfg *config.Config, st store.DeadlineExpiryStore) *DeadlineExpiryJob {
+	if store.IsNil(st) {
+		st = nil
+	}
+	return &DeadlineExpiryJob{
+		cfg:      cfg,
+		store:    st,
+		interval: defaultDeadlineExpiryEvery,
+		nowFunc:  func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetNowFunc overrides the reference clock used by DeadlineExpiryJob (for deterministic tests).
+func (j *DeadlineExpiryJob) SetNowFunc(fn func() time.Time) {
+	if j == nil {
+		return
+	}
+	j.nowFunc = fn
+}
+
+// Name returns "deadline_expiry".
+func (j *DeadlineExpiryJob) Name() string { return JobDeadlineExpiry }
+
+// Interval returns the polling period.
+func (j *DeadlineExpiryJob) Interval() time.Duration { return j.interval }
+
+// IsExpiryCheckJob reports that DeadlineExpiryJob must be exempted while the workspace is paused.
+func (j *DeadlineExpiryJob) IsExpiryCheckJob() bool { return true }
+
+// Run expires overdue unpaused task and approval deadlines unless the workspace is paused.
+func (j *DeadlineExpiryJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if j == nil || j.store == nil {
+		return sdk.JobResult{Summary: "deadline expiry store not configured"}, nil
+	}
+	if isWorkspacePaused(ctx, j.store) {
+		return sdk.JobResult{Summary: "skipped expiry checks: workspace is paused"}, nil
+	}
+	if dryRun {
+		return sdk.JobResult{
+			Summary: "dry-run: would expire overdue task and approval deadlines",
+		}, nil
+	}
+	now := time.Now().UTC()
+	if j.nowFunc != nil {
+		now = j.nowFunc().UTC()
+	}
+	expTasks, err := j.store.ExpireOverdueTasks(ctx, now)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	expApprovals, err := j.store.ExpireOverdueApprovals(ctx, now)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	changed := int(expTasks + expApprovals)
+	if changed > 0 {
+		if auditSt, ok := j.store.(store.AuditStore); ok {
+			_ = auditSt.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     "scheduler",
+				Action:    "deadline.expire",
+				Target:    "deadlines",
+				Status:    "expired",
+				Summary:   fmt.Sprintf("expired %d task(s) and %d approval(s)", expTasks, expApprovals),
+			})
+		}
+	}
+	return sdk.JobResult{
+		Checked: changed,
+		Changed: changed,
+		Summary: fmt.Sprintf("expired %d task(s) and %d approval(s)", expTasks, expApprovals),
+	}, nil
 }

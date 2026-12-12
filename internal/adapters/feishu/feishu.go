@@ -132,6 +132,22 @@ func (c *Channel) ownerIDSet() map[string]struct{} {
 // Name returns "feishu".
 func (c *Channel) Name() string { return "feishu" }
 
+// ChannelCapabilities declares the converged capability profile supported by Feishu.
+func (c *Channel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsProgressCards:    true,
+		SupportsEventEnrichment:  true,
+		SupportsAttachments:      true,
+		SupportsCommentReplies:   true,
+		SupportsThreadActivity:   true,
+	}
+}
+
 // Binary returns the resolved lark-cli path and whether it is a native binary (bypassing Node shims).
 func (c *Channel) Binary() (string, bool) { return c.bin, c.isNative }
 

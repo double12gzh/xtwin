@@ -25,7 +25,7 @@ import (
 func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
 
-	if meta["awaiting_clue_resumed"] == guard.MetaFlagTrue {
+	if meta["awaiting_clue_resumed"] == guard.MetaFlagTrue || meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue {
 		return nil
 	}
 
@@ -165,10 +165,11 @@ func (e *Engine) handleHelpOrStatusShortCircuit(ctx context.Context, p *dispatch
 func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route intake.RouteResult, gate store.GateState) string {
 	prefix := ""
 	display := guard.NonEmpty(route.Label, route.AgentName)
-	if e != nil && e.cfg != nil {
-		prefix = strings.TrimSpace(e.cfg.Identity.ReplyPrefix)
+	cfg := e.currentConfig()
+	if e != nil && cfg != nil {
+		prefix = strings.TrimSpace(cfg.Identity.ReplyPrefix)
 		if display == "" {
-			display = guard.NonEmpty(e.cfg.Identity.DisplayName, "XTwin")
+			display = guard.NonEmpty(cfg.Identity.DisplayName, "XTwin")
 		}
 	}
 	var lines []string
@@ -179,14 +180,24 @@ func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route
 	lines = append(lines, header)
 
 	activeExec := strings.TrimSpace(gate.ExecutorType)
-	if activeExec == "" && e != nil && e.cfg != nil {
-		activeExec = strings.TrimSpace(e.cfg.Executor.Type)
+	if activeExec == "" && e != nil && cfg != nil {
+		activeExec = strings.TrimSpace(cfg.Executor.Type)
 	}
+	resolvedExec := guard.NonEmpty(activeExec, "echo")
 	radarMode := guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)
-	lines = append(lines, fmt.Sprintf("- Service Status: gate=%s paused=%v radar=%s executor=%s",
-		guard.NonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, guard.NonEmpty(activeExec, "echo")))
+	statusLine := fmt.Sprintf("- Service Status: gate=%s paused=%v radar=%s executor=%s",
+		guard.NonEmpty(gate.Mode, "AUTO"), gate.Paused, radarMode, resolvedExec)
+	if plugins := e.currentPlugins(); plugins != nil {
+		if ex, ok := plugins.ResolveExecutor(resolvedExec); ok {
+			caps := sdk.ResolveExecutorCapabilities(ex)
+			if enabled := caps.EnabledNames(); len(enabled) > 0 {
+				statusLine += fmt.Sprintf(" capabilities=[%s]", strings.Join(enabled, ","))
+			}
+		}
+	}
+	lines = append(lines, statusLine)
 
-	if e != nil && e.cfg != nil {
+	if e != nil && cfg != nil {
 		_, agentCfg := e.lookupAgentConfig(route.AgentName)
 		var bindings []string
 		if tid := strings.TrimSpace(ev.ThreadID); tid != "" {
@@ -210,14 +221,14 @@ func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route
 		}
 
 		var caps []string
-		if len(e.cfg.Agents) > 0 {
-			agentKeys := make([]string, 0, len(e.cfg.Agents))
-			for k := range e.cfg.Agents {
+		if len(cfg.Agents) > 0 {
+			agentKeys := make([]string, 0, len(cfg.Agents))
+			for k := range cfg.Agents {
 				agentKeys = append(agentKeys, k)
 			}
 			sort.Strings(agentKeys)
 			for _, k := range agentKeys {
-				ag := e.cfg.Agents[k]
+				ag := cfg.Agents[k]
 				entry := k
 				if pfx := strings.TrimSpace(ag.RoutePrefix); pfx != "" {
 					entry += "(" + pfx + ")"
@@ -228,15 +239,15 @@ func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route
 		if len(caps) > 0 {
 			lines = append(lines, "- Active Capabilities: "+strings.Join(caps, ", "))
 		}
-		if len(e.cfg.Repos) > 0 {
-			repoKeys := make([]string, 0, len(e.cfg.Repos))
-			for k := range e.cfg.Repos {
+		if len(cfg.Repos) > 0 {
+			repoKeys := make([]string, 0, len(cfg.Repos))
+			for k := range cfg.Repos {
 				repoKeys = append(repoKeys, k)
 			}
 			sort.Strings(repoKeys)
 			var repoDescs []string
 			for _, rk := range repoKeys {
-				rc := e.cfg.Repos[rk]
+				rc := cfg.Repos[rk]
 				desc := rk
 				if strings.TrimSpace(rc.DefaultBranch) != "" {
 					desc += "@" + strings.TrimSpace(rc.DefaultBranch)
@@ -245,7 +256,7 @@ func (e *Engine) buildHelpOrStatusReply(ctx context.Context, ev sdk.Event, route
 			}
 			lines = append(lines, "- Bound Repositories: "+strings.Join(repoDescs, ", "))
 		}
-		lines = append(lines, fmt.Sprintf("- Knowledge Base: enabled=%v", e.cfg.Knowledge.Enabled))
+		lines = append(lines, fmt.Sprintf("- Knowledge Base: enabled=%v", cfg.Knowledge.Enabled))
 	}
 
 	if activeTasks := e.activeOpenTaskSummaries(ctx, ev, route); len(activeTasks) > 0 {
@@ -296,8 +307,6 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 
 	decisionMeta := cloneMap(meta)
 	decisionMeta["intent"] = guard.IntentDecision
-	decisionMeta[metaKeyDecisionGate] = guard.MetaFlagTrue
-	decisionMeta[metaKeyDecisionDownstream] = guard.IntentTriage
 	if sourceKind != "" {
 		decisionMeta["source_kind"] = sourceKind
 	}
@@ -311,6 +320,23 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		decisionMeta["llm_reason"] = strings.TrimSpace(verdict.Reason)
 	}
 
+	decisionOptions := []string{"Approve", "Ignore"}
+	if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+		Stage:     sdk.DispatchPolicyStageDecisionGate,
+		Event:     ev,
+		Text:      guard.NonEmpty(route.Body, ev.Text),
+		AgentName: route.AgentName,
+		Reason:    strings.TrimSpace(verdict.Reason),
+		Metadata:  decisionMeta,
+	}); handled {
+		for k, v := range polDec.MetaSet {
+			decisionMeta[k] = v
+		}
+		if len(polDec.DecisionOptions) > 0 {
+			decisionOptions = append([]string(nil), polDec.DecisionOptions...)
+		}
+	}
+
 	payload := ApprovalPayload{
 		SourceKind:      sourceKind,
 		SourceChatID:    ev.ThreadID,
@@ -322,7 +348,7 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		OriginalText:    ev.Text,
 		Prompt:          prompt,
 		Question:        question,
-		Options:         []string{approvalOptionDecisionDispatch, approvalOptionDecisionIgnore},
+		Options:         decisionOptions,
 		Metadata:        decisionMeta,
 	}
 
@@ -370,11 +396,11 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 	}
 	confirmURL := e.MintActionConfirmURL(*apr)
 	cardMeta := map[string]string{
-		metaKeyDecisionGate: guard.MetaFlagTrue,
-		"source_kind":       payload.SourceKind,
-		"source_chat_id":    payload.SourceChatID,
-		"original_text":     payload.OriginalText,
-		"question":          payload.Question,
+		"decision_gate":  guard.MetaFlagTrue,
+		"source_kind":    payload.SourceKind,
+		"source_chat_id": payload.SourceChatID,
+		"original_text":  payload.OriginalText,
+		"question":       payload.Question,
 	}
 	if payload.SourceURL != "" {
 		cardMeta[sdk.MetaKeySourceURL] = payload.SourceURL
@@ -383,7 +409,7 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
-	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+	if ic, ok := channelAsInteractive(ch); ok {
 		ref, err := e.sendApprovalCardWithOutbox(ctx, ic, dmThread, sdk.ApprovalCard{
 			ApprovalID: apr.ID,
 			Kind:       apr.Kind,
@@ -410,8 +436,12 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 		return
 	}
 
+	replyPrefix := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+	}
 	lines := []string{
-		fmt.Sprintf("%s Decision Gate | %s", e.cfg.Identity.ReplyPrefix, apr.ID),
+		fmt.Sprintf("%s Decision Gate | %s", replyPrefix, apr.ID),
 		summary,
 	}
 	if confirmURL != "" {
@@ -456,12 +486,13 @@ var reKBHitStart = regexp.MustCompile(`^(?:\[⚠️|\[\d+\])`)
 func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification, quoted string) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	kr := e.knowledgeRetriever()
-	if kr != nil && e.cfg != nil && e.cfg.Knowledge.Enabled {
-		topK := e.cfg.Knowledge.Inject.TopK
+	cfg := e.currentConfig()
+	if kr != nil && cfg != nil && cfg.Knowledge.Enabled {
+		topK := cfg.Knowledge.Inject.TopK
 		if topK <= 0 {
 			topK = 3
 		}
-		maxChars := e.cfg.Knowledge.Inject.MaxChars
+		maxChars := cfg.Knowledge.Inject.MaxChars
 		if maxChars <= 0 {
 			maxChars = 2400
 		}
@@ -474,7 +505,7 @@ func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline
 			)
 		} else if cleanHits := filterCleanPublishedKBHits(rawHits); cleanHits != "" {
 			meta["kb_published_hit"] = guard.MetaFlagTrue
-			replyDraft := buildKBQAReply(e.cfg.Identity.ReplyPrefix, cleanHits)
+			replyDraft := buildKBQAReply(cfg.Identity.ReplyPrefix, cleanHits)
 			if e.shouldGateShortCircuitReply(ev, route, p.gate, meta) {
 				return e.deliverShortCircuitDMDraft(ctx, ev, route, p.gate, replyDraft, meta, "kb_qa_hit_dm_draft", start)
 			}
@@ -621,6 +652,10 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 		Prompt:   prompt,
 		Metadata: meta,
 	}, ev.Channel, ev.ThreadID)
+	replyPrefix := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		replyPrefix = cfg.Identity.ReplyPrefix
+	}
 	if aprErr != nil {
 		e.recordAudit(ctx, ev.ActorID, "event.dispatch", route.AgentName, "blocked", "manual approval required", time.Since(start).Milliseconds())
 		return &stageExit{
@@ -628,7 +663,7 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 				RequestID:           ev.RequestID,
 				Status:              metricStatusGateBlocked,
 				Route:               route,
-				Reply:               fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", e.cfg.Identity.ReplyPrefix),
+				Reply:               fmt.Sprintf("%s Execution gated by ALL_MANUAL policy; operator approval required.", replyPrefix),
 				SuppressSourceReply: true,
 				GateState:           &gate,
 				DurationMS:          time.Since(start).Milliseconds(),
@@ -643,7 +678,7 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 			RequestID:           ev.RequestID,
 			Status:              metricStatusPendingApproval,
 			Route:               route,
-			Reply:               fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", e.cfg.Identity.ReplyPrefix, apr.ID, route.AgentName),
+			Reply:               fmt.Sprintf("%s Queued approval %s for %s; operator confirmation required.", replyPrefix, apr.ID, route.AgentName),
 			SuppressSourceReply: true,
 			GateState:           &gate,
 			Approval:            &apr,

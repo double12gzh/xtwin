@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
@@ -56,6 +57,8 @@ func TestT22MissingKeyClueGatedUnderAllManualAndAutoWakesOnFollowup(t *testing.T
 	capExec := &capturePromptExecutor{}
 	mockCh := &mockRadarInteractiveChannel{name: "feishu"}
 	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec, channels: []sdk.Channel{mockCh}})
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 
 	cls := &captureStructuredClassifier{
 		verdict: intake.IntentClassification{
@@ -271,6 +274,8 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 	capExec := &capturePromptExecutor{}
 	mockCh := &mockRadarInteractiveChannel{name: "feishu"}
 	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec, channels: []sdk.Channel{mockCh}})
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 
 	cls := &captureStructuredClassifier{}
 	eng.SetIntentClassifier(cls)
@@ -470,6 +475,8 @@ func TestNonDecisionTaskDispatchIgnoresOwnerDecisionNote(t *testing.T) {
 	capExec := &capturePromptExecutor{}
 	mockCh := &mockRadarInteractiveChannel{name: "feishu"}
 	eng := NewEngine(cfg, st, &mockRadarHost{exec: capExec, channels: []sdk.Channel{mockCh}})
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 
 	for _, tc := range []struct {
 		name  string
@@ -499,7 +506,7 @@ func TestNonDecisionTaskDispatchIgnoresOwnerDecisionNote(t *testing.T) {
 				Action:   sdk.ApprovalActionApprove,
 				ActorID:  "ou_owner",
 				Channel:  "feishu",
-				Metadata: map[string]string{metaKeyOwnerDecisionNote: "INJECTED_VIA_OWNER_NOTE"},
+				Metadata: map[string]string{"owner_decision_note": "INJECTED_VIA_OWNER_NOTE"},
 			},
 		},
 	} {
@@ -519,8 +526,8 @@ func TestNonDecisionTaskDispatchIgnoresOwnerDecisionNote(t *testing.T) {
 			if capExec.lastReq.UntrustedContent != "inspect order-api restarts" {
 				t.Fatalf("expected unmodified UntrustedContent, got %q", capExec.lastReq.UntrustedContent)
 			}
-			if _, ok := capExec.lastReq.Metadata[metaKeyOwnerDecisionNote]; ok {
-				t.Fatalf("unexpected %s in metadata: %#v", metaKeyOwnerDecisionNote, capExec.lastReq.Metadata)
+			if _, ok := capExec.lastReq.Metadata["owner_decision_note"]; ok {
+				t.Fatalf("unexpected owner_decision_note in metadata: %#v", capExec.lastReq.Metadata)
 			}
 		})
 	}

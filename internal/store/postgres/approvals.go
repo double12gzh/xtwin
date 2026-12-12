@@ -19,21 +19,26 @@ const defaultApprovalKind = store.ApprovalKindTaskDispatch
 
 func approvalFromSQLC(row sqlcgen.Approval) store.Approval {
 	return store.Approval{
-		ID:                row.ID,
-		Kind:              row.Kind,
-		Status:            row.Status,
-		TargetAgent:       row.TargetAgent,
-		Subject:           row.Subject,
-		PayloadJSON:       row.PayloadJson,
-		TargetFingerprint: row.TargetFingerprint,
-		Channel:           row.Channel,
-		ThreadID:          row.ThreadID,
-		ExternalRef:       row.ExternalRef,
-		DecidedBy:         row.DecidedBy,
-		DecidedAt:         row.DecidedAt,
-		RequestID:         row.RequestID,
-		CreatedAt:         row.CreatedAt,
-		UpdatedAt:         row.UpdatedAt,
+		ID:                 row.ID,
+		Kind:               row.Kind,
+		Status:             row.Status,
+		TargetAgent:        row.TargetAgent,
+		Subject:            row.Subject,
+		PayloadJSON:        row.PayloadJson,
+		TargetFingerprint:  row.TargetFingerprint,
+		Channel:            row.Channel,
+		ThreadID:           row.ThreadID,
+		ExternalRef:        row.ExternalRef,
+		DecidedBy:          row.DecidedBy,
+		DecidedAt:          row.DecidedAt,
+		RequestID:          row.RequestID,
+		PolicyVersion:      row.PolicyVersion,
+		MandateBasisJSON:   row.MandateBasisJson,
+		PausedAt:           row.PausedAt,
+		PauseAccumulatedMS: row.PauseAccumulatedMs,
+		ExpiresAt:          row.ExpiresAt,
+		CreatedAt:          row.CreatedAt,
+		UpdatedAt:          row.UpdatedAt,
 	}
 }
 
@@ -110,6 +115,24 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskP
 		}
 	}
 
+	var (
+		setPausedAt, setPauseAccum, setDeadline int32
+		pausedAtVal, deadlineAtVal              string
+		pauseAccumVal                           int64
+	)
+	if patch.PausedAt != nil {
+		setPausedAt = 1
+		pausedAtVal = strings.TrimSpace(*patch.PausedAt)
+	}
+	if patch.PauseAccumulatedMS != nil {
+		setPauseAccum = 1
+		pauseAccumVal = *patch.PauseAccumulatedMS
+	}
+	if patch.DeadlineAt != nil {
+		setDeadline = 1
+		deadlineAtVal = strings.TrimSpace(*patch.DeadlineAt)
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
@@ -118,22 +141,30 @@ func (s *Store) UpdateTask(ctx context.Context, taskID string, patch store.TaskP
 
 	qtx := s.queries.WithTx(tx)
 	n, err := qtx.UpdateTaskMetadata(ctx, sqlcgen.UpdateTaskMetadataParams{
-		AgentName:     strings.TrimSpace(patch.AgentName),
-		Status:        strings.TrimSpace(patch.Status),
-		Repo:          strings.TrimSpace(patch.Repo),
-		PrNumber:      int32(patch.PRNumber),
-		PrUrl:         strings.TrimSpace(patch.PRURL),
-		Worktree:      strings.TrimSpace(patch.Worktree),
-		SourceRef:     strings.TrimSpace(patch.SourceRef),
-		ExternalID:    strings.TrimSpace(patch.ExternalID),
-		SetHopCount:   setHop,
-		HopCount:      hopVal,
-		CoderAgent:    strings.TrimSpace(patch.CoderAgent),
-		ReviewedBy:    strings.TrimSpace(patch.ReviewedBy),
-		ReviewSha:     strings.TrimSpace(patch.ReviewSHA),
-		ReviewVerdict: reviewVerdict,
-		UpdatedAt:     nowRFC3339(),
-		ID:            id,
+		AgentName:             strings.TrimSpace(patch.AgentName),
+		Status:                strings.TrimSpace(patch.Status),
+		Repo:                  strings.TrimSpace(patch.Repo),
+		PrNumber:              int32(patch.PRNumber),
+		PrUrl:                 strings.TrimSpace(patch.PRURL),
+		Worktree:              strings.TrimSpace(patch.Worktree),
+		SourceRef:             strings.TrimSpace(patch.SourceRef),
+		ExternalID:            strings.TrimSpace(patch.ExternalID),
+		SetHopCount:           setHop,
+		HopCount:              hopVal,
+		CoderAgent:            strings.TrimSpace(patch.CoderAgent),
+		ReviewedBy:            strings.TrimSpace(patch.ReviewedBy),
+		ReviewSha:             strings.TrimSpace(patch.ReviewSHA),
+		ReviewVerdict:         reviewVerdict,
+		PolicyVersion:         strings.TrimSpace(patch.PolicyVersion),
+		MandateBasisJson:      strings.TrimSpace(patch.MandateBasisJSON),
+		SetPausedAt:           setPausedAt,
+		PausedAt:              pausedAtVal,
+		SetPauseAccumulatedMs: setPauseAccum,
+		PauseAccumulatedMs:    pauseAccumVal,
+		SetDeadlineAt:         setDeadline,
+		DeadlineAt:            deadlineAtVal,
+		UpdatedAt:             nowRFC3339(),
+		ID:                    id,
 	})
 	if err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
@@ -217,23 +248,45 @@ func (s *Store) CreateApproval(ctx context.Context, req store.Approval) (store.A
 	}
 	req.ID = fmt.Sprintf("APR-%03d", maxNum+1)
 	req.Status = store.ApprovalPending
+	req.PolicyVersion = strings.TrimSpace(req.PolicyVersion)
+	req.MandateBasisJSON = strings.TrimSpace(req.MandateBasisJSON)
+	req.PausedAt = strings.TrimSpace(req.PausedAt)
+	req.ExpiresAt = strings.TrimSpace(req.ExpiresAt)
+	if req.ExpiresAt != "" {
+		if parsedExp, expErr := store.ParseTimestampFlexible(req.ExpiresAt); expErr == nil {
+			req.ExpiresAt = store.FormatTimestampFlexible(parsedExp)
+		}
+	}
+	if req.PausedAt == "" {
+		if gs, gsErr := qtx.GetGateState(ctx); gsErr == nil && gs.Paused != 0 {
+			req.PausedAt = strings.TrimSpace(gs.PausedAt)
+			if req.PausedAt == "" {
+				req.PausedAt = store.FormatTimestampFlexible(time.Now().UTC())
+			}
+		}
+	}
 	req.CreatedAt = now
 	req.UpdatedAt = now
 
 	if err := qtx.CreateApproval(ctx, sqlcgen.CreateApprovalParams{
-		ID:                req.ID,
-		Kind:              req.Kind,
-		Status:            req.Status,
-		TargetAgent:       req.TargetAgent,
-		Subject:           req.Subject,
-		PayloadJson:       req.PayloadJSON,
-		TargetFingerprint: req.TargetFingerprint,
-		Channel:           req.Channel,
-		ThreadID:          req.ThreadID,
-		ExternalRef:       req.ExternalRef,
-		RequestID:         req.RequestID,
-		CreatedAt:         req.CreatedAt,
-		UpdatedAt:         req.UpdatedAt,
+		ID:                 req.ID,
+		Kind:               req.Kind,
+		Status:             req.Status,
+		TargetAgent:        req.TargetAgent,
+		Subject:            req.Subject,
+		PayloadJson:        req.PayloadJSON,
+		TargetFingerprint:  req.TargetFingerprint,
+		Channel:            req.Channel,
+		ThreadID:           req.ThreadID,
+		ExternalRef:        req.ExternalRef,
+		RequestID:          req.RequestID,
+		PolicyVersion:      req.PolicyVersion,
+		MandateBasisJson:   req.MandateBasisJSON,
+		PausedAt:           req.PausedAt,
+		PauseAccumulatedMs: req.PauseAccumulatedMS,
+		ExpiresAt:          req.ExpiresAt,
+		CreatedAt:          req.CreatedAt,
+		UpdatedAt:          req.UpdatedAt,
 	}); err != nil {
 		return store.Approval{}, errcode.ErrInternal.Wrap(err)
 	}

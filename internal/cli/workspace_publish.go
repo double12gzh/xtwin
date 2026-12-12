@@ -19,7 +19,7 @@ import (
 )
 
 func publishWorkspaceSnapshot(
-	_ context.Context,
+	ctx context.Context,
 	cfg *config.Config,
 	rawTarget string,
 	maxPromptChars int,
@@ -35,7 +35,7 @@ func publishWorkspaceSnapshot(
 	}
 
 	// Verify source workspace first and abort before touching targetDir.
-	verifyRep := verifyWorkspace(cfg, maxPromptChars)
+	verifyRep := verifyWorkspaceWithContext(ctx, cfg, maxPromptChars)
 	if !verifyRep.OK {
 		return nil, &verifyRep, errcode.ErrConfigInvalid.WithMsg("workspace verification failed")
 	}
@@ -366,7 +366,7 @@ func collectSnapshotEntries(cfg *config.Config) ([]snapshotFileEntry, error) {
 			}
 			if d.IsDir() {
 				name := d.Name()
-				if name == ".git" || name == "__pycache__" || name == "node_modules" || name == "data" || name == "logs" {
+				if name == ".git" || name == "__pycache__" || name == "node_modules" || name == "data" || name == "logs" || name == ".plugin-snapshots" {
 					return filepath.SkipDir
 				}
 				return nil

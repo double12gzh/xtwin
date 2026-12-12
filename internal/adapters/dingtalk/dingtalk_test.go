@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1147,6 +1148,25 @@ func TestDingTalkA2UIInteractiveProgress20CardPoolAndAdaptiveLayout(t *testing.T
 	mu.Unlock()
 	if !sawEvictFinish {
 		t.Fatalf("expected oldest PROCESSING card %s finalized with --flow-status FINISH upon 21st card creation", refs[0])
+	}
+
+	// UpdateProgress emits an INPUTTING A2UI update without finalizing the active card.
+	if err := ch.UpdateProgress(ctx, sdk.Event{ThreadID: "cid_grp_pool"}, ref21, "ops-bot", "Round 1: running tool kb__search"); err != nil {
+		t.Fatalf("UpdateProgress failed: %v", err)
+	}
+	mu.Lock()
+	sawUpdateInputting := false
+	for _, call := range calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "chat message update-a2ui-card") &&
+			strings.Contains(joined, "--biz-id "+ref21) &&
+			strings.Contains(joined, "--flow-status INPUTTING") {
+			sawUpdateInputting = true
+		}
+	}
+	mu.Unlock()
+	if !sawUpdateInputting {
+		t.Fatalf("expected UpdateProgress to send --flow-status INPUTTING for %s", ref21)
 	}
 
 	// FinishProgress with error sends --flow-status ERROR.
@@ -2635,5 +2655,40 @@ func TestDingTalkDropsRobotSendTypeAndExternalO2ODirectMessages(t *testing.T) {
 	chPlaceholder.SetOwnerIDs([]string{"DdOwner01"})
 	if ev, ok := chPlaceholder.AcceptInboundEvent(ctx, ownerSelf); !ok || ev.ActorID != "DdOwner01" {
 		t.Fatalf("expected unexpanded OwnerDMConversationID placeholder to allow owner self-DM, got ok=%v ev=%+v", ok, ev)
+	}
+}
+
+func TestDingTalkChannelCapabilitiesContract(t *testing.T) {
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true})
+	got := sdk.ResolveChannelCapabilities(ch)
+	want := sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsStreamStatus:     true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsProgressCards:    true,
+		SupportsEventEnrichment:  true,
+		SupportsAttachments:      true,
+		SupportsThreadActivity:   true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DingTalk ChannelCapabilities mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
+	if _, ok := any(ch).(sdk.MessagingChannel); !ok {
+		t.Fatal("expected dingtalk Channel to satisfy sdk.MessagingChannel")
+	}
+	if _, ok := any(ch).(sdk.InteractiveCardChannel); !ok {
+		t.Fatal("expected dingtalk Channel to satisfy sdk.InteractiveCardChannel")
+	}
+	if _, ok := any(ch).(sdk.MediaEnrichmentChannel); !ok {
+		t.Fatal("expected dingtalk Channel to satisfy sdk.MediaEnrichmentChannel")
+	}
+	if _, ok := any(ch).(sdk.StreamStatusChannel); !ok {
+		t.Fatal("expected dingtalk Channel to satisfy sdk.StreamStatusChannel")
+	}
+	if _, ok := any(ch).(sdk.ThreadContextChannel); ok {
+		t.Fatal("expected dingtalk Channel not to claim CommentReplyChannel / ThreadContextChannel")
 	}
 }

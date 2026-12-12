@@ -31,6 +31,9 @@ func (c *kb3WayInteractiveChannel) SendApprovalCard(_ context.Context, threadID 
 func (c *kb3WayInteractiveChannel) UpdateCallbackCard(_ context.Context, _ string, _ sdk.ActionOutcome, _ string) error {
 	return nil
 }
+func (c *kb3WayInteractiveChannel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{SupportsInteractiveCards: true}
+}
 
 type kb3WayAdapter struct {
 	gradVerifyReqs []KBGraduateRequest

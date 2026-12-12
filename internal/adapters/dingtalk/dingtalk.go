@@ -138,6 +138,22 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 // Name returns "dingtalk".
 func (c *Channel) Name() string { return channelName }
 
+// ChannelCapabilities declares the converged capability profile supported by DingTalk.
+func (c *Channel) ChannelCapabilities() sdk.ChannelCapabilities {
+	return sdk.ChannelCapabilities{
+		SupportsInboundListen:    true,
+		SupportsOwnerDM:          true,
+		SupportsStreamStatus:     true,
+		SupportsInteractiveCards: true,
+		SupportsMenuCardContext:  true,
+		SupportsCardRef:          true,
+		SupportsProgressCards:    true,
+		SupportsEventEnrichment:  true,
+		SupportsAttachments:      true,
+		SupportsThreadActivity:   true,
+	}
+}
+
 // IsStreamConnected reports whether the DingTalk `dws event` stream consumer has signaled readiness
 // and is currently connected, reading purely from in-memory atomic state with zero subprocess calls.
 func (c *Channel) IsStreamConnected() bool {

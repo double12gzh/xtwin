@@ -65,14 +65,19 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ev, err := NormalizeWebhookPayload(sourceName, srcCfg, rawBody, r.Header, s.opts.Config)
+	cfg := s.currentConfig()
+	ev, err := NormalizeWebhookPayload(sourceName, srcCfg, rawBody, r.Header, cfg)
 	if err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
 		return
 	}
 	ev.RequestID = logger.RequestIDFromContext(ctx)
 
-	targetAgent := firstNonEmptyStr(srcCfg.TargetAgent, s.opts.Config.Roles.Default)
+	defaultRole := ""
+	if cfg != nil {
+		defaultRole = cfg.Roles.Default
+	}
+	targetAgent := firstNonEmptyStr(srcCfg.TargetAgent, defaultRole)
 	if strings.EqualFold(strings.TrimSpace(srcCfg.AdmissionMode), config.AdmissionModeObserve) {
 		if s.opts.Engine != nil {
 			s.opts.Engine.RecordObserveShadow()
@@ -123,13 +128,14 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) lookupWebhookSource(name string) (config.WebhookSourceConfig, bool) {
-	if s.opts.Config == nil || len(s.opts.Config.Web.Webhooks) == 0 || name == "" {
+	cfgSnapshot := s.currentConfig()
+	if cfgSnapshot == nil || len(cfgSnapshot.Web.Webhooks) == 0 || name == "" {
 		return config.WebhookSourceConfig{}, false
 	}
-	if cfg, ok := s.opts.Config.Web.Webhooks[name]; ok {
+	if cfg, ok := cfgSnapshot.Web.Webhooks[name]; ok {
 		return cfg, true
 	}
-	for k, cfg := range s.opts.Config.Web.Webhooks {
+	for k, cfg := range cfgSnapshot.Web.Webhooks {
 		if strings.EqualFold(strings.TrimSpace(k), name) {
 			return cfg, true
 		}

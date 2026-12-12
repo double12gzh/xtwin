@@ -14,6 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
@@ -526,6 +527,7 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 		executors: map[string]sdk.Executor{"echo": mockExec{}},
 		channels:  []sdk.Channel{ch},
 	})
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 
 	// 1a. Deterministic rejection (ErrEffectRejected) -> effect dropped, approval reopened, retry succeeds.
 	aprDoc, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Check limit validation", ApprovalPayload{

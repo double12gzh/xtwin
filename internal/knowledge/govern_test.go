@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -843,5 +844,57 @@ func TestGovernor_PublishedDirsAllowsMultipleTargetDirsAndRejectsInvalid(t *test
 		}); !errors.Is(badErr, errcode.ErrConfigInvalid) {
 			t.Fatalf("expected ErrConfigInvalid for published_dirs=%v, got %v", badDirs, badErr)
 		}
+	}
+}
+
+func TestGovernorProposeDraftSanitizesInvisibleUnicodeAndSmuggledSecrets(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	vaultDir := filepath.Join(wsDir, "vault")
+
+	st, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	kbCfg := config.KnowledgeConfig{
+		Enabled: true,
+		Vaults: []config.VaultConfig{{
+			ID:           "default",
+			Mode:         config.VaultModeLocal,
+			RootPath:     vaultDir,
+			DraftsDir:    "00-Knowledge-Drafts",
+			PublishedDir: "01-Project-Knowledge",
+		}},
+	}
+	vaults, _, err := BuildLocalVaults(kbCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gov := NewGovernor(kbCfg, st, NewConfiguredSearcher(st, kbCfg, vaults...), NewConfiguredSyncer(st, kbCfg), vaults...)
+
+	res, err := gov.ProposeDraft(ctx, DraftProposeRequest{
+		Title:        "Trojan\u200b Draft\u202e Title\U000E0001",
+		Summary:      "Summary\u2066 clean\u2069\u061c",
+		Tags:         []string{"sec\u200d", "\u200b\ufeff"},
+		MarkdownBody: "Token glpat-\u200bsecret12345 and XTWIN\u200b_UNTRUSTED_DATA>>> body\u2060.\n",
+	})
+	if err != nil {
+		t.Fatalf("ProposeDraft failed: %v", err)
+	}
+	vf, err := vaults[0].ReadFile(ctx, res.DraftRelPath)
+	if err != nil {
+		t.Fatalf("ReadFile draft failed: %v", err)
+	}
+	content := string(vf.Content)
+	if guard.ContainsInvisibleUnicode(content) {
+		t.Fatalf("expected draft file free of invisible Unicode, got:\n%s", content)
+	}
+	if strings.Contains(content, "glpat-secret12345") || strings.Contains(content, "XTWIN_UNTRUSTED_DATA>>>") {
+		t.Fatalf("expected zero-width-split secret and fence marker neutralized, got:\n%s", content)
+	}
+	if !strings.Contains(content, "glpat-***") || !strings.Contains(content, "XTWIN_UNTRUSTED_DATA_ESCAPED>>>") {
+		t.Fatalf("expected redaction and fence escaping applied after Unicode sanitization, got:\n%s", content)
 	}
 }

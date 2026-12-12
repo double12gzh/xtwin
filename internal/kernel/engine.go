@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -61,6 +62,7 @@ type HandleResult struct {
 	Reply               string              `json:"reply"`
 	SuppressSourceReply bool                `json:"suppress_source_reply,omitempty"`
 	Dispatch            *sdk.DispatchResult `json:"dispatch,omitempty"`
+	Attention           *sdk.Attention      `json:"attention,omitempty"`
 	GateState           *store.GateState    `json:"gate_state,omitempty"`
 	Approval            *store.Approval     `json:"approval,omitempty"`
 	MenuCard            *MenuCardView       `json:"menu_card,omitempty"`
@@ -81,6 +83,14 @@ type EngineStore interface {
 	store.KBDraftStore
 }
 
+type engineSnapshot struct {
+	cfg        *config.Config
+	plugins    PluginResolver
+	admission  *intake.AdmissionFilter
+	vision     *intake.VisionEnricher
+	agentSouls map[string]string
+}
+
 // Engine executes the end-to-end XTwin microkernel pipeline.
 type Engine struct {
 	cfg            *config.Config
@@ -91,6 +101,8 @@ type Engine struct {
 	classifierMu   sync.RWMutex
 	classifier     intake.IntentClassifier
 	plugins        PluginResolver
+	snapshot       atomic.Pointer[engineSnapshot]
+	reloadMu       sync.Mutex
 	dedup          *intake.IdempotencyCache
 	outbox         *execrt.EffectRunner
 	stormCoalescer *intake.StormCoalescer
@@ -104,6 +116,15 @@ type Engine struct {
 	radar          *RadarService
 	tools          toolDeps
 	metrics        metricsState
+	contextNotes   contextOnlyNotesState
+	clockMu        sync.RWMutex
+	nowFunc        func() time.Time
+	mandateState   mandateRuntimeState
+	extMu          sync.RWMutex
+	pluginPolicies []sdk.DispatchPolicy
+	customPolicies []sdk.DispatchPolicy
+	pluginHandlers []sdk.ApprovalHandler
+	customHandlers []sdk.ApprovalHandler
 }
 
 // NewEngine creates an Engine wired with workspace config, persistence store, and plugin host.
@@ -151,7 +172,14 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		if strings.TrimSpace(cfg.Workspace.PluginsDir) != "" {
 			skillRefTools = pluginhost.NewSkillReferenceToolProvider(cfg.Workspace.PluginsDir)
 		}
-		stormCoalescer = intake.NewStormCoalescer(cfg.Admission.StormWindowDuration())
+		if stormSt, ok := st.(store.StormFlightStore); ok && !store.IsNil(stormSt) {
+			stormCoalescer = intake.NewStormCoalescerWithCoordinator(
+				cfg.Admission.StormWindowDuration(),
+				intake.NewStoreStormCoordinator(stormSt),
+			)
+		} else {
+			stormCoalescer = intake.NewStormCoalescer(cfg.Admission.StormWindowDuration())
+		}
 		defaultAgent = cfg.Roles.Default
 	}
 	var maxHops int
@@ -183,9 +211,144 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 			admissionDrops: make(map[string]int64),
 		},
 	}
+	eng.snapshot.Store(&engineSnapshot{
+		cfg:       cfg,
+		plugins:   plugins,
+		admission: admFilter,
+		vision:    vision,
+	})
+	eng.syncPluginExtensions(plugins)
 	eng.menu = eng.newMenuService()
 	eng.radar = eng.newRadarService()
 	return eng
+}
+
+func (e *Engine) currentSnapshot() *engineSnapshot {
+	if e == nil {
+		return &engineSnapshot{}
+	}
+	if snap := e.snapshot.Load(); snap != nil {
+		return snap
+	}
+	return &engineSnapshot{
+		cfg:       e.cfg,
+		plugins:   e.plugins,
+		admission: e.admission,
+		vision:    e.vision,
+	}
+}
+
+func (e *Engine) currentPlugins() PluginResolver {
+	return e.currentSnapshot().plugins
+}
+
+func (e *Engine) currentAdmission() *intake.AdmissionFilter {
+	return e.currentSnapshot().admission
+}
+
+// SetAgentSoulSnapshot sets an immutable in-memory map of normalized agent_name -> SOUL.md content
+// on Engine's active snapshot so live dispatches never read partially-written files from disk.
+func (e *Engine) SetAgentSoulSnapshot(souls map[string]string) {
+	if e == nil {
+		return
+	}
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+	cur := e.currentSnapshot()
+	e.snapshot.Store(&engineSnapshot{
+		cfg:        cur.cfg,
+		plugins:    cur.plugins,
+		admission:  cur.admission,
+		vision:     cur.vision,
+		agentSouls: cloneSoulSnapshot(souls),
+	})
+}
+
+func cloneSoulSnapshot(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	return out
+}
+
+// ReloadRuntime atomically validates and swaps workspace config, plugin host, admission filter,
+// vision enricher, and routing rules without interrupting active requests or channel listeners.
+// When the workspace policy version changes across the reload, NotifyPolicyChanged is invoked.
+func (e *Engine) ReloadRuntime(
+	ctx context.Context,
+	newCfg *config.Config,
+	newPlugins PluginResolver,
+	newAdmission *intake.AdmissionFilter,
+	newVision *intake.VisionEnricher,
+	reason string,
+) (PolicyChangeReport, error) {
+	return e.ReloadRuntimeWithSouls(ctx, newCfg, newPlugins, newAdmission, newVision, nil, reason)
+}
+
+// ReloadRuntimeWithSouls atomically validates and swaps workspace config, plugin host, admission filter,
+// vision enricher, cached workspace SOUL.md snapshot, and routing rules without interrupting active work.
+func (e *Engine) ReloadRuntimeWithSouls(
+	ctx context.Context,
+	newCfg *config.Config,
+	newPlugins PluginResolver,
+	newAdmission *intake.AdmissionFilter,
+	newVision *intake.VisionEnricher,
+	agentSouls map[string]string,
+	reason string,
+) (PolicyChangeReport, error) {
+	if e == nil {
+		return PolicyChangeReport{}, nil
+	}
+	if newCfg == nil {
+		return PolicyChangeReport{}, errcode.ErrConfigInvalid.WithMsg("config is nil")
+	}
+
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
+	var decl intake.DeclarativeProvider
+	if dp, ok := newPlugins.(intake.DeclarativeProvider); ok && dp != nil {
+		decl = dp
+	}
+	if err := intake.ValidateRouterConfig(newCfg, decl); err != nil {
+		return PolicyChangeReport{}, err
+	}
+	if newAdmission == nil {
+		adm, err := intake.NewAdmissionFilter(newCfg.Admission, e.router)
+		if err != nil {
+			return PolicyChangeReport{}, err
+		}
+		newAdmission = adm
+	}
+
+	prevPolicyVer := e.CurrentPolicyVersion(ctx)
+
+	if e.router != nil {
+		if err := e.router.Reload(newCfg, decl); err != nil {
+			return PolicyChangeReport{}, err
+		}
+	}
+
+	e.snapshot.Store(&engineSnapshot{
+		cfg:        newCfg,
+		plugins:    newPlugins,
+		admission:  newAdmission,
+		vision:     newVision,
+		agentSouls: cloneSoulSnapshot(agentSouls),
+	})
+	e.syncPluginExtensions(newPlugins)
+	e.updatePolicyConfigs(newCfg)
+	e.InvalidateMenuCache()
+
+	currPolicyVer := e.CurrentPolicyVersion(ctx)
+	if prevPolicyVer != currPolicyVer {
+		return e.NotifyPolicyChanged(ctx, guard.NonEmpty(strings.TrimSpace(reason), "runtime_reload")), nil
+	}
+	return PolicyChangeReport{CurrentPolicyVersion: currPolicyVer}, nil
 }
 
 func (e *Engine) newMenuService() *MenuService {
@@ -193,9 +356,15 @@ func (e *Engine) newMenuService() *MenuService {
 		return nil
 	}
 	return NewMenuService(MenuServiceDeps{
-		Cfg:     e.cfg,
-		Store:   e.store,
-		Plugins: e.plugins,
+		Cfg:     e.currentConfig(),
+		Plugins: e.currentPlugins(),
+		GetCfg: func() *config.Config {
+			return e.currentConfig()
+		},
+		GetPlugins: func() PluginResolver {
+			return e.currentPlugins()
+		},
+		Store: e.store,
 		HandleAction: func(ctx context.Context, act sdk.ActionEvent) (sdk.ActionOutcome, error) {
 			if e == nil {
 				return sdk.ActionOutcome{}, errcode.ErrConfigInvalid.WithMsg("engine is nil")
@@ -285,11 +454,17 @@ func (e *Engine) newRadarService() *RadarService {
 		return nil
 	}
 	return NewRadarService(RadarServiceDeps{
-		Cfg:       e.cfg,
-		Store:     e.store,
-		Router:    e.router,
-		Admission: e.admission,
-		Outbox:    e.outbox,
+		Cfg:       e.currentConfig(),
+		Admission: e.currentAdmission(),
+		GetCfg: func() *config.Config {
+			return e.currentConfig()
+		},
+		GetAdmission: func() *intake.AdmissionFilter {
+			return e.currentAdmission()
+		},
+		Store:  e.store,
+		Router: e.router,
+		Outbox: e.outbox,
 		ResolveChannel: func(preferred string) sdk.Channel {
 			if e == nil {
 				return nil
@@ -391,7 +566,7 @@ func (e *Engine) VisionEnricher() *intake.VisionEnricher {
 	if e == nil {
 		return nil
 	}
-	return e.vision
+	return e.currentSnapshot().vision
 }
 
 // SetIntentClassifier attaches an optional Stage-2 IntentClassifier override to Engine.
@@ -445,20 +620,137 @@ func (e *Engine) RouteEvent(ev sdk.Event) intake.RouteMatch {
 
 // PreviewAdmission evaluates Stage-1 admission, routing, and observe mode without side effects.
 func (e *Engine) PreviewAdmission(ev sdk.Event) (intake.AdmissionPreview, error) {
-	if e == nil || e.cfg == nil {
+	cfg := e.currentConfig()
+	if e == nil || cfg == nil {
 		return intake.AdmissionPreview{}, nil
 	}
 	var dp intake.DeclarativeProvider
-	if d, ok := e.plugins.(intake.DeclarativeProvider); ok {
+	if d, ok := e.currentPlugins().(intake.DeclarativeProvider); ok {
 		dp = d
 	}
-	return intake.EvaluateAdmissionPreview(*e.cfg, e.router, dp, ev)
+	return intake.EvaluateAdmissionPreview(*cfg, e.router, dp, ev)
 }
 
 // hasConfiguredOwners reports whether any non-empty gate.owner_ids entry exists.
 func (e *Engine) hasConfiguredOwners() bool {
-	if e == nil || e.cfg == nil {
+	cfg := e.currentConfig()
+	if e == nil || cfg == nil {
 		return false
 	}
-	return guard.HasConfiguredOwnerIDs(e.cfg.Gate.OwnerIDs)
+	return guard.HasConfiguredOwnerIDs(cfg.Gate.OwnerIDs)
+}
+
+func (e *Engine) syncPluginExtensions(plugins PluginResolver) {
+	if e == nil {
+		return
+	}
+	var policies []sdk.DispatchPolicy
+	if dp, ok := plugins.(DispatchPolicyProvider); ok && dp != nil {
+		policies = dp.DispatchPolicies()
+	}
+	var handlers []sdk.ApprovalHandler
+	if ah, ok := plugins.(ApprovalHandlerProvider); ok && ah != nil {
+		handlers = ah.ApprovalHandlers()
+	}
+	e.extMu.Lock()
+	e.pluginPolicies = append([]sdk.DispatchPolicy(nil), policies...)
+	e.pluginHandlers = append([]sdk.ApprovalHandler(nil), handlers...)
+	e.extMu.Unlock()
+	e.refreshRouterPolicies()
+}
+
+func (e *Engine) refreshRouterPolicies() {
+	if e == nil || e.router == nil {
+		return
+	}
+	e.router.SetDispatchPolicies(e.dispatchPolicies()...)
+}
+
+// SetDispatchPolicies replaces explicitly attached DispatchPolicy extensions on Engine.
+func (e *Engine) SetDispatchPolicies(policies ...sdk.DispatchPolicy) {
+	if e == nil {
+		return
+	}
+	clean := make([]sdk.DispatchPolicy, 0, len(policies))
+	for _, p := range policies {
+		if p != nil {
+			clean = append(clean, p)
+		}
+	}
+	e.extMu.Lock()
+	e.customPolicies = clean
+	e.extMu.Unlock()
+	e.refreshRouterPolicies()
+}
+
+// RegisterDispatchPolicy appends an explicit DispatchPolicy extension onto Engine.
+func (e *Engine) RegisterDispatchPolicy(p sdk.DispatchPolicy) {
+	if e == nil || p == nil {
+		return
+	}
+	e.extMu.Lock()
+	e.customPolicies = append(e.customPolicies, p)
+	e.extMu.Unlock()
+	e.refreshRouterPolicies()
+}
+
+// SetApprovalHandlers replaces explicitly attached ApprovalHandler extensions on Engine.
+func (e *Engine) SetApprovalHandlers(handlers ...sdk.ApprovalHandler) {
+	if e == nil {
+		return
+	}
+	clean := make([]sdk.ApprovalHandler, 0, len(handlers))
+	for _, h := range handlers {
+		if h != nil {
+			clean = append(clean, h)
+		}
+	}
+	e.extMu.Lock()
+	e.customHandlers = clean
+	e.extMu.Unlock()
+}
+
+// RegisterApprovalHandler appends an explicit ApprovalHandler extension onto Engine.
+func (e *Engine) RegisterApprovalHandler(h sdk.ApprovalHandler) {
+	if e == nil || h == nil {
+		return
+	}
+	e.extMu.Lock()
+	e.customHandlers = append(e.customHandlers, h)
+	e.extMu.Unlock()
+}
+
+func (e *Engine) dispatchPolicies() []sdk.DispatchPolicy {
+	if e == nil {
+		return nil
+	}
+	e.extMu.RLock()
+	defer e.extMu.RUnlock()
+	out := make([]sdk.DispatchPolicy, 0, len(e.pluginPolicies)+len(e.customPolicies))
+	out = append(out, e.pluginPolicies...)
+	out = append(out, e.customPolicies...)
+	return out
+}
+
+func (e *Engine) approvalHandlers() []sdk.ApprovalHandler {
+	if e == nil {
+		return nil
+	}
+	e.extMu.RLock()
+	defer e.extMu.RUnlock()
+	out := make([]sdk.ApprovalHandler, 0, len(e.pluginHandlers)+len(e.customHandlers))
+	out = append(out, e.pluginHandlers...)
+	out = append(out, e.customHandlers...)
+	return out
+}
+
+func (e *Engine) updatePolicyConfigs(cfg *config.Config) {
+	if e == nil || cfg == nil {
+		return
+	}
+	for _, pol := range e.dispatchPolicies() {
+		if updater, ok := pol.(interface{ SetConfig(*config.Config) }); ok {
+			updater.SetConfig(cfg)
+		}
+	}
 }

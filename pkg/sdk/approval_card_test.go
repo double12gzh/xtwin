@@ -74,3 +74,31 @@ func TestBuildApprovalCardViewOptionsOverrideDefaultActions(t *testing.T) {
 		t.Fatalf("expected trailing reject, got %#v", view.Actions[2])
 	}
 }
+
+func TestBuildApprovalCardViewStructuredAttention(t *testing.T) {
+	view := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-4",
+		Subject:    "Select target environment",
+		Attention: &Attention{
+			Kind:      AttentionKindConfirm,
+			Question:  " Deploy to staging or canary? ",
+			Detail:    "CI checks passed on main",
+			Options:   []string{" staging ", "", "canary"},
+			Default:   "staging",
+			Urgency:   "high",
+			ActionURL: "https://console.local/act/abc",
+		},
+	})
+	if view.Question != "Deploy to staging or canary?" {
+		t.Fatalf("expected question extracted from Attention, got %q", view.Question)
+	}
+	if view.ConfirmURL != "https://console.local/act/abc" {
+		t.Fatalf("expected confirm URL extracted from Attention, got %q", view.ConfirmURL)
+	}
+	if len(view.Options) != 2 || view.Options[0] != "staging" || view.Options[1] != "canary" {
+		t.Fatalf("expected normalized options from Attention, got %#v", view.Options)
+	}
+	if view.Attention == nil || view.Attention.RefID != "APR-4" || view.Attention.Default != "staging" || view.Attention.Urgency != "high" {
+		t.Fatalf("unexpected view.Attention: %#v", view.Attention)
+	}
+}

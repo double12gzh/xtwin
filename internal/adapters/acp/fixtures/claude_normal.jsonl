@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-acp","version":"1.2.0"},"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-claude-001","models":{"currentModelId":"claude-sonnet-4-5","availableModels":[{"modelId":"claude-sonnet-4-5","name":"Claude Sonnet 4.5"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-claude-001","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"INTERNAL_THOUGHT_MUST_NOT_LEAK"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-claude-001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All unit tests "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-claude-001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"passed cleanly."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":45,"cacheReadInputTokens":80,"cacheCreationInputTokens":20,"costUSD":0.0031}}}

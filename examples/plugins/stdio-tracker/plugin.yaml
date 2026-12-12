@@ -1,0 +1,9 @@
+api_version: xtwin.io/v1alpha1
+name: stdio-tracker
+version: 0.1.0
+kind: tracker
+transport: stdio
+description: Example zero-dependency stdio JSON-RPC 2.0 WatchableTracker backed by a local JSON ledger.
+command: ["python3", "tracker.py"]
+watchable: true
+timeout: 5s

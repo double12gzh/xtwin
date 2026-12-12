@@ -153,3 +153,72 @@ func (f *fakeServeChannel) EnrichEvent(ctx context.Context, ev sdk.Event) (sdk.E
 	}
 	return ev, true
 }
+
+func TestEngineHasActiveThreadTaskMarksHumanFollowupPriority(t *testing.T) {
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{Name: "active-thread-test", TaskIDPrefix: "AT"},
+		Gate:      config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:     config.RolesConfig{Default: "cli-bot"},
+		Agents: map[string]config.AgentConfig{
+			"cli-bot": {RoutePrefix: "/cli", Executor: "cli"},
+		},
+		Executor: config.ExecutorConfig{Type: "cli"},
+	}
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "data"), "AT", config.GateAuto, "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng := NewEngine(cfg, st, &multiExecHost{
+		execs: map[string]sdk.Executor{
+			"cli": &testSubprocessAwareExecutor{name: "cli", isOS: true},
+		},
+	})
+	ctx := context.Background()
+
+	// Create an active async task bound to ("feishu", "oc_active_thread").
+	if _, err := eng.persistAsyncDispatchTask(ctx, sdk.Event{
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_active_thread",
+		Text:     "investigate outage",
+	}, "cli-bot", sdk.DispatchResult{
+		Executor:     "multica",
+		AgentName:    "cli-bot",
+		ExternalID:   "ext-active-1",
+		AsyncPending: true,
+	}, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !eng.HasActiveThreadTask(ctx, "feishu", "oc_active_thread") {
+		t.Fatal("expected HasActiveThreadTask=true for active async task thread")
+	}
+	if eng.HasActiveThreadTask(ctx, "feishu", "oc_unrelated_thread") {
+		t.Fatal("expected HasActiveThreadTask=false for unrelated thread")
+	}
+
+	// Verify AttachSubprocessContext promotes human followup on active thread, while leaving new group thread regular.
+	activeCtx := eng.AttachSubprocessContext(ctx, sdk.Event{
+		Channel:  "feishu",
+		ThreadID: "oc_active_thread",
+		Kind:     "message",
+		Text:     "also check redis",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if !execrt.IsHumanPriorityContext(activeCtx) || !sdk.IsInteractiveExecution(activeCtx) {
+		t.Fatal("expected active-thread human followup to receive human priority and interactive execution")
+	}
+
+	newThreadCtx := eng.AttachSubprocessContext(ctx, sdk.Event{
+		Channel:  "feishu",
+		ThreadID: "oc_unrelated_thread",
+		Kind:     "message",
+		Text:     "new group ticket",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	})
+	if execrt.IsHumanPriorityContext(newThreadCtx) || sdk.IsInteractiveExecution(newThreadCtx) {
+		t.Fatal("expected new unrelated group message not to receive human express priority")
+	}
+}

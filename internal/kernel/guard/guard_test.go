@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -85,76 +84,42 @@ func TestCommandGuardManagerAndEvaluateArgs(t *testing.T) {
 	}
 }
 
-func TestEvaluateCodeFixPolicyAndOpsEnvGuard(t *testing.T) {
-	agentCfg := config.AgentConfig{
-		RoutePrefix:      "/dev",
-		CodeFixAllowlist: []string{"ou_allowed"},
-	}
+func TestIsActorAllowedForCodeFixAndMandateBasics(t *testing.T) {
+	allowlist := []string{"ou_allowed"}
+	owners := []string{"ou_owner"}
 
 	unauthEv := sdk.Event{
 		Channel: "dingtalk",
 		ActorID: "ou_stranger",
-		Text:    "/dev please fix the code and open a PR",
+		Text:    "/dev please fix the code",
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
 		},
 	}
-	decUnauth := EvaluateCodeFixPolicy(unauthEv, "dev-bot", agentCfg, []string{"ou_owner"}, "")
-	if decUnauth.Authorized || !decUnauth.Downgraded || !decUnauth.ReadOnly || decUnauth.EffectiveIntent != IntentTriage {
-		t.Fatalf("expected unauthorized code_fix downgraded to triage, got %+v", decUnauth)
-	}
-	if decUnauth.ReasonCode != ReasonCodeFixUnauthorizedDowngraded {
-		t.Fatalf("unexpected reason code: %q", decUnauth.ReasonCode)
+	if IsActorAllowedForCodeFix(unauthEv, allowlist, owners) {
+		t.Fatal("expected unallowlisted group actor rejected")
 	}
 
 	allowEv := sdk.Event{
 		Channel: "dingtalk",
 		ActorID: "ou_allowed",
-		Text:    "/dev fix the bug and open a PR",
+		Text:    "/dev fix the bug",
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
 		},
 	}
-	decAllow := EvaluateCodeFixPolicy(allowEv, "dev-bot", agentCfg, []string{"ou_owner"}, IntentCodeFix)
-	if !decAllow.Authorized || decAllow.Downgraded || decAllow.StopBoundary != StopBoundaryDraftMR {
-		t.Fatalf("expected allowlisted actor authorized with draft_mr, got %+v", decAllow)
+	if !IsActorAllowedForCodeFix(allowEv, allowlist, owners) {
+		t.Fatal("expected allowlisted actor allowed")
 	}
-
-	cfg := &config.Config{
-		Gate: config.GateConfig{
-			Mode:           config.GateAuto,
-			AllowedOpsEnvs: []string{"dev", "test", "uat", "prod"},
-		},
-		Agents: map[string]config.AgentConfig{
-			"ops-bot": {RoutePrefix: "/ops"},
+	ownerEv := sdk.Event{
+		Channel: "feishu",
+		ActorID: "ou_owner",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
 		},
 	}
-
-	prodOps := EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
-		Channel: "dingtalk",
-		ActorID: "ou_owner",
-		Text:    "deploy service to prod",
-	}, "")
-	if prodOps.Allowed || !prodOps.Rejected || !prodOps.IsProd || prodOps.ReasonCode != ReasonOpsProdForbidden {
-		t.Fatalf("expected prod ops mutation blocked unconditionally, got %+v", prodOps)
-	}
-
-	uatOps := EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
-		Channel: "dingtalk",
-		ActorID: "ou_owner",
-		Text:    "deploy service to uat",
-	}, "")
-	if !uatOps.Allowed || uatOps.Rejected || uatOps.TargetEnv != "uat" {
-		t.Fatalf("expected uat ops mutation allowed, got %+v", uatOps)
-	}
-
-	stagingOps := EvaluateOpsEnvGuard(cfg, "ops-bot", sdk.Event{
-		Channel: "dingtalk",
-		ActorID: "ou_owner",
-		Text:    "deploy service to staging",
-	}, "")
-	if stagingOps.Allowed || !stagingOps.Rejected || stagingOps.ReasonCode != ReasonOpsEnvNotAllowlist {
-		t.Fatalf("expected non-allowlisted staging env blocked, got %+v", stagingOps)
+	if !IsActorAllowedForCodeFix(ownerEv, allowlist, owners) {
+		t.Fatal("expected owner actor allowed")
 	}
 }
 

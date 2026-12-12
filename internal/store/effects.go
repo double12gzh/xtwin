@@ -50,7 +50,7 @@ const (
 	defaultWebTicketTTL   = 30 * time.Second
 	defaultDeferredCap    = 200
 	effectSelectColumns   = `id, effect_kind, idempotency_key, status, max_attempts, attempt_count, payload_json, result_json, prior_dropped_audit, reconcile_evidence, reconciled_by, request_id, created_at, updated_at`
-	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, replayed_at, created_at`
+	deferredSelectColumns = `id, source, external_event_id, event_json, defer_reason, status, max_attempts, attempts, expires_at, not_before_at, replayed_at, created_at`
 )
 
 // Effect represents one Outbox ledger record tracking an external side effect.

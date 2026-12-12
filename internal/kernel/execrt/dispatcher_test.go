@@ -704,3 +704,992 @@ func TestSubprocessBudgetReservesInteractiveSlotsUnderRace(t *testing.T) {
 		t.Fatalf("expected zero in-use slots after all released, got total=%d bg=%d", inTot, inBg)
 	}
 }
+
+func TestIngressDispatcherThreadBatchMergesRapidTextAndAttachments(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		dispatched []sdk.Event
+	)
+	doneCh := make(chan struct{}, 2)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            1, // single worker must not deadlock while debouncing
+		WorkQueueSize:          8,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      60 * time.Millisecond,
+		ThreadBatchMaxMessages: 8,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			doneCh <- struct{}{}
+			return nil
+		},
+	})
+	defer func() { _ = disp.Drain(context.Background()) }()
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// 3 rapid text + attachment messages in the same thread within the window must merge into 1 dispatch,
+	// retaining the strongest authorization/metadata (bot_addressed=true, mentioned_names) across the batch.
+	burst := []sdk.Event{
+		{
+			ID:       "b-1",
+			Channel:  "feishu",
+			ActorID:  "ou_alice",
+			ThreadID: "chat-burst-1",
+			Kind:     "message",
+			Text:     "Checkout service is throwing 502",
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:       sdk.ChatTypeGroup,
+				sdk.MetaKeyBotAddressed:   guard.MetaFlagTrue,
+				sdk.MetaKeyMentionedNames: "@XTwin",
+				sdk.MetaKeyMessageID:      "om_b1",
+			},
+		},
+		{
+			ID:       "b-2",
+			Channel:  "feishu",
+			ActorID:  "ou_alice",
+			ThreadID: "chat-burst-1",
+			Kind:     "message",
+			Text:     sdk.PlaceholderImageAttachment,
+			Attachments: []sdk.AttachmentRef{
+				{Kind: sdk.AttachmentKindImage, FileID: "img-stacktrace-1", MimeType: "image/png"},
+			},
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+				sdk.MetaKeyBotAddressed: guard.MetaFlagFalse,
+				sdk.MetaKeyMessageID:    "om_b2",
+			},
+		},
+		{
+			ID:       "b-3",
+			Channel:  "feishu",
+			ActorID:  "ou_alice",
+			ThreadID: "chat-burst-1",
+			Kind:     "message",
+			Text:     "started right after deploy",
+			Attachments: []sdk.AttachmentRef{
+				{Kind: sdk.AttachmentKindFile, FileID: "log-1", Name: "err.log"},
+			},
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:       sdk.ChatTypeGroup,
+				sdk.MetaKeyMentionedNames: "@sre",
+				sdk.MetaKeyMessageID:      "om_b3",
+			},
+		},
+	}
+
+	for _, ev := range burst {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s failed: %v", ev.ID, err)
+		}
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for merged batch dispatch")
+	}
+
+	// Ensure no extra split dispatch arrives.
+	select {
+	case <-doneCh:
+		t.Fatal("expected 3 rapid same-thread messages to merge into 1 dispatch, got >1")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dispatched) != 1 {
+		t.Fatalf("expected 1 merged dispatch, got %d", len(dispatched))
+	}
+	got := dispatched[0]
+	if got.Text != "Checkout service is throwing 502\nstarted right after deploy" {
+		t.Fatalf("unexpected merged text: %q", got.Text)
+	}
+	if len(got.Attachments) != 2 || got.Attachments[0].FileID != "img-stacktrace-1" || got.Attachments[1].FileID != "log-1" {
+		t.Fatalf("unexpected merged attachments: %+v", got.Attachments)
+	}
+	if got.Metadata[sdk.MetaKeyBotAddressed] != guard.MetaFlagTrue {
+		t.Fatalf("expected strongest bot_addressed=true retained, got %q", got.Metadata[sdk.MetaKeyBotAddressed])
+	}
+	if got.Metadata[sdk.MetaKeyMentionedNames] != "@XTwin @sre" {
+		t.Fatalf("expected merged mentioned_names '@XTwin @sre', got %q", got.Metadata[sdk.MetaKeyMentionedNames])
+	}
+	if got.Metadata[intake.MetaKeyBatchCount] != "3" {
+		t.Fatalf("expected batch_count=3, got %q", got.Metadata[intake.MetaKeyBatchCount])
+	}
+}
+
+func TestIngressDispatcherThreadBatchCrossThreadParallelAndControlBypass(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		workDispatched = make(map[string]sdk.Event)
+		controlAt      = make(map[string]time.Time)
+	)
+	bothThreadsEntered := make(chan struct{})
+	releaseThreadA := make(chan struct{})
+	threadARunning := make(chan struct{})
+	var inFlight atomic.Int32
+	var maxParallel atomic.Int32
+	var bothOnce sync.Once
+	controlCh := make(chan string, 4)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		ControlWorkers:         2,
+		ControlQueueSize:       8,
+		InteractiveWorkers:     2,
+		InteractiveQueue:       8,
+		WorkWorkers:            4,
+		WorkQueueSize:          16,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      250 * time.Millisecond,
+		ThreadBatchMaxMessages: 8,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			if ev.Text == "/status" || ev.Text == "/help" || ev.Kind == "action" {
+				mu.Lock()
+				controlAt[ev.ID] = time.Now()
+				mu.Unlock()
+				controlCh <- ev.ID
+				return nil
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxParallel.Load()
+				if cur <= prev || maxParallel.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 2 {
+				bothOnce.Do(func() { close(bothThreadsEntered) })
+			}
+			defer inFlight.Add(-1)
+
+			if ev.ThreadID == "thread-A" {
+				close(threadARunning)
+				<-releaseThreadA
+			} else {
+				select {
+				case <-bothThreadsEntered:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			mu.Lock()
+			workDispatched[ev.ThreadID] = ev
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "telegram"}
+	ctx := context.Background()
+	start := time.Now()
+
+	// Submit burst on thread-A and thread-B concurrently.
+	for _, ev := range []sdk.Event{
+		{ID: "a1", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "A part 1"},
+		{ID: "a2", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "A part 2"},
+		{ID: "b1", Channel: "telegram", ActorID: "u2", ThreadID: "thread-B", Kind: "message", Text: "B part 1"},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s: %v", ev.ID, err)
+		}
+	}
+
+	// Control RO (/status, /help) and Interactive card action on thread-A MUST bypass the 250ms debounce window immediately!
+	for _, ev := range []sdk.Event{
+		{ID: "ctrl-status", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "/status"},
+		{ID: "ctrl-help", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "/help"},
+		{ID: "act-apr", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "action", Text: "approve", Metadata: map[string]string{sdk.MetaKeyApprovalID: "APR-9"}},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit control/action %s: %v", ev.ID, err)
+		}
+	}
+
+	for i := 0; i < 3; i++ {
+		select {
+		case id := <-controlCh:
+			mu.Lock()
+			elapsed := controlAt[id].Sub(start)
+			mu.Unlock()
+			if elapsed >= 150*time.Millisecond {
+				t.Fatalf("control/interactive event %s delayed by debounce window (%s)", id, elapsed)
+			}
+		case <-time.After(150 * time.Millisecond):
+			t.Fatalf("timed out waiting for immediate control/interactive bypass #%d", i)
+		}
+	}
+
+	select {
+	case <-threadARunning:
+	case <-time.After(2 * time.Second):
+		t.Fatal("thread-A batch never started")
+	}
+	select {
+	case <-bothThreadsEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("thread-B did not execute in parallel with thread-A")
+	}
+	close(releaseThreadA)
+
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	if maxParallel.Load() < 2 {
+		t.Fatalf("expected different threads to execute in parallel (>=2), got %d", maxParallel.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if workDispatched["thread-A"].Text != "A part 1\nA part 2" {
+		t.Fatalf("unexpected thread-A merged text: %q", workDispatched["thread-A"].Text)
+	}
+	if workDispatched["thread-B"].Text != "B part 1" {
+		t.Fatalf("unexpected thread-B text: %q", workDispatched["thread-B"].Text)
+	}
+}
+
+func TestIngressDispatcherThreadBatchDrainFlushesPendingWithoutDropping(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		dispatched []sdk.Event
+	)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            2,
+		WorkQueueSize:          8,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      5 * time.Second, // deliberately long window; Drain() must flush immediately
+		ThreadBatchMaxMessages: 8,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "dingtalk"}
+	ctx := context.Background()
+	for i, txt := range []string{"line one", "line two", "line three"} {
+		if err := disp.Submit(ctx, ch, sdk.Event{
+			ID:       "dr-" + string(rune('1'+i)),
+			Channel:  "dingtalk",
+			ActorID:  "u_drain",
+			ThreadID: "conv-drain-1",
+			Kind:     "message",
+			Text:     txt,
+		}); err != nil {
+			t.Fatalf("submit %d failed: %v", i, err)
+		}
+	}
+
+	drainCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := disp.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+		t.Fatalf("Drain waited too long for debounce window (%s)", elapsed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dispatched) != 1 {
+		t.Fatalf("expected 1 flushed batch on Drain, got %d", len(dispatched))
+	}
+	if dispatched[0].Text != "line one\nline two\nline three" {
+		t.Fatalf("expected all 3 pending messages flushed together, got %q", dispatched[0].Text)
+	}
+	if dispatched[0].Metadata[intake.MetaKeyBatchCount] != "3" {
+		t.Fatalf("expected batch_count=3, got %+v", dispatched[0].Metadata)
+	}
+}
+
+func TestIngressDispatcherThreadBatchMaxMessagesAndPerActorIsolation(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		dispatched []sdk.Event
+	)
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            2,
+		WorkQueueSize:          16,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      5 * time.Second,
+		ThreadBatchMaxMessages: 2,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// 2 messages from alice hit ThreadBatchMaxMessages=2 -> flush batch 1 immediately,
+	// 3rd from alice + 4th from bob split by actor boundary -> batch 2 (alice) & batch 3 (bob).
+	for _, ev := range []sdk.Event{
+		{ID: "m1", Channel: "feishu", ActorID: "u_alice", ThreadID: "th-cap", Kind: "message", Text: "a1"},
+		{ID: "m2", Channel: "feishu", ActorID: "u_alice", ThreadID: "th-cap", Kind: "message", Text: "a2"},
+		{ID: "m3", Channel: "feishu", ActorID: "u_alice", ThreadID: "th-cap", Kind: "message", Text: "a3"},
+		{ID: "m4", Channel: "feishu", ActorID: "u_bob", ThreadID: "th-cap", Kind: "message", Text: "b1"},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s: %v", ev.ID, err)
+		}
+	}
+
+	drainCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := disp.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dispatched) != 3 {
+		t.Fatalf("expected 3 FIFO batches ([a1+a2], [a3], [b1]), got %d: %+v", len(dispatched), dispatched)
+	}
+	if dispatched[0].Text != "a1\na2" || dispatched[0].ActorID != "u_alice" {
+		t.Fatalf("unexpected batch 0: %+v", dispatched[0])
+	}
+	if dispatched[1].Text != "a3" || dispatched[1].ActorID != "u_alice" {
+		t.Fatalf("unexpected batch 1: %+v", dispatched[1])
+	}
+	if dispatched[2].Text != "b1" || dispatched[2].ActorID != "u_bob" {
+		t.Fatalf("unexpected batch 2: %+v", dispatched[2])
+	}
+}
+
+func TestIngressDispatcherHumanExpressSlotBypassesSaturatedBackgroundWorkers(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		started     = make([]string, 0, 8)
+		order       = make([]string, 0, 8)
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		priorityErr atomic.Bool
+	)
+	bg1Entered := make(chan struct{})
+	bg2Entered := make(chan struct{})
+	h1Entered := make(chan struct{})
+	h2Entered := make(chan struct{})
+	bg3Entered := make(chan struct{})
+	releaseBG1 := make(chan struct{})
+	releaseAll := make(chan struct{})
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:        newTestDispatcherRouter(),
+		WorkWorkers:   2,
+		WorkQueueSize: 2,
+		SubmitTimeout: 200 * time.Millisecond,
+		EventTimeout:  5 * time.Second,
+		Handler: func(ctx context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			isHuman := ev.ID == "human-1" || ev.ID == "human-2"
+			if IsHumanPriorityContext(ctx) != isHuman || IsInteractiveExecution(ctx) != isHuman {
+				priorityErr.Store(true)
+			}
+
+			mu.Lock()
+			started = append(started, ev.ID)
+			mu.Unlock()
+
+			switch ev.ID {
+			case "bg-1":
+				close(bg1Entered)
+				<-releaseBG1
+			case "bg-2":
+				close(bg2Entered)
+				<-releaseAll
+			case "human-1":
+				close(h1Entered)
+				<-releaseAll
+			case "human-2":
+				close(h2Entered)
+				<-releaseAll
+			case "bg-3":
+				close(bg3Entered)
+				<-releaseAll
+			default:
+				<-releaseAll
+			}
+
+			mu.Lock()
+			order = append(order, ev.ID)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// 1. Saturate both regular work slots with CI webhook and Tracker tasks.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "bg-1",
+		Channel:  "webhook",
+		ActorID:  "webhook:github",
+		ThreadID: "webhook:ci-1",
+		Kind:     "trigger",
+		Text:     "CI build failed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "bg-2",
+		Channel:  "feishu_base",
+		ActorID:  "tracker_watcher",
+		ThreadID: "tracker:row-2",
+		Kind:     "tracker_row",
+		Text:     "New tracker ticket",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1Entered
+	<-bg2Entered
+
+	// 2. Fill the regular queue (WorkQueueSize=2) with queued background/new-ticket tasks.
+	for _, ev := range []sdk.Event{
+		{ID: "bg-3", Channel: "webhook", ActorID: "webhook:gitlab", ThreadID: "webhook:ci-3", Kind: "trigger", Text: "CI 3"},
+		{ID: "bg-4", Channel: "feishu", ActorID: "u_new", ThreadID: "oc_new_ticket", Kind: "message", Text: "new group ticket", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup}},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s: %v", ev.ID, err)
+		}
+	}
+
+	select {
+	case <-bg3Entered:
+		t.Fatal("bg-3 should wait while regular work slots (2/2) are saturated")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// 3. Submit a human follow-up wakeup: must bypass the saturated regular queue and acquire the +1 express slot immediately!
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "human-1",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_task_42",
+		Kind:     "message",
+		Text:     "check staging logs instead",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"followup_task_id":  "T-42",
+		},
+	}); err != nil {
+		t.Fatalf("submit human-1: %v", err)
+	}
+
+	select {
+	case <-h1Entered:
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("human-1 failed to acquire +1 express slot while regular workers saturated")
+	}
+
+	// 4. Submit a 2nd concurrent human wakeup while 3/3 (2 regular + 1 express) slots are busy:
+	// strict boundedness must hold (max 3), and human-2 must preempt queued bg-3/bg-4 when bg-1 exits!
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "human-2",
+		Channel:  "feishu",
+		ActorID:  "ou_owner",
+		ThreadID: "dm:ou_owner",
+		Kind:     "message",
+		Text:     "status update?",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	}); err != nil {
+		t.Fatalf("submit human-2: %v", err)
+	}
+
+	select {
+	case <-h2Entered:
+		t.Fatal("human-2 exceeded strict maxWorkers+1 bound while 3/3 slots held")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Release bg-1: human-2 must preempt bg-3 and enter immediately, while bg-3 still waits!
+	close(releaseBG1)
+	select {
+	case <-h2Entered:
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("human-2 did not preempt queued background tasks after bg-1 released")
+	}
+	select {
+	case <-bg3Entered:
+		t.Fatal("bg-3 should not start while human-2 holds the freed slot")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseAll)
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	if priorityErr.Load() {
+		t.Fatal("context priority/interactive classification mismatch inside handler")
+	}
+	if got := maxInFlight.Load(); got != 3 {
+		t.Fatalf("expected strict peak concurrency of 3 (2 regular + 1 express), got %d", got)
+	}
+	if inUse, regLim, expLim, waitExp := disp.WorkSlotStats(); inUse != 0 || regLim != 2 || expLim != 1 || waitExp != 0 {
+		t.Fatalf("unexpected post-drain WorkSlotStats: inUse=%d reg=%d exp=%d wait=%d", inUse, regLim, expLim, waitExp)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(started) != 6 || len(order) != 6 {
+		t.Fatalf("expected all 6 tasks processed, started=%v finished=%v", started, order)
+	}
+}
+
+func TestIngressDispatcherHumanExpressSlotWithThreadBatchingAndActiveTaskLookup(t *testing.T) {
+	bg1Started := make(chan struct{})
+	releaseBG1 := make(chan struct{})
+	activeHumanStarted := make(chan struct{})
+	newTicketStarted := make(chan struct{})
+	releaseRest := make(chan struct{})
+	var spoofSawPriority atomic.Bool
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            1,
+		WorkQueueSize:          8,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      20 * time.Millisecond,
+		ThreadBatchMaxMessages: 4,
+		HasActiveThreadTask: func(_ context.Context, _ string, threadID string) bool {
+			return threadID == "oc_active_task"
+		},
+		Handler: func(ctx context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			switch ev.ID {
+			case "ci-1":
+				close(bg1Started)
+				<-releaseBG1
+			case "human-active":
+				close(activeHumanStarted)
+				<-releaseRest
+			case "new-ticket-spoof":
+				if IsHumanPriorityContext(ctx) || ev.Metadata["human_priority"] != "" {
+					spoofSawPriority.Store(true)
+				}
+				close(newTicketStarted)
+				<-releaseRest
+			default:
+				<-releaseRest
+			}
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// Saturate the single regular batch slot.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "ci-1",
+		Channel:  "webhook",
+		ActorID:  "webhook:github",
+		ThreadID: "wh-ci-1",
+		Kind:     "trigger",
+		Text:     "CI run",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1Started
+
+	// New ticket with spoofed metadata must NOT gain human priority or express slot.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "new-ticket-spoof",
+		Channel:  "feishu",
+		ActorID:  "u_new",
+		ThreadID: "oc_new_ticket",
+		Kind:     "message",
+		Text:     "new ticket",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType: sdk.ChatTypeGroup,
+			"human_priority":    "true",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-newTicketStarted:
+		t.Fatal("new-ticket-spoof must wait behind saturated regular worker")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Plain human message on thread with active task (via HasActiveThreadTask) acquires +1 express slot after 20ms debounce.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "human-active",
+		Channel:  "feishu",
+		ActorID:  "ou_alice",
+		ThreadID: "oc_active_task",
+		Kind:     "message",
+		Text:     "please also check redis",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-activeHumanStarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("human message on active-task thread did not acquire +1 express slot in batched mode")
+	}
+
+	close(releaseBG1)
+	close(releaseRest)
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if spoofSawPriority.Load() {
+		t.Fatal("spoofed human_priority metadata must be stripped and never grant human priority")
+	}
+}
+
+func TestIngressDispatcherExpressSlotDisabledRespectsStrictRegularCap(t *testing.T) {
+	zeroExpress := 0
+	var (
+		mu          sync.Mutex
+		startOrder  []string
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	bg1Running := make(chan struct{})
+	releaseBG1 := make(chan struct{})
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:           newTestDispatcherRouter(),
+		WorkWorkers:      1,
+		WorkExpressSlots: &zeroExpress,
+		WorkQueueSize:    4,
+		EventTimeout:     5 * time.Second,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			mu.Lock()
+			startOrder = append(startOrder, ev.ID)
+			mu.Unlock()
+
+			if ev.ID == "bg-1" {
+				close(bg1Running)
+				<-releaseBG1
+			}
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	if err := disp.Submit(ctx, ch, sdk.Event{ID: "bg-1", Channel: "webhook", ActorID: "webhook:ci", ThreadID: "t1", Kind: "trigger", Text: "ci 1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1Running
+	if err := disp.Submit(ctx, ch, sdk.Event{ID: "bg-2", Channel: "webhook", ActorID: "webhook:ci", ThreadID: "t2", Kind: "trigger", Text: "ci 2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := disp.Submit(ctx, ch, sdk.Event{ID: "human-1", Channel: "feishu", ActorID: "ou_1", ThreadID: "dm:ou_1", Kind: "message", Text: "hi", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect}}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	close(releaseBG1)
+
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("expected strict concurrency=1 when express slots disabled, got %d", maxInFlight.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(startOrder) != 3 || startOrder[0] != "bg-1" || startOrder[1] != "human-1" || startOrder[2] != "bg-2" {
+		t.Fatalf("expected human-1 to preempt bg-2 once bg-1 freed, got %v", startOrder)
+	}
+}
+
+type recordingServeChannel struct {
+	name string
+	mu   sync.Mutex
+	sent []string
+}
+
+func (r *recordingServeChannel) Name() string { return r.name }
+func (r *recordingServeChannel) Send(_ context.Context, threadID, text string, _ map[string]string) error {
+	r.mu.Lock()
+	r.sent = append(r.sent, threadID+":"+text)
+	r.mu.Unlock()
+	return nil
+}
+func (r *recordingServeChannel) Health(context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: r.name, Kind: string(sdk.PluginKindChannel), State: sdk.HealthHealthy}
+}
+func (r *recordingServeChannel) Listen(context.Context, func(context.Context, sdk.Event)) error {
+	return nil
+}
+func (r *recordingServeChannel) Sent() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.sent))
+	copy(out, r.sent)
+	return out
+}
+
+func TestIngressDispatcherMaintenanceDrainRejectsAndPreservesControlWhileInFlightCompletes(t *testing.T) {
+	workStarted := make(chan struct{}, 2)
+	releaseWork := make(chan struct{})
+	completed := make(chan string, 4)
+	controlDone := make(chan string, 4)
+	interactiveDone := make(chan string, 4)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:             newTestDispatcherRouter(),
+		ControlWorkers:     2,
+		ControlQueueSize:   8,
+		InteractiveWorkers: 2,
+		InteractiveQueue:   8,
+		WorkWorkers:        2,
+		WorkQueueSize:      8,
+		EventTimeout:       5 * time.Second,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			switch {
+			case ev.Text == "/status":
+				controlDone <- ev.ID
+			case ev.Kind == "action":
+				interactiveDone <- ev.ID
+			default:
+				workStarted <- struct{}{}
+				<-releaseWork
+				completed <- ev.ID
+			}
+			return nil
+		},
+	})
+
+	ch := &recordingServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	for _, id := range []string{"w-1", "w-2"} {
+		if err := disp.Submit(ctx, ch, sdk.Event{
+			ID:       id,
+			Channel:  "feishu",
+			ThreadID: "th-" + id,
+			Kind:     "message",
+			Text:     "long running job",
+		}); err != nil {
+			t.Fatalf("submit %s: %v", id, err)
+		}
+		<-workStarted
+	}
+
+	if got := disp.InFlightCount(); got != 2 {
+		t.Fatalf("expected InFlightCount=2, got %d", got)
+	}
+
+	deadline := time.Now().UTC().Add(5 * time.Second)
+	disp.EnterMaintenance("rolling upgrade", deadline)
+	if !disp.IsDraining() {
+		t.Fatal("expected IsDraining=true after EnterMaintenance")
+	}
+	st := disp.DrainStatus()
+	if !st.Draining || st.QueuesClosed || st.Reason != "rolling upgrade" || st.InFlight != 2 {
+		t.Fatalf("unexpected DrainStatus: %+v", st)
+	}
+
+	// New LaneWork must be rejected with a clear maintenance notice and notify the channel.
+	err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "w-rejected",
+		Channel:  "feishu",
+		ThreadID: "th-new",
+		Kind:     "message",
+		Text:     "new request during maintenance",
+	})
+	if !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for new LaneWork during maintenance, got %v", err)
+	}
+	if len(ch.Sent()) != 1 {
+		t.Fatalf("expected maintenance notice sent to channel, got %v", ch.Sent())
+	}
+
+	// LaneControlRO (/status) and LaneInteractive (approval card callback) remain responsive.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "ctrl-status",
+		Channel:  "feishu",
+		ThreadID: "th-ctrl",
+		Kind:     "message",
+		Text:     "/status",
+	}); err != nil {
+		t.Fatalf("expected /status to remain allowed during maintenance, got %v", err)
+	}
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "act-approve",
+		Channel:  "feishu",
+		ThreadID: "th-w-1",
+		Kind:     "action",
+		Metadata: map[string]string{sdk.MetaKeyApprovalID: "APR-1", "action": "approve"},
+	}); err != nil {
+		t.Fatalf("expected LaneInteractive action to remain allowed during maintenance, got %v", err)
+	}
+
+	for _, chDone := range []struct {
+		name string
+		ch   chan string
+	}{
+		{"control_ro", controlDone},
+		{"interactive", interactiveDone},
+	} {
+		select {
+		case <-chDone.ch:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s during maintenance", chDone.name)
+		}
+	}
+
+	// Reversible before Drain() closes queues.
+	disp.SetDraining(false)
+	if disp.IsDraining() {
+		t.Fatal("expected IsDraining=false after SetDraining(false)")
+	}
+	disp.SetDraining(true)
+
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- disp.Drain(context.Background())
+	}()
+
+	// Give Drain a moment to enter terminal queue-closed state; in-flight tasks must still be running.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseWork)
+
+	if err := <-drainDone; err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if len(completed) != 2 {
+		t.Fatalf("expected both in-flight tasks to finish before Drain returned, got %d", len(completed))
+	}
+	if got := disp.InFlightCount(); got != 0 {
+		t.Fatalf("expected InFlightCount=0 after Drain, got %d", got)
+	}
+	// Terminal Drain cannot be undone by SetDraining(false).
+	disp.SetDraining(false)
+	if !disp.IsDraining() || !disp.DrainStatus().QueuesClosed {
+		t.Fatalf("expected terminal Drain state to remain immutable, got %+v", disp.DrainStatus())
+	}
+	if got := disp.DrainStatus().RejectedDuringDrain; got < 1 {
+		t.Fatalf("expected RejectedDuringDrain >= 1, got %d", got)
+	}
+}
+
+func TestIngressDispatcherMaintenanceDrainDefersWithoutSilentDrops(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "maint.db"), "XT", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	workStarted := make(chan struct{})
+	releaseWork := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		executed []string
+	)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		DeferredStore:          st,
+		DeferredTTL:            time.Hour,
+		DeferredMaxItems:       20,
+		WorkWorkers:            1,
+		WorkQueueSize:          4,
+		ThreadBatchWindow:      50 * time.Millisecond,
+		ThreadBatchMaxMessages: 4,
+		EventTimeout:           5 * time.Second,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			if ev.ID == "in-flight-1" {
+				close(workStarted)
+				<-releaseWork
+			}
+			mu.Lock()
+			executed = append(executed, ev.ID)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &recordingServeChannel{name: "dingtalk"}
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "in-flight-1",
+		Channel:  "dingtalk",
+		ActorID:  "u1",
+		ThreadID: "conv-1",
+		Kind:     "message",
+		Text:     "in flight batched task",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger maintenance before the 2s debounce timer expires; buffered batch must flush immediately!
+	disp.SetDraining(true)
+	<-workStarted
+
+	// New work submitted during maintenance must be persisted to DeferredStore + notified on channel (no silent drop).
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:       "during-maint-1",
+		Channel:  "dingtalk",
+		ActorID:  "u2",
+		ThreadID: "conv-2",
+		Kind:     "message",
+		Text:     "please run after upgrade",
+	}); err != nil {
+		t.Fatalf("expected Submit with DeferredStore during maintenance to defer cleanly (nil err), got %v", err)
+	}
+
+	pending, err := st.ListPendingDeferredEvents(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected 1 deferred event, got %+v err=%v", pending, err)
+	}
+	if pending[0].DeferReason != deferReasonMaintenanceDrain || pending[0].ExternalEventID != "during-maint-1" {
+		t.Fatalf("unexpected deferred event: %+v", pending[0])
+	}
+	if len(ch.Sent()) != 1 {
+		t.Fatalf("expected maintenance defer notice sent to channel, got %v", ch.Sent())
+	}
+	if got := disp.DrainStatus().DeferredDuringDrain; got != 1 {
+		t.Fatalf("expected DeferredDuringDrain=1, got %d", got)
+	}
+
+	close(releaseWork)
+	if err := disp.Drain(ctx); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(executed) != 1 || executed[0] != "in-flight-1" {
+		t.Fatalf("expected only in-flight-1 executed before exit, got %v", executed)
+	}
+}

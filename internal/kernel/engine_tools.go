@@ -29,7 +29,7 @@ func (e *Engine) BuiltinToolProvider(extra ...sdk.ToolProvider) sdk.ToolProvider
 			}
 		}
 		if schedStore, ok := e.store.(store.ScheduledActionStore); ok && !store.IsNil(schedStore) {
-			if stp := tools.NewScheduleToolProvider(schedStore, e.store, e.router, e.cfg); stp != nil {
+			if stp := tools.NewScheduleToolProvider(schedStore, e.store, e.router, e.currentConfig()); stp != nil {
 				all = append(all, stp)
 			}
 		}

@@ -38,7 +38,7 @@ func (a *app) newAdmissionCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			host, err := pluginhost.Load(cfg, nil)
+			host, err := pluginhost.LoadWithContext(ctx, cfg, nil)
 			if err != nil {
 				return err
 			}

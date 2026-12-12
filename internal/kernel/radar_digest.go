@@ -158,14 +158,11 @@ func NotifyAutoResolvedCard(ctx context.Context, ch sdk.Channel, apr store.Appro
 	if ch == nil || strings.TrimSpace(apr.ExternalRef) == "" {
 		return
 	}
-	ic, ok := ch.(sdk.InteractiveChannel)
+	ic, ok := channelAsInteractive(ch)
 	if !ok {
 		return
 	}
-	tok := strings.TrimSpace(apr.ExternalRef)
-	if ref, ok := ch.(sdk.CardRefChannel); ok {
-		tok = ref.ResolveCallbackRef(tok, strings.TrimSpace(apr.ThreadID))
-	}
+	tok := resolveChannelCallbackToken(ch, apr.ExternalRef, apr.ThreadID)
 	outcome := sdk.ActionOutcome{
 		ApprovalID: apr.ID,
 		Status:     store.ApprovalResolvedByOwner,

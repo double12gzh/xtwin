@@ -8,42 +8,61 @@ import (
 	"sort"
 	"strings"
 
+	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 // PluginInfo summarizes one loaded plugin across L1, L2, and L3 tiers.
 type PluginInfo struct {
-	Name        string              `json:"name"`
-	Version     string              `json:"version"`
-	Kind        sdk.PluginKind      `json:"kind"`
-	Transport   sdk.PluginTransport `json:"transport"`
-	Description string              `json:"description,omitempty"`
-	Source      string              `json:"source"`
-	Hooks       []sdk.HookStage     `json:"hooks,omitempty"`
+	Name                string                    `json:"name"`
+	Version             string                    `json:"version"`
+	Kind                sdk.PluginKind            `json:"kind"`
+	Transport           sdk.PluginTransport       `json:"transport"`
+	Description         string                    `json:"description,omitempty"`
+	Source              string                    `json:"source"`
+	Hooks               []sdk.HookStage           `json:"hooks,omitempty"`
+	SHA256              string                    `json:"sha256,omitempty"`
+	AuditStatus         string                    `json:"audit_status,omitempty"`
+	Capabilities        *sdk.ExecutorCapabilities `json:"capabilities,omitempty"`
+	ChannelCapabilities *sdk.ChannelCapabilities  `json:"channel_capabilities,omitempty"`
 }
 
 // Host manages unified discovery, invocation, and health probing across L1, L2, and L3 plugins.
 type Host struct {
-	executors map[string]sdk.Executor
-	hooks     []sdk.Hook
-	channels  map[string]sdk.Channel
-	trackers  map[string]sdk.Tracker
-	forges    map[string]sdk.Forge
-	packs     []DeclarativePack
-	infos     []PluginInfo
+	executors        map[string]sdk.Executor
+	hooks            []sdk.Hook
+	channels         map[string]sdk.Channel
+	trackers         map[string]sdk.Tracker
+	forges           map[string]sdk.Forge
+	jobs             map[string]sdk.Job
+	approvalHandlers []sdk.ApprovalHandler
+	dispatchPolicies []sdk.DispatchPolicy
+	packs            []DeclarativePack
+	infos            []PluginInfo
 }
 
 // Load discovers workspace manifests (L1/L2), mounts config inline plugins, and merges L3 SDK registrations.
 func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Host, error) {
+	return LoadWithContext(context.Background(), cfg, reg, builtins...)
+}
+
+// LoadWithContext discovers workspace manifests (L1/L2), enforces optional lockfile/load gates using ctx,
+// mounts config inline plugins, and merges L3 SDK registrations.
+func LoadWithContext(ctx context.Context, cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Host, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
 	h := &Host{
 		executors: make(map[string]sdk.Executor),
 		channels:  make(map[string]sdk.Channel),
 		trackers:  make(map[string]sdk.Tracker),
 		forges:    make(map[string]sdk.Forge),
+		jobs:      make(map[string]sdk.Job),
 	}
 
 	// 1. Register built-in zero-dependency executors.
@@ -76,26 +95,56 @@ func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Hos
 		for _, fg := range reg.Forges() {
 			h.MountForge(fg, "pkg/sdk")
 		}
+		for _, jb := range reg.Jobs() {
+			h.MountJob(jb, "pkg/sdk")
+		}
+		for _, ah := range reg.ApprovalHandlers() {
+			h.MountApprovalHandler(ah, "pkg/sdk")
+		}
+		for _, dp := range reg.DispatchPolicies() {
+			h.MountDispatchPolicy(dp, "pkg/sdk")
+		}
 	}
 
 	// 3. Discover L1/L2 manifests in workspace plugins directory + inline config.yaml entries.
-	manifests, err := discoverManifests(cfg.Workspace.PluginsDir)
+	manifests, err := DiscoverManifests(cfg)
 	if err != nil {
 		return nil, err
 	}
-	for _, inline := range cfg.Plugins {
-		if inline.SourcePath == "" {
-			inline.SourcePath = cfg.ConfigPath
+
+	// 4. Read optional plugins.lock.json and enforce load-time security gate when enabled.
+	lockPath := ResolveLockfilePathForRead(cfg)
+	lf, lockExists, lockErr := ReadLockfile(lockPath)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	if cfg.Security.EnforceOnLoad {
+		if gateErr := enforceLoadSecurityGate(ctx, cfg, manifests, lf, lockExists); gateErr != nil {
+			return nil, gateErr
 		}
-		manifests = append(manifests, inline)
+	} else if lockExists {
+		violations, _, inspectErr := inspectPluginsAgainstLockfile(ctx, cfg, manifests, lf, true)
+		if inspectErr == nil && len(violations) > 0 {
+			logger.Warn(ctx, "plugin lockfile drift detected while security.enforce_on_load is disabled",
+				zap.String("lockfile", lockPath),
+				zap.Int("violation_count", len(violations)),
+				zap.String("first_plugin", violations[0].Plugin),
+				zap.String("first_reason", violations[0].Reason),
+			)
+		}
 	}
 
-	wsRoot := ""
-	if cfg != nil {
-		wsRoot = cfg.WorkspaceRoot
-	}
+	wsRoot := cfg.WorkspaceRoot
 	for _, m := range manifests {
-		if err := h.mountManifest(m, wsRoot); err != nil {
+		name := strings.ToLower(strings.TrimSpace(m.Name))
+		var lockedMeta *LockedPlugin
+		if lockExists {
+			if lp, ok := lf.Plugins[name]; ok {
+				cp := lp
+				lockedMeta = &cp
+			}
+		}
+		if err := h.mountManifest(m, wsRoot, lockedMeta); err != nil {
 			return nil, err
 		}
 	}
@@ -144,7 +193,7 @@ func discoverManifests(pluginsDir string) ([]sdk.PluginManifest, error) {
 	return manifests, nil
 }
 
-func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
+func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string, locked *LockedPlugin) error {
 	name := strings.ToLower(strings.TrimSpace(m.Name))
 	if name == "" {
 		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("plugin manifest %s missing name", m.SourcePath))
@@ -154,12 +203,20 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 		m.Version = "0.0.0"
 	}
 
+	var lockedSHA, lockedAudit string
+	if locked != nil {
+		lockedSHA = locked.SHA256
+		lockedAudit = locked.AuditStatus
+	}
+
 	switch m.Transport {
 	case sdk.TransportDeclarative, "":
 		pack, err := loadDeclarativePack(m, wsRoot)
 		if err != nil {
 			return err
 		}
+		pack.SHA256 = lockedSHA
+		pack.AuditStatus = lockedAudit
 		h.packs = append(h.packs, pack)
 		kind := m.Kind
 		if kind == "" {
@@ -172,6 +229,8 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 			Transport:   sdk.TransportDeclarative,
 			Description: m.Description,
 			Source:      m.SourcePath,
+			SHA256:      lockedSHA,
+			AuditStatus: lockedAudit,
 		})
 		return nil
 
@@ -179,43 +238,13 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 		if strings.TrimSpace(m.Endpoint) == "" {
 			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("webhook plugin %q missing endpoint", m.Name))
 		}
-		wp := newWebhookPlugin(m)
-		if m.Kind == sdk.PluginKindHook {
-			h.hooks = append(h.hooks, wp)
-		} else if m.Kind == sdk.PluginKindExecutor {
-			h.executors[m.Name] = wp
-		}
-		h.infos = append(h.infos, PluginInfo{
-			Name:        m.Name,
-			Version:     m.Version,
-			Kind:        m.Kind,
-			Transport:   m.Transport,
-			Description: m.Description,
-			Source:      m.SourcePath,
-			Hooks:       m.Hooks,
-		})
-		return nil
+		return h.mountL2Plugin(m, lockedSHA, lockedAudit, newWebhookPlugin(m))
 
 	case sdk.TransportStdio:
 		if len(m.Command) == 0 {
 			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("stdio plugin %q missing command", m.Name))
 		}
-		sp := newStdioPlugin(m)
-		if m.Kind == sdk.PluginKindHook {
-			h.hooks = append(h.hooks, sp)
-		} else if m.Kind == sdk.PluginKindExecutor {
-			h.executors[m.Name] = sp
-		}
-		h.infos = append(h.infos, PluginInfo{
-			Name:        m.Name,
-			Version:     m.Version,
-			Kind:        m.Kind,
-			Transport:   m.Transport,
-			Description: m.Description,
-			Source:      m.SourcePath,
-			Hooks:       m.Hooks,
-		})
-		return nil
+		return h.mountL2Plugin(m, lockedSHA, lockedAudit, newStdioPlugin(m))
 
 	default:
 		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("unsupported plugin transport %q for %q", m.Transport, m.Name))
@@ -232,12 +261,14 @@ func (h *Host) MountExecutor(ex sdk.Executor, source string) {
 		return
 	}
 	h.executors[key] = ex
+	caps := sdk.ResolveExecutorCapabilities(ex)
 	h.upsertInfo(PluginInfo{
-		Name:      key,
-		Version:   source,
-		Kind:      sdk.PluginKindExecutor,
-		Transport: sdk.TransportBuiltin,
-		Source:    source,
+		Name:         key,
+		Version:      source,
+		Kind:         sdk.PluginKindExecutor,
+		Transport:    sdk.TransportBuiltin,
+		Source:       source,
+		Capabilities: &caps,
 	})
 }
 
@@ -251,12 +282,14 @@ func (h *Host) MountChannel(ch sdk.Channel, source string) {
 		return
 	}
 	h.channels[key] = ch
+	caps := sdk.ResolveChannelCapabilities(ch)
 	h.upsertInfo(PluginInfo{
-		Name:      key,
-		Version:   source,
-		Kind:      sdk.PluginKindChannel,
-		Transport: sdk.TransportBuiltin,
-		Source:    source,
+		Name:                key,
+		Version:             source,
+		Kind:                sdk.PluginKindChannel,
+		Transport:           sdk.TransportBuiltin,
+		Source:              source,
+		ChannelCapabilities: &caps,
 	})
 }
 
@@ -298,6 +331,129 @@ func (h *Host) MountForge(fg sdk.Forge, source string) {
 	})
 }
 
+// MountJob registers a Job implementation on h.
+func (h *Host) MountJob(jb sdk.Job, source string) {
+	if jb == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(jb.Name()))
+	if key == "" {
+		return
+	}
+	h.jobs[key] = jb
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindJob,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// MountApprovalHandler registers an ApprovalHandler extension on h.
+func (h *Host) MountApprovalHandler(ah sdk.ApprovalHandler, source string) {
+	if h == nil || ah == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(ah.Name()))
+	if key == "" {
+		return
+	}
+	h.approvalHandlers = append(h.approvalHandlers, ah)
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindApprovalHandler,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// MountDispatchPolicy registers a DispatchPolicy extension on h.
+func (h *Host) MountDispatchPolicy(dp sdk.DispatchPolicy, source string) {
+	if h == nil || dp == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(dp.Name()))
+	if key == "" {
+		return
+	}
+	h.dispatchPolicies = append(h.dispatchPolicies, dp)
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindDispatchPolicy,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// ApprovalHandlers returns all mounted ApprovalHandler extensions.
+func (h *Host) ApprovalHandlers() []sdk.ApprovalHandler {
+	if h == nil || len(h.approvalHandlers) == 0 {
+		return nil
+	}
+	out := make([]sdk.ApprovalHandler, len(h.approvalHandlers))
+	copy(out, h.approvalHandlers)
+	return out
+}
+
+// DispatchPolicies returns all mounted DispatchPolicy extensions.
+func (h *Host) DispatchPolicies() []sdk.DispatchPolicy {
+	if h == nil || len(h.dispatchPolicies) == 0 {
+		return nil
+	}
+	out := make([]sdk.DispatchPolicy, len(h.dispatchPolicies))
+	copy(out, h.dispatchPolicies)
+	return out
+}
+
+func (h *Host) mountL2Plugin(m sdk.PluginManifest, lockedSHA, lockedAudit string, client l2Client) error {
+	opts, err := resolveL2ManifestOptions(m)
+	if err != nil {
+		return err
+	}
+	var (
+		execCaps    *sdk.ExecutorCapabilities
+		channelCaps *sdk.ChannelCapabilities
+	)
+	switch m.Kind {
+	case sdk.PluginKindHook:
+		h.hooks = append(h.hooks, client)
+	case sdk.PluginKindExecutor:
+		h.executors[m.Name] = client
+		caps := sdk.ResolveExecutorCapabilities(client)
+		execCaps = &caps
+	case sdk.PluginKindChannel:
+		ch := newL2Channel(client, opts)
+		h.channels[m.Name] = ch
+		caps := sdk.ResolveChannelCapabilities(ch)
+		channelCaps = &caps
+	case sdk.PluginKindTracker:
+		h.trackers[m.Name] = newL2Tracker(client, opts)
+	case sdk.PluginKindForge:
+		h.forges[m.Name] = newL2Forge(client, opts)
+	case sdk.PluginKindJob:
+		h.jobs[m.Name] = newL2Job(client, opts)
+	default:
+		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("unsupported L2 plugin kind %q for %q", m.Kind, m.Name))
+	}
+	h.infos = append(h.infos, PluginInfo{
+		Name:                m.Name,
+		Version:             m.Version,
+		Kind:                m.Kind,
+		Transport:           m.Transport,
+		Description:         m.Description,
+		Source:              m.SourcePath,
+		Hooks:               m.Hooks,
+		SHA256:              lockedSHA,
+		AuditStatus:         lockedAudit,
+		Capabilities:        execCaps,
+		ChannelCapabilities: channelCaps,
+	})
+	return nil
+}
+
 func (h *Host) upsertInfo(info PluginInfo) {
 	for i := range h.infos {
 		if h.infos[i].Kind == info.Kind && h.infos[i].Name == info.Name {
@@ -306,6 +462,23 @@ func (h *Host) upsertInfo(info PluginInfo) {
 		}
 	}
 	h.infos = append(h.infos, info)
+}
+
+// Executors returns all mounted Executors sorted deterministically by name.
+func (h *Host) Executors() []sdk.Executor {
+	if h == nil || len(h.executors) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(h.executors))
+	for name := range h.executors {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]sdk.Executor, 0, len(names))
+	for _, name := range names {
+		out = append(out, h.executors[name])
+	}
+	return out
 }
 
 // Channels returns all mounted Channels sorted by name.
@@ -332,6 +505,20 @@ func (h *Host) Trackers() []sdk.Tracker {
 	out := make([]sdk.Tracker, 0, len(names))
 	for _, name := range names {
 		out = append(out, h.trackers[name])
+	}
+	return out
+}
+
+// Jobs returns all mounted Jobs sorted by name.
+func (h *Host) Jobs() []sdk.Job {
+	names := make([]string, 0, len(h.jobs))
+	for name := range h.jobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]sdk.Job, 0, len(names))
+	for _, name := range names {
+		out = append(out, h.jobs[name])
 	}
 	return out
 }
@@ -433,6 +620,18 @@ func (h *Host) HealthReports(ctx context.Context) []sdk.HealthReport {
 	sort.Strings(exNames)
 	for _, name := range exNames {
 		reports = append(reports, h.executors[name].Health(ctx))
+	}
+	jbNames := make([]string, 0, len(h.jobs))
+	for name := range h.jobs {
+		jbNames = append(jbNames, name)
+	}
+	sort.Strings(jbNames)
+	for _, name := range jbNames {
+		if hp, ok := h.jobs[name].(interface {
+			Health(context.Context) sdk.HealthReport
+		}); ok {
+			reports = append(reports, hp.Health(ctx))
+		}
 	}
 	return reports
 }

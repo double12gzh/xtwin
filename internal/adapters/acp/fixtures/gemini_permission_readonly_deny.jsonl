@@ -1,0 +1,7 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"1","agentInfo":{"name":"gemini-acp","version":"2.1.0"},"agentCapabilities":{"loadSession":false}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-gemini-003"}}
+{"jsonrpc":"2.0","id":"perm-read-1","method":"session/request_permission","params":{"sessionId":"acp-gemini-003","toolCall":{"toolCallId":"tc-r1","title":"Read README.md","kind":"read"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-gemini-003","update":{"sessionUpdate":"tool_call","toolCallId":"tc-r1","title":"Read README.md","kind":"read","status":"completed"}}}
+{"jsonrpc":"2.0","id":"perm-edit-2","method":"session/request_permission","params":{"sessionId":"acp-gemini-003","toolCall":{"toolCallId":"tc-w2","title":"Edit main.go","kind":"edit"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Always allow","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-gemini-003","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-w2","title":"Edit main.go","kind":"edit","status":"failed"}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}

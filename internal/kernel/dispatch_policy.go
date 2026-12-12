@@ -58,10 +58,10 @@ func applyOrchestratorTargetMeta(meta, target map[string]string) map[string]stri
 	return out
 }
 
-// applyCodeFixPolicyStage enforces code_fix allowlist policy after Stage-2 intent classification
-// and records an audit entry whenever a code_fix request is downgraded to read-only triage.
-func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipeline) {
-	if e == nil || e.router == nil || p == nil {
+// applyDispatchPolicyStage evaluates mounted DispatchPolicy extensions after Stage-2 intent
+// classification and records an audit entry whenever a policy requests auditing.
+func (e *Engine) applyDispatchPolicyStage(ctx context.Context, p *dispatchPipeline) {
+	if e == nil || p == nil {
 		return
 	}
 	if p.meta == nil {
@@ -71,24 +71,57 @@ func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipelin
 	evForPolicy.Text = guard.NonEmpty(p.text, p.ev.Text)
 	evForPolicy.Metadata = p.meta
 
-	reqIntent := strings.TrimSpace(p.meta["intent"])
-	if reqIntent == "" && p.route.PolicyDowngraded && p.overrideAgent != "" {
-		reqIntent = guard.IntentCodeFix
-	}
 	wasDowngraded := p.route.PolicyDowngraded
-	dec := e.router.ApplyCodeFixPolicy(evForPolicy, &p.route, p.meta, reqIntent)
-	if !dec.Downgraded && wasDowngraded && p.overrideAgent == "" {
+	dec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+		Stage:            sdk.DispatchPolicyStagePostClassify,
+		Event:            evForPolicy,
+		Text:             evForPolicy.Text,
+		AgentName:        p.route.AgentName,
+		RouteIntent:      p.route.Intent,
+		RouteAction:      p.route.Action,
+		RequestedIntent:  strings.TrimSpace(p.meta["intent"]),
+		PolicyDowngraded: wasDowngraded,
+		OverrideAgent:    p.overrideAgent,
+		Metadata:         p.meta,
+	})
+	if handled {
+		if dec.EffectiveIntent != "" {
+			p.route.Intent = dec.EffectiveIntent
+		}
+		if dec.StopBoundary != "" || (dec.PolicyDowngraded != nil && *dec.PolicyDowngraded) {
+			p.route.StopBoundary = dec.StopBoundary
+		}
+		if dec.ReadOnly != nil {
+			p.route.ReadOnly = *dec.ReadOnly
+		}
+		if dec.PolicyDowngraded != nil {
+			p.route.PolicyDowngraded = *dec.PolicyDowngraded
+		}
+		if dec.PolicyReason != "" {
+			p.route.PolicyReason = dec.PolicyReason
+		}
+		if dec.RouteAction != "" && strings.TrimSpace(p.route.Action) == "" {
+			p.route.Action = dec.RouteAction
+		}
+		for k, v := range dec.MetaSet {
+			p.meta[k] = v
+		}
+		for _, k := range dec.MetaDelete {
+			delete(p.meta, k)
+		}
+	}
+
+	if (dec.PolicyDowngraded == nil || !*dec.PolicyDowngraded) && wasDowngraded && p.overrideAgent == "" {
 		p.route.ReadOnly = true
 		p.route.PolicyDowngraded = true
-		if p.route.PolicyReason == "" {
-			p.route.PolicyReason = guard.ReasonCodeFixUnauthorizedDowngraded
+		for k, v := range p.route.DispatchMetadata() {
+			if k == "intent" && p.meta["intent"] != "" {
+				continue
+			}
+			p.meta[k] = v
 		}
-		p.meta[guard.MetaKeyCodeFixDowngraded] = guard.MetaFlagTrue
-		p.meta[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
-		p.meta[guard.MetaKeyCodeFixPolicyReason] = p.route.PolicyReason
 		delete(p.meta, guard.MetaKeyStopBoundary)
-		delete(p.meta, guard.MetaKeyAutoFixStopBoundary)
-	} else if dec.RequestedIntent != guard.IntentCodeFix {
+	} else if !handled || dec.EffectiveIntent == "" {
 		for k, v := range p.route.DispatchMetadata() {
 			if k == "intent" && p.meta["intent"] != "" {
 				continue
@@ -98,15 +131,128 @@ func (e *Engine) applyCodeFixPolicyStage(ctx context.Context, p *dispatchPipelin
 			}
 		}
 	}
-	if dec.Downgraded || p.route.PolicyDowngraded {
-		reason := guard.NonEmpty(dec.AuditReason, guard.NonEmpty(p.route.PolicyReason, guard.ReasonCodeFixUnauthorizedDowngraded))
-		e.recordAudit(ctx, p.ev.ActorID, "event.code_fix_downgrade", p.route.AgentName, "downgraded", reason, time.Since(p.start).Milliseconds())
+	if dec.AuditAction != "" {
+		e.recordAudit(ctx, p.ev.ActorID, dec.AuditAction, p.route.AgentName, guard.NonEmpty(dec.AuditStatus, "ok"), dec.AuditReason, time.Since(p.start).Milliseconds())
 	}
 }
 
-// checkOpsEnvStage enforces allowed_ops_envs and hard-blocks prod/production automated ops mutations.
-func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useOverrideText bool, overrideText string) *stageExit {
-	if e == nil || e.router == nil || p == nil {
+func (e *Engine) applyRouteDispatchPolicies(ctx context.Context, ev sdk.Event, utterance string, route *intake.RouteResult) {
+	if e == nil || route == nil {
+		return
+	}
+	if e.router != nil {
+		e.router.ApplyDispatchPolicies(ctx, ev, route, nil, sdk.DispatchPolicyStageRoute, utterance, "")
+		return
+	}
+	dec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+		Stage:       sdk.DispatchPolicyStageRoute,
+		Event:       ev,
+		Text:        utterance,
+		AgentName:   route.AgentName,
+		RouteIntent: route.Intent,
+		RouteAction: route.Action,
+		Metadata:    ev.Metadata,
+	})
+	if !handled {
+		return
+	}
+	if dec.EffectiveIntent != "" {
+		route.Intent = dec.EffectiveIntent
+	}
+	if dec.StopBoundary != "" || (dec.PolicyDowngraded != nil && *dec.PolicyDowngraded) {
+		route.StopBoundary = dec.StopBoundary
+	}
+	if dec.ReadOnly != nil {
+		route.ReadOnly = *dec.ReadOnly
+	}
+	if dec.PolicyDowngraded != nil {
+		route.PolicyDowngraded = *dec.PolicyDowngraded
+	}
+	if dec.PolicyReason != "" {
+		route.PolicyReason = dec.PolicyReason
+	}
+	if dec.RouteAction != "" && strings.TrimSpace(route.Action) == "" {
+		route.Action = dec.RouteAction
+	}
+}
+
+func (e *Engine) evaluateDispatchPolicies(ctx context.Context, req sdk.DispatchPolicyRequest) (sdk.DispatchPolicyDecision, bool) {
+	if e == nil {
+		return sdk.DispatchPolicyDecision{}, false
+	}
+	policies := e.dispatchPolicies()
+	if len(policies) == 0 {
+		return sdk.DispatchPolicyDecision{}, false
+	}
+	var merged sdk.DispatchPolicyDecision
+	var anyHandled bool
+	for _, pol := range policies {
+		dec, err := pol.EvaluatePolicy(ctx, req)
+		if err != nil {
+			continue
+		}
+		if dec.Handled {
+			anyHandled = true
+			merged.Handled = true
+		}
+		if dec.EffectiveIntent != "" {
+			merged.EffectiveIntent = dec.EffectiveIntent
+		}
+		if dec.RouteAction != "" {
+			merged.RouteAction = dec.RouteAction
+		}
+		if dec.StopBoundary != "" || (dec.PolicyDowngraded != nil && *dec.PolicyDowngraded) {
+			merged.StopBoundary = dec.StopBoundary
+		}
+		if dec.ReadOnly != nil {
+			v := *dec.ReadOnly
+			merged.ReadOnly = &v
+		}
+		if dec.PolicyDowngraded != nil {
+			v := *dec.PolicyDowngraded
+			merged.PolicyDowngraded = &v
+		}
+		if dec.PolicyReason != "" {
+			merged.PolicyReason = dec.PolicyReason
+		}
+		if dec.AuditAction != "" {
+			merged.AuditAction = dec.AuditAction
+			merged.AuditStatus = dec.AuditStatus
+			merged.AuditReason = dec.AuditReason
+		}
+		if dec.MutatedText != "" {
+			merged.MutatedText = dec.MutatedText
+		}
+		if len(dec.MetaSet) > 0 {
+			if merged.MetaSet == nil {
+				merged.MetaSet = make(map[string]string, len(dec.MetaSet))
+			}
+			for k, v := range dec.MetaSet {
+				merged.MetaSet[k] = v
+			}
+		}
+		if len(dec.MetaDelete) > 0 {
+			merged.MetaDelete = append(merged.MetaDelete, dec.MetaDelete...)
+		}
+		if len(dec.DecisionOptions) > 0 {
+			merged.DecisionOptions = append([]string(nil), dec.DecisionOptions...)
+		}
+		if len(dec.DraftOptions) > 0 {
+			merged.DraftOptions = append([]string(nil), dec.DraftOptions...)
+		}
+		if dec.Block {
+			merged.Block = true
+			merged.BlockCode = dec.BlockCode
+			merged.BlockReason = dec.BlockReason
+			return merged, true
+		}
+	}
+	return merged, anyHandled
+}
+
+// checkDispatchPolicyOpsStage enforces mounted DispatchPolicy ops_guard rules before execution.
+func (e *Engine) checkDispatchPolicyOpsStage(ctx context.Context, p *dispatchPipeline, useOverrideText bool, overrideText string) *stageExit {
+	if e == nil || p == nil {
 		return nil
 	}
 	evForOps := p.ev
@@ -116,12 +262,22 @@ func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useO
 		evForOps.Text = guard.NonEmpty(p.text, p.ev.Text)
 	}
 	evForOps.Metadata = p.meta
-	if dec := e.router.CheckOpsEnv(evForOps, p.route.AgentName, ""); dec.Rejected {
+	dec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+		Stage:     sdk.DispatchPolicyStageOpsGuard,
+		Event:     evForOps,
+		Text:      evForOps.Text,
+		AgentName: p.route.AgentName,
+		Metadata:  p.meta,
+	})
+	if handled && dec.Block {
 		durationMS := time.Since(p.start).Milliseconds()
-		e.recordAudit(ctx, p.ev.ActorID, "event.ops_env_blocked", p.route.AgentName, metricStatusGateBlocked, dec.Reason, durationMS)
-		reply := dec.Reason
-		if e.cfg != nil && strings.TrimSpace(e.cfg.Identity.ReplyPrefix) != "" {
-			reply = strings.TrimSpace(e.cfg.Identity.ReplyPrefix) + " " + reply
+		auditAction := guard.NonEmpty(dec.AuditAction, "event.policy_blocked")
+		auditStatus := guard.NonEmpty(dec.AuditStatus, metricStatusGateBlocked)
+		reason := guard.NonEmpty(dec.BlockReason, dec.AuditReason)
+		e.recordAudit(ctx, p.ev.ActorID, auditAction, p.route.AgentName, auditStatus, reason, durationMS)
+		reply := reason
+		if cfg := e.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Identity.ReplyPrefix) != "" {
+			reply = strings.TrimSpace(cfg.Identity.ReplyPrefix) + " " + reply
 		}
 		return &stageExit{
 			result: HandleResult{
@@ -132,7 +288,7 @@ func (e *Engine) checkOpsEnvStage(ctx context.Context, p *dispatchPipeline, useO
 				GateState:  &p.gate,
 				DurationMS: durationMS,
 			},
-			err: dec.Err,
+			err: errcode.ErrGateBlocked.WithMsg(reason),
 		}
 	}
 	return nil
@@ -167,8 +323,8 @@ func (e *Engine) verifyPreSendMandateStage(
 		recordedFP = strings.TrimSpace(meta[guard.MetaKeyMandateFingerprint])
 	}
 	inCfg := false
-	if e.cfg != nil {
-		_, inCfg = guard.LookupAgentConfigCaseInsensitive(e.cfg.Agents, route.AgentName)
+	if cfg := e.currentConfig(); cfg != nil {
+		_, inCfg = guard.LookupAgentConfigCaseInsensitive(cfg.Agents, route.AgentName)
 	}
 	if recordedFP == "" && !inCfg {
 		return nil
@@ -233,6 +389,9 @@ func (e *Engine) evaluateFollowupGateStage(
 	dec := intake.EvaluateFollowupGate(evForGate, cand)
 	switch dec.Verdict {
 	case intake.FollowupVerdictResolvedOrIgnore:
+		if p.meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue && isAffirmativeSubscribedAck(evForGate.Text) {
+			return false, nil
+		}
 		if _, err := intake.ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand); err != nil {
 			return false, &stageExit{err: err}
 		}

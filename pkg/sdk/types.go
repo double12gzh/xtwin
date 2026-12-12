@@ -2,7 +2,10 @@
 // compile-time extension registry for XTwin.
 package sdk
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // HealthState classifies the operational state of a component or plugin.
 type HealthState string
@@ -17,16 +20,18 @@ const (
 
 // Shared channel event and outbound message metadata keys.
 const (
-	MetaKeyReplyTo        = "reply_to"
-	MetaKeyRootMessageID  = "root_message_id"
-	MetaKeySourceURL      = "source_url"
-	MetaKeyChatType       = "chat_type"
-	MetaKeyBotAddressed   = "bot_addressed"
-	MetaKeyQuotedText     = "quoted_text"
-	MetaKeyThreadName     = "thread_name"
-	MetaKeyMentionedNames = "mentioned_names"
-	MetaKeyContextWindow  = "context_window"
-	MetaKeyMessageID      = "message_id"
+	MetaKeyReplyTo          = "reply_to"
+	MetaKeyRootMessageID    = "root_message_id"
+	MetaKeySourceURL        = "source_url"
+	MetaKeyChatType         = "chat_type"
+	MetaKeyBotAddressed     = "bot_addressed"
+	MetaKeyQuotedText       = "quoted_text"
+	MetaKeyThreadName       = "thread_name"
+	MetaKeyMentionedNames   = "mentioned_names"
+	MetaKeyContextWindow    = "context_window"
+	MetaKeyMessageID        = "message_id"
+	MetaKeyInstructionsHash = "instructions_hash"
+	MetaKeyMainCheckout     = "main_checkout"
 
 	// Approval-card contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
 	MetaKeyApprovalID          = "approval_id"
@@ -36,12 +41,15 @@ const (
 	MetaKeyConfirmURL          = "confirm_url"
 
 	// Async orchestration metadata and tracker sync contract keys.
-	MetaKeyOrchestratorTarget       = "orchestrator_target"
-	MetaKeyOrchestratorTargetPrefix = "orchestrator_target_"
-	EventKindTrackerReport          = "tracker_report"
-	TrackerSyncFieldNoWake          = "no_wake"
-	ApprovalOptionSendReply         = "📤 发送"
-	ApprovalOptionHandoffFix        = "🛠️ 转交修复"
+	MetaKeyOrchestratorTarget          = "orchestrator_target"
+	MetaKeyOrchestratorTargetPrefix    = "orchestrator_target_"
+	EventKindTrackerReport             = "tracker_report"
+	TrackerSyncFieldNoWake             = "no_wake"
+	ApprovalOptionSendReply            = "📤 发送"
+	ApprovalOptionHandoffFix           = "🛠️ 转交修复"
+	MetaKeyHandback                    = "handback"
+	MetaKeyHandbackReason              = "handback_reason"
+	MetaKeyHandbackReleaseSubscription = "handback_release_subscription"
 
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"
@@ -140,12 +148,222 @@ type DispatchRequest struct {
 
 // UsageMetrics records token consumption when reported by an Executor.
 type UsageMetrics struct {
+	Model               string  `json:"model,omitempty"`
+	Provider            string  `json:"provider,omitempty"`
 	PromptTokens        int     `json:"prompt_tokens,omitempty"`
 	CompletionTokens    int     `json:"completion_tokens,omitempty"`
 	CacheReadTokens     int     `json:"cache_read_tokens,omitempty"`
 	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
 	TotalTokens         int     `json:"total_tokens,omitempty"`
 	CostUSD             float64 `json:"cost_usd,omitempty"`
+}
+
+// ExecutorCapabilities declares the runtime capabilities supported by an Executor
+// so the microkernel, scheduler, and diagnostics can adapt behavior declaratively
+// instead of hardcoding executor names.
+type ExecutorCapabilities struct {
+	SupportsSessions       bool `json:"supports_sessions"`
+	SupportsStreaming      bool `json:"supports_streaming"`
+	SupportsSteer          bool `json:"supports_steer"`
+	SupportsAbort          bool `json:"supports_abort"`
+	SupportsToolsAllowlist bool `json:"supports_tools_allowlist"`
+	SupportsCWD            bool `json:"supports_cwd"`
+	SupportsSystemPrompt   bool `json:"supports_system_prompt"`
+	SupportsUsageMetrics   bool `json:"supports_usage_metrics"`
+	RequiresSubprocess     bool `json:"requires_subprocess"`
+	AsyncDispatch          bool `json:"async_dispatch"`
+}
+
+// SupportsTaskBinding reports whether dispatches to an executor with these
+// capabilities represent active work that warrants binding a local store task
+// when isolated worktrees are not already creating one.
+func (c ExecutorCapabilities) SupportsTaskBinding() bool {
+	if c.AsyncDispatch {
+		return false
+	}
+	return c.SupportsSessions ||
+		c.SupportsStreaming ||
+		c.SupportsSteer ||
+		c.SupportsAbort ||
+		c.SupportsToolsAllowlist ||
+		c.SupportsCWD ||
+		c.SupportsSystemPrompt ||
+		c.SupportsUsageMetrics ||
+		c.RequiresSubprocess
+}
+
+// EnabledNames returns a deterministic slice of capability identifiers enabled on c.
+func (c ExecutorCapabilities) EnabledNames() []string {
+	var names []string
+	if c.SupportsSessions {
+		names = append(names, "sessions")
+	}
+	if c.SupportsStreaming {
+		names = append(names, "streaming")
+	}
+	if c.SupportsSteer {
+		names = append(names, "steer")
+	}
+	if c.SupportsAbort {
+		names = append(names, "abort")
+	}
+	if c.SupportsToolsAllowlist {
+		names = append(names, "tools_allowlist")
+	}
+	if c.SupportsCWD {
+		names = append(names, "cwd")
+	}
+	if c.SupportsSystemPrompt {
+		names = append(names, "system_prompt")
+	}
+	if c.SupportsUsageMetrics {
+		names = append(names, "usage_metrics")
+	}
+	if c.RequiresSubprocess {
+		names = append(names, "subprocess")
+	}
+	if c.AsyncDispatch {
+		names = append(names, "async_dispatch")
+	}
+	return names
+}
+
+// ChannelCapabilities declares the optional capability families supported by a
+// Channel so the microkernel, scheduler, CLI server, and diagnostics can adapt
+// outbound and inbound behavior declaratively instead of probing fragmented
+// optional interfaces everywhere.
+type ChannelCapabilities struct {
+	// Messaging & delivery family.
+	SupportsInboundListen bool `json:"supports_inbound_listen"`
+	SupportsOwnerDM       bool `json:"supports_owner_dm"`
+	SupportsStreamStatus  bool `json:"supports_stream_status"`
+
+	// Interactive card & action lifecycle family.
+	SupportsInteractiveCards bool `json:"supports_interactive_cards"`
+	SupportsMenuCardContext  bool `json:"supports_menu_card_context"`
+	SupportsCardRef          bool `json:"supports_card_ref"`
+	SupportsProgressCards    bool `json:"supports_progress_cards"`
+
+	// Media & context enrichment family.
+	SupportsEventEnrichment bool `json:"supports_event_enrichment"`
+	SupportsAttachments     bool `json:"supports_attachments"`
+
+	// Thread context & comment lifecycle family.
+	SupportsCommentReplies bool `json:"supports_comment_replies"`
+	SupportsThreadActivity bool `json:"supports_thread_activity"`
+}
+
+// SupportsMessagingDelivery reports whether the channel provides inbound listening,
+// operator DM routing, or in-memory stream connectivity reporting beyond Send.
+func (c ChannelCapabilities) SupportsMessagingDelivery() bool {
+	return c.SupportsInboundListen || c.SupportsOwnerDM || c.SupportsStreamStatus
+}
+
+// SupportsCardLifecycle reports whether the channel supports interactive cards,
+// menu card update context, callback reference normalization, or progress cards.
+func (c ChannelCapabilities) SupportsCardLifecycle() bool {
+	return c.SupportsInteractiveCards || c.SupportsMenuCardContext || c.SupportsCardRef || c.SupportsProgressCards
+}
+
+// SupportsMediaEnrichment reports whether the channel supports pre-dispatch event
+// context enrichment or inbound attachment downloading.
+func (c ChannelCapabilities) SupportsMediaEnrichment() bool {
+	return c.SupportsEventEnrichment || c.SupportsAttachments
+}
+
+// SupportsThreadContext reports whether the channel supports read-only thread
+// activity polling or external document/table comment replies.
+func (c ChannelCapabilities) SupportsThreadContext() bool {
+	return c.SupportsThreadActivity || c.SupportsCommentReplies
+}
+
+// EnabledNames returns a deterministic slice of capability identifiers enabled on c.
+func (c ChannelCapabilities) EnabledNames() []string {
+	var names []string
+	if c.SupportsInboundListen {
+		names = append(names, "inbound_listen")
+	}
+	if c.SupportsOwnerDM {
+		names = append(names, "owner_dm")
+	}
+	if c.SupportsStreamStatus {
+		names = append(names, "stream_status")
+	}
+	if c.SupportsInteractiveCards {
+		names = append(names, "interactive_cards")
+	}
+	if c.SupportsMenuCardContext {
+		names = append(names, "menu_card_context")
+	}
+	if c.SupportsCardRef {
+		names = append(names, "card_ref")
+	}
+	if c.SupportsProgressCards {
+		names = append(names, "progress_cards")
+	}
+	if c.SupportsEventEnrichment {
+		names = append(names, "event_enrichment")
+	}
+	if c.SupportsAttachments {
+		names = append(names, "attachments")
+	}
+	if c.SupportsCommentReplies {
+		names = append(names, "comment_replies")
+	}
+	if c.SupportsThreadActivity {
+		names = append(names, "thread_activity")
+	}
+	return names
+}
+
+// AttentionPromptKind constants classify structured human-attention prompts.
+const (
+	AttentionKindQuestion = "question"
+	AttentionKindApproval = "approval"
+	AttentionKindConfirm  = "confirm"
+	AttentionKindInput    = "input"
+	AttentionKindBlocker  = "blocker"
+)
+
+// Attention describes an optional structured human-in-the-loop prompt emitted
+// by an Executor or task when one concrete decision or clarification is needed.
+type Attention struct {
+	Kind      string   `json:"kind,omitempty"`       // question | approval | confirm | input | blocker
+	Question  string   `json:"question"`             // single concrete question for the operator
+	Detail    string   `json:"detail,omitempty"`     // concise context or rationale
+	Options   []string `json:"options,omitempty"`    // optional discrete choices
+	Default   string   `json:"default,omitempty"`    // optional recommended/default choice
+	Urgency   string   `json:"urgency,omitempty"`    // low | normal | high
+	ActionURL string   `json:"action_url,omitempty"` // optional deep link / confirm URL
+	RefID     string   `json:"ref_id,omitempty"`     // optional correlated task/approval/effect ID
+}
+
+// Normalize returns a trimmed copy of a, or nil when no meaningful prompt fields are set.
+func (a *Attention) Normalize() *Attention {
+	if a == nil {
+		return nil
+	}
+	out := Attention{
+		Kind:      strings.TrimSpace(a.Kind),
+		Question:  strings.TrimSpace(a.Question),
+		Detail:    strings.TrimSpace(a.Detail),
+		Default:   strings.TrimSpace(a.Default),
+		Urgency:   strings.TrimSpace(a.Urgency),
+		ActionURL: strings.TrimSpace(a.ActionURL),
+		RefID:     strings.TrimSpace(a.RefID),
+	}
+	for _, raw := range a.Options {
+		if opt := strings.TrimSpace(raw); opt != "" {
+			out.Options = append(out.Options, opt)
+		}
+	}
+	if out.Question == "" && out.Detail == "" && len(out.Options) == 0 {
+		return nil
+	}
+	if out.Kind == "" {
+		out.Kind = AttentionKindQuestion
+	}
+	return &out
 }
 
 // DispatchResult is returned by an Executor after handling a DispatchRequest.
@@ -155,6 +373,7 @@ type DispatchResult struct {
 	Output       string            `json:"output"`
 	ExternalID   string            `json:"external_id,omitempty"`
 	AsyncPending bool              `json:"async_pending,omitempty"`
+	Attention    *Attention        `json:"attention,omitempty"`
 	Metadata     map[string]string `json:"metadata,omitempty"`
 	Usage        *UsageMetrics     `json:"usage,omitempty"`
 	DurationMS   int64             `json:"duration_ms"`
@@ -249,14 +468,118 @@ type PluginKind string
 
 // Supported plugin kinds.
 const (
-	PluginKindHook     PluginKind = "hook"
-	PluginKindExecutor PluginKind = "executor"
-	PluginKindChannel  PluginKind = "channel"
-	PluginKindTracker  PluginKind = "tracker"
-	PluginKindForge    PluginKind = "forge"
-	PluginKindJob      PluginKind = "job"
-	PluginKindPack     PluginKind = "pack" // L1 declarative persona / skill pack
+	PluginKindHook            PluginKind = "hook"
+	PluginKindExecutor        PluginKind = "executor"
+	PluginKindChannel         PluginKind = "channel"
+	PluginKindTracker         PluginKind = "tracker"
+	PluginKindForge           PluginKind = "forge"
+	PluginKindJob             PluginKind = "job"
+	PluginKindPack            PluginKind = "pack" // L1 declarative persona / skill pack
+	PluginKindApprovalHandler PluginKind = "approval_handler"
+	PluginKindDispatchPolicy  PluginKind = "dispatch_policy"
 )
+
+// DispatchPolicyStage identifies which microkernel pipeline stage is consulting a DispatchPolicy.
+type DispatchPolicyStage string
+
+// Standard dispatch policy evaluation stages.
+const (
+	DispatchPolicyStageRoute            DispatchPolicyStage = "route"
+	DispatchPolicyStagePostClassify     DispatchPolicyStage = "post_classify"
+	DispatchPolicyStageOpsGuard         DispatchPolicyStage = "ops_guard"
+	DispatchPolicyStageDecisionGate     DispatchPolicyStage = "decision_gate"
+	DispatchPolicyStageDraftOptions     DispatchPolicyStage = "draft_options"
+	DispatchPolicyStageApprovalDispatch DispatchPolicyStage = "approval_dispatch"
+)
+
+// DispatchPolicyRequest carries normalized event, route, and metadata context
+// evaluated by pluggable DispatchPolicy extensions without coupling to kernel internals.
+type DispatchPolicyRequest struct {
+	Stage            DispatchPolicyStage `json:"stage"`
+	Event            Event               `json:"event"`
+	Text             string              `json:"text,omitempty"`
+	AgentName        string              `json:"agent_name,omitempty"`
+	RouteIntent      string              `json:"route_intent,omitempty"`
+	RouteAction      string              `json:"route_action,omitempty"`
+	RequestedIntent  string              `json:"requested_intent,omitempty"`
+	RequestedEnv     string              `json:"requested_env,omitempty"`
+	PolicyDowngraded bool                `json:"policy_downgraded,omitempty"`
+	OverrideAgent    string              `json:"override_agent,omitempty"`
+	Reason           string              `json:"reason,omitempty"`
+	HasExternalRef   bool                `json:"has_external_ref,omitempty"`
+	Metadata         map[string]string   `json:"metadata,omitempty"`
+	ActionMetadata   map[string]string   `json:"action_metadata,omitempty"`
+	EditedDraftReply string              `json:"edited_draft_reply,omitempty"`
+}
+
+// DispatchPolicyDecision captures route mutations, guard verdicts, and domain options
+// returned by a DispatchPolicy extension.
+type DispatchPolicyDecision struct {
+	Handled          bool              `json:"handled,omitempty"`
+	Block            bool              `json:"block,omitempty"`
+	BlockCode        string            `json:"block_code,omitempty"`
+	BlockReason      string            `json:"block_reason,omitempty"`
+	EffectiveIntent  string            `json:"effective_intent,omitempty"`
+	RouteAction      string            `json:"route_action,omitempty"`
+	StopBoundary     string            `json:"stop_boundary,omitempty"`
+	ReadOnly         *bool             `json:"read_only,omitempty"`
+	PolicyDowngraded *bool             `json:"policy_downgraded,omitempty"`
+	PolicyReason     string            `json:"policy_reason,omitempty"`
+	AuditAction      string            `json:"audit_action,omitempty"`
+	AuditStatus      string            `json:"audit_status,omitempty"`
+	AuditReason      string            `json:"audit_reason,omitempty"`
+	MutatedText      string            `json:"mutated_text,omitempty"`
+	MetaSet          map[string]string `json:"meta_set,omitempty"`
+	MetaDelete       []string          `json:"meta_delete,omitempty"`
+	DecisionOptions  []string          `json:"decision_options,omitempty"`
+	DraftOptions     []string          `json:"draft_options,omitempty"`
+}
+
+// ApprovalRecord is a storage-agnostic projection of a persisted approval record
+// passed to ApprovalHandler extensions without leaking internal store models.
+type ApprovalRecord struct {
+	ID                string            `json:"id"`
+	Kind              string            `json:"kind"`
+	Status            string            `json:"status"`
+	TargetAgent       string            `json:"target_agent"`
+	Subject           string            `json:"subject"`
+	Channel           string            `json:"channel,omitempty"`
+	ThreadID          string            `json:"thread_id,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	TargetFingerprint string            `json:"target_fingerprint,omitempty"`
+	TaskID            string            `json:"task_id,omitempty"`
+	Prompt            string            `json:"prompt,omitempty"`
+	DraftReply        string            `json:"draft_reply,omitempty"`
+	OriginalText      string            `json:"original_text,omitempty"`
+	Question          string            `json:"question,omitempty"`
+	SourceKind        string            `json:"source_kind,omitempty"`
+	SourceChatID      string            `json:"source_chat_id,omitempty"`
+	SourceMessageID   string            `json:"source_message_id,omitempty"`
+	SourceURL         string            `json:"source_url,omitempty"`
+	Options           []string          `json:"options,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
+}
+
+// ApprovalPlan classifies how an ActionEvent transitions an approval before any
+// store state mutation commits (zero external I/O during planning).
+type ApprovalPlan struct {
+	Handled           bool   `json:"handled"`
+	TargetStatus      string `json:"target_status,omitempty"` // approved | deferred | rejected | resolved_by_owner
+	SkipExecutionGate bool   `json:"skip_execution_gate,omitempty"`
+}
+
+// FollowupApprovalRequest specifies a local task and follow-up approval created from an existing approval.
+type FollowupApprovalRequest struct {
+	SourceApprovalID string            `json:"source_approval_id"`
+	Title            string            `json:"title"`
+	TargetAgent      string            `json:"target_agent"`
+	Channel          string            `json:"channel,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	ActorID          string            `json:"actor_id,omitempty"`
+	Kind             string            `json:"kind,omitempty"`
+	Prompt           string            `json:"prompt"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
+}
 
 // ActionEvent represents a channel-agnostic human decision (card click, button press, or CLI approval).
 type ActionEvent struct {
@@ -281,6 +604,7 @@ type ApprovalCard struct {
 	Summary    string            `json:"summary,omitempty"`
 	Question   string            `json:"question,omitempty"`
 	Options    []string          `json:"options,omitempty"`
+	Attention  *Attention        `json:"attention,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 }
 

@@ -30,9 +30,11 @@ type RadarServiceStore interface {
 // RadarServiceDeps configures an independent RadarService without coupling to *Engine.
 type RadarServiceDeps struct {
 	Cfg                          *config.Config
+	GetCfg                       func() *config.Config
 	Store                        RadarServiceStore
 	Router                       *intake.Router
 	Admission                    *intake.AdmissionFilter
+	GetAdmission                 func() *intake.AdmissionFilter
 	Outbox                       *execrt.EffectRunner
 	ResolveChannel               func(preferred string) sdk.Channel
 	RouteEvent                   func(ev sdk.Event) intake.RouteMatch
@@ -58,6 +60,26 @@ func NewRadarService(deps RadarServiceDeps) *RadarService {
 		deps.Store = nil
 	}
 	return &RadarService{deps: deps}
+}
+
+func (r *RadarService) currentConfig() *config.Config {
+	if r == nil {
+		return nil
+	}
+	if r.deps.GetCfg != nil {
+		return r.deps.GetCfg()
+	}
+	return r.deps.Cfg
+}
+
+func (r *RadarService) currentAdmission() *intake.AdmissionFilter {
+	if r == nil {
+		return nil
+	}
+	if r.deps.GetAdmission != nil {
+		return r.deps.GetAdmission()
+	}
+	return r.deps.Admission
 }
 
 func (r *RadarService) recordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {
@@ -102,14 +124,15 @@ func (r *RadarService) ResolveChannelWithContext(ctx context.Context, preferred 
 
 // IsConfiguredOwner reports whether actorID matches a configured workspace owner in Gate.OwnerIDs.
 func (r *RadarService) IsConfiguredOwner(actorID string) bool {
-	if r == nil || r.deps.Cfg == nil || len(r.deps.Cfg.Gate.OwnerIDs) == 0 {
+	cfg := r.currentConfig()
+	if cfg == nil || len(cfg.Gate.OwnerIDs) == 0 {
 		return false
 	}
 	trimmed := strings.TrimSpace(actorID)
 	if trimmed == "" {
 		return false
 	}
-	for _, id := range r.deps.Cfg.Gate.OwnerIDs {
+	for _, id := range cfg.Gate.OwnerIDs {
 		if strings.TrimSpace(id) == trimmed {
 			return true
 		}
@@ -119,13 +142,14 @@ func (r *RadarService) IsConfiguredOwner(actorID string) bool {
 
 // HasOwnerDMTarget reports whether an owner DM destination (OwnerDMThreadID or OwnerIDs) is configured.
 func (r *RadarService) HasOwnerDMTarget() bool {
-	if r == nil || r.deps.Cfg == nil {
+	cfg := r.currentConfig()
+	if cfg == nil {
 		return false
 	}
-	if strings.TrimSpace(r.deps.Cfg.Gate.OwnerDMThreadID) != "" {
+	if strings.TrimSpace(cfg.Gate.OwnerDMThreadID) != "" {
 		return true
 	}
-	for _, id := range r.deps.Cfg.Gate.OwnerIDs {
+	for _, id := range cfg.Gate.OwnerIDs {
 		if strings.TrimSpace(id) != "" {
 			return true
 		}
@@ -135,18 +159,16 @@ func (r *RadarService) HasOwnerDMTarget() bool {
 
 // ResolveOwnerDMThread resolves the target owner DM thread ID for channelName.
 func (r *RadarService) ResolveOwnerDMThread(ctx context.Context, channelName string) string {
-	if r == nil || r.deps.Cfg == nil {
+	cfg := r.currentConfig()
+	if cfg == nil {
 		return ""
 	}
-	if explicit := strings.TrimSpace(r.deps.Cfg.Gate.OwnerDMThreadID); explicit != "" {
+	if explicit := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); explicit != "" {
 		return explicit
 	}
 	ch := r.ResolveChannelWithContext(ctx, channelName)
-	var dm sdk.OwnerDMChannel
-	if ch != nil {
-		dm, _ = ch.(sdk.OwnerDMChannel)
-	}
-	for _, id := range r.deps.Cfg.Gate.OwnerIDs {
+	dm, _ := channelAsOwnerDM(ch)
+	for _, id := range cfg.Gate.OwnerIDs {
 		ownerID := strings.TrimSpace(id)
 		if ownerID == "" {
 			continue
@@ -177,11 +199,11 @@ func (r *RadarService) IsBotAddressedInGroup(ev sdk.Event, route intake.RouteRes
 			return false
 		}
 	}
-	if r != nil && r.deps.Admission != nil {
-		if r.deps.Admission.HasExplicitAgentMention(ev.Text) {
+	if adm := r.currentAdmission(); adm != nil {
+		if adm.HasExplicitAgentMention(ev.Text) {
 			return true
 		}
-		if ev.Metadata != nil && r.deps.Admission.HasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames]) {
+		if ev.Metadata != nil && adm.HasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames]) {
 			return true
 		}
 	}
@@ -213,8 +235,8 @@ func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route intake.Rou
 	if radarMode != store.RadarModeDMDraft {
 		return false
 	}
-	if r.deps.Cfg != nil && strings.EqualFold(strings.TrimSpace(r.deps.Cfg.Preset), "solo") {
-		explicitDM := strings.TrimSpace(r.deps.Cfg.Gate.OwnerDMThreadID) != ""
+	if cfg := r.currentConfig(); cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Preset), "solo") {
+		explicitDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID) != ""
 		explicitRadarToggle := strings.TrimSpace(gate.UpdatedBy) != "" && !strings.EqualFold(strings.TrimSpace(gate.UpdatedBy), "init")
 		isDocComment := sourceKind == sdk.SourceKindDocComment || sourceKind == sdk.SourceKindCommentMention
 		if !explicitDM && !explicitRadarToggle && !isDocComment {
@@ -227,7 +249,7 @@ func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route intake.Rou
 // ShouldSkipRadarGroupProgress reports whether channel progress indicators should be suppressed
 // because the event will be intercepted into a DM draft or ignored as unaddressed owner group chat.
 func (r *RadarService) ShouldSkipRadarGroupProgress(ctx context.Context, ev sdk.Event) bool {
-	if r == nil || r.deps.Cfg == nil {
+	if r.currentConfig() == nil {
 		return false
 	}
 	route := r.routeEvent(ev)
@@ -356,7 +378,7 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
-	if ic, ok := ch.(sdk.InteractiveChannel); ok {
+	if ic, ok := channelAsInteractive(ch); ok {
 		card := sdk.ApprovalCard{
 			ApprovalID: apr.ID,
 			Kind:       apr.Kind,
@@ -394,8 +416,8 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 
 	// Plain-text DM fallback for non-interactive channels (such as CLI-backed DingTalk stream).
 	replyPrefix := guard.DefaultReplyPrefix
-	if r.deps.Cfg != nil && strings.TrimSpace(r.deps.Cfg.Identity.ReplyPrefix) != "" {
-		replyPrefix = r.deps.Cfg.Identity.ReplyPrefix
+	if cfg := r.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Identity.ReplyPrefix) != "" {
+		replyPrefix = cfg.Identity.ReplyPrefix
 	}
 	lines := []string{
 		fmt.Sprintf("%s Draft Reply Pending | %s", replyPrefix, apr.ID),
@@ -595,6 +617,9 @@ func (r *RadarService) EvaluateTaskSLAAlerts(
 	if r == nil || r.deps.Store == nil {
 		return guard.SLAEvalResult{}, nil
 	}
+	if gs, gsErr := r.deps.Store.GetGateState(ctx); gsErr == nil && gs.Paused {
+		return guard.SLAEvalResult{}, nil
+	}
 	tasks, err := r.deps.Store.ListTasks(ctx, 200)
 	if err != nil {
 		return guard.SLAEvalResult{}, err
@@ -603,7 +628,7 @@ func (r *RadarService) EvaluateTaskSLAAlerts(
 	if ac, ok := r.deps.Store.(store.AlertCooldownStore); ok {
 		cooldowns = ac
 	}
-	eval := guard.NewSLAEvaluator(r.deps.Cfg, cooldowns)
+	eval := guard.NewSLAEvaluator(r.currentConfig(), cooldowns)
 	deliver := sendFn
 	if deliver == nil {
 		deliver = func(sendCtx context.Context, alert guard.SLAThresholdAlert) error {

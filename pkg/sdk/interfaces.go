@@ -12,6 +12,31 @@ type Executor interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// CapabilityExecutor is an optional extension of Executor that declares which
+// runtime capabilities the executor supports so the kernel and diagnostics can
+// adapt dispatch behavior without hardcoding executor names.
+type CapabilityExecutor interface {
+	Executor
+	Capabilities() ExecutorCapabilities
+}
+
+// ResolveExecutorCapabilities returns the declared ExecutorCapabilities when ex
+// implements CapabilityExecutor, or safe conservative defaults for legacy L2/L3
+// executors that do not implement the optional interface.
+func ResolveExecutorCapabilities(ex Executor) ExecutorCapabilities {
+	if ex == nil {
+		return ExecutorCapabilities{}
+	}
+	if ce, ok := ex.(CapabilityExecutor); ok {
+		return ce.Capabilities()
+	}
+	var caps ExecutorCapabilities
+	if _, isOrch := ex.(SessionOrchestrator); isOrch {
+		caps.AsyncDispatch = true
+	}
+	return caps
+}
+
 // SessionOrchestrator is an optional extension for async multi-agent orchestration backends
 // supporting follow-ups and specialist handoffs on already-dispatched external tasks.
 type SessionOrchestrator interface {
@@ -27,11 +52,132 @@ type Hook interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// ChannelSender is the minimal write-only outbound messaging role interface.
+type ChannelSender interface {
+	Send(ctx context.Context, threadID, text string, meta map[string]string) error
+}
+
 // Channel connects an external messaging surface (Feishu, Slack, Telegram, CLI, Web) to XTwin.
 type Channel interface {
 	Name() string
-	Send(ctx context.Context, threadID, text string, meta map[string]string) error
+	ChannelSender
 	Health(ctx context.Context) HealthReport
+}
+
+// ActionDecider is the narrow role interface for external consumers (channels, web, CLI)
+// submitting human-in-the-loop approval decisions.
+type ActionDecider interface {
+	HandleAction(ctx context.Context, act ActionEvent) (ActionOutcome, error)
+}
+
+// ApprovalCardSender is the narrow role interface for delivering and updating interactive approval cards.
+type ApprovalCardSender interface {
+	SendApprovalCard(ctx context.Context, threadID string, card ApprovalCard) (string, error)
+	UpdateCallbackCard(ctx context.Context, callbackToken string, outcome ActionOutcome, operatorID string) error
+}
+
+// ExecutorResolver is a narrow read-only role interface for resolving mounted Executors by name.
+type ExecutorResolver interface {
+	ResolveExecutor(name string) (Executor, bool)
+}
+
+// HookEvaluator is a narrow role interface for evaluating mounted governance Hooks at a pipeline stage.
+type HookEvaluator interface {
+	EvaluateHooks(ctx context.Context, stage HookStage, payload HookPayload) (HookDecision, error)
+}
+
+// CapabilityChannel is an optional extension of Channel that declares which
+// capability families and optional seams the channel supports so the kernel,
+// scheduler, and diagnostics can discover capabilities declaratively.
+type CapabilityChannel interface {
+	Channel
+	ChannelCapabilities() ChannelCapabilities
+}
+
+// ResolveChannelCapabilities returns the declared ChannelCapabilities when ch
+// implements CapabilityChannel, or derives conservative capabilities from the
+// optional channel interfaces implemented by legacy L2/L3 channels.
+func ResolveChannelCapabilities(ch Channel) ChannelCapabilities {
+	if ch == nil {
+		return ChannelCapabilities{}
+	}
+	if cc, ok := ch.(CapabilityChannel); ok {
+		return cc.ChannelCapabilities()
+	}
+	var caps ChannelCapabilities
+	if _, ok := ch.(ServeableChannel); ok {
+		caps.SupportsInboundListen = true
+	}
+	if _, ok := ch.(OwnerDMChannel); ok {
+		caps.SupportsOwnerDM = true
+	}
+	if _, ok := ch.(StreamStatusChannel); ok {
+		caps.SupportsStreamStatus = true
+	}
+	if _, ok := ch.(InteractiveChannel); ok {
+		caps.SupportsInteractiveCards = true
+	}
+	if _, ok := ch.(MenuCardContextChannel); ok {
+		caps.SupportsMenuCardContext = true
+	}
+	if _, ok := ch.(CardRefChannel); ok {
+		caps.SupportsCardRef = true
+	}
+	if _, ok := ch.(ProgressChannel); ok {
+		caps.SupportsProgressCards = true
+	}
+	if _, ok := ch.(EventEnricher); ok {
+		caps.SupportsEventEnrichment = true
+	}
+	if _, ok := ch.(AttachmentDownloader); ok {
+		caps.SupportsAttachments = true
+	}
+	if _, ok := ch.(CommentReplyChannel); ok {
+		caps.SupportsCommentReplies = true
+	}
+	if _, ok := ch.(ThreadActivityReader); ok {
+		caps.SupportsThreadActivity = true
+	}
+	return caps
+}
+
+// MessagingChannel is the converged capability-family interface for channels that
+// combine real-time inbound event listening (ServeableChannel) with operator DM
+// and default thread routing (OwnerDMChannel).
+type MessagingChannel interface {
+	ServeableChannel
+	OwnerDMChannel
+}
+
+// InteractiveCardChannel is the converged capability-family interface for channels
+// supporting interactive approval/menu cards, callback reference normalization,
+// and menu card update context.
+type InteractiveCardChannel interface {
+	InteractiveChannel
+	MenuCardContextChannel
+	CardRefChannel
+}
+
+// MediaEnrichmentChannel is the converged capability-family interface for channels
+// supporting pre-dispatch event context enrichment and inbound attachment downloads.
+type MediaEnrichmentChannel interface {
+	Channel
+	EventEnricher
+	AttachmentDownloader
+}
+
+// ThreadContextChannel is the converged capability-family interface for channels
+// supporting 0-Token thread activity polling and external comment thread replies.
+type ThreadContextChannel interface {
+	Channel
+	ThreadActivityReader
+	CommentReplyChannel
+}
+
+// StreamStatusChannel is an optional Channel extension reporting live stream connectivity
+// purely from in-memory atomic state without spawning a child subprocess.
+type StreamStatusChannel interface {
+	IsStreamConnected() bool
 }
 
 // ServeableChannel is an optional extension of Channel for real-time inbound event listeners.
@@ -90,6 +236,13 @@ type AttachmentDownloader interface {
 type ProgressChannel interface {
 	StartProgress(ctx context.Context, ev Event, agentName, summary string) (string, error)
 	FinishProgress(ctx context.Context, ev Event, cardRef, agentName string, res DispatchResult, dispatchErr error) error
+}
+
+// ProgressUpdateChannel is an optional extension of ProgressChannel for updating an
+// active in-place progress card while a streaming executor reports live status.
+type ProgressUpdateChannel interface {
+	ProgressChannel
+	UpdateProgress(ctx context.Context, ev Event, cardRef, agentName, status string) error
 }
 
 // ProgressFunc receives live status lines emitted by streaming executors (such as Pi / OMP).
@@ -165,10 +318,54 @@ type IssueForge interface {
 	CloseIssue(ctx context.Context, req CloseIssueRequest) (IssueSummary, error)
 }
 
+// ToolCatalog is the narrow read-only tool discovery role interface.
+type ToolCatalog interface {
+	ListTools(ctx context.Context) ([]ToolDefinition, error)
+}
+
+// ToolCaller is the narrow tool invocation role interface.
+type ToolCaller interface {
+	CallTool(ctx context.Context, qualifiedName string, argsJSON string) (ToolCallResult, error)
+}
+
 // ToolProvider exposes discoverable, callable external tools (such as MCP servers) to Executors.
 type ToolProvider interface {
-	ListTools(ctx context.Context) ([]ToolDefinition, error)
-	CallTool(ctx context.Context, qualifiedName string, argsJSON string) (ToolCallResult, error)
+	ToolCatalog
+	ToolCaller
 	Health(ctx context.Context) []HealthReport
 	Close() error
+}
+
+// DispatchPolicy is an optional microkernel extension point for domain-specific routing guards,
+// intent downgrades, environment protections, and approval option vocabularies.
+type DispatchPolicy interface {
+	Name() string
+	EvaluatePolicy(ctx context.Context, req DispatchPolicyRequest) (DispatchPolicyDecision, error)
+}
+
+// SyncDispatchPolicy is an optional narrow role interface for deterministic,
+// context-free DispatchPolicy implementations used during synchronous routing and admission preview.
+type SyncDispatchPolicy interface {
+	EvaluatePolicySync(req DispatchPolicyRequest) (DispatchPolicyDecision, error)
+}
+
+// ApprovalExecutionHost exposes narrow post-commit execution capabilities to an ApprovalHandler
+// after the kernel has atomically committed the approval state transition.
+type ApprovalExecutionHost interface {
+	VerifyExecutionAllowed(ctx context.Context, apr ApprovalRecord, actorID string) error
+	CheckBudget(ctx context.Context, actorID, agentName string) error
+	CoordinatorAgent(fallback string) string
+	RunOutbox(ctx context.Context, effectKind, idempotencyKey string, payload map[string]string, fn func(context.Context) (string, error)) (cachedResultJSON string, cached bool, effectID string, err error)
+	CreateTaskAndFollowupApproval(ctx context.Context, req FollowupApprovalRequest) (taskID string, followApprovalID string, err error)
+	HandoffTask(ctx context.Context, req HandoffRequest) (HandoffResult, error)
+	AppendFollowup(ctx context.Context, req FollowupRequest) (FollowupResult, error)
+	RecordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64)
+}
+
+// ApprovalHandler is an optional microkernel extension point for domain-specific approval
+// transition classification and post-commit execution workflows.
+type ApprovalHandler interface {
+	Name() string
+	PlanAction(ctx context.Context, apr ApprovalRecord, act ActionEvent) (ApprovalPlan, bool, error)
+	ExecuteAction(ctx context.Context, host ApprovalExecutionHost, apr ApprovalRecord, act ActionEvent) (ActionOutcome, bool, error)
 }

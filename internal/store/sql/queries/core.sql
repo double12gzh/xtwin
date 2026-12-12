@@ -1,5 +1,5 @@
 -- name: GetGateState :one
-SELECT mode, paused, executor_type, radar_mode, updated_at, updated_by
+SELECT mode, paused, paused_at, executor_type, radar_mode, updated_at, updated_by
 FROM gate_state
 WHERE id = 1;
 
@@ -14,7 +14,7 @@ WHERE id = 1;
 
 -- name: UpdateGatePaused :exec
 UPDATE gate_state
-SET paused = ?, updated_at = ?, updated_by = ?
+SET paused = ?, paused_at = ?, updated_at = ?, updated_by = ?
 WHERE id = 1;
 
 -- name: UpdateGateExecutorType :exec
@@ -32,18 +32,18 @@ INSERT INTO tasks (id, title, agent_name, status, channel, external_id, request_
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetTask :one
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict, policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, deadline_at
 FROM tasks
 WHERE id = ?;
 
 -- name: ListTasks :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict, policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, deadline_at
 FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
 -- name: ListTasksByStatus :many
-SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict
+SELECT id, title, agent_name, status, channel, external_id, request_id, repo, pr_number, pr_url, worktree, source_ref, hop_count, coder_agent, reviewed_by, review_sha, created_at, updated_at, review_verdict, policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, deadline_at
 FROM tasks
 WHERE status = ?
 ORDER BY updated_at ASC
@@ -77,6 +77,11 @@ SET agent_name = CASE WHEN CAST(sqlc.arg(agent_name) AS TEXT) != '' THEN CAST(sq
     reviewed_by = CASE WHEN CAST(sqlc.arg(reviewed_by) AS TEXT) != '' THEN CAST(sqlc.arg(reviewed_by) AS TEXT) ELSE reviewed_by END,
     review_sha = CASE WHEN CAST(sqlc.arg(review_sha) AS TEXT) != '' THEN CAST(sqlc.arg(review_sha) AS TEXT) ELSE review_sha END,
     review_verdict = CASE WHEN CAST(sqlc.arg(review_verdict) AS TEXT) != '' THEN CAST(sqlc.arg(review_verdict) AS TEXT) ELSE review_verdict END,
+    policy_version = CASE WHEN TRIM(policy_version) = '' AND CAST(sqlc.arg(policy_version) AS TEXT) != '' THEN CAST(sqlc.arg(policy_version) AS TEXT) ELSE policy_version END,
+    mandate_basis_json = CASE WHEN TRIM(mandate_basis_json) = '' AND CAST(sqlc.arg(mandate_basis_json) AS TEXT) != '' THEN CAST(sqlc.arg(mandate_basis_json) AS TEXT) ELSE mandate_basis_json END,
+    paused_at = CASE WHEN CAST(sqlc.arg(set_paused_at) AS INTEGER) != 0 THEN CAST(sqlc.arg(paused_at) AS TEXT) ELSE paused_at END,
+    pause_accumulated_ms = CASE WHEN CAST(sqlc.arg(set_pause_accumulated_ms) AS INTEGER) != 0 THEN CAST(sqlc.arg(pause_accumulated_ms) AS INTEGER) ELSE pause_accumulated_ms END,
+    deadline_at = CASE WHEN CAST(sqlc.arg(set_deadline_at) AS INTEGER) != 0 THEN CAST(sqlc.arg(deadline_at) AS TEXT) ELSE deadline_at END,
     updated_at = CAST(sqlc.arg(updated_at) AS TEXT)
 WHERE id = CAST(sqlc.arg(id) AS TEXT);
 

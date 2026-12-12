@@ -218,7 +218,9 @@ func (s *Store) SearchTasksFTS(ctx context.Context, query string, filter store.T
 	//nolint:gosec // Static column names and parameterized $N placeholders.
 	sqlQuery := `SELECT t.id, t.title, t.agent_name, t.status, t.channel, t.external_id, t.request_id,
 	                    t.repo, t.pr_number, t.pr_url, t.worktree, t.source_ref, t.hop_count,
-	                    t.coder_agent, t.reviewed_by, t.review_sha, t.review_verdict, t.created_at, t.updated_at,
+	                    t.coder_agent, t.reviewed_by, t.review_sha, t.review_verdict,
+	                    t.policy_version, t.mandate_basis_json, t.paused_at, t.pause_accumulated_ms, t.deadline_at,
+	                    t.created_at, t.updated_at,
 	                    ts_rank_cd(f.search_tsv, websearch_to_tsquery('simple', $1))::double precision AS rank_score
 	             FROM tasks_fts f
 	             JOIN tasks t ON t.id = f.task_id
@@ -240,7 +242,9 @@ func (s *Store) SearchTasksFTS(ctx context.Context, query string, filter store.T
 			&m.Task.ID, &m.Task.Title, &m.Task.AgentName, &m.Task.Status, &m.Task.Channel,
 			&m.Task.ExternalID, &m.Task.RequestID, &m.Task.Repo, &prNum, &m.Task.PRURL,
 			&m.Task.Worktree, &m.Task.SourceRef, &hopCnt, &m.Task.CoderAgent,
-			&m.Task.ReviewedBy, &m.Task.ReviewSHA, &m.Task.ReviewVerdict, &m.Task.CreatedAt, &m.Task.UpdatedAt,
+			&m.Task.ReviewedBy, &m.Task.ReviewSHA, &m.Task.ReviewVerdict,
+			&m.Task.PolicyVersion, &m.Task.MandateBasisJSON, &m.Task.PausedAt, &m.Task.PauseAccumulatedMS, &m.Task.DeadlineAt,
+			&m.Task.CreatedAt, &m.Task.UpdatedAt,
 			&m.Score,
 		); scanErr != nil {
 			return nil, errcode.ErrInternal.Wrap(scanErr)

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -48,7 +49,7 @@ var (
 	}
 )
 
-func verifyWorkspace(cfg *config.Config, maxPromptChars int) WorkspaceVerifyReport {
+func verifyWorkspaceWithContext(ctx context.Context, cfg *config.Config, maxPromptChars int) WorkspaceVerifyReport {
 	report := WorkspaceVerifyReport{
 		OK:             true,
 		Workspace:      cfg.Workspace.Name,
@@ -65,7 +66,7 @@ func verifyWorkspace(cfg *config.Config, maxPromptChars int) WorkspaceVerifyRepo
 	// while still inspecting every pack via localDeclarativePack even on fragment errors.
 	cfgCopy := *cfg
 	cfgCopy.Workspace.DataDir = ""
-	_, hostErr := pluginhost.Load(&cfgCopy, nil)
+	_, hostErr := pluginhost.LoadWithContext(ctx, &cfgCopy, nil)
 	if hostErr != nil && len(packViolations) == 0 {
 		violations = append(violations, WorkspaceViolation{
 			Rule:   ruleFragmentExpansion,

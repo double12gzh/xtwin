@@ -101,10 +101,11 @@ func (e *Engine) MintActionConfirmURL(apr store.Approval) string {
 	if fn != nil {
 		return strings.TrimSpace(fn(apr, DefaultActionConfirmTTL))
 	}
-	if e.cfg == nil || (!e.cfg.Web.Enabled && strings.TrimSpace(e.cfg.Web.PublicURL) == "") {
+	cfg := e.currentConfig()
+	if cfg == nil || (!cfg.Web.Enabled && strings.TrimSpace(cfg.Web.PublicURL) == "") {
 		return ""
 	}
-	dataDir := strings.TrimSpace(e.cfg.Workspace.DataDir)
+	dataDir := strings.TrimSpace(cfg.Workspace.DataDir)
 	if dataDir == "" {
 		return ""
 	}
@@ -112,7 +113,7 @@ func (e *Engine) MintActionConfirmURL(apr store.Approval) string {
 	if !ok {
 		return ""
 	}
-	return ResolveActionConfirmBaseURL(e.cfg.Web.PublicURL, e.cfg.Web.Addr) + MintActionConfirmPathWithKey(key, apr, DefaultActionConfirmTTL)
+	return ResolveActionConfirmBaseURL(cfg.Web.PublicURL, cfg.Web.Addr) + MintActionConfirmPathWithKey(key, apr, DefaultActionConfirmTTL)
 }
 
 func readRegularSessionKey(targetPath string) ([]byte, bool) {

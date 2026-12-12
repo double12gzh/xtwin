@@ -80,3 +80,27 @@ func TestSubprocessContextAndAcquire(t *testing.T) {
 		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 }
+
+func TestInstructionsHashNormalizationAndContext(t *testing.T) {
+	var nilCtx context.Context
+	if got := InstructionsHashFromContext(nilCtx); got != "" {
+		t.Fatalf("expected empty hash from nil ctx, got %q", got)
+	}
+	h1 := ComputeInstructionsHash("You are agent X.\r\nBe concise.\n")
+	h2 := ComputeInstructionsHash("  You are agent X.\nBe concise.  \n")
+	if h1 == "" || len(h1) != 64 {
+		t.Fatalf("expected 64-char sha256 hex digest, got %q", h1)
+	}
+	if h1 != h2 {
+		t.Fatalf("expected normalized instructions to yield identical hashes: %q != %q", h1, h2)
+	}
+	h3 := ComputeInstructionsHash("You are agent Y.\nBe concise.")
+	if h3 == h1 {
+		t.Fatalf("expected distinct instructions to yield distinct hashes")
+	}
+
+	ctx := WithInstructionsHash(context.Background(), " "+h1+" ")
+	if got := InstructionsHashFromContext(ctx); got != h1 {
+		t.Fatalf("expected %q from context, got %q", h1, got)
+	}
+}

@@ -429,3 +429,138 @@ func TestIngressDispatcherSameGroupBurstCoalescesInFlight(t *testing.T) {
 		t.Fatalf("expected follower status=coalesced via IngressDispatcher, got %+v", r2)
 	}
 }
+
+func TestIngressDispatcherThreadBatchOrthogonalToStormCoalescer(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	dataDir := filepath.Join(wsDir, "data")
+	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "storm-exec")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	_, _ = st.SetRadarMode(ctx, store.RadarModeOff, "test")
+
+	exec := &blockingStormExecutor{
+		leaderIn:  make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: dataDir, TaskIDPrefix: "T"},
+		Identity:  config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:      config.GateConfig{Mode: config.GateAuto},
+		Roles:     config.RolesConfig{Default: "ops-bot"},
+		Agents:    map[string]config.AgentConfig{"ops-bot": {RoutePrefix: "/ops", Executor: "storm-exec"}},
+		Executor:  config.ExecutorConfig{Type: "storm-exec", RenderMode: "markdown"},
+		Admission: config.AdmissionConfig{
+			Enabled:                true,
+			StormWindow:            "300s",
+			ThreadBatchWindow:      "30ms",
+			ThreadBatchMaxMessages: 8,
+		},
+	}
+	eng := NewEngine(cfg, st, &stormPluginHost{exec: exec})
+	ch := &fakeServeChannel{name: "dingtalk"}
+
+	var (
+		mu      sync.Mutex
+		results = make(map[string]HandleResult)
+	)
+	disp := execrt.NewIngressDispatcher(execrt.IngressDispatcherOptions{
+		Router:                 eng.Router(),
+		WorkWorkers:            4,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      cfg.Admission.ThreadBatchWindowDuration(),
+		ThreadBatchMaxMessages: cfg.Admission.ThreadBatchMaxMessagesValue(),
+		Handler: func(hCtx context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			res, hErr := eng.HandleEvent(hCtx, ev)
+			mu.Lock()
+			results[ev.ID] = res
+			mu.Unlock()
+			return hErr
+		},
+	})
+
+	// Alice splits one alert across 2 rapid messages; both merge via thread debounce batching.
+	for _, ev := range []sdk.Event{
+		{
+			ID:        "orth-alice-1",
+			Channel:   "dingtalk",
+			ActorID:   "u_alice",
+			ActorName: "Alice",
+			ThreadID:  "cid_orth_grp",
+			Kind:      "message",
+			Text:      "/ops order-api HTTP 502",
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+				sdk.MetaKeyBotAddressed: "true",
+				"message_id":            "msg_o1",
+			},
+		},
+		{
+			ID:        "orth-alice-2",
+			Channel:   "dingtalk",
+			ActorID:   "u_alice",
+			ActorName: "Alice",
+			ThreadID:  "cid_orth_grp",
+			Kind:      "message",
+			Text:      "gateway timeout trace_id=trace_main_111",
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+				sdk.MetaKeyBotAddressed: "true",
+				"message_id":            "msg_o2",
+			},
+		},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("Submit alice %s: %v", ev.ID, err)
+		}
+	}
+
+	select {
+	case <-exec.leaderIn:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Alice's batched leader to enter Execute")
+	}
+
+	// Bob posts an identical alert in the same group while Alice is in-flight: must NOT serialize behind Alice,
+	// and must coalesce via StormCoalescer orthogonally.
+	if err := disp.Submit(ctx, ch, sdk.Event{
+		ID:        "orth-bob-1",
+		Channel:   "dingtalk",
+		ActorID:   "u_bob",
+		ActorName: "Bob",
+		ThreadID:  "cid_orth_grp",
+		Kind:      "message",
+		Text:      "/ops order-api 502 gateway timeout!",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyBotAddressed: "true",
+			"message_id":            "msg_o3",
+		},
+	}); err != nil {
+		t.Fatalf("Submit bob: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if eng.StormCoalescer().ActiveFollowerCount() >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(exec.releaseCh)
+	if err := disp.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	if got := exec.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 LLM execution with thread batching + StormCoalescer, got %d", got)
+	}
+	mu.Lock()
+	rBob := results["orth-bob-1"]
+	mu.Unlock()
+	if rBob.Status != "coalesced" {
+		t.Fatalf("expected Bob's group alert coalesced orthogonally, got %+v", rBob)
+	}
+}

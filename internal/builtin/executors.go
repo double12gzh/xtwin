@@ -6,18 +6,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
-	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -30,9 +33,14 @@ func DefaultExecutors(cfg *config.Config) []sdk.Executor {
 
 // DefaultExecutorsWithTools constructs built-in executors with an optional ToolProvider (e.g. MCP Manager).
 func DefaultExecutorsWithTools(cfg *config.Config, tools sdk.ToolProvider) []sdk.Executor {
+	return DefaultExecutorsWithSessions(cfg, tools, nil)
+}
+
+// DefaultExecutorsWithSessions constructs built-in executors with optional ToolProvider and SessionStore.
+func DefaultExecutorsWithSessions(cfg *config.Config, tools sdk.ToolProvider, sessions SessionStore) []sdk.Executor {
 	return []sdk.Executor{
 		NewEchoExecutor(cfg),
-		NewOpenAIExecutorWithTools(cfg, tools),
+		NewOpenAIExecutorWithSessions(cfg, tools, sessions),
 		NewCLIExecutor(cfg),
 	}
 }
@@ -51,8 +59,20 @@ func NewEchoExecutor(cfg *config.Config) *EchoExecutor {
 	return &EchoExecutor{replyPrefix: prefix}
 }
 
+// Compile-time capability contract assertions.
+var (
+	_ sdk.CapabilityExecutor = (*EchoExecutor)(nil)
+	_ sdk.CapabilityExecutor = (*OpenAIExecutor)(nil)
+	_ sdk.CapabilityExecutor = (*CLIExecutor)(nil)
+)
+
 // Name returns "echo".
 func (e *EchoExecutor) Name() string { return "echo" }
+
+// Capabilities declares the runtime capabilities supported by EchoExecutor.
+func (e *EchoExecutor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{}
+}
 
 // Execute echoes the routed agent and sanitized input back immediately.
 func (e *EchoExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
@@ -79,14 +99,27 @@ func (e *EchoExecutor) Health(_ context.Context) sdk.HealthReport {
 const (
 	maxToolCallRounds = 8
 	maxToolOutputLen  = 16384
+	roleAssistant     = "assistant"
 )
 
 // OpenAIExecutor calls any OpenAI-compatible /chat/completions endpoint
-// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling.
+// (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling,
+// per-thread multi-turn session memory with rolling compaction, and ordered multi-provider failover.
 type OpenAIExecutor struct {
-	cfg    config.ExecutorConfig
-	client *http.Client
-	tools  sdk.ToolProvider
+	cfg            config.ExecutorConfig
+	fullCfg        *config.Config
+	client         *http.Client
+	tools          sdk.ToolProvider
+	sessionsMu     sync.RWMutex
+	sessions       SessionStore
+	auditMu        sync.RWMutex
+	auditStore     store.AuditStore
+	keyLocksMu     sync.Mutex
+	keyLocks       map[string]*sessionKeyLock
+	breakersMu     sync.Mutex
+	breakers       map[string]*providerBreakerState
+	nowFunc        func() time.Time
+	streamThrottle time.Duration
 }
 
 // NewOpenAIExecutor constructs an OpenAIExecutor from workspace configuration.
@@ -96,19 +129,55 @@ func NewOpenAIExecutor(cfg *config.Config) *OpenAIExecutor {
 
 // NewOpenAIExecutorWithTools constructs an OpenAIExecutor wired with a ToolProvider for MCP tool calling.
 func NewOpenAIExecutorWithTools(cfg *config.Config, tools sdk.ToolProvider) *OpenAIExecutor {
+	return NewOpenAIExecutorWithSessions(cfg, tools, nil)
+}
+
+// NewOpenAIExecutorWithSessions constructs an OpenAIExecutor wired with a ToolProvider and SessionStore.
+func NewOpenAIExecutorWithSessions(cfg *config.Config, tools sdk.ToolProvider, sessions SessionStore) *OpenAIExecutor {
 	ec := config.ExecutorConfig{}
 	if cfg != nil {
 		ec = cfg.Executor
 	}
-	return &OpenAIExecutor{
-		cfg:    ec,
-		client: &http.Client{Timeout: ec.TimeoutDuration()},
-		tools:  tools,
+	if store.IsNil(sessions) {
+		sessions = nil
 	}
+	return &OpenAIExecutor{
+		cfg:      ec,
+		fullCfg:  cfg,
+		client:   &http.Client{},
+		tools:    tools,
+		sessions: sessions,
+		keyLocks: make(map[string]*sessionKeyLock),
+		breakers: make(map[string]*providerBreakerState),
+	}
+}
+
+// SetSessionStore configures or replaces the SessionStore used for multi-turn memory.
+func (o *OpenAIExecutor) SetSessionStore(sessions SessionStore) {
+	if o == nil {
+		return
+	}
+	if store.IsNil(sessions) {
+		sessions = nil
+	}
+	o.sessionsMu.Lock()
+	o.sessions = sessions
+	o.sessionsMu.Unlock()
 }
 
 // Name returns "openai".
 func (o *OpenAIExecutor) Name() string { return "openai" }
+
+// Capabilities declares the runtime capabilities supported by OpenAIExecutor.
+func (o *OpenAIExecutor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		SupportsSessions:       true,
+		SupportsStreaming:      o.cfg.ShouldStream(),
+		SupportsToolsAllowlist: true,
+		SupportsSystemPrompt:   true,
+		SupportsUsageMetrics:   true,
+	}
+}
 
 type openAIToolFunction struct {
 	Name        string         `json:"name"`
@@ -141,9 +210,11 @@ type chatMessage struct {
 }
 
 type chatCompletionReq struct {
-	Model    string           `json:"model"`
-	Messages []chatMessage    `json:"messages"`
-	Tools    []openAIToolSpec `json:"tools,omitempty"`
+	Model         string           `json:"model"`
+	Messages      []chatMessage    `json:"messages"`
+	Tools         []openAIToolSpec `json:"tools,omitempty"`
+	Stream        bool             `json:"stream,omitempty"`
+	StreamOptions *streamOptions   `json:"stream_options,omitempty"`
 }
 
 type chatCompletionResp struct {
@@ -151,68 +222,121 @@ type chatCompletionResp struct {
 	Choices []struct {
 		Message chatMessage `json:"message"`
 	} `json:"choices"`
-	Usage struct {
-		PromptTokens             int `json:"prompt_tokens"`
-		CompletionTokens         int `json:"completion_tokens"`
-		TotalTokens              int `json:"total_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		PromptTokensDetails      struct {
-			CachedTokens int `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage chatCompletionUsage `json:"usage"`
 }
 
 // Execute invokes the configured OpenAI-compatible Chat Completions endpoint,
-// automatically executing any MCP tool calls in a bounded multi-turn loop.
+// automatically failing over across configured fallback providers on transient errors
+// and executing any MCP tool calls in a bounded multi-turn loop.
 func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
 	start := time.Now()
-	baseURL := strings.TrimRight(strings.TrimSpace(o.cfg.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = "https://api.openai.com/v1"
-	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = strings.TrimSpace(o.cfg.Model)
-	}
-	if model == "" {
+	providers := o.resolveProviderChain(req)
+	primary := providers[0]
+	if primary.Model == "" {
 		return sdk.DispatchResult{}, errcode.ErrConfigInvalid.WithMsg("executor.model is required when executor.type is openai")
 	}
-
-	apiKey := o.resolveAPIKey()
-	if apiKey == "" && !isLocalEndpoint(baseURL) {
-		envName := o.apiKeyEnvName()
+	if len(providers) == 1 && primary.APIKey == "" && !isLocalEndpoint(primary.BaseURL) {
 		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.
-			WithMsg(fmt.Sprintf("missing API key in env %s", envName)).
-			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", envName))
+			WithMsg(fmt.Sprintf("missing API key in env %s", primary.APIKeyEnv)).
+			WithHint(fmt.Sprintf("export %s in your workspace .env file and retry", primary.APIKeyEnv))
 	}
 
 	ctx = sdk.WithAgentName(ctx, req.AgentName)
-	scopedTools := ScopeToolProvider(o.tools, req.ToolsAllowlist)
+	approvalPatterns := o.resolveRequireApprovalTools(ctx, req.AgentName)
+	scopedTools := ScopeToolProviderWithApproval(o.tools, req.ToolsAllowlist, approvalPatterns, guard.ToolApprovalScopeMeta{
+		AgentName: req.AgentName,
+		Channel:   req.Channel,
+		ThreadID:  req.ThreadID,
+	})
 	toolSpecs := discoverToolSpecs(ctx, scopedTools, req.Tools, req.ToolsAllowlist)
-	msgs := make([]chatMessage, 0, 4)
-	if sp := strings.TrimSpace(req.SystemPrompt); sp != "" {
-		msgs = append(msgs, chatMessage{Role: "system", Content: sp})
-	}
-	msgs = append(msgs, chatMessage{Role: "user", Content: req.RenderedPrompt})
 
-	totalUsage := &sdk.UsageMetrics{}
+	sessions := o.getSessionStore()
+	sessionKey := ""
+	if sessions != nil {
+		sessionKey = BuildOpenAISessionKey(req)
+	}
+	if sessionKey != "" {
+		unlock := o.lockSessionKey(sessionKey)
+		defer unlock()
+	}
+
+	totalUsage := &sdk.UsageMetrics{
+		Model:    primary.Model,
+		Provider: primary.Name,
+	}
+	instructionsHash := resolveInstructionsHash(ctx, req)
+	prep, prepErr := o.prepareSessionMemory(ctx, sessions, sessionKey, req.AgentName, req.RequestID, instructionsHash, primary.BaseURL, primary.APIKey, primary.Model, totalUsage)
+	if prepErr != nil {
+		return sdk.DispatchResult{}, prepErr
+	}
+	msgs := o.buildMessagesWithSession(req, prep.memory)
+	return o.runToolLoop(
+		ctx,
+		req,
+		providers,
+		0,
+		primary,
+		scopedTools,
+		toolSpecs,
+		sessions,
+		sessionKey,
+		prep,
+		instructionsHash,
+		msgs,
+		0,
+		nil,
+		0,
+		totalUsage,
+		start,
+	)
+}
+
+func (o *OpenAIExecutor) runToolLoop(
+	ctx context.Context,
+	req sdk.DispatchRequest,
+	providers []resolvedProvider,
+	activeIdx int,
+	winning resolvedProvider,
+	scopedTools sdk.ToolProvider,
+	toolSpecs []openAIToolSpec,
+	sessions SessionStore,
+	sessionKey string,
+	prep preparedSessionState,
+	instructionsHash string,
+	msgs []chatMessage,
+	startRound int,
+	toolsUsed []string,
+	toolCount int,
+	totalUsage *sdk.UsageMetrics,
+	start time.Time,
+) (sdk.DispatchResult, error) {
+	primary := providers[0]
 	var (
-		lastID    string
-		toolsUsed []string
-		toolCount int
+		allAttempts []providerAttempt
+		lastID      string
 	)
 
-	for round := 0; round < maxToolCallRounds; round++ {
-		parsed, err := o.callCompletion(ctx, baseURL, apiKey, chatCompletionReq{
-			Model:    model,
+	for round := startRound; round < maxToolCallRounds; round++ {
+		reqBody := chatCompletionReq{
+			Model:    winning.Model,
 			Messages: msgs,
 			Tools:    toolSpecs,
+		}
+		parsed, winIdx, attempts, err := o.callCompletionWithFailover(ctx, providers, activeIdx, reqBody, func(status string) {
+			sdk.ReportProgress(ctx, status)
 		})
+		allAttempts = append(allAttempts, attempts...)
 		if err != nil {
+			if len(o.cfg.Fallbacks) > 0 && len(allAttempts) > 0 {
+				o.recordFallbackAudit(ctx, req, primary, providers[winIdx], allAttempts, false, start)
+			}
 			return sdk.DispatchResult{}, err
 		}
+		activeIdx = winIdx
+		winning = providers[winIdx]
 		lastID = parsed.ID
+		totalUsage.Model = winning.Model
+		totalUsage.Provider = winning.Name
 		totalUsage.PromptTokens += parsed.Usage.PromptTokens
 		totalUsage.CompletionTokens += parsed.Usage.CompletionTokens
 		cacheRead := parsed.Usage.PromptTokensDetails.CachedTokens
@@ -231,7 +355,49 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			assistantMsg.Content = StripThinkBlocks(assistantMsg.Content)
 		}
 		if len(assistantMsg.ToolCalls) == 0 || scopedTools == nil {
-			meta := map[string]string{"model": model}
+			finalOutput := strings.TrimSpace(assistantMsg.Content)
+			compacted := false
+			if sessionKey != "" && sessions != nil {
+				var persistErr error
+				compacted, persistErr = o.persistAndCompactSession(
+					ctx, sessions, sessionKey, req, finalOutput, lastID, instructionsHash, winning.BaseURL, winning.APIKey, winning.Model, totalUsage,
+				)
+				if persistErr != nil {
+					return sdk.DispatchResult{}, persistErr
+				}
+			}
+			meta := map[string]string{
+				"model":    winning.Model,
+				"provider": winning.Name,
+			}
+			if activeIdx != 0 || len(allAttempts) > 1 {
+				meta["fallback_used"] = guard.MetaFlagTrue
+				meta["primary_model"] = primary.Model
+				meta["primary_provider"] = primary.Name
+				meta["fallback_attempts"] = fmt.Sprintf("%d", len(allAttempts))
+				if trace := formatFallbackTrace(allAttempts); trace != "" {
+					meta["fallback_trace"] = trace
+				}
+				if reason := lastFailureReason(allAttempts); reason != "" {
+					meta["fallback_reason"] = reason
+				}
+				o.recordFallbackAudit(ctx, req, primary, winning, allAttempts, true, start)
+			}
+			if sessionKey != "" {
+				meta["session_key"] = sessionKey
+				if instructionsHash != "" {
+					meta[sdk.MetaKeyInstructionsHash] = instructionsHash
+				}
+				if prep.rotatedFromID != "" {
+					meta["session_rotated"] = guard.MetaFlagTrue
+				}
+				if prep.expired {
+					meta["session_expired"] = guard.MetaFlagTrue
+				}
+				if compacted {
+					meta["session_compacted"] = guard.MetaFlagTrue
+				}
+			}
 			if toolCount > 0 {
 				meta["tool_calls_count"] = fmt.Sprintf("%d", toolCount)
 				meta["tools_used"] = strings.Join(toolsUsed, ",")
@@ -239,7 +405,7 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			return sdk.DispatchResult{
 				Executor:   o.Name(),
 				AgentName:  req.AgentName,
-				Output:     strings.TrimSpace(assistantMsg.Content),
+				Output:     finalOutput,
 				ExternalID: lastID,
 				Metadata:   meta,
 				Usage:      totalUsage,
@@ -247,22 +413,33 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			}, nil
 		}
 
-		assistantMsg.Role = "assistant"
+		assistantMsg.Role = roleAssistant
 		msgs = append(msgs, assistantMsg)
 
-		for _, tc := range assistantMsg.ToolCalls {
+		for idx, tc := range assistantMsg.ToolCalls {
 			toolCount++
-			toolsUsed = append(toolsUsed, tc.Function.Name)
+			sdk.ReportProgress(ctx, fmt.Sprintf("Round %d: running tool %s", round+1, tc.Function.Name))
 			callRes, callErr := scopedTools.CallTool(ctx, tc.Function.Name, tc.Function.Arguments)
-			toolOut := callRes.Content
-			if callErr != nil {
-				toolOut = "tool error: " + logger.RedactSecrets(callErr.Error())
-			} else if callRes.IsError {
-				toolOut = "tool returned error: " + logger.RedactSecrets(toolOut)
+			var aprErr *guard.ToolApprovalRequiredError
+			if errors.As(callErr, &aprErr) {
+				return o.buildPendingToolApprovalResult(
+					req,
+					msgs,
+					tc,
+					assistantMsg.ToolCalls[idx+1:],
+					round,
+					toolsUsed,
+					toolCount-1,
+					instructionsHash,
+					lastID,
+					winning,
+					totalUsage,
+					aprErr,
+					start,
+				)
 			}
-			if len(toolOut) > maxToolOutputLen {
-				toolOut = truncateUTF8Bytes(toolOut, maxToolOutputLen, "\n...[truncated]")
-			}
+			toolsUsed = append(toolsUsed, tc.Function.Name)
+			toolOut := formatToolCallOutput(callRes, callErr)
 			msgs = append(msgs, chatMessage{
 				Role:       "tool",
 				Name:       tc.Function.Name,
@@ -308,41 +485,31 @@ func discoverToolSpecs(ctx context.Context, tools sdk.ToolProvider, preloaded []
 }
 
 func (o *OpenAIExecutor) callCompletion(ctx context.Context, baseURL, apiKey string, reqBody chatCompletionReq) (chatCompletionResp, error) {
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return chatCompletionResp{}, errcode.ErrInternal.Wrap(err)
+	return o.callCompletionWithTimeout(ctx, baseURL, apiKey, o.cfg.TimeoutDuration(), reqBody)
+}
+
+func (o *OpenAIExecutor) callCompletionWithTimeout(ctx context.Context, baseURL, apiKey string, timeout time.Duration, reqBody chatCompletionReq) (chatCompletionResp, error) {
+	if timeout <= 0 {
+		timeout = o.cfg.TimeoutDuration()
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, o.cfg.TimeoutDuration())
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	endpoint := baseURL + "/chat/completions"
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	resp, err := o.sendCompletionRequest(reqCtx, baseURL, apiKey, reqBody, false)
 	if err != nil {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
-		httpReq.Header.Set(logger.RequestIDHeader, reqID)
-	}
-
-	resp, err := o.client.Do(httpReq)
-	if err != nil {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.
-			WithMsg(fmt.Sprintf("upstream request to %s failed: %s", baseURL, logger.RedactSecrets(err.Error()))).
-			WithHint("verify executor.base_url and network reachability").
-			Wrap(err)
+		return chatCompletionResp{}, err
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := readLimitedBody(resp.Body, 4<<20)
 	if err != nil {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
+		return chatCompletionResp{}, &upstreamCallError{
+			err:       errcode.ErrExecutorFailed.Wrap(err),
+			transient: isTransientTransportError(ctx, err),
+		}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return chatCompletionResp{}, mapUpstreamHTTPError(resp.StatusCode, baseURL, string(raw))
+		return chatCompletionResp{}, mapUpstreamHTTPErrorWithRetry(resp.StatusCode, baseURL, string(raw), resp.Header.Get("Retry-After"), o.now())
 	}
 
 	var parsed chatCompletionResp
@@ -377,11 +544,15 @@ func (o *OpenAIExecutor) Health(_ context.Context) sdk.HealthReport {
 			ActionHint: fmt.Sprintf("set %s in your workspace .env before using executor.type: openai", envName),
 		}
 	}
+	detail := fmt.Sprintf("configured for model=%s base_url=%s", o.cfg.Model, baseURL)
+	if len(o.cfg.Fallbacks) > 0 {
+		detail = fmt.Sprintf("%s (%d fallback(s))", detail, len(o.cfg.Fallbacks))
+	}
 	return sdk.HealthReport{
 		Name:   o.Name(),
 		Kind:   string(sdk.PluginKindExecutor),
 		State:  sdk.HealthHealthy,
-		Detail: fmt.Sprintf("configured for model=%s base_url=%s", o.cfg.Model, baseURL),
+		Detail: detail,
 	}
 }
 
@@ -546,11 +717,38 @@ func isASCIIWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
+// NodeTaskExecutionRequest describes a lockdown-validated CLI invocation delegated to a node host.
+type NodeTaskExecutionRequest struct {
+	NodeName   string
+	TaskID     string
+	RequestID  string
+	Actor      string
+	AgentName  string
+	Executor   string
+	Channel    string
+	ThreadID   string
+	Title      string
+	Command    []string
+	CWD        string
+	Env        []string
+	Stdin      string
+	TimeoutSec int
+}
+
+// NodeTaskRunner executes a detached CLI task on a configured remote or local-socket node host.
+type NodeTaskRunner interface {
+	RunDetached(ctx context.Context, req NodeTaskExecutionRequest) (sdk.DispatchResult, error)
+}
+
 // CLIExecutor wraps any local CLI agent (e.g. claude, codex, gemini, or a custom shell script)
 // by piping the fenced RenderedPrompt to stdin and capturing stdout.
 type CLIExecutor struct {
 	cfg           config.ExecutorConfig
 	workspaceRoot string
+
+	mu         sync.RWMutex
+	lockdown   guard.SubprocessLockdownPolicy
+	nodeRunner NodeTaskRunner
 }
 
 // NewCLIExecutor constructs a CLIExecutor.
@@ -564,6 +762,48 @@ func NewCLIExecutor(cfg *config.Config) *CLIExecutor {
 		ws = strings.TrimSpace(cfg.WorkspaceRoot)
 	}
 	return &CLIExecutor{cfg: ec, workspaceRoot: ws}
+}
+
+// SetEnvAllowlist configures environment variable names permitted to bypass dangerous-env stripping.
+func (c *CLIExecutor) SetEnvAllowlist(keys []string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lockdown.EnvAllowlist = append([]string(nil), keys...)
+	c.mu.Unlock()
+}
+
+// SetLockdownPolicy configures pre-launch sandbox constraints for CLIExecutor.
+func (c *CLIExecutor) SetLockdownPolicy(policy guard.SubprocessLockdownPolicy) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lockdown = policy.Clone()
+	c.mu.Unlock()
+}
+
+func (c *CLIExecutor) getLockdownPolicy() guard.SubprocessLockdownPolicy {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lockdown.Clone()
+}
+
+// SetNodeTaskRunner configures an optional detached node host runner for executor.node_host.
+func (c *CLIExecutor) SetNodeTaskRunner(runner NodeTaskRunner) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.nodeRunner = runner
+	c.mu.Unlock()
+}
+
+func (c *CLIExecutor) getNodeTaskRunner() NodeTaskRunner {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.nodeRunner
 }
 
 func (c *CLIExecutor) resolveCWD(reqCWD string) string {
@@ -582,6 +822,14 @@ func (c *CLIExecutor) resolveCWD(reqCWD string) string {
 // Name returns "cli".
 func (c *CLIExecutor) Name() string { return "cli" }
 
+// Capabilities declares the runtime capabilities supported by CLIExecutor.
+func (c *CLIExecutor) Capabilities() sdk.ExecutorCapabilities {
+	return sdk.ExecutorCapabilities{
+		SupportsCWD:        true,
+		RequiresSubprocess: true,
+	}
+}
+
 // Execute runs the configured local command with RenderedPrompt on stdin.
 func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
 	if len(c.cfg.Command) == 0 || strings.TrimSpace(c.cfg.Command[0]) == "" {
@@ -591,10 +839,35 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	}
 	start := time.Now()
 	effectiveCWD := c.resolveCWD(req.CWD)
-	if effectiveCWD != "" {
-		if err := gitutil.ScanDangerousRepoConfig(effectiveCWD); err != nil {
-			return sdk.DispatchResult{}, err
-		}
+	workerBinDir := strings.TrimSpace(req.Metadata[config.MetaKeyWorkerBinDir])
+	if workerBinDir == "" && c.cfg.Env != nil {
+		workerBinDir = strings.TrimSpace(c.cfg.Env[config.EnvWorkerBinDir])
+	}
+	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
+	policy := c.getLockdownPolicy()
+
+	lockdownRes, lockdownErr := guard.PrepareSubprocessLockdown(guard.SubprocessLockdownSpec{
+		ExecutorName:   c.Name(),
+		CWD:            effectiveCWD,
+		AllowedRoots:   policy.AllowedRoots,
+		ReadOnlyRoots:  policy.ReadOnlyRoots,
+		ReadOnly:       guard.IsReadOnlyDispatch(req.Metadata),
+		ToolsAllowlist: req.ToolsAllowlist,
+		ToolBoundary:   policy.ToolBoundary,
+		BaseEnv:        os.Environ(),
+		ExplicitEnv:    c.cfg.Env,
+		ExtraEnv: []string{
+			"XTWIN_AGENT=" + req.AgentName,
+			"XTWIN_REQUEST_ID=" + req.RequestID,
+			"XTWIN_THREAD_ID=" + req.ThreadID,
+		},
+		EnvAllowlist: policy.EnvAllowlist,
+		StripKeys:    []string{config.EnvOutboxAuthToken},
+		WorkerBinDir: workerBinDir,
+		OutboxToken:  outboxToken,
+	})
+	if lockdownErr != nil {
+		return sdk.DispatchResult{}, lockdownErr
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, c.cfg.TimeoutDuration())
@@ -606,10 +879,6 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	}
 	defer release()
 
-	workerBinDir := strings.TrimSpace(req.Metadata[config.MetaKeyWorkerBinDir])
-	if workerBinDir == "" && c.cfg.Env != nil {
-		workerBinDir = strings.TrimSpace(c.cfg.Env[config.EnvWorkerBinDir])
-	}
 	binPath := c.cfg.Command[0]
 	if workerBinDir != "" && !strings.ContainsAny(binPath, "/\\") {
 		shimCandidate := filepath.Join(workerBinDir, binPath)
@@ -618,23 +887,46 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 		}
 	}
 
-	cmd := exec.CommandContext(runCtx, binPath, c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
-	if effectiveCWD != "" {
-		cmd.Dir = effectiveCWD
-	}
-	env := config.StripEnvVars(gitutil.CleanGitEnv(os.Environ()), config.EnvOutboxAuthToken)
-	env = append(env,
-		"XTWIN_AGENT="+req.AgentName,
-		"XTWIN_REQUEST_ID="+req.RequestID,
-		"XTWIN_THREAD_ID="+req.ThreadID,
-	)
-	for k, v := range c.cfg.Env {
-		if strings.TrimSpace(k) != "" {
-			env = append(env, k+"="+v)
+	if nodeHost := strings.TrimSpace(c.cfg.NodeHost); nodeHost != "" {
+		if runner := c.getNodeTaskRunner(); runner != nil {
+			cmdArgs := make([]string, 0, len(c.cfg.Command))
+			cmdArgs = append(cmdArgs, binPath)
+			cmdArgs = append(cmdArgs, c.cfg.Command[1:]...)
+			timeoutSec := 0
+			if d := c.cfg.TimeoutDuration(); d > 0 {
+				timeoutSec = int(math.Ceil(d.Seconds()))
+			}
+			title := strings.TrimSpace(req.Metadata["title"])
+			if title == "" {
+				title = strings.TrimSpace(req.UntrustedContent)
+			}
+			if title == "" {
+				title = strings.TrimSpace(req.Instruction)
+			}
+			return runner.RunDetached(runCtx, NodeTaskExecutionRequest{
+				NodeName:   nodeHost,
+				TaskID:     strings.TrimSpace(req.Metadata["task_id"]),
+				RequestID:  strings.TrimSpace(req.RequestID),
+				Actor:      strings.TrimSpace(req.Metadata["actor_id"]),
+				AgentName:  strings.TrimSpace(req.AgentName),
+				Executor:   c.Name(),
+				Channel:    strings.TrimSpace(req.Channel),
+				ThreadID:   strings.TrimSpace(req.ThreadID),
+				Title:      title,
+				Command:    cmdArgs,
+				CWD:        lockdownRes.CWD,
+				Env:        append([]string(nil), lockdownRes.Env...),
+				Stdin:      req.RenderedPrompt,
+				TimeoutSec: timeoutSec,
+			})
 		}
 	}
-	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
-	cmd.Env = config.ApplyCommandGuardEnv(env, workerBinDir, outboxToken)
+
+	cmd := exec.CommandContext(runCtx, binPath, c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
+	if lockdownRes.CWD != "" {
+		cmd.Dir = lockdownRes.CWD
+	}
+	cmd.Env = lockdownRes.Env
 	cmd.Stdin = strings.NewReader(req.RenderedPrompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

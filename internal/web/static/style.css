@@ -417,3 +417,95 @@ h3 { margin: 0 0 8px; font-size: 16px; }
   .sidebar { border-right: none; border-bottom: 1px solid var(--border); }
   .nav { flex-direction: row; overflow-x: auto; }
 }
+
+/* Attention Inbox, Why Timeline & Route Dry-Run */
+.inbox-counts { margin-bottom: 12px; }
+.attention-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 10px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.attention-card-high { border-left-color: var(--danger); }
+.attention-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.attention-question {
+  font-weight: 600;
+  color: #fde68a;
+  font-size: 13.5px;
+}
+.attention-detail {
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.attention-inline {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.healthy-fold { padding: 12px 16px; }
+.healthy-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+}
+.healthy-summary::-webkit-details-marker { display: none; }
+.healthy-body { margin-top: 12px; }
+
+.why-step {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.why-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.route-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.route-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  align-items: center;
+}
+.route-quoted-input { flex: 1; }
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.kv-item { font-size: 12.5px; }
+.kv-label { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+
