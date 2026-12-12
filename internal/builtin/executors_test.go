@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -720,5 +721,114 @@ func TestBuiltinExecutorsCapabilitiesContract(t *testing.T) {
 	}
 	if !cliCaps.SupportsTaskBinding() {
 		t.Fatalf("expected CLIExecutor SupportsTaskBinding=true")
+	}
+}
+
+func TestCLIExecutorLockdownEnvAllowlistAndBoundaries(t *testing.T) {
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
+	t.Setenv("NODE_OPTIONS", "--require=/tmp/allowed.js")
+	t.Setenv("PYTHONPATH", "/tmp/allowed-py")
+	t.Setenv("RUBYOPT", "-r/tmp/evil.rb")
+	t.Setenv("PERL5OPT", "-Mevil")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
+	t.Setenv("GIT_EXEC_PATH", "/tmp/evil-git-exec")
+	t.Setenv("BASH_ENV", "/tmp/evil-bash-env")
+	t.Setenv("ENV", "/tmp/evil-sh-env")
+	t.Setenv("ZDOTDIR", "/tmp/evil-zsh")
+
+	wsDir := t.TempDir()
+	ex := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: wsDir,
+		Executor: config.ExecutorConfig{
+			Type:    "cli",
+			Command: []string{"sh", "-c", "printf '%s|%s|%s|%s|%s|%s|%s' \"${LD_PRELOAD:-}\" \"${DYLD_INSERT_LIBRARIES:-}\" \"${NODE_OPTIONS:-}\" \"${PYTHONPATH:-}\" \"${BASH_ENV:-}\" \"${GIT_EXEC_PATH:-}\" \"${SAFE_EXPLICIT:-}\""},
+			Timeout: "5s",
+			Env: map[string]string{
+				"SAFE_EXPLICIT": "explicit-ok",
+				"LD_AUDIT":      "/tmp/evil-audit.so",
+			},
+		},
+	})
+	ex.SetEnvAllowlist([]string{"NODE_OPTIONS", "PYTHONPATH"})
+
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            wsDir,
+		RenderedPrompt: "ping",
+	})
+	if err != nil {
+		t.Fatalf("CLIExecutor lockdown Execute failed: %v", err)
+	}
+	want := "||--require=/tmp/allowed.js|/tmp/allowed-py|||explicit-ok"
+	if res.Output != want {
+		t.Fatalf("unexpected CLIExecutor lockdown env output: got %q want %q", res.Output, want)
+	}
+
+	// Non-existent CWD rejected pre-launch with ErrParamInvalid.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            filepath.Join(wsDir, "does-not-exist"),
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for missing CWD, got %v", err)
+	}
+
+	// Read-only dispatch with mutating tool allowlist rejected pre-launch with ErrGateBlocked.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            wsDir,
+		ToolsAllowlist: []string{"read", "bash"},
+		Metadata:       map[string]string{guard.MetaKeyReadOnly: guard.MetaFlagTrue},
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for read_only mutating tools, got %v", err)
+	}
+
+	// AllowedRoots & ReadOnlyRoots enforced via SetLockdownPolicy.
+	roDir := t.TempDir()
+	outsideDir := t.TempDir()
+	ex.SetLockdownPolicy(guard.SubprocessLockdownPolicy{
+		AllowedRoots:  []string{wsDir, roDir},
+		ReadOnlyRoots: []string{roDir},
+		EnvAllowlist:  []string{"NODE_OPTIONS"},
+	})
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            outsideDir,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for CWD outside AllowedRoots, got %v", err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            roDir,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for mutating execution inside ReadOnlyRoots, got %v", err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            roDir,
+		Metadata:       map[string]string{guard.MetaKeyReadOnly: guard.MetaFlagTrue},
+		RenderedPrompt: "ping",
+	}); err != nil {
+		t.Fatalf("expected ReadOnly=true inside ReadOnlyRoots to succeed, got %v", err)
+	}
+
+	// Dangerous .git/config rejected before spawning subprocess.
+	evilRepo := filepath.Join(wsDir, "evil-repo")
+	if err := os.MkdirAll(filepath.Join(evilRepo, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilRepo, ".git", "config"), []byte("[core]\n\tfsmonitor = /tmp/evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "ops",
+		CWD:            evilRepo,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for dangerous .git/config inside AllowedRoots, got %v", err)
 	}
 }

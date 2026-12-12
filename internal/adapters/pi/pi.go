@@ -28,6 +28,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -94,8 +95,9 @@ type Executor struct {
 	runner            Runner
 	callerTokenMinter CallerTokenMinter
 
-	mu       sync.Mutex
-	keyLocks map[string]*keyLock
+	mu             sync.Mutex
+	keyLocks       map[string]*keyLock
+	lockdownPolicy guard.SubprocessLockdownPolicy
 }
 
 // keyLock is a per-session mutex with a reference count so idle entries can be
@@ -164,6 +166,39 @@ func (e *Executor) SetCallerTokenMinter(fn CallerTokenMinter) {
 	e.mu.Unlock()
 }
 
+// SetEnvAllowlist configures environment variable names permitted to bypass dangerous-env stripping.
+func (e *Executor) SetEnvAllowlist(keys []string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.lockdownPolicy.EnvAllowlist = append([]string(nil), keys...)
+	e.mu.Unlock()
+}
+
+// SetLockdownPolicy configures pre-launch sandbox constraints for the Pi/OMP Executor.
+func (e *Executor) SetLockdownPolicy(policy guard.SubprocessLockdownPolicy) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.lockdownPolicy = policy.Clone()
+	e.mu.Unlock()
+}
+
+func (e *Executor) getLockdownPolicy() guard.SubprocessLockdownPolicy {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lockdownPolicy.Clone()
+}
+
+func (e *Executor) effectiveTools(req sdk.DispatchRequest) []string {
+	if len(req.ToolsAllowlist) > 0 {
+		return req.ToolsAllowlist
+	}
+	return e.cfg.Tools
+}
+
 // ResolvedDialect resolves "auto" into DialectPi or DialectOMP based on cli_bin.
 func (e *Executor) ResolvedDialect() string {
 	switch strings.ToLower(strings.TrimSpace(e.cfg.Dialect)) {
@@ -186,8 +221,27 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	start := time.Now()
 	dialect := e.ResolvedDialect()
 	cwd := e.resolveCWD(req.CWD)
-	if err := gitutil.ScanDangerousRepoConfig(cwd); err != nil {
+	policy := e.getLockdownPolicy()
+	lockdownRes, err := guard.PrepareSubprocessLockdown(guard.SubprocessLockdownSpec{
+		ExecutorName:   dialect,
+		CWD:            cwd,
+		AllowedRoots:   policy.AllowedRoots,
+		ReadOnlyRoots:  policy.ReadOnlyRoots,
+		ReadOnly:       guard.IsReadOnlyDispatch(req.Metadata),
+		ApprovalMode:   e.cfg.ApprovalMode,
+		ToolsAllowlist: e.effectiveTools(req),
+		ExcludeTools:   e.cfg.ExcludeTools,
+		ToolBoundary:   policy.ToolBoundary,
+		BaseEnv:        os.Environ(),
+		ExplicitEnv:    e.cfg.Env,
+		EnvAllowlist:   policy.EnvAllowlist,
+		StripKeys:      piStrippedEnvKeys(),
+	})
+	if err != nil {
 		return sdk.DispatchResult{}, err
+	}
+	if lockdownRes.CWD != "" {
+		cwd = lockdownRes.CWD
 	}
 	mainCheckout := resolveMainCheckout(ctx, cwd, req.Metadata)
 	sessionCWD := firstNonEmpty(mainCheckout, cwd)
@@ -703,63 +757,65 @@ func (e *Executor) buildEnv(req sdk.DispatchRequest) []string {
 	return e.buildEnvWithMainCheckout(req, mc)
 }
 
-func (e *Executor) buildEnvWithMainCheckout(req sdk.DispatchRequest, mainCheckout string) []string {
-	env := config.StripEnvVars(
-		gitutil.CleanGitEnv(os.Environ()),
+func piStrippedEnvKeys() []string {
+	return []string{
 		config.EnvOutboxAuthToken,
 		envCallerToken,
 		envCallerAgent,
 		envTaskID,
 		envMCPTools,
 		envMainCheckout,
-	)
+	}
+}
+
+func (e *Executor) buildEnvWithMainCheckout(req sdk.DispatchRequest, mainCheckout string) []string {
 	agentName := strings.TrimSpace(req.AgentName)
-	env = append(env,
-		"XTWIN_AGENT="+agentName,
-		"XTWIN_REQUEST_ID="+req.RequestID,
+	extra := []string{
+		"XTWIN_AGENT=" + agentName,
+		"XTWIN_REQUEST_ID=" + req.RequestID,
 		"PI_NO_TITLE=1",
-	)
+	}
 	if agentName != "" {
-		env = append(env, envCallerAgent+"="+agentName)
+		extra = append(extra, envCallerAgent+"="+agentName)
 	}
 	taskID := ""
 	if req.Metadata != nil {
 		taskID = strings.TrimSpace(req.Metadata[metaKeyTaskID])
 	}
 	if taskID != "" {
-		env = append(env, envTaskID+"="+taskID)
+		extra = append(extra, envTaskID+"="+taskID)
 	}
 	if ws := strings.TrimSpace(e.workspaceRoot); ws != "" {
-		env = append(env, envWorkspace+"="+ws)
+		extra = append(extra, envWorkspace+"="+ws)
 	}
 	if mc := strings.TrimSpace(mainCheckout); mc != "" {
-		env = append(env, envMainCheckout+"="+mc)
+		extra = append(extra, envMainCheckout+"="+mc)
 	}
 
-	tools := req.ToolsAllowlist
-	if len(tools) == 0 {
-		tools = e.cfg.Tools
-	}
-	_, mcpTools := splitToolsAllowlist(tools)
+	_, mcpTools := splitToolsAllowlist(e.effectiveTools(req))
 	if len(mcpTools) > 0 {
-		env = append(env, envMCPTools+"="+strings.Join(mcpTools, ","))
-	}
-
-	for k, v := range e.cfg.Env {
-		if strings.TrimSpace(k) != "" {
-			env = append(env, k+"="+v)
-		}
+		extra = append(extra, envMCPTools+"="+strings.Join(mcpTools, ","))
 	}
 
 	if agentName != "" {
 		if tok, tokErr := e.mintCallerToken(agentName, taskID); tokErr == nil && tok != "" {
-			env = append(env, envCallerToken+"="+tok)
+			extra = append(extra, envCallerToken+"="+tok)
 		}
 	}
 
+	policy := e.getLockdownPolicy()
 	workerBinDir := firstNonEmpty(req.Metadata[config.MetaKeyWorkerBinDir], e.cfg.Env[config.EnvWorkerBinDir])
 	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
-	return config.ApplyCommandGuardEnv(env, workerBinDir, outboxToken)
+	sanitized, _ := guard.SanitizeSubprocessEnv(guard.SubprocessEnvSpec{
+		BaseEnv:      os.Environ(),
+		ExplicitEnv:  e.cfg.Env,
+		ExtraEnv:     extra,
+		EnvAllowlist: policy.EnvAllowlist,
+		StripKeys:    piStrippedEnvKeys(),
+		WorkerBinDir: workerBinDir,
+		OutboxToken:  outboxToken,
+	})
+	return sanitized
 }
 
 func (e *Executor) mintCallerToken(agentName, taskID string) (string, error) {

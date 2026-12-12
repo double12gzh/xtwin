@@ -13,11 +13,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/double12gzh/xtwin/internal/config"
-	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -572,6 +573,9 @@ func isASCIIWhitespace(b byte) bool {
 type CLIExecutor struct {
 	cfg           config.ExecutorConfig
 	workspaceRoot string
+
+	mu       sync.RWMutex
+	lockdown guard.SubprocessLockdownPolicy
 }
 
 // NewCLIExecutor constructs a CLIExecutor.
@@ -585,6 +589,32 @@ func NewCLIExecutor(cfg *config.Config) *CLIExecutor {
 		ws = strings.TrimSpace(cfg.WorkspaceRoot)
 	}
 	return &CLIExecutor{cfg: ec, workspaceRoot: ws}
+}
+
+// SetEnvAllowlist configures environment variable names permitted to bypass dangerous-env stripping.
+func (c *CLIExecutor) SetEnvAllowlist(keys []string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lockdown.EnvAllowlist = append([]string(nil), keys...)
+	c.mu.Unlock()
+}
+
+// SetLockdownPolicy configures pre-launch sandbox constraints for CLIExecutor.
+func (c *CLIExecutor) SetLockdownPolicy(policy guard.SubprocessLockdownPolicy) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lockdown = policy.Clone()
+	c.mu.Unlock()
+}
+
+func (c *CLIExecutor) getLockdownPolicy() guard.SubprocessLockdownPolicy {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lockdown.Clone()
 }
 
 func (c *CLIExecutor) resolveCWD(reqCWD string) string {
@@ -620,10 +650,35 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	}
 	start := time.Now()
 	effectiveCWD := c.resolveCWD(req.CWD)
-	if effectiveCWD != "" {
-		if err := gitutil.ScanDangerousRepoConfig(effectiveCWD); err != nil {
-			return sdk.DispatchResult{}, err
-		}
+	workerBinDir := strings.TrimSpace(req.Metadata[config.MetaKeyWorkerBinDir])
+	if workerBinDir == "" && c.cfg.Env != nil {
+		workerBinDir = strings.TrimSpace(c.cfg.Env[config.EnvWorkerBinDir])
+	}
+	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
+	policy := c.getLockdownPolicy()
+
+	lockdownRes, lockdownErr := guard.PrepareSubprocessLockdown(guard.SubprocessLockdownSpec{
+		ExecutorName:   c.Name(),
+		CWD:            effectiveCWD,
+		AllowedRoots:   policy.AllowedRoots,
+		ReadOnlyRoots:  policy.ReadOnlyRoots,
+		ReadOnly:       guard.IsReadOnlyDispatch(req.Metadata),
+		ToolsAllowlist: req.ToolsAllowlist,
+		ToolBoundary:   policy.ToolBoundary,
+		BaseEnv:        os.Environ(),
+		ExplicitEnv:    c.cfg.Env,
+		ExtraEnv: []string{
+			"XTWIN_AGENT=" + req.AgentName,
+			"XTWIN_REQUEST_ID=" + req.RequestID,
+			"XTWIN_THREAD_ID=" + req.ThreadID,
+		},
+		EnvAllowlist: policy.EnvAllowlist,
+		StripKeys:    []string{config.EnvOutboxAuthToken},
+		WorkerBinDir: workerBinDir,
+		OutboxToken:  outboxToken,
+	})
+	if lockdownErr != nil {
+		return sdk.DispatchResult{}, lockdownErr
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, c.cfg.TimeoutDuration())
@@ -635,10 +690,6 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	}
 	defer release()
 
-	workerBinDir := strings.TrimSpace(req.Metadata[config.MetaKeyWorkerBinDir])
-	if workerBinDir == "" && c.cfg.Env != nil {
-		workerBinDir = strings.TrimSpace(c.cfg.Env[config.EnvWorkerBinDir])
-	}
 	binPath := c.cfg.Command[0]
 	if workerBinDir != "" && !strings.ContainsAny(binPath, "/\\") {
 		shimCandidate := filepath.Join(workerBinDir, binPath)
@@ -648,22 +699,10 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 	}
 
 	cmd := exec.CommandContext(runCtx, binPath, c.cfg.Command[1:]...) // #nosec G204 -- user-configured CLI runner
-	if effectiveCWD != "" {
-		cmd.Dir = effectiveCWD
+	if lockdownRes.CWD != "" {
+		cmd.Dir = lockdownRes.CWD
 	}
-	env := config.StripEnvVars(gitutil.CleanGitEnv(os.Environ()), config.EnvOutboxAuthToken)
-	env = append(env,
-		"XTWIN_AGENT="+req.AgentName,
-		"XTWIN_REQUEST_ID="+req.RequestID,
-		"XTWIN_THREAD_ID="+req.ThreadID,
-	)
-	for k, v := range c.cfg.Env {
-		if strings.TrimSpace(k) != "" {
-			env = append(env, k+"="+v)
-		}
-	}
-	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
-	cmd.Env = config.ApplyCommandGuardEnv(env, workerBinDir, outboxToken)
+	cmd.Env = lockdownRes.Env
 	cmd.Stdin = strings.NewReader(req.RenderedPrompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -15,6 +15,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -1098,5 +1099,129 @@ func TestPiExecutorCapabilitiesContract(t *testing.T) {
 	}
 	if !caps.SupportsTaskBinding() {
 		t.Fatalf("expected PiExecutor SupportsTaskBinding=true")
+	}
+}
+
+func TestPiExecutorLockdownEnvAllowlistAndBoundaries(t *testing.T) {
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
+	t.Setenv("NODE_OPTIONS", "--require=/tmp/allowed.js")
+	t.Setenv("PYTHONPATH", "/tmp/allowed-py")
+	t.Setenv("RUBYOPT", "-r/tmp/evil.rb")
+	t.Setenv("PERL5OPT", "-Mevil")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
+	t.Setenv("GIT_EXEC_PATH", "/tmp/evil-git-exec")
+	t.Setenv("BASH_ENV", "/tmp/evil-bash-env")
+	t.Setenv("ENV", "/tmp/evil-sh-env")
+	t.Setenv("ZDOTDIR", "/tmp/evil-zsh")
+
+	wsDir := t.TempDir()
+	runner := &stubRunner{
+		stream: `{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}` + "\n" + `{"type":"agent_settled","aborted":false}`,
+	}
+	ex := New(config.PiExecutorConfig{
+		Enabled: true,
+		CLIBin:  "omp",
+		Env: map[string]string{
+			"SAFE_PI_ENV": "yes",
+			"LD_AUDIT":    "/tmp/evil-audit.so",
+		},
+	}, wsDir, nil)
+	ex.runner = runner
+	ex.SetEnvAllowlist([]string{"NODE_OPTIONS", "PYTHONPATH"})
+
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            wsDir,
+		ToolsAllowlist: []string{"read", "grep", "resource__read_chunk"},
+		Metadata:       map[string]string{guard.MetaKeyReadOnly: guard.MetaFlagTrue},
+		RenderedPrompt: "inspect",
+	}); err != nil {
+		t.Fatalf("expected read-only pi Execute to succeed, got %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected 1 runner call, got %d", len(runner.calls))
+	}
+
+	envMap := make(map[string]string, len(runner.calls[0].Env))
+	for _, entry := range runner.calls[0].Env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["NODE_OPTIONS"] != "--require=/tmp/allowed.js" {
+		t.Fatalf("expected allowlisted NODE_OPTIONS preserved, got %q", envMap["NODE_OPTIONS"])
+	}
+	if envMap["PYTHONPATH"] != "/tmp/allowed-py" {
+		t.Fatalf("expected allowlisted PYTHONPATH preserved, got %q", envMap["PYTHONPATH"])
+	}
+	if envMap["SAFE_PI_ENV"] != "yes" {
+		t.Fatalf("expected safe cfg.Env preserved, got %q", envMap["SAFE_PI_ENV"])
+	}
+	for _, blocked := range []string{
+		"LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+		"RUBYOPT", "PERL5OPT", "GIT_CONFIG_GLOBAL", "GIT_EXEC_PATH",
+		"BASH_ENV", "ENV", "ZDOTDIR",
+	} {
+		if _, exists := envMap[blocked]; exists {
+			t.Fatalf("expected dangerous env var %q stripped from pi child env", blocked)
+		}
+	}
+
+	// Read-only dispatch with mutating tool must fail before runner invocation.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            wsDir,
+		ToolsAllowlist: []string{"read", "write"},
+		Metadata:       map[string]string{guard.MetaKeyReadOnly: guard.MetaFlagTrue},
+		RenderedPrompt: "mutate",
+	}); !errors.Is(err, errcode.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for read_only mutating tool in pi, got %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("runner must not be invoked when read_only boundary fails, calls=%d", len(runner.calls))
+	}
+
+	// ToolBoundary and AllowedRoots enforcement.
+	ex.SetLockdownPolicy(guard.SubprocessLockdownPolicy{
+		AllowedRoots: []string{wsDir},
+		ToolBoundary: []string{"read", "grep", "resource__*"},
+		EnvAllowlist: []string{"NODE_OPTIONS"},
+	})
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            wsDir,
+		ToolsAllowlist: []string{"read", "bash"},
+		RenderedPrompt: "run bash",
+	}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for tool exceeding ToolBoundary in pi, got %v", err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            t.TempDir(),
+		ToolsAllowlist: []string{"read"},
+		RenderedPrompt: "escape",
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for CWD escaping AllowedRoots in pi, got %v", err)
+	}
+
+	// Dangerous .git/config inside AllowedRoots still rejected before runner invocation.
+	evilRepo := filepath.Join(wsDir, "evil-repo")
+	if err := os.MkdirAll(filepath.Join(evilRepo, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilRepo, ".git", "config"), []byte("[core]\n\tsshCommand = /tmp/evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "dev",
+		CWD:            evilRepo,
+		ToolsAllowlist: []string{"read"},
+		RenderedPrompt: "check",
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for dangerous .git/config in pi, got %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected runner NOT invoked across all lockdown rejections, calls=%d", len(runner.calls))
 	}
 }
