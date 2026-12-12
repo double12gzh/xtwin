@@ -104,6 +104,16 @@ func (s *Store) QueryAudits(ctx context.Context, filter AuditFilter) ([]AuditEnt
 	return items, s.wrapSQLiteErr(err)
 }
 
+// CountAudits returns the total number of audit_logs matching filter on SQLite.
+func (s *Store) CountAudits(ctx context.Context, filter AuditFilter) (int, error) {
+	db, err := s.openDB()
+	if err != nil {
+		return 0, err
+	}
+	total, err := CountAuditsWithDB(ctx, db, false, filter)
+	return total, s.wrapSQLiteErr(err)
+}
+
 // TraceWhy resolves the full correlated causal timeline for ref on SQLite.
 func (s *Store) TraceWhy(ctx context.Context, ref string) (WhyTrace, error) {
 	db, err := s.openDB()
@@ -114,18 +124,8 @@ func (s *Store) TraceWhy(ctx context.Context, ref string) (WhyTrace, error) {
 	return trace, s.wrapSQLiteErr(err)
 }
 
-// QueryAuditsWithDB executes a parameterized AuditFilter query against SQLite or PostgreSQL.
-func QueryAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditFilter) ([]AuditEntry, error) {
-	if db == nil {
-		return nil, errcode.ErrConfigInvalid.WithMsg("store db is nil")
-	}
-	limit := filter.Limit
-	if limit <= 0 || limit > 500 {
-		limit = 50
-	}
-
-	b := &sqlParamBuilder{isPG: isPG}
-	conds := make([]string, 0, 5)
+func buildAuditFilterWhere(b *sqlParamBuilder, filter AuditFilter) []string {
+	conds := make([]string, 0, 6)
 	if v := strings.TrimSpace(filter.RequestID); v != "" {
 		conds = append(conds, "request_id = "+b.add(v))
 	}
@@ -137,6 +137,9 @@ func QueryAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditF
 	}
 	if v := strings.TrimSpace(filter.Action); v != "" {
 		conds = append(conds, "action = "+b.add(v))
+	}
+	if v := strings.TrimSpace(filter.Status); v != "" {
+		conds = append(conds, "status = "+b.add(v))
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
 		pat := "%" + escapeSQLLike(q) + "%"
@@ -150,6 +153,40 @@ func QueryAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditF
 			p1, p2, p3, p4, p5,
 		))
 	}
+	return conds
+}
+
+// CountAuditsWithDB counts rows matching an AuditFilter against SQLite or PostgreSQL.
+func CountAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditFilter) (int, error) {
+	if db == nil {
+		return 0, errcode.ErrConfigInvalid.WithMsg("store db is nil")
+	}
+	b := &sqlParamBuilder{isPG: isPG}
+	conds := buildAuditFilterWhere(b, filter)
+	// #nosec G202 -- static table name and static WHERE predicates; all values bound via ? / $N placeholders.
+	sqlStr := `SELECT COUNT(*) FROM audit_logs`
+	if len(conds) > 0 {
+		sqlStr += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	var total int
+	if err := db.QueryRowContext(ctx, sqlStr, b.args...).Scan(&total); err != nil {
+		return 0, errcode.ErrInternal.Wrap(err)
+	}
+	return total, nil
+}
+
+// QueryAuditsWithDB executes a parameterized AuditFilter query against SQLite or PostgreSQL.
+func QueryAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditFilter) ([]AuditEntry, error) {
+	if db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("store db is nil")
+	}
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+
+	b := &sqlParamBuilder{isPG: isPG}
+	conds := buildAuditFilterWhere(b, filter)
 
 	// #nosec G202 -- static column names and static SQL operators; all values bound via ? / $N placeholders.
 	sqlStr := `SELECT id, request_id, actor, action, target, status, summary, duration_ms, created_at FROM audit_logs`
@@ -157,6 +194,9 @@ func QueryAuditsWithDB(ctx context.Context, db *sql.DB, isPG bool, filter AuditF
 		sqlStr += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
 	sqlStr += ` ORDER BY created_at DESC, id DESC LIMIT ` + b.add(limit)
+	if filter.Offset > 0 {
+		sqlStr += ` OFFSET ` + b.add(filter.Offset)
+	}
 
 	rows, err := db.QueryContext(ctx, sqlStr, b.args...)
 	if err != nil {

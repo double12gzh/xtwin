@@ -592,6 +592,11 @@ func (s *Store) QueryAudits(ctx context.Context, filter store.AuditFilter) ([]st
 	return store.QueryAuditsWithDB(ctx, s.db, true, filter)
 }
 
+// CountAudits returns the total number of audit_logs matching filter in PostgreSQL.
+func (s *Store) CountAudits(ctx context.Context, filter store.AuditFilter) (int, error) {
+	return store.CountAuditsWithDB(ctx, s.db, true, filter)
+}
+
 // TraceWhy resolves the full correlated causal timeline for ref in PostgreSQL.
 func (s *Store) TraceWhy(ctx context.Context, ref string) (store.WhyTrace, error) {
 	return store.TraceWhyWithDB(ctx, s.db, true, ref)

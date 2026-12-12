@@ -1043,6 +1043,22 @@ func testQueryAuditsAndWhyTrace(ctx context.Context, t *testing.T, repo store.Re
 		t.Fatalf("expected trailing backslash QueryAudits to succeed and match 1 row, got %+v err=%v", backslashHits, err)
 	}
 
+	// Status filter, Offset pagination, and AuditCounter total count.
+	statusHits, err := repo.QueryAudits(ctx, store.AuditFilter{Actor: "ops-lead", Action: "tool.invoke", Status: "ok", Limit: 1, Offset: 1})
+	if err != nil || len(statusHits) != 1 {
+		t.Fatalf("expected offset-paginated QueryAudits with Status=ok to return 1 row, got %+v err=%v", statusHits, err)
+	}
+	allToolHits, err := repo.QueryAudits(ctx, store.AuditFilter{Actor: "ops-lead", Action: "tool.invoke", Status: "ok", Limit: 10})
+	if err != nil || len(allToolHits) != 2 || statusHits[0].ID != allToolHits[1].ID {
+		t.Fatalf("expected second page entry %+v to match allToolHits[1] %+v (err=%v)", statusHits, allToolHits, err)
+	}
+	if counter, ok := repo.(store.AuditCounter); ok {
+		total, cntErr := counter.CountAudits(ctx, store.AuditFilter{Actor: "ops-lead", Action: "tool.invoke", Status: "ok"})
+		if cntErr != nil || total != 2 {
+			t.Fatalf("CountAudits expected 2, got %d err=%v", total, cntErr)
+		}
+	}
+
 	// Deferred event -> replayed task multi-hop TraceWhy correlation by DEF-<id>.
 	defEv, _, err := repo.EnqueueDeferredEvent(ctx, "feishu", "req-def-hop-1", `{"text":"deploy order-api"}`, "gate_paused", time.Hour, 10)
 	if err != nil {

@@ -74,14 +74,16 @@ type SlotStore interface {
 	ReleaseSlot(ctx context.Context, resource, holder string) error
 }
 
-// AuditFilter specifies optional conjunctive filters for QueryAudits.
+// AuditFilter specifies optional conjunctive filters and pagination for QueryAudits / CountAudits.
 type AuditFilter struct {
 	RequestID string
 	Target    string
 	Actor     string
 	Action    string
+	Status    string
 	Query     string
 	Limit     int
+	Offset    int
 }
 
 // AuditStore persists and queries immutable redacted audit log entries.
@@ -89,6 +91,11 @@ type AuditStore interface {
 	RecordAudit(ctx context.Context, entry AuditEntry) error
 	ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
 	QueryAudits(ctx context.Context, filter AuditFilter) ([]AuditEntry, error)
+}
+
+// AuditCounter is an optional capability implemented by stores supporting total count queries for filtered audit pagination.
+type AuditCounter interface {
+	CountAudits(ctx context.Context, filter AuditFilter) (int, error)
 }
 
 // CursorStore tracks monotonic composite watermarks for incremental polling and sync jobs.
