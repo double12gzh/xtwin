@@ -389,7 +389,7 @@ func (o *OpenAIExecutor) runToolLoop(
 					meta[sdk.MetaKeyInstructionsHash] = instructionsHash
 				}
 				if prep.rotatedFromID != "" {
-					meta["session_rotated"] = guard.MetaFlagTrue
+					meta[sdk.MetaKeySessionRotated] = guard.MetaFlagTrue
 				}
 				if prep.expired {
 					meta["session_expired"] = guard.MetaFlagTrue
@@ -399,8 +399,8 @@ func (o *OpenAIExecutor) runToolLoop(
 				}
 			}
 			if toolCount > 0 {
-				meta["tool_calls_count"] = fmt.Sprintf("%d", toolCount)
-				meta["tools_used"] = strings.Join(toolsUsed, ",")
+				meta[sdk.MetaKeyToolCallsCount] = fmt.Sprintf("%d", toolCount)
+				meta[sdk.MetaKeyToolsUsed] = strings.Join(toolsUsed, ",")
 			}
 			return sdk.DispatchResult{
 				Executor:   o.Name(),
@@ -905,9 +905,9 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 			}
 			return runner.RunDetached(runCtx, NodeTaskExecutionRequest{
 				NodeName:   nodeHost,
-				TaskID:     strings.TrimSpace(req.Metadata["task_id"]),
+				TaskID:     strings.TrimSpace(req.Metadata[sdk.MetaKeyTaskID]),
 				RequestID:  strings.TrimSpace(req.RequestID),
-				Actor:      strings.TrimSpace(req.Metadata["actor_id"]),
+				Actor:      strings.TrimSpace(req.Metadata[sdk.MetaKeyActorID]),
 				AgentName:  strings.TrimSpace(req.AgentName),
 				Executor:   c.Name(),
 				Channel:    strings.TrimSpace(req.Channel),

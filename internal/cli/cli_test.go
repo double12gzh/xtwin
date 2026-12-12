@@ -1346,9 +1346,9 @@ channels:
 		Kind:     "action",
 		Text:     "/menu " + radarTok,
 		Metadata: map[string]string{
-			"action":         "menu_select",
-			"menu_intent_id": radarTok,
-			"callback_token": "2002:55",
+			"action":                 "menu_select",
+			sdk.MetaKeyMenuIntentID:  radarTok,
+			sdk.MetaKeyCallbackToken: "2002:55",
 		},
 	}
 	handleServeChannelEvent(ctx, 10*time.Second, eng, tgCh, tgClickEv)

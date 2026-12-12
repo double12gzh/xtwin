@@ -333,7 +333,7 @@ func isMenuInteractionEvent(ev sdk.Event) bool {
 		return true
 	}
 	if ev.Metadata != nil {
-		if strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "" {
+		if strings.TrimSpace(ev.Metadata[sdk.MetaKeyMenuIntentID]) != "" || strings.TrimSpace(ev.Metadata[sdk.MetaKeyIntentID]) != "" {
 			return true
 		}
 	}

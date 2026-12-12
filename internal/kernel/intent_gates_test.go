@@ -364,7 +364,7 @@ func TestT23ZeroExecutorShortCircuitsKBQADecisionAndHelp(t *testing.T) {
 	if err != nil || kbMiss.Status != "ok" || capExec.calls != 1 {
 		t.Fatalf("expected kb_qa code_drift-only miss to escalate to triage executor once, got res=%+v calls=%d err=%v", kbMiss, capExec.calls, err)
 	}
-	if capExec.lastReq.Metadata["intent"] != guard.IntentTriage || capExec.lastReq.Metadata["kb_qa_escalated"] != "true" {
+	if capExec.lastReq.Metadata[guard.MetaKeyIntent] != guard.IntentTriage || capExec.lastReq.Metadata["kb_qa_escalated"] != "true" {
 		t.Fatalf("expected escalated triage metadata, got %#v", capExec.lastReq.Metadata)
 	}
 
@@ -497,7 +497,7 @@ func TestNonDecisionTaskDispatchIgnoresOwnerDecisionNote(t *testing.T) {
 				Action:   sdk.ApprovalActionApprove,
 				ActorID:  "ou_owner",
 				Channel:  "feishu",
-				Metadata: map[string]string{"context_value": "INJECTED_VIA_CONTEXT_VALUE"},
+				Metadata: map[string]string{sdk.MetaKeyContextValue: "INJECTED_VIA_CONTEXT_VALUE"},
 			},
 		},
 		{

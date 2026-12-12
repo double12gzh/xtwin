@@ -158,7 +158,7 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 
 	taskID := ""
 	if meta != nil {
-		taskID = strings.TrimSpace(meta["task_id"])
+		taskID = strings.TrimSpace(meta[sdk.MetaKeyTaskID])
 	}
 	if taskID == "" && e.store != nil {
 		taskTitle := guard.TruncateRunes(guard.NonEmpty(title, "Isolated worktree task"), 96)
@@ -225,8 +225,8 @@ func (e *Engine) prepareAgentIsolatedWorktree(
 		if branchName != "" {
 			meta["worktree_branch"] = branchName
 		}
-		if taskID != "" && meta["task_id"] == "" {
-			meta["task_id"] = taskID
+		if taskID != "" && meta[sdk.MetaKeyTaskID] == "" {
+			meta[sdk.MetaKeyTaskID] = taskID
 		}
 	}
 
@@ -450,9 +450,9 @@ func runIsolatedWorktreeGit(ctx context.Context, cleanEnv []string, combined boo
 func resolveRemoteNodeTarget(agentCfg config.AgentConfig, meta map[string]string) string {
 	if meta != nil {
 		for _, k := range []string{
-			"remote_node",
+			sdk.MetaKeyRemoteNode,
 			"node",
-			sdk.MetaKeyOrchestratorTargetPrefix + "remote_node",
+			sdk.MetaKeyOrchestratorTargetPrefix + sdk.MetaKeyRemoteNode,
 			sdk.MetaKeyOrchestratorTargetPrefix + "node",
 		} {
 			if v := strings.TrimSpace(meta[k]); v != "" {
@@ -461,7 +461,7 @@ func resolveRemoteNodeTarget(agentCfg config.AgentConfig, meta map[string]string
 		}
 	}
 	if agentCfg.OrchestratorTarget != nil {
-		for _, k := range []string{"remote_node", "node"} {
+		for _, k := range []string{sdk.MetaKeyRemoteNode, "node"} {
 			if v := strings.TrimSpace(agentCfg.OrchestratorTarget[k]); v != "" {
 				return v
 			}
@@ -587,7 +587,7 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 
 	taskID := ""
 	if meta != nil {
-		taskID = strings.TrimSpace(meta["task_id"])
+		taskID = strings.TrimSpace(meta[sdk.MetaKeyTaskID])
 	}
 	if taskID == "" && e.store != nil {
 		taskTitle := guard.TruncateRunes(guard.NonEmpty(title, "Remote isolated worktree task"), 96)
@@ -624,12 +624,12 @@ func (e *Engine) prepareRemoteIsolatedWorktree(
 	if meta != nil {
 		meta["worktree"] = wtRes.WorktreePath
 		meta["worktree_branch"] = wtRes.Branch
-		meta["remote_node"] = remoteNodeName
+		meta[sdk.MetaKeyRemoteNode] = remoteNodeName
 		if remoteRepo != "" {
 			meta[sdk.MetaKeyMainCheckout] = remoteRepo
 		}
-		if taskID != "" && meta["task_id"] == "" {
-			meta["task_id"] = taskID
+		if taskID != "" && meta[sdk.MetaKeyTaskID] == "" {
+			meta[sdk.MetaKeyTaskID] = taskID
 		}
 	}
 

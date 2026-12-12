@@ -409,7 +409,7 @@ func (c *Container) NewEngine() *kernel.Engine {
 				Kind:      "trigger",
 				Text:      text,
 				Metadata: map[string]string{
-					"task_id":            receipt.TaskID,
+					sdk.MetaKeyTaskID:    receipt.TaskID,
 					"handoff_receipt_id": receipt.ReceiptID,
 					"from_agent":         receipt.FromAgent,
 					"to_agent":           receipt.ToAgent,

@@ -165,8 +165,8 @@ func TestMenuPaginationAndOpaqueIntentHandles(t *testing.T) {
 		Kind:     "card",
 		Text:     "next",
 		Metadata: map[string]string{
-			"menu_intent_id": page2Token,
-			"page":           "99",
+			sdk.MetaKeyMenuIntentID: page2Token,
+			"page":                  "99",
 		},
 	})
 	if err != nil || !strings.Contains(resCard2.Reply, "2/2") {
@@ -181,8 +181,8 @@ func TestMenuPaginationAndOpaqueIntentHandles(t *testing.T) {
 		ThreadID: "cid_1",
 		Kind:     "action",
 		Metadata: map[string]string{
-			"menu_intent_id": gateAutoToken,
-			"gate_mode":      "ALL_MANUAL",
+			sdk.MetaKeyMenuIntentID: gateAutoToken,
+			"gate_mode":             "ALL_MANUAL",
 		},
 	}); err != nil {
 		t.Fatalf("gateAutoToken callback failed: %v", err)
@@ -200,7 +200,7 @@ func TestMenuPaginationAndOpaqueIntentHandles(t *testing.T) {
 		ThreadID: "cid_1",
 		Kind:     "card",
 		Metadata: map[string]string{
-			"menu_intent_id": radarOffToken,
+			sdk.MetaKeyMenuIntentID: radarOffToken,
 		},
 	}); err != nil {
 		t.Fatalf("radarOffToken callback failed: %v", err)
@@ -218,8 +218,8 @@ func TestMenuPaginationAndOpaqueIntentHandles(t *testing.T) {
 		ThreadID: "cid_1",
 		Kind:     "card",
 		Metadata: map[string]string{
-			"menu_intent_id": approveFirstToken,
-			"approval_id":    secondAprID,
+			sdk.MetaKeyMenuIntentID: approveFirstToken,
+			sdk.MetaKeyApprovalID:   secondAprID,
 		},
 	}); err != nil {
 		t.Fatalf("approveFirstToken callback failed: %v", err)
@@ -654,7 +654,7 @@ func TestMenuExpiredAndPostRestartRecoveryAndRedactedCallbackError(t *testing.T)
 		ThreadID: "dm:u_owner",
 		Kind:     "card",
 		Metadata: map[string]string{
-			"menu_intent_id": "mnu_deadbeef1234",
+			sdk.MetaKeyMenuIntentID: "mnu_deadbeef1234",
 		},
 	})
 	if !errors.Is(expErr, errcode.ErrParamInvalid) {
@@ -676,7 +676,7 @@ func TestMenuExpiredAndPostRestartRecoveryAndRedactedCallbackError(t *testing.T)
 		ThreadID: "dm:u_owner",
 		Kind:     "card",
 		Metadata: map[string]string{
-			"menu_intent_id": refreshTok,
+			sdk.MetaKeyMenuIntentID: refreshTok,
 		},
 	})
 	if reloadErr != nil || resReloaded.MenuCard == nil || !strings.Contains(resReloaded.MenuCard.Title, "Control Menu") {
@@ -696,7 +696,7 @@ func TestMenuExpiredAndPostRestartRecoveryAndRedactedCallbackError(t *testing.T)
 		ThreadID: "dm:u_owner",
 		Kind:     "card",
 		Metadata: map[string]string{
-			"menu_intent_id": badTok,
+			sdk.MetaKeyMenuIntentID: badTok,
 		},
 	})
 	if failErr == nil || resFail.MenuCard == nil {
@@ -784,7 +784,7 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 
 	prevRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-prev-apr", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": previewAprTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: previewAprTok},
 	})
 	if err != nil || prevRes.MenuCard == nil || prevRes.MenuCard.InputField == nil || prevRes.MenuCard.InputField.DefaultValue != "initial proposed draft" {
 		t.Fatalf("expected approval preview with prefilled InputField, got %+v err=%v", prevRes.MenuCard, err)
@@ -802,8 +802,8 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	if _, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-confirm-apr", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
 		Metadata: map[string]string{
-			"menu_intent_id":     confirmSendTok,
-			"edited_draft_reply": "edited inline reply via A2UI TextField",
+			sdk.MetaKeyMenuIntentID:     confirmSendTok,
+			sdk.MetaKeyEditedDraftReply: "edited inline reply via A2UI TextField",
 		},
 	}); err != nil {
 		t.Fatalf("confirm send failed: %v", err)
@@ -818,7 +818,7 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	// 2. Schedules subpage -> Preview -> Confirm Cancel!
 	schedRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-sched-list", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": schedulesTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: schedulesTok},
 	})
 	if err != nil || schedRes.MenuCard == nil || !strings.Contains(schedRes.MenuCard.Markdown, sched.ID) {
 		t.Fatalf("expected schedule %s listed on Schedules subpage, got %+v err=%v", sched.ID, schedRes.MenuCard, err)
@@ -834,7 +834,7 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	}
 	schedPrevRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-sched-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": cancelPrevTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: cancelPrevTok},
 	})
 	if err != nil || schedPrevRes.MenuCard == nil {
 		t.Fatalf("schedule cancel preview failed: %v", err)
@@ -850,7 +850,7 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	}
 	if _, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-sched-confirm", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": cancelConfirmTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: cancelConfirmTok},
 	}); err != nil {
 		t.Fatalf("schedule cancel confirm failed: %v", err)
 	}
@@ -862,7 +862,7 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	// 3. Controls & Agents subpage -> 3-state Gate (AUTO_LOW_RISK) & per-agent observe/active toggle!
 	ctrlRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-ctrl", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": controlsTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: controlsTok},
 	})
 	if err != nil || ctrlRes.MenuCard == nil {
 		t.Fatalf("controls subpage failed: %v", err)
@@ -882,14 +882,14 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	// Step 1 -> Step 2 for Gate AUTO_LOW_RISK
 	gPrev, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-g-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": gateLowTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: gateLowTok},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-g-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": gPrev.MenuCard.Buttons[0].IntentID},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: gPrev.MenuCard.Buttons[0].IntentID},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -901,14 +901,14 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	// Step 1 -> Step 2 for assistant -> observe
 	aPrev, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-a-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": agentObsTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: agentObsTok},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	aConfRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-a-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": aPrev.MenuCard.Buttons[0].IntentID},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: aPrev.MenuCard.Buttons[0].IntentID},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -936,11 +936,11 @@ func TestMenuExpandedFlowsPreviewConfirmSchedulesControlsAndAgentModes(t *testin
 	}
 	aPrev2, _ := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-a2-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": agentActTok},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: agentActTok},
 	})
 	if _, err := eng.HandleEvent(ctx, sdk.Event{
 		ID: "ev-exp-a2-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
-		Metadata: map[string]string{"menu_intent_id": aPrev2.MenuCard.Buttons[0].IntentID},
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: aPrev2.MenuCard.Buttons[0].IntentID},
 	}); err != nil {
 		t.Fatal(err)
 	}

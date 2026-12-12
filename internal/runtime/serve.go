@@ -515,7 +515,7 @@ func HandleServeChannelEventWithProgressInterval(
 	hCtx = kernel.WithSourceChannel(hCtx, channel)
 	ev.Metadata = execrt.SanitizeInboundMetadata(ev.Metadata)
 	hCtx = eng.AttachSubprocessContext(hCtx, ev)
-	if ev.Kind == "action" && ev.Metadata[sdk.MetaKeyApprovalID] != "" && ev.Metadata["menu_intent_id"] == "" && ev.Metadata["intent_id"] == "" {
+	if ev.Kind == "action" && ev.Metadata[sdk.MetaKeyApprovalID] != "" && ev.Metadata[sdk.MetaKeyMenuIntentID] == "" && ev.Metadata[sdk.MetaKeyIntentID] == "" {
 		HandleInboundAction(hCtx, eng, channel, ev)
 		return
 	}
@@ -685,7 +685,7 @@ func DeliverServeMenuCard(ctx context.Context, channel sdk.ServeableChannel, ev 
 		menuMeta["menu_revision"] = strconv.FormatUint(view.Revision, 10)
 	}
 	if buttonsJSON := view.ButtonsPayloadJSON(); buttonsJSON != "" {
-		menuMeta["menu_buttons_json"] = buttonsJSON
+		menuMeta[sdk.MetaKeyMenuButtonsJSON] = buttonsJSON
 	}
 	if view.InputField != nil && strings.TrimSpace(view.InputField.Label) != "" {
 		menuMeta["menu_input_label"] = strings.TrimSpace(view.InputField.Label)
@@ -695,8 +695,8 @@ func DeliverServeMenuCard(ctx context.Context, channel sdk.ServeableChannel, ev 
 		}
 	}
 	if ev.Metadata != nil {
-		if explicit := strings.TrimSpace(ev.Metadata["existing_message_id"]); explicit != "" {
-			menuMeta["existing_message_id"] = explicit
+		if explicit := strings.TrimSpace(ev.Metadata[sdk.MetaKeyExistingMessageID]); explicit != "" {
+			menuMeta[sdk.MetaKeyExistingMessageID] = explicit
 		}
 		if v := strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]); v != "" {
 			menuMeta[sdk.MetaKeyChatType] = v
@@ -725,9 +725,9 @@ func HandleInboundAction(ctx context.Context, eng *kernel.Engine, ch sdk.Serveab
 	meta := execrt.SanitizeInboundMetadata(ev.Metadata)
 	editedReply := ""
 	if ev.Metadata != nil {
-		editedReply = strings.TrimSpace(ev.Metadata["edited_draft_reply"])
+		editedReply = strings.TrimSpace(ev.Metadata[sdk.MetaKeyEditedDraftReply])
 		if editedReply == "" {
-			editedReply = strings.TrimSpace(ev.Metadata["context_value"])
+			editedReply = strings.TrimSpace(ev.Metadata[sdk.MetaKeyContextValue])
 		}
 	}
 	act := sdk.ActionEvent{
@@ -791,7 +791,7 @@ func replyMeta(ev sdk.Event) map[string]string {
 	if ev.Metadata == nil {
 		return m
 	}
-	if v := ev.Metadata["message_id"]; v != "" {
+	if v := ev.Metadata[sdk.MetaKeyMessageID]; v != "" {
 		m[sdk.MetaKeyReplyTo] = v
 	}
 	for _, key := range []string{"sender_open_dingtalk_id", "conversation_id", "event_type", "chat_type"} {

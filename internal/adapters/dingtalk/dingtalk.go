@@ -42,7 +42,6 @@ const (
 	menuCommandPrefix      = "/menu"
 	eventTypeCardAction    = "user_card_action_triggered"
 	metaKeyConversationID  = "conversation_id"
-	metaKeyMessageID       = "message_id"
 	metaKeySenderOpenID    = "sender_open_dingtalk_id"
 	metaKeySenderUserID    = "sender_user_id"
 	metaKeyEventType       = "event_type"
@@ -680,19 +679,19 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	}
 	if c.isSelfEcho(raw, ev) {
 		if ev.Metadata != nil {
-			if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+			if msgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); msgID != "" {
 				c.recordStreamSeenMessageID(msgID)
 			}
 		}
 		logger.Debug(ctx, "ignoring dingtalk self-echo event",
 			zap.String("event_id", ev.ID),
-			zap.String(metaKeyMessageID, ev.Metadata[metaKeyMessageID]),
+			zap.String("message_id", ev.Metadata[sdk.MetaKeyMessageID]),
 		)
 		return sdk.Event{}, false
 	}
 	if c.shouldDropExternalDirectMessage(raw, ev) {
 		if ev.Metadata != nil {
-			if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+			if msgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); msgID != "" {
 				c.recordStreamSeenMessageID(msgID)
 			}
 		}
@@ -719,11 +718,11 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 		ev.RequestID = reqID
 	}
 	if ev.Metadata != nil {
-		if msgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID]); msgID != "" {
+		if msgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); msgID != "" {
 			if c.hasPollClaimedMessageID(msgID) {
 				logger.Debug(ctx, "ignoring dingtalk stream event already handled by poller",
 					zap.String("event_id", ev.ID),
-					zap.String(metaKeyMessageID, msgID),
+					zap.String("message_id", msgID),
 				)
 				return sdk.Event{}, false
 			}

@@ -91,7 +91,7 @@ type RouteResult struct {
 func (r RouteResult) DispatchMetadata() map[string]string {
 	out := make(map[string]string)
 	if r.Intent != "" {
-		out["intent"] = r.Intent
+		out[guard.MetaKeyIntent] = r.Intent
 	}
 	if r.StopBoundary != "" {
 		out[guard.MetaKeyStopBoundary] = r.StopBoundary
@@ -107,7 +107,7 @@ func (r RouteResult) DispatchMetadata() map[string]string {
 		out[guard.MetaKeyCodeFixPolicyReason] = r.PolicyReason
 	}
 	if r.ResolvedEnv != "" {
-		out["resolved_env"] = r.ResolvedEnv
+		out[guard.MetaKeyResolvedEnv] = r.ResolvedEnv
 	}
 	if r.AutoReply != nil {
 		if *r.AutoReply {
@@ -1011,7 +1011,7 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 	}
 
 	if ev.Metadata != nil {
-		if menuTok := guard.NonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); menuTok != "" {
+		if menuTok := guard.NonEmpty(ev.Metadata[sdk.MetaKeyMenuIntentID], ev.Metadata[sdk.MetaKeyIntentID]); menuTok != "" {
 			return RouteResult{
 				Mode:         RouteModeControl,
 				Action:       ActionMenu,

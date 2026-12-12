@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 
@@ -42,13 +43,18 @@ const (
 type ctxRequestIDKey struct{}
 
 const (
-	maxRedactDepth = 16
-	redactedMask   = "***"
-	bearerKeyword  = "bearer"
+	maxRedactDepth           = 16
+	redactedMask             = "***"
+	redactedPrivateKeyMarker = "[REDACTED_PRIVATE_KEY]"
+	bearerKeyword            = "bearer"
+	pemBeginPrefix           = "-----BEGIN "
+	pemPrivateKeyHint        = "PRIVATE KEY-----"
 )
 
 var (
 	initialized atomic.Bool
+
+	rePEMPrivateKeyBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 
 	// secretKeys lists recognized secret key names (longest first so prefix matching prefers specific keys).
 	secretKeys = []string{
@@ -193,6 +199,23 @@ func isWordChar(b byte) bool {
 
 func isUpperAlnum(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isURLSchemeChar(b byte) bool {
+	return isASCIILetter(b) || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'
+}
+
+func isURLWhitespace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\f', '\v':
+		return true
+	default:
+		return false
+	}
 }
 
 func isOpenAIKeyChar(b byte) bool {
@@ -366,6 +389,9 @@ func redactNonJSON(raw string, depth int) string {
 	n := len(raw)
 	lastCopied := 0
 	failedJSONBudget := max(n*4, 4096)
+	hasPEM := strings.Contains(raw, pemPrivateKeyHint)
+	hasURL := strings.Contains(raw, "://")
+	urlCheckMinI := 0
 
 	for i := 0; i < n; {
 		b := raw[i]
@@ -407,6 +433,30 @@ func redactNonJSON(raw string, depth int) string {
 					}
 				}
 				i = closeEnd
+				continue
+			}
+		}
+
+		if hasPEM && b == '-' && strings.HasPrefix(raw[i:], pemBeginPrefix) {
+			if loc := rePEMPrivateKeyBlock.FindStringIndex(raw[i:]); len(loc) == 2 && loc[0] == 0 {
+				out.WriteString(raw[lastCopied:i])
+				out.WriteString(redactedPrivateKeyMarker)
+				lastCopied = i + loc[1]
+				i += loc[1]
+				continue
+			}
+		}
+
+		if hasURL && i >= urlCheckMinI && isASCIILetter(b) {
+			repl, end, nextMinI, ok := scanURLUserInfoSecret(raw, i)
+			if nextMinI > urlCheckMinI {
+				urlCheckMinI = nextMinI
+			}
+			if ok {
+				out.WriteString(raw[lastCopied:i])
+				out.WriteString(repl)
+				lastCopied = end
+				i = end
 				continue
 			}
 		}
@@ -585,6 +635,11 @@ func scanSecretValue(raw string, valPos int) (nextI, replStart, replEnd int, rep
 	if qPos >= n || isUnquotedKVStop(raw[qPos]) {
 		return qPos, 0, 0, "", false
 	}
+	if strings.HasPrefix(raw[qPos:], pemBeginPrefix) {
+		if loc := rePEMPrivateKeyBlock.FindStringIndex(raw[qPos:]); len(loc) == 2 && loc[0] == 0 {
+			return qPos + loc[1], qPos, qPos + loc[1], redactedPrivateKeyMarker, true
+		}
+	}
 	end := qPos
 	for end < n && !isUnquotedKVStop(raw[end]) {
 		end++
@@ -648,6 +703,7 @@ type prefixedTokenRule struct {
 
 var prefixedTokenRules = []prefixedTokenRule{
 	{prefix: "sk-", minSuffix: 8, allowDash: true},
+	{prefix: "glpat-", minSuffix: 8, allowDash: true},
 	{prefix: "github_pat_", minSuffix: 6},
 	{prefix: "ghp_", minSuffix: 6},
 	{prefix: "gho_", minSuffix: 6},
@@ -657,6 +713,37 @@ var prefixedTokenRules = []prefixedTokenRule{
 	{prefix: "xoxb-", minSuffix: 6, allowDash: true},
 	{prefix: "xoxp-", minSuffix: 6, allowDash: true},
 	{prefix: "AKIA", minSuffix: 8, upperAlnumOnly: true, requireEndBound: true},
+}
+
+func scanURLUserInfoSecret(raw string, i int) (repl string, end, nextMinI int, ok bool) {
+	n := len(raw)
+	if i >= n || !isASCIILetter(raw[i]) {
+		return "", 0, i + 1, false
+	}
+	j := i + 1
+	for j < n && isURLSchemeChar(raw[j]) {
+		j++
+	}
+	if !strings.HasPrefix(raw[j:], "://") {
+		return "", 0, j + 1, false
+	}
+	userStart := j + 3
+	k := userStart
+	for k < n && raw[k] != '/' && !isURLWhitespace(raw[k]) && raw[k] != ':' && raw[k] != '@' {
+		k++
+	}
+	if k >= n || raw[k] != ':' {
+		return "", 0, userStart, false
+	}
+	passStart := k + 1
+	m := passStart
+	for m < n && raw[m] != '/' && !isURLWhitespace(raw[m]) && raw[m] != '@' {
+		m++
+	}
+	if m == passStart || m >= n || raw[m] != '@' {
+		return "", 0, userStart, false
+	}
+	return raw[i:k] + ":" + redactedMask + "@", m + 1, m + 1, true
 }
 
 func scanPrefixedSecretToken(raw string, i int) (string, int, bool) {

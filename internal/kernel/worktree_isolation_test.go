@@ -217,7 +217,7 @@ func TestAgentIsolateWorktreeRejectsSymlinkAndReusesPreExistingBranch(t *testing
 		Channel:  "cli",
 		ActorID:  "u_dev",
 		Text:     "/dev run on symlink",
-		Metadata: map[string]string{"task_id": taskSym.ID},
+		Metadata: map[string]string{sdk.MetaKeyTaskID: taskSym.ID},
 	})
 	if !errors.Is(symErr, errcode.ErrSecurityHighRisk) {
 		t.Fatalf("expected ErrSecurityHighRisk on symlinked .worktrees/%s, got %v", taskSym.ID, symErr)
@@ -236,7 +236,7 @@ func TestAgentIsolateWorktreeRejectsSymlinkAndReusesPreExistingBranch(t *testing
 		Channel:  "cli",
 		ActorID:  "u_dev",
 		Text:     "/dev retry task after crash",
-		Metadata: map[string]string{"task_id": taskRecover.ID},
+		Metadata: map[string]string{sdk.MetaKeyTaskID: taskRecover.ID},
 	}); recErr != nil {
 		t.Fatalf("expected pre-existing branch %s to recover cleanly, got %v", recoverBranch, recErr)
 	}
@@ -457,7 +457,7 @@ func TestAgentIsolateWorktreeRemoteNodeDualRootHooks(t *testing.T) {
 				Executor:           "wt-exec",
 				CWD:                repoDir,
 				IsolateWorktree:    true,
-				OrchestratorTarget: map[string]string{"remote_node": "build-1"},
+				OrchestratorTarget: map[string]string{sdk.MetaKeyRemoteNode: "build-1"},
 			},
 		},
 		Executor: config.ExecutorConfig{Type: "wt-exec", RenderMode: "markdown"},

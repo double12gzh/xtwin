@@ -67,13 +67,7 @@ func ShiftTimestampByPause(raw string, pauseStart, resumeAt time.Time, secondAli
 }
 
 func isTerminalPauseTaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case TaskStatusClosed, TaskStatusMerged, TaskStatusExpired,
-		ScheduledActionStatusCancelled, "canceled", "done", ScheduledActionStatusFailed:
-		return true
-	default:
-		return false
-	}
+	return IsTerminalTaskStatus(status)
 }
 
 // SetPausedAt toggles the global emergency pause flag using timestamp at, recording paused_at on

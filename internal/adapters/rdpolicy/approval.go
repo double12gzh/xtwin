@@ -217,10 +217,10 @@ func (h *ApprovalHandler) executeDraftHandoff(
 		return sdk.ActionOutcome{}, err
 	}
 
-	taskID := strings.TrimSpace(guard.NonEmpty(apr.TaskID, apr.Metadata["task_id"]))
-	externalID := strings.TrimSpace(apr.Metadata["external_id"])
+	taskID := strings.TrimSpace(guard.NonEmpty(apr.TaskID, apr.Metadata[sdk.MetaKeyTaskID]))
+	externalID := strings.TrimSpace(apr.Metadata[sdk.MetaKeyExternalID])
 	coordFallback := host.CoordinatorAgent(apr.TargetAgent)
-	toAgent := strings.TrimSpace(guard.NonEmpty(act.Metadata["to_agent"], guard.NonEmpty(apr.Metadata["handoff_target"], coordFallback)))
+	toAgent := strings.TrimSpace(guard.NonEmpty(act.Metadata["to_agent"], guard.NonEmpty(apr.Metadata[sdk.MetaKeyHandoffTarget], coordFallback)))
 	summary := strings.TrimSpace(guard.NonEmpty(act.EditedDraftReply, guard.NonEmpty(apr.DraftReply, apr.Subject)))
 
 	handoffReq := sdk.HandoffRequest{
@@ -238,14 +238,14 @@ func (h *ApprovalHandler) executeDraftHandoff(
 		handoffReq.Metadata = make(map[string]string, 3)
 	}
 	handoffReq.Metadata["executor"] = strings.TrimSpace(apr.Metadata["executor"])
-	handoffReq.Metadata["actor_id"] = strings.TrimSpace(act.ActorID)
+	handoffReq.Metadata[sdk.MetaKeyActorID] = strings.TrimSpace(act.ActorID)
 
 	var hRes sdk.HandoffResult
 	idemKey := approvalKeyPrefix + apr.ID + ":handoff:" + apr.TargetFingerprint
 	effPayload := map[string]string{
 		sdk.MetaKeyApprovalID: apr.ID,
-		"task_id":             taskID,
-		"external_id":         externalID,
+		sdk.MetaKeyTaskID:     taskID,
+		sdk.MetaKeyExternalID: externalID,
 		"to_agent":            toAgent,
 	}
 	cachedJSON, cached, _, execErr := host.RunOutbox(ctx, "approval.handoff_task", idemKey, effPayload, func(runCtx context.Context) (string, error) {
@@ -295,12 +295,12 @@ func (h *ApprovalHandler) executeApprovalFollowup(
 	wake := !strings.EqualFold(strings.TrimSpace(act.Metadata["wake"]), "false")
 	meta := cloneMeta(apr.Metadata)
 	meta["executor"] = strings.TrimSpace(apr.Metadata["executor"])
-	meta["actor_id"] = strings.TrimSpace(act.ActorID)
+	meta[sdk.MetaKeyActorID] = strings.TrimSpace(act.ActorID)
 
 	fRes, err := host.AppendFollowup(ctx, sdk.FollowupRequest{
 		RequestID:  logger.RequestIDFromContext(ctx),
-		TaskID:     strings.TrimSpace(guard.NonEmpty(apr.TaskID, apr.Metadata["task_id"])),
-		ExternalID: strings.TrimSpace(apr.Metadata["external_id"]),
+		TaskID:     strings.TrimSpace(guard.NonEmpty(apr.TaskID, apr.Metadata[sdk.MetaKeyTaskID])),
+		ExternalID: strings.TrimSpace(apr.Metadata[sdk.MetaKeyExternalID]),
 		AgentName:  apr.TargetAgent,
 		Channel:    apr.Channel,
 		ThreadID:   guard.NonEmpty(apr.SourceChatID, apr.ThreadID),

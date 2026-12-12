@@ -273,7 +273,7 @@ func (c *Channel) StartProgress(ctx context.Context, ev sdk.Event, agentName, su
 	}
 	replyTo := ""
 	if ev.Metadata != nil {
-		replyTo = strings.TrimSpace(ev.Metadata["message_id"])
+		replyTo = strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID])
 	}
 	if replyTo == "" {
 		return "", nil
@@ -477,7 +477,7 @@ func (c *Channel) enrichGroupContextWindow(ctx context.Context, ev sdk.Event) sd
 		hasTS bool
 		line  string
 	}
-	curMsgID := strings.TrimSpace(ev.Metadata["message_id"])
+	curMsgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID])
 	entries := make([]windowLine, 0, len(items))
 	for _, item := range items {
 		msgID, _ := item["message_id"].(string)

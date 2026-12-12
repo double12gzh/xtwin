@@ -25,7 +25,7 @@ import (
 func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
 
-	if meta["awaiting_clue_resumed"] == guard.MetaFlagTrue || meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue {
+	if meta[guard.MetaKeyAwaitingClueResumed] == guard.MetaFlagTrue || meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue {
 		return nil
 	}
 
@@ -114,7 +114,7 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 		return e.handleMissingClueGate(ctx, p, verdict, utteranceOnly, quoted)
 	}
 
-	meta["intent"] = verdict.Intent
+	meta[guard.MetaKeyIntent] = verdict.Intent
 	if verdict.EvidenceStatus != "" {
 		meta["evidence_status"] = verdict.EvidenceStatus
 	}
@@ -306,12 +306,12 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 
 	decisionMeta := cloneMap(meta)
-	decisionMeta["intent"] = guard.IntentDecision
+	decisionMeta[guard.MetaKeyIntent] = guard.IntentDecision
 	if sourceKind != "" {
-		decisionMeta["source_kind"] = sourceKind
+		decisionMeta[sdk.MetaKeySourceKind] = sourceKind
 	}
 	if strings.TrimSpace(ev.ThreadID) != "" {
-		decisionMeta["source_chat_id"] = ev.ThreadID
+		decisionMeta[sdk.MetaKeySourceChatID] = ev.ThreadID
 	}
 	if msgID := strings.TrimSpace(meta[sdk.MetaKeyMessageID]); msgID != "" {
 		decisionMeta["source_message_id"] = msgID
@@ -396,11 +396,11 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 	}
 	confirmURL := e.MintActionConfirmURL(*apr)
 	cardMeta := map[string]string{
-		"decision_gate":  guard.MetaFlagTrue,
-		"source_kind":    payload.SourceKind,
-		"source_chat_id": payload.SourceChatID,
-		"original_text":  payload.OriginalText,
-		"question":       payload.Question,
+		"decision_gate":         guard.MetaFlagTrue,
+		sdk.MetaKeySourceKind:   payload.SourceKind,
+		sdk.MetaKeySourceChatID: payload.SourceChatID,
+		"original_text":         payload.OriginalText,
+		"question":              payload.Question,
 	}
 	if payload.SourceURL != "" {
 		cardMeta[sdk.MetaKeySourceURL] = payload.SourceURL
@@ -529,7 +529,7 @@ func (e *Engine) handleKBQAShortCircuit(ctx context.Context, p *dispatchPipeline
 	}
 
 	// KB miss (or only code_drift / draft notes found): automatically escalate to triage dispatch.
-	meta["intent"] = guard.IntentTriage
+	meta[guard.MetaKeyIntent] = guard.IntentTriage
 	meta["kb_qa_escalated"] = guard.MetaFlagTrue
 	p.meta = meta
 	e.recordAudit(ctx, ev.ActorID, "event.kb_qa_escalated", route.AgentName, "escalated",

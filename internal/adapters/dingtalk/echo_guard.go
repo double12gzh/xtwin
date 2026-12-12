@@ -285,7 +285,7 @@ func (c *Channel) isSelfEcho(raw map[string]any, ev sdk.Event) bool {
 	if c == nil {
 		return false
 	}
-	if msgID := ev.Metadata[metaKeyMessageID]; msgID != "" && c.hasSentMessageID(msgID) {
+	if msgID := ev.Metadata[sdk.MetaKeyMessageID]; msgID != "" && c.hasSentMessageID(msgID) {
 		return true
 	}
 	if c.matchesRobotCode(raw, ev.ActorID) {

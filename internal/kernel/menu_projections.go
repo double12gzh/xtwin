@@ -63,8 +63,7 @@ func (m *MenuService) buildMenuProjection(ctx context.Context, channelName strin
 		})
 	}
 	for _, t := range tasks {
-		st := strings.ToLower(strings.TrimSpace(t.Status))
-		if st == "done" || st == "merged" || st == "closed" || st == "cancelled" || st == "rejected" {
+		if store.IsTerminalTaskStatus(t.Status) || strings.EqualFold(strings.TrimSpace(t.Status), store.ApprovalRejected) {
 			continue
 		}
 		agentLabel := formatMenuAgentLabel(t.AgentName)

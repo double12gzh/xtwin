@@ -433,9 +433,54 @@ func TestRedactSecretsFormatsAndJSONSafety(t *testing.T) {
 		},
 		{
 			name:         "standalone_github_tokens_and_url",
-			raw:          "url=https://user:ghp_secret123@github.com/org/repo.git pat=github_pat_11ABCDEF0123456789_xyz123 other=gho_token123,ghu_token123,ghs_token123,ghr_token123",
-			wantExact:    "url=https://user:ghp_***@github.com/org/repo.git pat=github_pat_*** other=gho_***,ghu_***,ghs_***,ghr_***",
+			raw:          "url=https://user:ghp_secret123@github.com/org/repo.git ghp=ghp_secret123 pat=github_pat_11ABCDEF0123456789_xyz123 other=gho_token123,ghu_token123,ghs_token123,ghr_token123",
+			wantExact:    "url=https://user:***@github.com/org/repo.git ghp=ghp_*** pat=github_pat_*** other=gho_***,ghu_***,ghs_***,ghr_***",
 			wantNoSubstr: []string{"ghp_secret123", "11ABCDEF0123456789_xyz123", "gho_token123", "ghu_token123", "ghs_token123", "ghr_token123"},
+		},
+		{
+			name:         "standalone_gitlab_pat_and_benign_short",
+			raw:          "gl=glpat-abcdef1234567890 gl2=glpat-1234_5678-abcd short=glpat-short embedded=my_glpat-12345678",
+			wantExact:    "gl=glpat-*** gl2=glpat-*** short=glpat-short embedded=my_glpat-12345678",
+			wantNoSubstr: []string{"abcdef1234567890", "1234_5678-abcd"},
+		},
+		{
+			name:         "json_embedded_gitlab_pat",
+			raw:          `{"note":"token glpat-abcdef1234567890 leaked"}`,
+			wantExact:    `{"note":"token glpat-*** leaked"}`,
+			wantNoSubstr: []string{"abcdef1234567890"},
+			checkJSON:    true,
+		},
+		{
+			name:         "pem_private_key_blocks_redacted_and_cert_preserved",
+			raw:          "key1:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretpembody\n-----END RSA PRIVATE KEY-----\ncert:\n-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOC\n-----END CERTIFICATE-----",
+			wantExact:    "key1:\n[REDACTED_PRIVATE_KEY]\ncert:\n-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOC\n-----END CERTIFICATE-----",
+			wantNoSubstr: []string{"MIIEpAIBAAKCAQEAsecretpembody"},
+		},
+		{
+			name:         "pem_private_key_inside_kv_and_json",
+			raw:          `{"pem":"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEsecret\n-----END OPENSSH PRIVATE KEY-----","status":"ok"}`,
+			wantExact:    `{"pem":"[REDACTED_PRIVATE_KEY]","status":"ok"}`,
+			wantNoSubstr: []string{"b3BlbnNzaC1rZXktdjEsecret"},
+			checkJSON:    true,
+		},
+		{
+			name:         "pem_private_key_unquoted_secret_kv",
+			raw:          "secret=-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIsecretkey\n-----END EC PRIVATE KEY----- next=ok",
+			wantExact:    "secret=[REDACTED_PRIVATE_KEY] next=ok",
+			wantNoSubstr: []string{"MHcCAQEEIsecretkey"},
+		},
+		{
+			name:         "url_userinfo_secrets_and_benign_urls",
+			raw:          "git=https://bot:superpass123@git.example.com/org/repo.git redis://:redispass@cache.internal:6379/0 postgres://admin:dbpass@db.internal:5432/app ok1=https://user@github.com/org/repo.git ok2=https://example.com:8443/path?email=a:b@c.com",
+			wantExact:    "git=https://bot:***@git.example.com/org/repo.git redis://:***@cache.internal:6379/0 postgres://admin:***@db.internal:5432/app ok1=https://user@github.com/org/repo.git ok2=https://example.com:8443/path?email=a:b@c.com",
+			wantNoSubstr: []string{"superpass123", "redispass", "dbpass"},
+		},
+		{
+			name:         "json_embedded_url_userinfo_and_boundary_safety",
+			raw:          `{"url":"https://bot:supersecret99@git.example.com/org/repo.git","note":"keep"}`,
+			wantExact:    `{"url":"https://bot:***@git.example.com/org/repo.git","note":"keep"}`,
+			wantNoSubstr: []string{"supersecret99"},
+			checkJSON:    true,
 		},
 		{
 			name:         "standalone_slack_and_aws_tokens",
@@ -526,6 +571,10 @@ func TestRedactSecretsRecursionDepthAndPathologicalBraces(t *testing.T) {
 		{
 			name:  "10k_quoted_token_colon_unclosed_json",
 			input: strings.Repeat(`"token": {"a":1, `, 10000) + " password=secret123",
+		},
+		{
+			name:  "50k_scheme_prefix_before_url_sep",
+			input: strings.Repeat("a", 50000) + "://example.com/path password=secret123",
 		},
 	}
 	for _, tc := range pathologicalCases {

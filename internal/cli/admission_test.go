@@ -418,7 +418,7 @@ func TestServeDoesNotLeakDraftReplyIntoPublicGroupProgressCard(t *testing.T) {
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 			sdk.MetaKeyBotAddressed: "true",
-			"message_id":            "om_pub_1",
+			sdk.MetaKeyMessageID:    "om_pub_1",
 		},
 	})
 	if strings.Contains(pc.lastFinishRes.Output, "SECRET_CANARY_BYPASS_TOKEN_99") || strings.Contains(pc.lastFinishRes.Output, "Echo (assistant)") {

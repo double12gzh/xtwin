@@ -157,12 +157,7 @@ func ExtractEventThreadTitle(ev sdk.Event) string {
 
 // IsTerminalStage2TaskStatus reports whether status represents a terminal Stage-2 task state.
 func IsTerminalStage2TaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case store.TaskStatusClosed, store.TaskStatusMerged, "done", "cancelled", "canceled":
-		return true
-	default:
-		return false
-	}
+	return store.IsTerminalTaskStatus(status)
 }
 
 // HasConfiguredOwnerIDs reports whether ids contains at least one non-empty owner ID.

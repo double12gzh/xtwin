@@ -63,7 +63,7 @@ func isRadarInterceptSource(ev sdk.Event) (bool, string) {
 	srcMeta := ""
 	chatType := ""
 	if ev.Metadata != nil {
-		srcMeta = strings.ToLower(strings.TrimSpace(ev.Metadata["source_kind"]))
+		srcMeta = strings.ToLower(strings.TrimSpace(ev.Metadata[sdk.MetaKeySourceKind]))
 		chatType = strings.ToLower(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]))
 	}
 	kind := strings.ToLower(strings.TrimSpace(ev.Kind))

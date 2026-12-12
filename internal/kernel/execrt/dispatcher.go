@@ -102,7 +102,7 @@ func SanitizeInboundMetadata(raw map[string]string) map[string]string {
 
 // ClassifyEventLane deterministically assigns an inbound event to control_ro, interactive, or work.
 func ClassifyEventLane(router *intake.Router, ev sdk.Event) IngressLane {
-	if ev.Metadata != nil && (strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "") {
+	if ev.Metadata != nil && (strings.TrimSpace(ev.Metadata[sdk.MetaKeyMenuIntentID]) != "" || strings.TrimSpace(ev.Metadata[sdk.MetaKeyIntentID]) != "") {
 		return LaneInteractive
 	}
 	if ev.Kind == eventKindAction {
@@ -675,7 +675,7 @@ func (d *IngressDispatcher) isHumanPrioritySubmission(ctx context.Context, lane 
 	if IsHumanPriorityEvent(ev) {
 		return true
 	}
-	if ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[metaKeyForceNewTask]), guard.MetaFlagTrue) {
+	if ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[guard.MetaKeyForceNewTask]), guard.MetaFlagTrue) {
 		return false
 	}
 	if d.hasActiveThreadTask != nil && strings.TrimSpace(ev.ThreadID) != "" {
@@ -1506,7 +1506,7 @@ func makeEventMailboxKey(lane IngressLane, channel string, ev sdk.Event, groupAc
 			}
 		}
 		for _, cand := range []string{
-			ev.Metadata["message_id"],
+			ev.Metadata[sdk.MetaKeyMessageID],
 			ev.ID,
 			ev.RequestID,
 		} {

@@ -153,7 +153,7 @@ func (e *Engine) registerActiveRun(
 	}
 
 	entry := &activeRunEntry{
-		taskID:        strings.TrimSpace(req.Metadata["task_id"]),
+		taskID:        strings.TrimSpace(req.Metadata[sdk.MetaKeyTaskID]),
 		policyVersion: strings.TrimSpace(req.Metadata[MetaKeyPolicyVersion]),
 		channel:       strings.TrimSpace(ev.Channel),
 		threadID:      strings.TrimSpace(ev.ThreadID),

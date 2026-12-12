@@ -531,7 +531,7 @@ func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.
 	}
 	msgID := ""
 	if ev.Metadata != nil {
-		msgID = strings.TrimSpace(ev.Metadata["message_id"])
+		msgID = strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID])
 	}
 	if msgID == "" {
 		msgID = strings.TrimSpace(ev.ID)

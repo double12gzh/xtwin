@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -29,14 +28,6 @@ const (
 	overlapSuggestUpdate    = "update_existing"
 	overlapSuggestRelated   = "related"
 	defaultActorOperator    = "cli-operator"
-	compactFenceOpenMarker  = "<<<XTWIN_UNTRUSTED_DATA"
-	compactFenceCloseMarker = "XTWIN_UNTRUSTED_DATA>>>"
-)
-
-var (
-	rePEMPrivateKeyBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reGitLabPAT          = regexp.MustCompile(`glpat-[A-Za-z0-9_-]{8,}`)
-	reURLUserInfoSecret  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^/\s@]+)@`)
 )
 
 // OverlapCandidate describes an existing vault note that lexically overlaps a proposed draft.
@@ -1319,11 +1310,8 @@ func sanitizeDraftText(raw string) string {
 	}
 	out = guard.SanitizeInvisibleUnicode(out)
 	out = logger.RedactSecrets(out)
-	out = rePEMPrivateKeyBlock.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
-	out = reGitLabPAT.ReplaceAllString(out, "glpat-***")
-	out = reURLUserInfoSecret.ReplaceAllString(out, "${1}:***@")
-	out = strings.ReplaceAll(out, compactFenceCloseMarker, "XTWIN_UNTRUSTED_DATA_ESCAPED>>>")
-	out = strings.ReplaceAll(out, compactFenceOpenMarker, "<<<XTWIN_UNTRUSTED_DATA_ESCAPED")
+	out = strings.ReplaceAll(out, guard.CompactFenceClose, strings.TrimSuffix(guard.CompactFenceClose, ">>>")+"_ESCAPED>>>")
+	out = strings.ReplaceAll(out, guard.CompactFenceOpen, guard.CompactFenceOpen+"_ESCAPED")
 	return out
 }
 

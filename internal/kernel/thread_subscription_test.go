@@ -208,7 +208,7 @@ func TestThreadSubscriptionZeroTokenBypassAndNoPrivilegeEscalation(t *testing.T)
 	if err != nil || initRes.Status != kernel.TaskStatusDispatched {
 		t.Fatalf("initial dispatch failed: res=%+v err=%v", initRes, err)
 	}
-	taskID := initRes.Dispatch.Metadata["task_id"]
+	taskID := initRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 	if backend.dispatchReqs[0].Metadata[guard.MetaKeyReadOnly] != guard.MetaFlagTrue {
 		t.Fatalf("expected unauthorized colleague-1 initial task downgraded to read_only=true, got %#v", backend.dispatchReqs[0].Metadata)
 	}
@@ -323,7 +323,7 @@ func TestThreadSubscriptionContextOnlyDoesNotClaimOwnershipOrResumeEnded(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskID := dispRes.Dispatch.Metadata["task_id"]
+	taskID := dispRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 
 	// Bind oc_ctx as context_only for taskID.
 	if _, err := eng.SubscribeThread(ctx, store.ThreadSubscription{

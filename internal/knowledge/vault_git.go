@@ -671,7 +671,6 @@ func (v *GitVault) redactText(raw string) string {
 	if v.remoteURL != "" && v.sanitizedRemoteURL != "" && v.remoteURL != v.sanitizedRemoteURL {
 		out = strings.ReplaceAll(out, v.remoteURL, v.sanitizedRemoteURL)
 	}
-	out = reURLUserInfoSecret.ReplaceAllString(out, "${1}:***@")
 	return logger.RedactSecrets(out)
 }
 

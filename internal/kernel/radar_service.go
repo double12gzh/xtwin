@@ -223,7 +223,7 @@ func (r *RadarService) ShouldInterceptIntoDMDraft(ev sdk.Event, route intake.Rou
 	if r.IsConfiguredOwner(ev.ActorID) {
 		return false
 	}
-	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["intent"]), guard.IntentDecision) {
+	if meta != nil && strings.EqualFold(strings.TrimSpace(meta[guard.MetaKeyIntent]), guard.IntentDecision) {
 		return true
 	}
 	if r.deps.Router != nil {
@@ -303,10 +303,10 @@ func (r *RadarService) InterceptRadarDMDraft(
 	}
 
 	payload := ApprovalPayload{
-		TaskID:          meta["task_id"],
+		TaskID:          meta[sdk.MetaKeyTaskID],
 		SourceKind:      sourceKind,
 		SourceChatID:    ev.ThreadID,
-		SourceMessageID: meta["message_id"],
+		SourceMessageID: meta[sdk.MetaKeyMessageID],
 		FileToken:       meta["file_token"],
 		FileType:        meta["file_type"],
 		CommentID:       meta["comment_id"],
@@ -360,7 +360,7 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 	confirmURL := r.mintActionConfirmURL(*apr)
 	cardMeta := map[string]string{}
 	if payload.SourceKind != "" {
-		cardMeta["source_kind"] = payload.SourceKind
+		cardMeta[sdk.MetaKeySourceKind] = payload.SourceKind
 	}
 	if payload.SourceURL != "" {
 		cardMeta[sdk.MetaKeySourceURL] = payload.SourceURL
@@ -369,7 +369,7 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 		cardMeta["original_text"] = payload.OriginalText
 	}
 	if payload.SourceChatID != "" {
-		cardMeta["source_chat_id"] = payload.SourceChatID
+		cardMeta[sdk.MetaKeySourceChatID] = payload.SourceChatID
 	}
 	if strings.TrimSpace(payload.Question) != "" {
 		cardMeta["question"] = strings.TrimSpace(payload.Question)
@@ -561,8 +561,8 @@ func (r *RadarService) ObserveOwnerGroupActivity(ctx context.Context, ev sdk.Eve
 		)
 		ch := r.ResolveChannelWithContext(ctx, guard.NonEmpty(updated.Channel, ev.Channel))
 		NotifyAutoResolvedCard(ctx, ch, updated, ev.ActorID)
-		taskID := strings.TrimSpace(guard.NonEmpty(cand.payload.TaskID, cand.payload.Metadata["task_id"]))
-		extID := strings.TrimSpace(cand.payload.Metadata["external_id"])
+		taskID := strings.TrimSpace(guard.NonEmpty(cand.payload.TaskID, cand.payload.Metadata[sdk.MetaKeyTaskID]))
+		extID := strings.TrimSpace(cand.payload.Metadata[sdk.MetaKeyExternalID])
 		if taskID == "" && extID == "" && r.deps.FindActiveThreadExternalTask != nil {
 			if activeTask, _, found := r.deps.FindActiveThreadExternalTask(ctx, guard.NonEmpty(updated.Channel, ev.Channel), targetThread, updated.TargetAgent); found {
 				taskID = activeTask.ID

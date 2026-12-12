@@ -260,7 +260,7 @@ func TestMenuServiceStandaloneHelpCardAndMenuProjection(t *testing.T) {
 		ActorID: "u_owner",
 		Kind:    "card",
 		Metadata: map[string]string{
-			"menu_intent_id": gateBtn.IntentID,
+			sdk.MetaKeyMenuIntentID: gateBtn.IntentID,
 		},
 	}, intake.RouteResult{Mode: intake.RouteModeControl, Action: intake.ActionMenu}, time.Now())
 	if err != nil {

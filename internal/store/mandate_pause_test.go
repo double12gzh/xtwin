@@ -154,3 +154,36 @@ func TestMandateSnapshotImmutabilityAndPauseDeadlineShift(t *testing.T) {
 		t.Fatalf("expected apr expired at T+16m (1), got %d err=%v", expAprs16m, err)
 	}
 }
+
+func TestStatusHelpers(t *testing.T) {
+	for _, s := range []string{"cancelled", "canceled", " CANCELLED ", "Canceled"} {
+		if !IsCancelledStatus(s) {
+			t.Fatalf("expected IsCancelledStatus(%q)=true", s)
+		}
+		if !IsTerminalTaskStatus(s) {
+			t.Fatalf("expected IsTerminalTaskStatus(%q)=true", s)
+		}
+	}
+	for _, s := range []string{"", "open", "in_progress", "cancel"} {
+		if IsCancelledStatus(s) {
+			t.Fatalf("expected IsCancelledStatus(%q)=false", s)
+		}
+	}
+	for _, s := range []string{
+		TaskStatusClosed, TaskStatusMerged, TaskStatusExpired,
+		ScheduledActionStatusCancelled, "canceled", "done", ScheduledActionStatusFailed,
+		" CLOSED ", "Done", "FAILED",
+	} {
+		if !IsTerminalTaskStatus(s) {
+			t.Fatalf("expected IsTerminalTaskStatus(%q)=true", s)
+		}
+		if !isTerminalPauseTaskStatus(s) {
+			t.Fatalf("expected isTerminalPauseTaskStatus(%q)=true", s)
+		}
+	}
+	for _, s := range []string{"", TaskStatusOpen, TaskStatusPending, TaskStatusInProgress, TaskStatusPROpen} {
+		if IsTerminalTaskStatus(s) {
+			t.Fatalf("expected IsTerminalTaskStatus(%q)=false", s)
+		}
+	}
+}

@@ -487,71 +487,11 @@ func wrapUntrustedChatData(raw string) string {
 	return classifierOpenAITagOpen + "\n" + strings.TrimSpace(safe) + "\n" + classifierOpenAITagClose
 }
 
-var (
-	reFaultDlidOrLive = regexp.MustCompile(`(?i)(?:^|[\s,;:([{"'=])(?:dlid|live[_-]?id)\s*[:=]\s*([A-Za-z0-9._-]{2,64})`)
-	reFaultTraceOrJob = regexp.MustCompile(`(?i)(?:^|[\s,;:([{"'=])(?:trace[_-]?id|req(?:uest)?[_-]?id|span[_-]?id|job[_-]?id|task[_-]?id|dag[_-]?id)\s*[:=]\s*([A-Za-z0-9._-]{2,64})|` +
-		`(?:^|[\s,;:([{"'=])((?:trace|req|request|span|job|task|dag|dlid|live)[_-][A-Za-z0-9_-]{2,48})(?:$|[\s)\]}"',.;:!?])`)
-	reFaultHTTP5xx    = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s*[:=]?\s*|status(?:\s*code)?\s*[:=]?\s*|状态码\s*[:：]?\s*|错误码\s*[:：]?\s*|报\s*)?(5\d{2}|5xx)(?:$|[^A-Za-z0-9_])`)
-	reFaultStacktrace = regexp.MustCompile(`(?i)(?:panic:|goroutine\s+\d+|traceback\s*\(|stack\s*trace|caused\s+by:|` +
-		`\S+\.(?:go|py|js|ts|java|rs|rb|cpp|c|h):\d+|` +
-		`[A-Za-z0-9_]+(?:Exception|Error)(?:\s+in\s+|\s*:|\s+at\s+)|` +
-		"```)")
-	reQuotedErrorPhrase = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])(?:error|exception|timeout|timed?\s*out|deadline\s+exceeded|connection\s+refused|failed|failure|panic|crash(?:ed|loop)?|oom|oomkilled)(?:$|[^A-Za-z0-9_])|报错|异常|超时|失败|挂了`)
-)
-
 // ExtractClassifierFaultSignals detects concrete fault clues (stacktrace, trace/request/job IDs,
 // dlid, HTTP 5xx, observability links) without firing on vague "broken/报错了" phrases in message bodies.
 // When includeQuotedErrorPhrases is true (for quoted reply context), explicit error phrases are also treated as clues.
 func ExtractClassifierFaultSignals(text string, meta map[string]string, includeQuotedErrorPhrases bool) []string {
-	var signals []string
-	seen := make(map[string]struct{}, 6)
-	add := func(sig string) {
-		s := strings.TrimSpace(sig)
-		if s == "" {
-			return
-		}
-		if _, ok := seen[s]; ok {
-			return
-		}
-		seen[s] = struct{}{}
-		signals = append(signals, s)
-	}
-
-	if meta != nil {
-		if dlid := strings.TrimSpace(meta["dlid"]); dlid != "" {
-			add("dlid:" + guard.TruncateRunes(dlid, 40))
-		}
-		if tid := strings.TrimSpace(meta["trace_id"]); tid != "" {
-			add("trace_id:" + guard.TruncateRunes(tid, 40))
-		}
-	}
-
-	s := strings.TrimSpace(text)
-	if s == "" {
-		return signals
-	}
-	if m := reFaultDlidOrLive.FindStringSubmatch(s); len(m) > 1 && m[1] != "" {
-		add("dlid:" + guard.TruncateRunes(m[1], 40))
-	}
-	if m := reFaultTraceOrJob.FindStringSubmatch(s); len(m) > 0 {
-		tok := guard.NonEmpty(m[1], m[2])
-		if tok != "" {
-			add("trace_or_id:" + guard.TruncateRunes(tok, 40))
-		}
-	}
-	if m := reFaultHTTP5xx.FindStringSubmatch(s); len(m) > 1 && m[1] != "" {
-		add("http_" + strings.ToLower(m[1]))
-	}
-	if reFaultStacktrace.MatchString(s) {
-		add("stacktrace")
-	}
-	if reBroadcastTechURL.MatchString(s) {
-		add("observability_url")
-	}
-	if includeQuotedErrorPhrases && reQuotedErrorPhrase.MatchString(s) {
-		add("quoted_error")
-	}
-	return signals
+	return defaultFaultSignals.ExtractClassifierSignals(text, meta, includeQuotedErrorPhrases)
 }
 
 func isLoopbackClassifierEndpoint(baseURL string) bool {

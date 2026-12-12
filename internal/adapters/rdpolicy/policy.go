@@ -202,9 +202,9 @@ func (p *Policy) evaluateDecisionGateStage(cfg *config.Config) sdk.DispatchPolic
 func (p *Policy) evaluateDraftOptionsStage(req sdk.DispatchPolicyRequest) sdk.DispatchPolicyDecision {
 	hasExt := req.HasExternalRef
 	if !hasExt && req.Metadata != nil {
-		hasExt = strings.TrimSpace(req.Metadata["task_id"]) != "" ||
-			strings.TrimSpace(req.Metadata["external_id"]) != "" ||
-			strings.TrimSpace(req.Metadata["handoff_target"]) != ""
+		hasExt = strings.TrimSpace(req.Metadata[sdk.MetaKeyTaskID]) != "" ||
+			strings.TrimSpace(req.Metadata[sdk.MetaKeyExternalID]) != "" ||
+			strings.TrimSpace(req.Metadata[sdk.MetaKeyHandoffTarget]) != ""
 	}
 	if !hasExt {
 		return sdk.DispatchPolicyDecision{}
@@ -236,7 +236,7 @@ func (p *Policy) evaluateApprovalDispatchStage(req sdk.DispatchPolicyRequest) sd
 		actNote = strings.TrimSpace(req.EditedDraftReply)
 	}
 	if actNote == "" && req.ActionMetadata != nil {
-		actNote = strings.TrimSpace(req.ActionMetadata["context_value"])
+		actNote = strings.TrimSpace(req.ActionMetadata[sdk.MetaKeyContextValue])
 	}
 	if actNote != "" {
 		metaSet[metaKeyOwnerDecisionNote] = actNote

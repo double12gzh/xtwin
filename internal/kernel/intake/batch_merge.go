@@ -19,7 +19,6 @@ const (
 	metaKeyAutoReplyAllowed = "auto_reply_allowed"
 	metaKeyLastMessageID    = "last_message_id"
 	metaKeyMessageIDs       = "message_ids"
-	metaKeyIntent           = "intent"
 )
 
 // ThreadBatchMergeOptions configures optional policy vocabularies for MergeThreadBatch.
@@ -189,7 +188,7 @@ func MergeThreadBatch(events []sdk.Event, opts ...ThreadBatchMergeOptions) sdk.E
 					readOnlyTrue = true
 				}
 				meta[k] = trimmedVal
-			case metaKeyIntent:
+			case guard.MetaKeyIntent:
 				strongestIntent = strongerIntent(strongestIntent, trimmedVal)
 			case guard.MetaVisionOCRText:
 				ocrParts = append(ocrParts, trimmedVal)
@@ -256,7 +255,7 @@ func MergeThreadBatch(events []sdk.Event, opts ...ThreadBatchMergeOptions) sdk.E
 		meta[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
 	}
 	if strongestIntent != "" {
-		meta[metaKeyIntent] = strongestIntent
+		meta[guard.MetaKeyIntent] = strongestIntent
 	}
 	if len(ocrParts) > 0 {
 		meta[guard.MetaVisionOCRText] = guard.TruncateRunes(strings.Join(ocrParts, "\n"), 4000)

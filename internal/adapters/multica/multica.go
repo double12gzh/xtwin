@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -34,7 +35,7 @@ const (
 	cmdStatus             = "status"
 	statusTodo            = "todo"
 	statusDone            = "done"
-	statusCancelled       = "cancelled"
+	statusCancelled       = store.ScheduledActionStatusCancelled
 	defaultCLITimeout     = 60 * time.Second
 )
 
@@ -208,7 +209,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		meta["issue_url"] = issueURL
 	}
 	if handoffTarget != "" {
-		meta["handoff_target"] = handoffTarget
+		meta[sdk.MetaKeyHandoffTarget] = handoffTarget
 	}
 
 	return sdk.DispatchResult{
@@ -287,7 +288,7 @@ func (e *Executor) AppendFollowup(ctx context.Context, req sdk.FollowupRequest) 
 		Output:     fmt.Sprintf("appended follow-up comment to %s (woke=%v)", extID, woke),
 		Woke:       woke,
 		Metadata: map[string]string{
-			"external_id": extID,
+			sdk.MetaKeyExternalID: extID,
 		},
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
@@ -389,9 +390,9 @@ func (e *Executor) HandoffTask(ctx context.Context, req sdk.HandoffRequest) (sdk
 		Status:     status,
 		Output:     fmt.Sprintf("handed off Multica issue %s to %s (%s)", extID, toAgent, targetUUID),
 		Metadata: map[string]string{
-			"external_id": extID,
-			"assignee_id": targetUUID,
-			"flow_record": flowRecordJSON,
+			sdk.MetaKeyExternalID: extID,
+			"assignee_id":         targetUUID,
+			"flow_record":         flowRecordJSON,
 		},
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
@@ -522,9 +523,9 @@ func resolveOrchestratorTarget(req sdk.DispatchRequest, fallbackProjectID string
 			req.AgentName,
 		)
 		handoffTarget = firstNonEmpty(
-			req.Metadata["handoff_target"],
-			req.Metadata[sdk.MetaKeyOrchestratorTargetPrefix+"handoff_target"],
-			targetJSON["handoff_target"],
+			req.Metadata[sdk.MetaKeyHandoffTarget],
+			req.Metadata[sdk.MetaKeyOrchestratorTargetPrefix+sdk.MetaKeyHandoffTarget],
+			targetJSON[sdk.MetaKeyHandoffTarget],
 		)
 		return projectID, agentRef, handoffTarget
 	}

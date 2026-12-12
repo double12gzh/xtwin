@@ -85,7 +85,7 @@ func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject
 	if payload.Metadata == nil {
 		payload.Metadata = make(map[string]string, 1)
 	}
-	polVer, basisJSON, _ := e.CaptureMandateBasis(ctx, targetAgent, gate, payload.Metadata["actor_id"], channel, threadID, payload.Metadata)
+	polVer, basisJSON, _ := e.CaptureMandateBasis(ctx, targetAgent, gate, payload.Metadata[sdk.MetaKeyActorID], channel, threadID, payload.Metadata)
 	if strings.TrimSpace(payload.Metadata[MetaKeyPolicyVersion]) == "" && polVer != "" {
 		payload.Metadata[MetaKeyPolicyVersion] = polVer
 	}
@@ -269,8 +269,8 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	}
 
 	if action == "ignore_draft" {
-		if payload.TaskID != "" || strings.TrimSpace(payload.Metadata["external_id"]) != "" {
-			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata["external_id"], "ignore_draft", act.ActorID)
+		if payload.TaskID != "" || strings.TrimSpace(payload.Metadata[sdk.MetaKeyExternalID]) != "" {
+			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata[sdk.MetaKeyExternalID], "ignore_draft", act.ActorID)
 		}
 		e.recordAudit(ctx, act.ActorID, "approval.ignore_draft", apr.ID, "ok", apr.Subject, time.Since(start).Milliseconds())
 		return sdk.ActionOutcome{
@@ -294,8 +294,8 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}, nil
 
 	case store.ApprovalResolvedByOwner:
-		if payload.TaskID != "" || strings.TrimSpace(payload.Metadata["external_id"]) != "" {
-			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata["external_id"], store.ApprovalResolvedByOwner, act.ActorID)
+		if payload.TaskID != "" || strings.TrimSpace(payload.Metadata[sdk.MetaKeyExternalID]) != "" {
+			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata[sdk.MetaKeyExternalID], store.ApprovalResolvedByOwner, act.ActorID)
 		}
 		e.recordAudit(ctx, act.ActorID, "approval.resolve_by_owner", apr.ID, store.ApprovalResolvedByOwner, apr.Subject, time.Since(start).Milliseconds())
 		return sdk.ActionOutcome{
@@ -318,8 +318,8 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 					)
 				}
 			}
-		} else if payload.TaskID != "" || strings.TrimSpace(payload.Metadata["external_id"]) != "" {
-			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata["external_id"], "rejected", act.ActorID)
+		} else if payload.TaskID != "" || strings.TrimSpace(payload.Metadata[sdk.MetaKeyExternalID]) != "" {
+			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata[sdk.MetaKeyExternalID], "rejected", act.ActorID)
 		}
 		e.recordAudit(ctx, act.ActorID, "approval.reject", apr.ID, "ok", apr.Subject, time.Since(start).Milliseconds())
 		return sdk.ActionOutcome{
@@ -549,8 +549,8 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 	if edited {
 		auditSummary = fmt.Sprintf("delivered reply via %s (edited=true)", ch.Name())
 	}
-	if payload.TaskID != "" || strings.TrimSpace(payload.Metadata["external_id"]) != "" {
-		e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata["external_id"], "draft_reply_sent", act.ActorID)
+	if payload.TaskID != "" || strings.TrimSpace(payload.Metadata[sdk.MetaKeyExternalID]) != "" {
+		e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata[sdk.MetaKeyExternalID], "draft_reply_sent", act.ActorID)
 	}
 	e.recordAudit(ctx, act.ActorID, "approval.send_draft_reply", apr.ID, "ok", auditSummary, time.Since(start).Milliseconds())
 	var bodyLines []string
@@ -601,7 +601,7 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	meta["approved_by"] = act.ActorID
 	meta["request_id"] = logger.RequestIDFromContext(ctx)
 	if payload.TaskID != "" {
-		meta["task_id"] = payload.TaskID
+		meta[sdk.MetaKeyTaskID] = payload.TaskID
 	}
 	if apr.Subject != "" {
 		meta["title"] = apr.Subject
@@ -1153,7 +1153,7 @@ func (h *kernelApprovalExecutionHost) HandoffTask(ctx context.Context, req sdk.H
 		ToAgent:    req.ToAgent,
 		Role:       req.Role,
 		Summary:    req.Summary,
-		ActorID:    req.Metadata["actor_id"],
+		ActorID:    req.Metadata[sdk.MetaKeyActorID],
 		Wake:       req.Wake,
 		Metadata:   req.Metadata,
 	})
@@ -1167,7 +1167,7 @@ func (h *kernelApprovalExecutionHost) AppendFollowup(ctx context.Context, req sd
 		AgentName:  req.AgentName,
 		Channel:    req.Channel,
 		ThreadID:   req.ThreadID,
-		ActorID:    req.Metadata["actor_id"],
+		ActorID:    req.Metadata[sdk.MetaKeyActorID],
 		Content:    req.Content,
 		Wake:       req.Wake,
 		Metadata:   req.Metadata,

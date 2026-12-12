@@ -148,7 +148,7 @@ func parseInboundEventMapInLocation(raw map[string]any, now time.Time, loc *time
 		return ev, ok, hasTS
 	}
 
-	msgID := firstNonEmptyString(raw[metaKeyMessageID], raw["messageId"], raw["open_message_id"], raw["openMessageId"], raw["msgId"])
+	msgID := firstNonEmptyString(raw["message_id"], raw["messageId"], raw["open_message_id"], raw["openMessageId"], raw["msgId"])
 	convID := firstNonEmptyString(raw[metaKeyConversationID], raw["conversationId"], raw["openConversationId"])
 	senderName := firstNonEmptyString(raw["sender"], raw["senderNick"])
 	senderOpenID := firstNonEmptyString(
@@ -178,7 +178,7 @@ func parseInboundEventMapInLocation(raw map[string]any, now time.Time, loc *time
 	chatType := resolveDingTalkChatType(raw, evType, convID)
 	meta := map[string]string{
 		metaKeyConversationID: convID,
-		metaKeyMessageID:      msgID,
+		sdk.MetaKeyMessageID:  msgID,
 		metaKeySenderOpenID:   senderOpenID,
 		metaKeyEventType:      evType,
 	}
@@ -230,7 +230,7 @@ func parseInboundEventMapInLocation(raw map[string]any, now time.Time, loc *time
 	}
 	mentionedNames, mentionCount := collectDingTalkMentions(rawText, richMentions)
 	if mentionCount > 0 {
-		meta["mention_count"] = strconv.Itoa(mentionCount)
+		meta[sdk.MetaKeyMentionCount] = strconv.Itoa(mentionCount)
 	}
 	if len(mentionedNames) > 0 {
 		meta[sdk.MetaKeyMentionedNames] = strings.Join(mentionedNames, " ")
@@ -303,7 +303,7 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	resolvedEventID := firstNonEmptyString(
 		eventID,
 		raw["eventId"],
-		raw[metaKeyMessageID],
+		raw["message_id"],
 		raw["messageId"],
 		payload["eventId"],
 		body["callbackId"],
@@ -332,8 +332,8 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 	expectedFP := firstMapString(ctxSources, "expected_fingerprint", "expectedFingerprint")
 	selectedOpt := firstMapString(ctxSources, "selected_option", "selectedOption")
 	selectedOptIdx := firstMapString(ctxSources, "selected_option_index", "selectedOptionIndex")
-	menuIntentID := firstMapString(ctxSources, "menu_intent_id", "intent_id")
-	editedDraftValue := firstMapString(ctxSources, "value", "edited_draft_reply", "editedDraftReply")
+	menuIntentID := firstMapString(ctxSources, sdk.MetaKeyMenuIntentID, sdk.MetaKeyIntentID)
+	editedDraftValue := firstMapString(ctxSources, "value", sdk.MetaKeyEditedDraftReply, "editedDraftReply")
 	if editedDraftValue == "" {
 		editedDraftValue = firstNonEmptyString(a2uiEvent["value"], body["value"])
 	}
@@ -345,8 +345,8 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		metaKeySubscribeID:    subID,
 	}
 	if editedDraftValue != "" {
-		meta["edited_draft_reply"] = editedDraftValue
-		meta["context_value"] = editedDraftValue
+		meta[sdk.MetaKeyEditedDraftReply] = editedDraftValue
+		meta[sdk.MetaKeyContextValue] = editedDraftValue
 	}
 	if bizID != "" {
 		meta[metaKeyCallbackToken] = bizID
@@ -367,10 +367,10 @@ func parseCardActionEvent(raw map[string]any, eventID, subID string, ts time.Tim
 		meta[sdk.MetaKeySelectedOptionIndex] = selectedOptIdx
 	}
 	if menuIntentID != "" {
-		meta["menu_intent_id"] = menuIntentID
-		meta["intent_id"] = menuIntentID
+		meta[sdk.MetaKeyMenuIntentID] = menuIntentID
+		meta[sdk.MetaKeyIntentID] = menuIntentID
 		if bizID != "" {
-			meta["existing_message_id"] = bizID
+			meta[sdk.MetaKeyExistingMessageID] = bizID
 		}
 	}
 
@@ -828,7 +828,7 @@ func parseDingTalkReactionEvent(raw map[string]any, evType, eventID, subID strin
 		raw["targetMessageId"],
 		raw["reaction_message_id"],
 		raw["reactionMessageId"],
-		raw[metaKeyMessageID],
+		raw["message_id"],
 		raw["messageId"],
 	)
 	senderObj := asJSONMap(raw["sender"])
@@ -859,7 +859,7 @@ func parseDingTalkReactionEvent(raw map[string]any, evType, eventID, subID strin
 	}
 	meta := map[string]string{
 		metaKeyConversationID:   convID,
-		metaKeyMessageID:        targetMsgID,
+		sdk.MetaKeyMessageID:    targetMsgID,
 		metaKeySenderOpenID:     senderOpenID,
 		metaKeyEventType:        evType,
 		"reaction_target_id":    targetMsgID,

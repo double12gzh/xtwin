@@ -46,20 +46,18 @@ type ThreadSubscriptionResolution struct {
 
 // IsActiveSubscriptionTaskStatus reports whether status represents an active (non-terminal) task.
 func IsActiveSubscriptionTaskStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case store.TaskStatusClosed, store.TaskStatusMerged, store.TaskStatusExpired, "done", "cancelled", "canceled", "failed":
-		return false
-	default:
-		return true
-	}
+	return !store.IsTerminalTaskStatus(status)
 }
 
 // IsResumableOwnerTaskStatus reports whether an owner subscription can resume or continue a task in status.
 // Completed/closed tasks remain resumable for owner threads unless stopped_by_human=true;
 // explicitly cancelled, failed, or expired tasks are not auto-resumed.
 func IsResumableOwnerTaskStatus(status string) bool {
+	if store.IsCancelledStatus(status) {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "cancelled", "canceled", "failed", store.TaskStatusExpired:
+	case store.ScheduledActionStatusFailed, store.TaskStatusExpired:
 		return false
 	default:
 		return true
@@ -109,9 +107,9 @@ func ResolveThreadSubscription(
 	}
 	if ev.Metadata != nil {
 		if strings.EqualFold(strings.TrimSpace(ev.Metadata[MetaKeyHandbackReleased]), guard.MetaFlagTrue) ||
-			strings.EqualFold(strings.TrimSpace(ev.Metadata["force_new_task"]), guard.MetaFlagTrue) ||
-			strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" ||
-			strings.TrimSpace(ev.Metadata["intent_id"]) != "" {
+			strings.EqualFold(strings.TrimSpace(ev.Metadata[guard.MetaKeyForceNewTask]), guard.MetaFlagTrue) ||
+			strings.TrimSpace(ev.Metadata[sdk.MetaKeyMenuIntentID]) != "" ||
+			strings.TrimSpace(ev.Metadata[sdk.MetaKeyIntentID]) != "" {
 			return ThreadSubscriptionResolution{Kind: SubscriptionMatchNone}
 		}
 	}

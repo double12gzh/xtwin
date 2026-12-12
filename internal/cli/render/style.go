@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/double12gzh/xtwin/internal/store"
 )
 
 const (
@@ -80,7 +82,7 @@ func (s styler) stateText(state string) string {
 		lower == stateCritical || lower == "blocked" || lower == "denied" ||
 		strings.Contains(lower, "unhealthy") || lower == "false" ||
 		lower == "high_risk" || lower == "high" || lower == "rejected" ||
-		lower == "cancelled" || lower == "dropped" || lower == "dead_letter" || lower == "fail":
+		store.IsCancelledStatus(lower) || lower == "dropped" || lower == "dead_letter" || lower == "fail":
 		return s.red(state)
 	default:
 		return state

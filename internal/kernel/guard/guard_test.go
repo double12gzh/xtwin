@@ -161,7 +161,11 @@ func TestPromptPayloadFencingAndHelpers(t *testing.T) {
 	if got := TruncateRunes("abcdef", 3); got != "abc..." {
 		t.Fatalf("expected abc..., got %q", got)
 	}
-	if !IsTerminalStage2TaskStatus(store.TaskStatusClosed) || IsTerminalStage2TaskStatus(store.TaskStatusOpen) {
+	if !IsTerminalStage2TaskStatus(store.TaskStatusClosed) ||
+		!IsTerminalStage2TaskStatus(store.TaskStatusExpired) ||
+		!IsTerminalStage2TaskStatus(store.ScheduledActionStatusFailed) ||
+		!IsTerminalStage2TaskStatus("canceled") ||
+		IsTerminalStage2TaskStatus(store.TaskStatusOpen) {
 		t.Fatal("unexpected IsTerminalStage2TaskStatus result")
 	}
 	if !HasConfiguredOwnerIDs([]string{" ", "ou_1"}) || HasConfiguredOwnerIDs([]string{" ", ""}) {

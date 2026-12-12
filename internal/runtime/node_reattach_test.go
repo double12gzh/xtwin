@@ -157,7 +157,7 @@ remote_nodes:
 		UntrustedContent: "run detached node job",
 		RenderedPrompt:   "hello",
 		Metadata: map[string]string{
-			"actor_id": "owner-1",
+			sdk.MetaKeyActorID: "owner-1",
 		},
 	})
 	cancelShort()

@@ -79,7 +79,7 @@ func (e *Engine) applyDispatchPolicyStage(ctx context.Context, p *dispatchPipeli
 		AgentName:        p.route.AgentName,
 		RouteIntent:      p.route.Intent,
 		RouteAction:      p.route.Action,
-		RequestedIntent:  strings.TrimSpace(p.meta["intent"]),
+		RequestedIntent:  strings.TrimSpace(p.meta[guard.MetaKeyIntent]),
 		PolicyDowngraded: wasDowngraded,
 		OverrideAgent:    p.overrideAgent,
 		Metadata:         p.meta,
@@ -115,7 +115,7 @@ func (e *Engine) applyDispatchPolicyStage(ctx context.Context, p *dispatchPipeli
 		p.route.ReadOnly = true
 		p.route.PolicyDowngraded = true
 		for k, v := range p.route.DispatchMetadata() {
-			if k == "intent" && p.meta["intent"] != "" {
+			if k == guard.MetaKeyIntent && p.meta[guard.MetaKeyIntent] != "" {
 				continue
 			}
 			p.meta[k] = v
@@ -123,7 +123,7 @@ func (e *Engine) applyDispatchPolicyStage(ctx context.Context, p *dispatchPipeli
 		delete(p.meta, guard.MetaKeyStopBoundary)
 	} else if !handled || dec.EffectiveIntent == "" {
 		for k, v := range p.route.DispatchMetadata() {
-			if k == "intent" && p.meta["intent"] != "" {
+			if k == guard.MetaKeyIntent && p.meta[guard.MetaKeyIntent] != "" {
 				continue
 			}
 			if strings.TrimSpace(p.meta[k]) == "" {
@@ -422,7 +422,7 @@ func (e *Engine) evaluateFollowupGateStage(
 		delete(p.meta, "followup_external_id")
 		p.meta["split_from_task_id"] = task.ID
 		if applied.SplitTaskID != "" {
-			p.meta["task_id"] = applied.SplitTaskID
+			p.meta[sdk.MetaKeyTaskID] = applied.SplitTaskID
 		}
 		return true, nil
 

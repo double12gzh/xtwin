@@ -316,9 +316,9 @@ func buildTelegramMenuMarkup(rawButtonsJSON string) tgInlineMarkup {
 		}
 		var intentID string
 		if spec.Context != nil {
-			if s, ok := spec.Context["menu_intent_id"].(string); ok && strings.TrimSpace(s) != "" {
+			if s, ok := spec.Context[sdk.MetaKeyMenuIntentID].(string); ok && strings.TrimSpace(s) != "" {
 				intentID = strings.TrimSpace(s)
-			} else if s, ok := spec.Context["intent_id"].(string); ok && strings.TrimSpace(s) != "" {
+			} else if s, ok := spec.Context[sdk.MetaKeyIntentID].(string); ok && strings.TrimSpace(s) != "" {
 				intentID = strings.TrimSpace(s)
 			}
 		}
@@ -362,8 +362,8 @@ func (c *Channel) sendMenuCard(ctx context.Context, threadID string, card sdk.Ap
 	}
 	var rawBtns, existingID string
 	if card.Metadata != nil {
-		rawBtns = card.Metadata["menu_buttons_json"]
-		existingID = strings.TrimSpace(card.Metadata["existing_message_id"])
+		rawBtns = card.Metadata[sdk.MetaKeyMenuButtonsJSON]
+		existingID = strings.TrimSpace(card.Metadata[sdk.MetaKeyExistingMessageID])
 	}
 	markup := buildTelegramMenuMarkup(rawBtns)
 
@@ -502,11 +502,11 @@ func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
 		return out
 	}
 	if cb := strings.TrimSpace(ev.Metadata[sdk.MetaKeyCallbackToken]); cb != "" {
-		out["existing_message_id"] = cb
+		out[sdk.MetaKeyExistingMessageID] = cb
 		return out
 	}
 	if mid := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); mid != "" {
-		out["existing_message_id"] = mid
+		out[sdk.MetaKeyExistingMessageID] = mid
 	}
 	return out
 }
@@ -518,7 +518,7 @@ func isMenuActionEvent(ev sdk.Event) bool {
 	if ev.Metadata == nil {
 		return false
 	}
-	return strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != ""
+	return strings.TrimSpace(ev.Metadata[sdk.MetaKeyMenuIntentID]) != "" || strings.TrimSpace(ev.Metadata[sdk.MetaKeyIntentID]) != ""
 }
 
 // OwnerDMThreadID implements sdk.OwnerDMChannel: Telegram chat IDs are used as-is.
@@ -698,16 +698,16 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 				cbToken = fmt.Sprintf("%d:%d", cq.Message.Chat.ID, cq.Message.MessageID)
 			}
 			meta := map[string]string{
-				"action":         "menu_select",
-				"menu_intent_id": menuIntentID,
-				"intent_id":      menuIntentID,
+				"action":                "menu_select",
+				sdk.MetaKeyMenuIntentID: menuIntentID,
+				sdk.MetaKeyIntentID:     menuIntentID,
 			}
 			if cbToken != "" {
 				meta[sdk.MetaKeyCallbackToken] = cbToken
 			}
 			if msgIDStr != "" {
-				meta["message_id"] = msgIDStr
-				meta["existing_message_id"] = msgIDStr
+				meta[sdk.MetaKeyMessageID] = msgIDStr
+				meta[sdk.MetaKeyExistingMessageID] = msgIDStr
 			}
 			return sdk.Event{
 				ID:        fmt.Sprintf("tg:cb:%d", upd.UpdateID),
@@ -799,9 +799,9 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 
 	normChatType := normalizeTelegramChatType(msg.Chat.Type)
 	meta := map[string]string{
-		"chat_id":           chatID,
-		sdk.MetaKeyChatType: normChatType,
-		"message_id":        strconv.FormatInt(msg.MessageID, 10),
+		"chat_id":            chatID,
+		sdk.MetaKeyChatType:  normChatType,
+		sdk.MetaKeyMessageID: strconv.FormatInt(msg.MessageID, 10),
 	}
 	if isGroup {
 		if botAddressed {
@@ -831,7 +831,7 @@ func ParseUpdateWithOwners(upd tgUpdate, botUsername string, allowedChats, owner
 		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(msg.Chat.Title)
 	}
 	if mentionedNames, mentionCount := extractTelegramMentions(rawText); mentionCount > 0 {
-		meta["mention_count"] = strconv.Itoa(mentionCount)
+		meta[sdk.MetaKeyMentionCount] = strconv.Itoa(mentionCount)
 		meta[sdk.MetaKeyMentionedNames] = mentionedNames
 	}
 	msgTS := time.Now().UTC()

@@ -79,8 +79,18 @@ const (
 	MetaKeyAutoReply = "auto_reply"
 	// MetaKeyMandateFingerprint stores the computed route mandate fingerprint.
 	MetaKeyMandateFingerprint = "mandate_fingerprint"
+	// MetaKeyIntent stores the classified Stage-2 intent in dispatch or event metadata.
+	MetaKeyIntent = "intent"
+	// MetaKeyResolvedEnv stores the resolved target environment in dispatch metadata.
+	MetaKeyResolvedEnv = "resolved_env"
+	// MetaKeyForceNewTask marks dispatch/admission metadata to start a fresh task rather than reusing an active one.
+	MetaKeyForceNewTask = "force_new_task"
+	// MetaKeyAwaitingClueResumed marks dispatch metadata resumed from an awaiting-clue reply.
+	MetaKeyAwaitingClueResumed = "awaiting_clue_resumed"
 
-	oncePerThresholdCooldown = 3650 * 24 * time.Hour
+	// slaOncePerThresholdTTL is a 10-year positive cooldown duration because AlertCooldownStore
+	// requires a positive TTL to enforce once-per-threshold SLA alert delivery.
+	slaOncePerThresholdTTL = 10 * 365 * 24 * time.Hour
 )
 
 // CodeFixPolicyDecision captures the deterministic authorization result for a code_fix request.
@@ -125,7 +135,7 @@ func isExternalGroupOrChannelActor(ev sdk.Event) bool {
 		return true
 	}
 	if ev.Metadata != nil {
-		src := strings.ToLower(strings.TrimSpace(ev.Metadata["source_kind"]))
+		src := strings.ToLower(strings.TrimSpace(ev.Metadata[sdk.MetaKeySourceKind]))
 		if src == sdk.SourceKindIMGroup || src == sdk.SourceKindDocComment || src == sdk.SourceKindCommentMention {
 			return true
 		}
@@ -240,7 +250,7 @@ func EvaluateAutoReplyPolicy(
 	}
 
 	if meta != nil {
-		if strings.EqualFold(strings.TrimSpace(meta["intent"]), IntentDecision) {
+		if strings.EqualFold(strings.TrimSpace(meta[MetaKeyIntent]), IntentDecision) {
 			return AutoReplyPolicyDecision{
 				Allowed:         false,
 				Explicit:        explicit,
@@ -1071,7 +1081,7 @@ func (s *SLAEvaluator) hasAlreadyAlerted(ctx context.Context, alertKey string) (
 		return true, nil
 	}
 	if s.cooldowns != nil {
-		should, err := s.cooldowns.ShouldSendAlert(ctx, alertKey, oncePerThresholdCooldown)
+		should, err := s.cooldowns.ShouldSendAlert(ctx, alertKey, slaOncePerThresholdTTL)
 		if err != nil {
 			return false, err
 		}

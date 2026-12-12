@@ -12,6 +12,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -65,7 +66,7 @@ func (e *Executor) PollRecords(ctx context.Context, limit int) ([]sdk.TrackerRec
 func (e *Executor) SyncTask(ctx context.Context, taskID, status string, fields map[string]any) error {
 	noWake := fieldBool(fields, sdk.TrackerSyncFieldNoWake)
 	issueRef := firstNonEmpty(
-		fieldString(fields, "external_id"),
+		fieldString(fields, sdk.MetaKeyExternalID),
 		fieldString(fields, "issue_id"),
 		strings.TrimSpace(taskID),
 	)
@@ -73,7 +74,7 @@ func (e *Executor) SyncTask(ctx context.Context, taskID, status string, fields m
 		return nil
 	}
 	// Skip non-Multica local Forge PR reconciliations that have no external Multica reference.
-	if fieldString(fields, "external_id") == "" && fieldString(fields, "issue_id") == "" &&
+	if fieldString(fields, sdk.MetaKeyExternalID) == "" && fieldString(fields, "issue_id") == "" &&
 		fields != nil && fields["pr_number"] != nil {
 		return nil
 	}
@@ -232,7 +233,7 @@ func (e *Executor) pollIssueCompletion(ctx context.Context, iss multicaIssue) (s
 		latest.AuthorID,
 	)
 	completedAt := firstNonEmpty(latest.UpdatedAt, latest.CreatedAt)
-	handoffTarget := firstNonEmpty(iss.Metadata["handoff_target"], iss.Metadata["next_agent"])
+	handoffTarget := firstNonEmpty(iss.Metadata[sdk.MetaKeyHandoffTarget], iss.Metadata["next_agent"])
 	draftReply := extractDraftReplyFromComment(latest.Body)
 	summary := TruncateTitle(latest.Body, 360)
 
@@ -395,7 +396,7 @@ func filterAndOrderPollIssues(issues []multicaIssue, limit int, isSilentlyClosed
 	done := make([]multicaIssue, 0, len(issues))
 	for _, iss := range issues {
 		st := strings.ToLower(strings.TrimSpace(iss.Status))
-		if st == statusCancelled || st == "canceled" {
+		if store.IsCancelledStatus(st) {
 			continue
 		}
 		if st == statusDone {
@@ -641,14 +642,15 @@ func parseEnvelopeSlice(raw string, keys ...string) ([]map[string]any, error) {
 }
 
 func mapKernelToMulticaStatus(status string) string {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "", "closed", "merged", statusDone, "completed", "resolved":
-		return statusDone
-	case statusCancelled, "canceled":
+	if store.IsCancelledStatus(status) {
 		return statusCancelled
-	case statusTodo, "open", "pending":
+	}
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", store.TaskStatusClosed, store.TaskStatusMerged, statusDone, "completed", "resolved":
+		return statusDone
+	case statusTodo, store.TaskStatusOpen, store.ApprovalPending:
 		return statusTodo
-	case "in_progress", "running":
+	case store.TaskStatusInProgress, "running":
 		return "in_progress"
 	case "in_review":
 		return "in_review"

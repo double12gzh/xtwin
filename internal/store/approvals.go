@@ -30,6 +30,29 @@ const (
 	TaskStatusExpired    = "expired"
 )
 
+// IsCancelledStatus reports whether status matches either spelling of cancelled
+// ("cancelled" or "canceled"), case-insensitively after trimming whitespace.
+func IsCancelledStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case ScheduledActionStatusCancelled, "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminalTaskStatus reports whether status represents a terminal task lifecycle state,
+// matching closed, merged, expired, cancelled/canceled, done, and failed case-insensitively.
+func IsTerminalTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case TaskStatusClosed, TaskStatusMerged, TaskStatusExpired,
+		ScheduledActionStatusCancelled, "canceled", "done", ScheduledActionStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Canonical kernel approval status constants.
 const (
 	ApprovalPending         = "pending"

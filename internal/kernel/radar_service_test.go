@@ -256,7 +256,7 @@ func TestRadarServiceStandaloneShouldInterceptIntoDMDraft(t *testing.T) {
 	if svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "faq-bot"}, gateDMDraft, nil) {
 		t.Fatal("expected auto_reply=true route to skip DM draft interception")
 	}
-	if !svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "faq-bot"}, gateDMDraft, map[string]string{"intent": guard.IntentDecision}) {
+	if !svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "faq-bot"}, gateDMDraft, map[string]string{guard.MetaKeyIntent: guard.IntentDecision}) {
 		t.Fatal("expected decision intent to force DM draft interception")
 	}
 	if !svc.ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "ops-bot"}, gateDMDraft, nil) {

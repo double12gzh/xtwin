@@ -263,7 +263,7 @@ func (e *Engine) clampSubscribedPrivileges(p *dispatchPipeline) {
 		}
 		p.meta[guard.MetaKeyReadOnly] = guard.MetaFlagTrue
 		p.meta[guard.MetaKeyCodeFixDowngraded] = guard.MetaFlagTrue
-		p.meta["intent"] = guard.IntentTriage
+		p.meta[guard.MetaKeyIntent] = guard.IntentTriage
 		p.meta[guard.MetaKeyCodeFixPolicyReason] = p.route.PolicyReason
 		delete(p.meta, guard.MetaKeyStopBoundary)
 		delete(p.meta, guard.MetaKeyAutoFixStopBoundary)
@@ -306,7 +306,7 @@ func (e *Engine) releaseSubscriptionOnHandback(ctx context.Context, p *dispatchP
 	delete(baseMeta, "followup_task_id")
 	delete(baseMeta, "followup_external_id")
 	baseMeta[intake.MetaKeyHandbackReleased] = guard.MetaFlagTrue
-	baseMeta["force_new_task"] = guard.MetaFlagTrue
+	baseMeta[guard.MetaKeyForceNewTask] = guard.MetaFlagTrue
 
 	p.ev = p.rawEvent
 	p.text = p.rawText

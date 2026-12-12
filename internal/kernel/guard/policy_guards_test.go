@@ -48,7 +48,7 @@ func TestCodeFixAllowlistDowngradeAndDraftMRBoundary(t *testing.T) {
 		t.Fatalf("expected reason %q, got %q", guard.ReasonCodeFixUnauthorizedDowngraded, resUnauth.PolicyReason)
 	}
 	metaUnauth := resUnauth.DispatchMetadata()
-	if metaUnauth["intent"] != guard.IntentTriage || metaUnauth[guard.MetaKeyReadOnly] != "true" || metaUnauth[guard.MetaKeyStopBoundary] != "" {
+	if metaUnauth[guard.MetaKeyIntent] != guard.IntentTriage || metaUnauth[guard.MetaKeyReadOnly] != "true" || metaUnauth[guard.MetaKeyStopBoundary] != "" {
 		t.Fatalf("unexpected downgraded dispatch metadata: %+v", metaUnauth)
 	}
 

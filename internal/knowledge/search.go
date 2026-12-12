@@ -41,6 +41,21 @@ const (
 	pathBonusSlash    = 0.025
 	pathBonusBoundary = 0.020
 	pathBonusStemOnly = 0.012
+
+	exactScoreFullTitle      = 6.0
+	exactScoreFullStem       = 6.0
+	exactScoreFullPath       = 10.0
+	exactScoreTagMatch       = 4.0
+	exactScorePathExact      = 10.0
+	exactScorePathSlash      = 8.0
+	exactScorePathBoundary   = 6.0
+	exactScorePathStem       = 6.0
+	exactScoreIdentStemExact = 6.0
+	exactScoreIdentStemPart  = 3.0
+	exactScoreIdentFolder    = 0.25
+	exactScoreIdentTitle     = 5.0
+	exactScoreIdentSummary   = 2.5
+	exactScoreIdentBody      = 1.5
 )
 
 // SearchRequest configures a 3-way hybrid knowledge retrieval query.
@@ -724,17 +739,17 @@ func scoreExactNote(note store.KBNote, tags []string, normFullQuery string, quer
 
 	if normFullQuery != "" {
 		if normTitle == normFullQuery {
-			score += 6.0
+			score += exactScoreFullTitle
 		}
 		if normStem == normFullQuery {
-			score += 6.0
+			score += exactScoreFullStem
 		}
 		if normPathNoExt == normFullQuery {
-			score += 10.0
+			score += exactScoreFullPath
 		}
 		for _, nt := range normTags {
 			if nt == normFullQuery {
-				score += 4.0
+				score += exactScoreTagMatch
 				break
 			}
 		}
@@ -743,23 +758,23 @@ func scoreExactNote(note store.KBNote, tags []string, normFullQuery string, quer
 	for _, qp := range queryPaths {
 		switch {
 		case normPathNoExt == qp:
-			score += 10.0
+			score += exactScorePathExact
 			if pathBonus < pathBonusExact {
 				pathBonus = pathBonusExact
 			}
 		case strings.HasSuffix(normPathNoExt, "/"+qp):
-			score += 8.0
+			score += exactScorePathSlash
 			if pathBonus < pathBonusSlash {
 				pathBonus = pathBonusSlash
 			}
 		case hasPathSuffixAtBoundary(normPathNoExt, qp):
-			score += 6.0
+			score += exactScorePathBoundary
 			if pathBonus < pathBonusBoundary {
 				pathBonus = pathBonusBoundary
 			}
 		}
 		if qpStem := normalizeDashLower(path.Base(qp)); qpStem != "" && normStem == qpStem {
-			score += 6.0
+			score += exactScorePathStem
 			stemBonus := pathBonusSlash
 			if strings.Contains(qp, "/") {
 				stemBonus = pathBonusStemOnly
@@ -783,26 +798,26 @@ func scoreExactNote(note store.KBNote, tags []string, normFullQuery string, quer
 
 		for _, nt := range normTags {
 			if nt == normIdent {
-				score += 4.0
+				score += exactScoreTagMatch
 				break
 			}
 		}
 		switch {
 		case normStem == normIdent:
-			score += 6.0
+			score += exactScoreIdentStemExact
 		case containsIdentTerm(normStem, normIdent):
-			score += 3.0
+			score += exactScoreIdentStemPart
 		case containsIdentTerm(normFolder, normIdent):
-			score += 0.25
+			score += exactScoreIdentFolder
 		}
 		if containsIdentTerm(normTitle, normIdent) {
-			score += 5.0
+			score += exactScoreIdentTitle
 		}
 		if containsIdentTerm(normSummary, normIdent) {
-			score += 2.5
+			score += exactScoreIdentSummary
 		}
 		if containsIdentTerm(normBody, normIdent) {
-			score += 1.5
+			score += exactScoreIdentBody
 		}
 	}
 	return score, pathBonus

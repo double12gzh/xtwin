@@ -139,7 +139,7 @@ func (v *MenuCardView) ButtonsPayloadJSON() string {
 			PrefixTag:      b.PrefixTag,
 			PrefixTagTheme: b.PrefixTagTheme,
 			Footer:         b.Footer,
-			Context:        map[string]string{"menu_intent_id": b.IntentID},
+			Context:        map[string]string{sdk.MetaKeyMenuIntentID: b.IntentID},
 		})
 	}
 	raw, err := json.Marshal(out)

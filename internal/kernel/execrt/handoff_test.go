@@ -160,7 +160,7 @@ func TestCallerTokenAntiSpoofAndSoloTaskBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureDispatchTask failed: %v", err)
 	}
-	if bound.ID == "" || meta["task_id"] != bound.ID || bound.AgentName != "coder" {
+	if bound.ID == "" || meta[sdk.MetaKeyTaskID] != bound.ID || bound.AgentName != "coder" {
 		t.Fatalf("unexpected bound task: task=%+v meta=%+v", bound, meta)
 	}
 	reused, err := EnsureDispatchTask(ctx, st, "coder", "Should reuse", "cli", "req-bind-2", meta)

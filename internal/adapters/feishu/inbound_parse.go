@@ -46,13 +46,13 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 					meta[k] = v
 				}
 			}
-			menuIntentID := strings.TrimSpace(meta["menu_intent_id"])
+			menuIntentID := strings.TrimSpace(meta[sdk.MetaKeyMenuIntentID])
 			evID := strings.TrimSpace(meta["event_id"])
 			if evID == "" {
 				if menuIntentID != "" {
 					ref := strings.TrimSpace(act.CallbackToken)
 					if ref == "" {
-						ref = strings.TrimSpace(meta["existing_message_id"])
+						ref = strings.TrimSpace(meta[sdk.MetaKeyExistingMessageID])
 					}
 					evID = fmt.Sprintf("card:menu:%s:%s", menuIntentID, ref)
 				} else {
@@ -188,10 +188,10 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		eventID = msgID
 	}
 	meta := map[string]string{
-		"chat_id":           chatID,
-		sdk.MetaKeyChatType: normChatType,
-		"message_id":        msgID,
-		"event_key":         eventKey,
+		"chat_id":            chatID,
+		sdk.MetaKeyChatType:  normChatType,
+		sdk.MetaKeyMessageID: msgID,
+		"event_key":          eventKey,
 	}
 	if isGroup {
 		if botAddressed {
@@ -214,7 +214,7 @@ func ParseInboundEventWithBotAndOwners(eventKey, rawLine, botOpenID string, owne
 		meta[sdk.MetaKeyThreadName] = strings.TrimSpace(chatName)
 	}
 	if len(mentions) > 0 {
-		meta["mention_count"] = strconv.Itoa(len(mentions))
+		meta[sdk.MetaKeyMentionCount] = strconv.Itoa(len(mentions))
 		if mentionedNames := extractFeishuMentionedNames(mentions); mentionedNames != "" {
 			meta[sdk.MetaKeyMentionedNames] = mentionedNames
 		}
@@ -474,7 +474,7 @@ func parseFeishuReactionEvent(eventKey, rawLine, botOpenID string, ownerIDs map[
 		eventID = fmt.Sprintf("rx:%s:%s", msgID, actorID)
 	}
 	meta := map[string]string{
-		"message_id":            msgID,
+		sdk.MetaKeyMessageID:    msgID,
 		"reaction_target_id":    msgID,
 		sdk.MetaKeyReplyTo:      msgID,
 		sdk.MetaKeyChatType:     sdk.ChatTypeGroup,

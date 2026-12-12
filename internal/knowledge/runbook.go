@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 )
 
@@ -75,8 +76,8 @@ var (
 		"POST_CHECK":            {},
 		"DRY_RUN":               {},
 		"UNTRUSTED_TASK_REPORT": {},
-		"XTWIN_UNTRUSTED_DATA":  {},
-		"NO_CHANGE":             {},
+		strings.TrimPrefix(guard.CompactFenceOpen, "<<<"): {},
+		"NO_CHANGE": {},
 	}
 
 	sectionAliases = []struct {

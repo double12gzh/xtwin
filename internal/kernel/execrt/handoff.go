@@ -332,7 +332,7 @@ func EnsureDispatchTask(
 	}
 	existingID := ""
 	if meta != nil {
-		existingID = strings.TrimSpace(meta["task_id"])
+		existingID = strings.TrimSpace(meta[sdk.MetaKeyTaskID])
 	}
 	if existingID != "" {
 		task, err := tasks.GetTask(ctx, existingID)
@@ -357,7 +357,7 @@ func EnsureDispatchTask(
 		return store.Task{}, err
 	}
 	if meta != nil {
-		meta["task_id"] = created.ID
+		meta[sdk.MetaKeyTaskID] = created.ID
 	}
 	return created, nil
 }

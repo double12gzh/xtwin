@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -407,7 +408,7 @@ func TestMatchThreadNameRegexAndGroupEnvResolution(t *testing.T) {
 	if res.ResolvedEnv != "prod" {
 		t.Fatalf("expected ResolvedEnv='prod', got %q", res.ResolvedEnv)
 	}
-	if meta := res.DispatchMetadata(); meta["resolved_env"] != "prod" {
+	if meta := res.DispatchMetadata(); meta[guard.MetaKeyResolvedEnv] != "prod" {
 		t.Fatalf("expected DispatchMetadata resolved_env='prod', got %+v", meta)
 	}
 

@@ -2565,7 +2565,7 @@ func TestDingTalkResultBizIDInputtingAndOwnerDMPollDedup(t *testing.T) {
 	ch.SetPollStatePath(filepath.Join(t.TempDir(), "poll_state.json"))
 
 	streamEv, streamOK := ch.AcceptInboundEvent(ctx, `{"event_id":"uuid-stream-1","type":"user_im_message_receive_o2o_all","message_id":"msg_dup_1","conversation_id":"cidOwnerDM","sender_open_dingtalk_id":"DdOwnerCap1","content":"/menu"}`)
-	if !streamOK || streamEv.Metadata[metaKeyMessageID] != "msg_dup_1" {
+	if !streamOK || streamEv.Metadata[sdk.MetaKeyMessageID] != "msg_dup_1" {
 		t.Fatalf("expected stream event accepted, got ok=%v ev=%+v", streamOK, streamEv)
 	}
 

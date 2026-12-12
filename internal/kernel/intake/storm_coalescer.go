@@ -35,17 +35,10 @@ const (
 	FollowupVerdictSameTopic        = "same_topic_followup"
 	FollowupVerdictNewTopic         = "new_topic"
 	FollowupVerdictResolvedOrIgnore = "resolved_or_ignore"
-
-	instanceFamilyJobID = "job_id"
-	instanceFamilyDLID  = "dlid"
 )
 
 var (
-	reInstanceKV          = regexp.MustCompile(`(?i)\b(x-trace-id|trace[_-]?id|x-request-id|req(?:uest)?[_-]?id|job[_-]?id|task[_-]?id|order[_-]?id|dlid|dag[_-]?id|live[_-]?id|seq(?:uence)?[_-]?id|span[_-]?id)\s*[:=：]\s*["']?([A-Za-z0-9._:/-]{2,128})["']?`)
-	rePrefixedInstanceID  = regexp.MustCompile(`(?i)\b(dlid|job|task|dag|trace|request|req|live|sentence|seq)[_-]([A-Za-z0-9_.-]{2,64})\b`)
-	reHTTP5xx             = regexp.MustCompile(`(?i)\b(?:http[/\s_-]*)?(50\d)\b`)
 	reSvcHyphen           = regexp.MustCompile(`(?i)\b([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b`)
-	reErrIdent            = regexp.MustCompile(`\b([A-Za-z0-9_]*(?:Error|Exception|Panic|Fault|Failure|Timeout))\b`)
 	reSafeTaskID          = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,96}$`)
 	reFollowupResolved    = regexp.MustCompile(`(?i)(?:已经好了|已好了|好了(?:不用|不需要|没事)|不用看了|不用看啦|不用查了|不用查啦|不用管了|已恢复|已经恢复|恢复了|恢复正常|已解决|已经解决|我自己搞定了|自己搞定了|搞定了|没事了|误报|虚惊一场|算了不用|先不用看|先不用查|不用排查了|\b(?:resolved|fixed\s+now|self[- ]resolved|false\s+alarm|never\s*mind|nevermind|ignore\s+this|no\s+longer\s+(?:an\s+issue|needed)|all\s+good\s+now)\b)`)
 	reFollowupStillBroken = regexp.MustCompile(`(?i)(?:没好|还没好|未好|未恢复|没恢复|还没恢复|没有(?:好|恢复|解决)|无法(?:恢复|解决)|不能(?:恢复|解决)|未能(?:恢复|解决)|尚未(?:恢复|解决)|仍未|还是没有|没解决|未解决|又报错|又挂|还是报|还是失败|依然报错|仍然报错|还是不行|还有问题|另一个|顺便问|顺便查|\b(?:still\s+(?:broken|failing|erroring|down)|not\s+(?:fixed|resolved)|another\s+(?:issue|error|bug))\b)`)
@@ -141,49 +134,7 @@ func ExtractIncidentSignature(text string, meta map[string]string) IncidentSigna
 // ExtractIncidentSignatureWithHints extracts normalized error/service tokens, per-family instance IDs,
 // and optional per-route domain keyword hints into the incident signature.
 func ExtractIncidentSignatureWithHints(text string, meta map[string]string, hints []string) IncidentSignature {
-	instances := make(map[string]string)
-	for _, m := range reInstanceKV.FindAllStringSubmatch(text, -1) {
-		if len(m) < 3 {
-			continue
-		}
-		fam := canonicalInstanceFamily(m[1])
-		val := strings.ToLower(strings.Trim(strings.TrimSpace(m[2]), `.,;)]}"'`))
-		if fam != "" && val != "" {
-			instances[fam] = val
-		}
-	}
-	scrubbed := reInstanceKV.ReplaceAllString(text, " ")
-	for rawKey, fam := range map[string]string{
-		"trace_id": "trace_id",
-		"req_id":   "request_id",
-		"job_id":   instanceFamilyJobID,
-		"task_id":  "task_id",
-		"order_id": "order_id",
-		"dlid":     instanceFamilyDLID,
-		"dag_id":   "dag_id",
-		"live_id":  "live_id",
-		"seq_id":   "seq_id",
-		"span_id":  "span_id",
-	} {
-		if v := strings.ToLower(strings.TrimSpace(meta[rawKey])); v != "" {
-			if _, exists := instances[fam]; !exists {
-				instances[fam] = normalizeInstanceValue(fam, v)
-			}
-		}
-	}
-	for _, m := range rePrefixedInstanceID.FindAllStringSubmatch(scrubbed, -1) {
-		if len(m) < 3 {
-			continue
-		}
-		fam := canonicalInstanceFamily(m[1])
-		cleanSuffix := strings.Trim(strings.TrimSpace(m[2]), `.,;)]}"'_-`)
-		if fam == "" || cleanSuffix == "" || !isValidPrefixedInstanceSuffix(fam, cleanSuffix) {
-			continue
-		}
-		if _, exists := instances[fam]; !exists {
-			instances[fam] = normalizeInstanceValue(fam, strings.ToLower(cleanSuffix))
-		}
-	}
+	instances, scrubbed := defaultFaultSignals.ExtractInstanceIDs(text, meta, asciiComponentStopwords)
 	tokenSet := make(map[string]struct{})
 	hasErr := false
 	hasTarget := len(instances) > 0
@@ -199,7 +150,7 @@ func ExtractIncidentSignatureWithHints(text string, meta map[string]string, hint
 		}
 	}
 
-	for _, m := range reHTTP5xx.FindAllStringSubmatch(scrubbed, -1) {
+	for _, m := range reCoalescerHTTP50x.FindAllStringSubmatch(scrubbed, -1) {
 		if len(m) >= 2 {
 			addTok("err:"+m[1], true)
 		}
@@ -330,66 +281,6 @@ func extractCJKBigrams(text string) []string {
 	}
 	flush()
 	return out
-}
-
-func canonicalInstanceFamily(raw string) string {
-	low := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "-", "_"))
-	switch low {
-	case "trace", "trace_id", "traceid", "x_trace_id":
-		return "trace_id"
-	case "req", "request", "req_id", "reqid", "request_id", "requestid", "x_request_id":
-		return "request_id"
-	case "job", instanceFamilyJobID, "jobid":
-		return instanceFamilyJobID
-	case "task", "task_id", "taskid":
-		return "task_id"
-	case "order", "order_id", "orderid":
-		return "order_id"
-	case instanceFamilyDLID:
-		return instanceFamilyDLID
-	case "dag", "dag_id", "dagid":
-		return "dag_id"
-	case "live", "live_id", "liveid":
-		return "live_id"
-	case "seq", "sentence", "sequence", "seq_id", "sequence_id":
-		return "seq_id"
-	case "span", "span_id", "spanid":
-		return "span_id"
-	default:
-		return ""
-	}
-}
-
-func normalizeInstanceValue(family, rawVal string) string {
-	val := strings.ToLower(strings.Trim(strings.TrimSpace(rawVal), "._-"))
-	if family == instanceFamilyDLID {
-		for _, pfx := range []string{"dlid_", "dlid-"} {
-			if strings.HasPrefix(val, pfx) {
-				val = strings.Trim(strings.TrimPrefix(val, pfx), "._-")
-				break
-			}
-		}
-	}
-	return val
-}
-
-func isValidPrefixedInstanceSuffix(family, suffix string) bool {
-	low := strings.ToLower(strings.TrimSpace(suffix))
-	if low == "" || low == "id" || low == "ids" {
-		return false
-	}
-	if _, stop := asciiComponentStopwords[low]; stop {
-		return false
-	}
-	if family == instanceFamilyDLID {
-		return len(low) >= 2
-	}
-	for i := 0; i < len(low); i++ {
-		if low[i] >= '0' && low[i] <= '9' {
-			return true
-		}
-	}
-	return false
 }
 
 // ConflictingInstanceIDFamilies returns sorted instance-ID family names where a and b specify differing values.
@@ -614,7 +505,7 @@ func isExplicitReplyToCandidate(ev sdk.Event, candidate FollowupCandidateTask) b
 		}
 	}
 	if candidate.Metadata != nil {
-		for _, k := range []string{"message_id", "last_message_id"} {
+		for _, k := range []string{sdk.MetaKeyMessageID, "last_message_id"} {
 			if strings.TrimSpace(candidate.Metadata[k]) == replyTo {
 				return true
 			}
@@ -1047,7 +938,7 @@ func (c *StormCoalescer) AcquireOrCoalesceWithHintsContext(ctx context.Context, 
 		ActorID:   strings.TrimSpace(ev.ActorID),
 		ActorName: strings.TrimSpace(ev.ActorName),
 		ThreadID:  strings.TrimSpace(ev.ThreadID),
-		MessageID: strings.TrimSpace(rawMeta["message_id"]),
+		MessageID: strings.TrimSpace(rawMeta[sdk.MetaKeyMessageID]),
 		RequestID: strings.TrimSpace(ev.RequestID),
 	}
 

@@ -747,6 +747,7 @@ type AdmissionConfig struct {
 	WorkWorkers            int                    `json:"work_workers,omitempty" yaml:"work_workers,omitempty"`
 	HumanExpressSlot       *bool                  `json:"human_express_slot,omitempty" yaml:"human_express_slot,omitempty"`
 	IgnorePatterns         []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
+	ExtraFaultIDKeys       []string               `json:"extra_fault_id_keys,omitempty" yaml:"extra_fault_id_keys,omitempty"`
 	Classifier             IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
 	Vision                 *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
 }

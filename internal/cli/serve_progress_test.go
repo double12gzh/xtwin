@@ -117,8 +117,8 @@ func TestServeProgressChannelThrottlingWithOpenAISSE(t *testing.T) {
 		Kind:     "message",
 		Text:     "/ask status",
 		Metadata: map[string]string{
-			sdk.MetaKeyChatType: sdk.ChatTypeDirect,
-			"message_id":        "om_1",
+			sdk.MetaKeyChatType:  sdk.ChatTypeDirect,
+			sdk.MetaKeyMessageID: "om_1",
 		},
 	}, 60*time.Millisecond)
 

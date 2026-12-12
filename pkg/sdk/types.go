@@ -32,17 +32,30 @@ const (
 	MetaKeyMessageID        = "message_id"
 	MetaKeyInstructionsHash = "instructions_hash"
 	MetaKeyMainCheckout     = "main_checkout"
+	MetaKeyTaskID           = "task_id"
+	MetaKeyExternalID       = "external_id"
+	MetaKeySourceKind       = "source_kind"
+	MetaKeySourceChatID     = "source_chat_id"
+	MetaKeyActorID          = "actor_id"
 
-	// Approval-card contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
+	// Approval-card and menu interaction contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
 	MetaKeyApprovalID          = "approval_id"
 	MetaKeyCallbackToken       = "callback_token"
 	MetaKeySelectedOption      = "selected_option"
 	MetaKeySelectedOptionIndex = "selected_option_index"
 	MetaKeyConfirmURL          = "confirm_url"
+	MetaKeyMenuIntentID        = "menu_intent_id"
+	MetaKeyIntentID            = "intent_id"
+	MetaKeyMenuButtonsJSON     = "menu_buttons_json"
+	MetaKeyExistingMessageID   = "existing_message_id"
+	MetaKeyMentionCount        = "mention_count"
+	MetaKeyEditedDraftReply    = "edited_draft_reply"
+	MetaKeyContextValue        = "context_value"
 
 	// Async orchestration metadata and tracker sync contract keys.
 	MetaKeyOrchestratorTarget          = "orchestrator_target"
 	MetaKeyOrchestratorTargetPrefix    = "orchestrator_target_"
+	MetaKeyHandoffTarget               = "handoff_target"
 	EventKindTrackerReport             = "tracker_report"
 	TrackerSyncFieldNoWake             = "no_wake"
 	ApprovalOptionSendReply            = "📤 发送"
@@ -50,6 +63,12 @@ const (
 	MetaKeyHandback                    = "handback"
 	MetaKeyHandbackReason              = "handback_reason"
 	MetaKeyHandbackReleaseSubscription = "handback_release_subscription"
+
+	// Executor and remote-node telemetry metadata keys.
+	MetaKeyToolsUsed      = "tools_used"
+	MetaKeyToolCallsCount = "tool_calls_count"
+	MetaKeySessionRotated = "session_rotated"
+	MetaKeyRemoteNode     = "remote_node"
 
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"

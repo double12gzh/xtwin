@@ -58,7 +58,7 @@ func (e *Engine) handleMissingClueGate(
 		}
 	}
 
-	meta["intent"] = origIntent
+	meta[guard.MetaKeyIntent] = origIntent
 	meta["evidence_status"] = intake.EvidenceMissingKeyClue
 	meta["awaiting_clue"] = guard.MetaFlagTrue
 	if len(verdict.MissingClues) > 0 {
@@ -164,10 +164,10 @@ func (e *Engine) tryResumeAwaitingClue(ctx context.Context, p *dispatchPipeline,
 	if p.meta == nil {
 		p.meta = make(map[string]string, 6)
 	}
-	p.meta["awaiting_clue_resumed"] = guard.MetaFlagTrue
+	p.meta[guard.MetaKeyAwaitingClueResumed] = guard.MetaFlagTrue
 	p.meta["awaiting_clue_id"] = claimed.ID
 	p.meta["evidence_status"] = intake.EvidenceSufficient
-	p.meta["intent"] = guard.IntentTriage
+	p.meta[guard.MetaKeyIntent] = guard.IntentTriage
 
 	if route.Mode == intake.RouteModeIgnore || route.Mode == intake.RouteModeDefault || strings.TrimSpace(route.AgentName) == "" {
 		targetAgent := strings.TrimSpace(claimed.AgentName)

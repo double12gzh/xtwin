@@ -184,7 +184,7 @@ func TestClassifyAmbiguousIntent_EnrichedContextQuotedOCRTasksRepoAndFencing(t *
 	if strings.Count(userMsg, "</UNTRUSTED_CHAT_DATA>") != 1 {
 		t.Fatalf("expected exactly 1 closing </UNTRUSTED_CHAT_DATA> fence, got:\n%s", userMsg)
 	}
-	if capExec.lastReq.Metadata["intent"] != guard.IntentTriage ||
+	if capExec.lastReq.Metadata[guard.MetaKeyIntent] != guard.IntentTriage ||
 		capExec.lastReq.Metadata["evidence_status"] != intake.EvidenceSufficient ||
 		capExec.lastReq.Metadata["target_repo_hint"] != "order-api" {
 		t.Fatalf("expected intent/evidence_status/target_repo_hint metadata propagated, got %#v", capExec.lastReq.Metadata)

@@ -134,11 +134,11 @@ func (e *Engine) CaptureMandateBasis(
 	if meta != nil {
 		readOnly = meta[guard.MetaKeyReadOnly] == guard.MetaFlagTrue || meta[guard.MetaKeyCodeFixDowngraded] == guard.MetaFlagTrue
 		stopBoundary = strings.TrimSpace(meta[guard.MetaKeyStopBoundary])
-		if strings.EqualFold(strings.TrimSpace(meta["intent"]), guard.IntentCodeFix) && !readOnly {
+		if strings.EqualFold(strings.TrimSpace(meta[guard.MetaKeyIntent]), guard.IntentCodeFix) && !readOnly {
 			codeFixAuth = true
 		}
 		if strings.TrimSpace(actorID) == "" {
-			actorID = strings.TrimSpace(meta["actor_id"])
+			actorID = strings.TrimSpace(meta[sdk.MetaKeyActorID])
 		}
 	}
 	basis := guard.BuildMandateBasis(cfg, agentName, gate, actorID, channel, threadID, readOnly, stopBoundary, codeFixAuth, e.now())
@@ -255,7 +255,7 @@ func (e *Engine) NotifyPolicyChanged(ctx context.Context, reason string) PolicyC
 	if e.store != nil {
 		if tasks, err := e.store.ListTasks(ctx, 200); err == nil {
 			for _, t := range tasks {
-				if isTerminalTaskStatus(t.Status) {
+				if store.IsTerminalTaskStatus(t.Status) {
 					continue
 				}
 				if t.PolicyVersion != "" && t.PolicyVersion == currVer {
@@ -361,7 +361,7 @@ func (e *Engine) deliverIncrementalPolicyNotice(
 			Instruction:      fmt.Sprintf("Non-destructive [policy-changed] update for task %s.", taskID),
 			Meta: map[string]string{
 				"notice_type":             "policy-changed",
-				"task_id":                 taskID,
+				sdk.MetaKeyTaskID:         taskID,
 				"previous_policy_version": prevVer,
 				"current_policy_version":  currVer,
 				"policy_change_reason":    reason,
@@ -462,7 +462,7 @@ func (e *Engine) fallbackMandateBasisForTask(ctx context.Context, task store.Tas
 			basis.Fingerprint = strings.TrimSpace(ac.Metadata[guard.MetaKeyMandateFingerprint])
 			basis.ReadOnly = ac.Metadata[guard.MetaKeyReadOnly] == guard.MetaFlagTrue || ac.Metadata[guard.MetaKeyCodeFixDowngraded] == guard.MetaFlagTrue
 			basis.StopBoundary = strings.TrimSpace(ac.Metadata[guard.MetaKeyStopBoundary])
-			basis.CodeFixAuthorized = strings.EqualFold(strings.TrimSpace(ac.Metadata["intent"]), guard.IntentCodeFix) && !basis.ReadOnly
+			basis.CodeFixAuthorized = strings.EqualFold(strings.TrimSpace(ac.Metadata[guard.MetaKeyIntent]), guard.IntentCodeFix) && !basis.ReadOnly
 		}
 	}
 	return basis

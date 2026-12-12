@@ -115,7 +115,7 @@ func TestEngineStormCoalescerInFlightBurstAndInstanceConflictVeto(t *testing.T) 
 			Metadata: map[string]string{
 				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 				sdk.MetaKeyBotAddressed: "true",
-				"message_id":            "msg_s1",
+				sdk.MetaKeyMessageID:    "msg_s1",
 			},
 		})
 	}()
@@ -142,7 +142,7 @@ func TestEngineStormCoalescerInFlightBurstAndInstanceConflictVeto(t *testing.T) 
 			Metadata: map[string]string{
 				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 				sdk.MetaKeyBotAddressed: "true",
-				"message_id":            "msg_s2",
+				sdk.MetaKeyMessageID:    "msg_s2",
 			},
 		})
 	}()
@@ -159,7 +159,7 @@ func TestEngineStormCoalescerInFlightBurstAndInstanceConflictVeto(t *testing.T) 
 			Metadata: map[string]string{
 				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 				sdk.MetaKeyBotAddressed: "true",
-				"message_id":            "msg_s3",
+				sdk.MetaKeyMessageID:    "msg_s3",
 			},
 		})
 	}()
@@ -176,7 +176,7 @@ func TestEngineStormCoalescerInFlightBurstAndInstanceConflictVeto(t *testing.T) 
 			Metadata: map[string]string{
 				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 				sdk.MetaKeyBotAddressed: "true",
-				"message_id":            "msg_s4",
+				sdk.MetaKeyMessageID:    "msg_s4",
 			},
 		})
 	}()
@@ -377,7 +377,7 @@ func TestIngressDispatcherSameGroupBurstCoalescesInFlight(t *testing.T) {
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 			sdk.MetaKeyBotAddressed: "true",
-			"message_id":            "msg_g1",
+			sdk.MetaKeyMessageID:    "msg_g1",
 		},
 	}); err != nil {
 		t.Fatalf("Submit 1: %v", err)
@@ -401,7 +401,7 @@ func TestIngressDispatcherSameGroupBurstCoalescesInFlight(t *testing.T) {
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 			sdk.MetaKeyBotAddressed: "true",
-			"message_id":            "msg_g2",
+			sdk.MetaKeyMessageID:    "msg_g2",
 		},
 	}); err != nil {
 		t.Fatalf("Submit 2: %v", err)
@@ -494,7 +494,7 @@ func TestIngressDispatcherThreadBatchOrthogonalToStormCoalescer(t *testing.T) {
 			Metadata: map[string]string{
 				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 				sdk.MetaKeyBotAddressed: "true",
-				"message_id":            "msg_o1",
+				sdk.MetaKeyMessageID:    "msg_o1",
 			},
 		},
 		{
@@ -508,7 +508,7 @@ func TestIngressDispatcherThreadBatchOrthogonalToStormCoalescer(t *testing.T) {
 			Metadata: map[string]string{
 				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 				sdk.MetaKeyBotAddressed: "true",
-				"message_id":            "msg_o2",
+				sdk.MetaKeyMessageID:    "msg_o2",
 			},
 		},
 	} {
@@ -536,7 +536,7 @@ func TestIngressDispatcherThreadBatchOrthogonalToStormCoalescer(t *testing.T) {
 		Metadata: map[string]string{
 			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
 			sdk.MetaKeyBotAddressed: "true",
-			"message_id":            "msg_o3",
+			sdk.MetaKeyMessageID:    "msg_o3",
 		},
 	}); err != nil {
 		t.Fatalf("Submit bob: %v", err)

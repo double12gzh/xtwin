@@ -591,7 +591,7 @@ func captureCaseFromApproval(apr store.Approval) (RouteEvalCase, bool) {
 		tc.ChatType = strings.TrimSpace(payload.Metadata[sdk.MetaKeyChatType])
 		tc.ThreadName = strings.TrimSpace(payload.Metadata[sdk.MetaKeyThreadName])
 		tc.QuotedText = strings.TrimSpace(payload.Metadata[sdk.MetaKeyQuotedText])
-		tc.ActorID = strings.TrimSpace(payload.Metadata["actor_id"])
+		tc.ActorID = strings.TrimSpace(payload.Metadata[sdk.MetaKeyActorID])
 	}
 	applyApprovalExpectation(&tc, apr)
 	return tc, true

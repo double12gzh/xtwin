@@ -38,7 +38,6 @@ const (
 	envMCPTools         = "XTWIN_MCP_TOOLS"
 	envWorkspace        = "XTWIN_WORKSPACE"
 	envMainCheckout     = "XTWIN_MAIN_CHECKOUT"
-	metaKeyTaskID       = "task_id"
 	metaFlagTrue        = "true"
 )
 
@@ -359,7 +358,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		meta[sdk.MetaKeyMainCheckout] = mainCheckout
 	}
 	if taskID != "" {
-		meta[metaKeyTaskID] = taskID
+		meta[sdk.MetaKeyTaskID] = taskID
 	}
 	if model := firstNonEmpty(outcome.Model, req.Model, e.cfg.Model); model != "" {
 		meta["model"] = model
@@ -371,15 +370,15 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		meta[sdk.MetaKeyInstructionsHash] = instructionsHash
 	}
 	if prep.rotatedFromID != "" {
-		meta["session_rotated"] = metaFlagTrue
+		meta[sdk.MetaKeySessionRotated] = metaFlagTrue
 		meta["previous_session_id"] = prep.rotatedFromID
 	}
 	if outcome.StopReason != "" {
 		meta["stop_reason"] = outcome.StopReason
 	}
 	if outcome.State.ToolCount > 0 {
-		meta["tool_calls_count"] = strconv.Itoa(outcome.State.ToolCount)
-		meta["tools_used"] = strings.Join(uniqueStrings(outcome.State.ToolsUsed), ",")
+		meta[sdk.MetaKeyToolCallsCount] = strconv.Itoa(outcome.State.ToolCount)
+		meta[sdk.MetaKeyToolsUsed] = strings.Join(uniqueStrings(outcome.State.ToolsUsed), ",")
 	}
 	if len(outcome.State.PermissionDenials) > 0 {
 		meta["permission_denials"] = strconv.Itoa(len(outcome.State.PermissionDenials))
@@ -1043,7 +1042,7 @@ func (e *Executor) prepareSession(ctx context.Context, sessionKey, agentName, cw
 func resolveMainCheckout(ctx context.Context, cwd string, meta map[string]string) string {
 	if meta != nil {
 		if mc := strings.TrimSpace(meta[sdk.MetaKeyMainCheckout]); mc != "" {
-			if strings.TrimSpace(meta["remote_node"]) != "" {
+			if strings.TrimSpace(meta[sdk.MetaKeyRemoteNode]) != "" {
 				return mc
 			}
 			if resolved := gitutil.ResolveMainCheckout(ctx, mc); resolved != "" {
@@ -1095,7 +1094,7 @@ func (e *Executor) withTimeout(ctx context.Context) (context.Context, context.Ca
 func (e *Executor) ensureBoundTask(ctx context.Context, req sdk.DispatchRequest) (string, sdk.DispatchRequest, error) {
 	taskID := ""
 	if req.Metadata != nil {
-		taskID = strings.TrimSpace(req.Metadata[metaKeyTaskID])
+		taskID = strings.TrimSpace(req.Metadata[sdk.MetaKeyTaskID])
 	}
 	if taskID == "" && e.sessions != nil {
 		if ts, ok := e.sessions.(store.TaskStore); ok && !store.IsNil(ts) {
@@ -1117,7 +1116,7 @@ func (e *Executor) ensureBoundTask(ctx context.Context, req sdk.DispatchRequest)
 			for k, v := range req.Metadata {
 				cloned[k] = v
 			}
-			cloned[metaKeyTaskID] = taskID
+			cloned[sdk.MetaKeyTaskID] = taskID
 			req.Metadata = cloned
 		}
 	}
@@ -1162,7 +1161,7 @@ func (e *Executor) buildEnvWithMainCheckout(req sdk.DispatchRequest, mainCheckou
 	}
 	taskID := ""
 	if req.Metadata != nil {
-		taskID = strings.TrimSpace(req.Metadata[metaKeyTaskID])
+		taskID = strings.TrimSpace(req.Metadata[sdk.MetaKeyTaskID])
 	}
 	if taskID != "" {
 		extra = append(extra, envTaskID+"="+taskID)

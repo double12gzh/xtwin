@@ -115,7 +115,7 @@ func buildMenuCard(card sdk.ApprovalCard) map[string]any {
 
 	var actions []any
 	if card.Metadata != nil {
-		if rawBtns := strings.TrimSpace(card.Metadata["menu_buttons_json"]); rawBtns != "" {
+		if rawBtns := strings.TrimSpace(card.Metadata[sdk.MetaKeyMenuButtonsJSON]); rawBtns != "" {
 			var specs []feishuMenuButtonSpec
 			if json.Unmarshal([]byte(rawBtns), &specs) == nil {
 				for _, spec := range specs {
@@ -172,7 +172,7 @@ func buildMenuCard(card sdk.ApprovalCard) map[string]any {
 func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
 	cardMap := BuildApprovalCard(card)
 	if strings.EqualFold(strings.TrimSpace(card.Kind), "menu") && card.Metadata != nil {
-		if existingID := strings.TrimSpace(card.Metadata["existing_message_id"]); existingID != "" {
+		if existingID := strings.TrimSpace(card.Metadata[sdk.MetaKeyExistingMessageID]); existingID != "" {
 			if strings.HasPrefix(existingID, "om_") {
 				if err := c.PatchCardMessage(ctx, existingID, cardMap); err != nil {
 					return "", err
@@ -326,11 +326,11 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		approvalID, _ = valMap["draft_id"].(string)
 	}
 	if strings.TrimSpace(approvalID) == "" {
-		approvalID, _ = valMap["task_id"].(string)
+		approvalID, _ = valMap[sdk.MetaKeyTaskID].(string)
 	}
-	menuIntentID, _ := valMap["menu_intent_id"].(string)
+	menuIntentID, _ := valMap[sdk.MetaKeyMenuIntentID].(string)
 	if strings.TrimSpace(menuIntentID) == "" {
-		menuIntentID, _ = valMap["intent_id"].(string)
+		menuIntentID, _ = valMap[sdk.MetaKeyIntentID].(string)
 	}
 	menuIntentID = strings.TrimSpace(menuIntentID)
 	if menuIntentID != "" && strings.TrimSpace(action) == "" {
@@ -347,15 +347,15 @@ func ParseCardActionEvent(rawLine string) (sdk.ActionEvent, bool) {
 		meta[sdk.MetaKeySelectedOptionIndex] = strings.TrimSpace(selectedOptIdx)
 	}
 	if strings.TrimSpace(openMsgID) != "" {
-		meta["message_id"] = strings.TrimSpace(openMsgID)
-		meta["existing_message_id"] = strings.TrimSpace(openMsgID)
+		meta[sdk.MetaKeyMessageID] = strings.TrimSpace(openMsgID)
+		meta[sdk.MetaKeyExistingMessageID] = strings.TrimSpace(openMsgID)
 	}
 	if strings.TrimSpace(eventID) != "" {
 		meta["event_id"] = strings.TrimSpace(eventID)
 	}
 	if menuIntentID != "" {
-		meta["menu_intent_id"] = menuIntentID
-		meta["intent_id"] = menuIntentID
+		meta[sdk.MetaKeyMenuIntentID] = menuIntentID
+		meta[sdk.MetaKeyIntentID] = menuIntentID
 	}
 	if len(meta) == 0 {
 		meta = nil
@@ -480,15 +480,15 @@ func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
 		return out
 	}
 	if mid := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); strings.HasPrefix(mid, "om_") {
-		out["existing_message_id"] = mid
+		out[sdk.MetaKeyExistingMessageID] = mid
 		return out
 	}
 	if cb := strings.TrimSpace(ev.Metadata[sdk.MetaKeyCallbackToken]); cb != "" {
-		out["existing_message_id"] = cb
+		out[sdk.MetaKeyExistingMessageID] = cb
 		return out
 	}
 	if mid := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); mid != "" {
-		out["existing_message_id"] = mid
+		out[sdk.MetaKeyExistingMessageID] = mid
 	}
 	return out
 }
@@ -500,7 +500,7 @@ func isMenuActionEvent(ev sdk.Event) bool {
 	if ev.Metadata == nil {
 		return false
 	}
-	return strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != ""
+	return strings.TrimSpace(ev.Metadata[sdk.MetaKeyMenuIntentID]) != "" || strings.TrimSpace(ev.Metadata[sdk.MetaKeyIntentID]) != ""
 }
 
 // OwnerDMThreadID implements sdk.OwnerDMChannel: Feishu owner IDs are chat/user IDs as-is.

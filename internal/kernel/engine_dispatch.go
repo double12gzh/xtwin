@@ -270,7 +270,7 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta["channel"] = ev.Channel
 	}
 	if ev.ActorID != "" {
-		meta["actor_id"] = ev.ActorID
+		meta[sdk.MetaKeyActorID] = ev.ActorID
 	}
 	if ev.ThreadID != "" && meta["thread_id"] == "" {
 		meta["thread_id"] = ev.ThreadID
@@ -389,7 +389,7 @@ func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (
 	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
 		e.Radar().IsConfiguredOwner(ev.ActorID) &&
 		!e.Radar().IsBotAddressedInGroup(ev, route) &&
-		meta["awaiting_clue_resumed"] != guard.MetaFlagTrue &&
+		meta[guard.MetaKeyAwaitingClueResumed] != guard.MetaFlagTrue &&
 		meta[intake.MetaKeySubscribedFollowup] != guard.MetaFlagTrue {
 		return HandleResult{
 			RequestID:           ev.RequestID,
@@ -496,13 +496,13 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 			meta["followup_task_id"] = p.subscription.Task.ID
 			meta["followup_external_id"] = p.subscription.Task.ExternalID
 			autoAttachedFollowup = true
-		} else if strings.TrimSpace(meta["task_id"]) == "" && strings.TrimSpace(p.subscription.Subscription.TaskID) != "" {
+		} else if strings.TrimSpace(meta[sdk.MetaKeyTaskID]) == "" && strings.TrimSpace(p.subscription.Subscription.TaskID) != "" {
 			if p.subscription.HasTask {
 				if e.reopenEndedTaskForOwnerSubscription(ctx, p.subscription.Task, ev) {
-					meta["task_id"] = p.subscription.Subscription.TaskID
+					meta[sdk.MetaKeyTaskID] = p.subscription.Subscription.TaskID
 				}
 			} else {
-				meta["task_id"] = p.subscription.Subscription.TaskID
+				meta[sdk.MetaKeyTaskID] = p.subscription.Subscription.TaskID
 			}
 		}
 	}
@@ -510,7 +510,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		strings.TrimSpace(meta["followup_task_id"]) == "" &&
 		strings.TrimSpace(meta["followup_external_id"]) == "" &&
 		strings.TrimSpace(meta[intake.MetaKeyContextOnlyTaskID]) == "" &&
-		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), guard.MetaFlagTrue) {
+		!strings.EqualFold(strings.TrimSpace(meta[guard.MetaKeyForceNewTask]), guard.MetaFlagTrue) {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
 			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, ev.Channel, ev.ThreadID, route.AgentName); found {
 				meta["followup_task_id"] = activeTask.ID
@@ -638,7 +638,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 	if dispRes.AsyncPending {
 		return e.completeAsyncDispatch(ctx, ev, route, gate, dispRes, meta, start)
 	}
-	if boundTaskID := strings.TrimSpace(guard.NonEmpty(meta["task_id"], dispRes.Metadata["task_id"])); boundTaskID != "" {
+	if boundTaskID := strings.TrimSpace(guard.NonEmpty(meta[sdk.MetaKeyTaskID], dispRes.Metadata[sdk.MetaKeyTaskID])); boundTaskID != "" {
 		e.ensureOwnerThreadSubscription(ctx, ev, boundTaskID, route.AgentName, meta)
 	}
 
@@ -686,7 +686,7 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	defer releaseWT()
 
 	resolvedCaps := sdk.ResolveExecutorCapabilities(execImpl)
-	if !agentCfg.IsolateWorktree && e.store != nil && strings.TrimSpace(meta["task_id"]) == "" {
+	if !agentCfg.IsolateWorktree && e.store != nil && strings.TrimSpace(meta[sdk.MetaKeyTaskID]) == "" {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); !isOrch && resolvedCaps.SupportsTaskBinding() {
 			if _, bindErr := execrt.EnsureDispatchTask(ctx, e.store, route.AgentName, guard.NonEmpty(route.Body, ev.Text), ev.Channel, ev.RequestID, meta); bindErr != nil {
 				logger.Warn(ctx, "failed ensuring dispatch task binding for solo executor",
@@ -697,8 +697,8 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 			}
 		}
 	}
-	if e.store != nil && strings.TrimSpace(meta["task_id"]) != "" {
-		if updatedTask, snapErr := e.attachTaskMandateSnapshot(ctx, meta["task_id"], route.AgentName, p.gate, ev.ActorID, ev.Channel, ev.ThreadID, meta); snapErr == nil && updatedTask.PolicyVersion != "" {
+	if e.store != nil && strings.TrimSpace(meta[sdk.MetaKeyTaskID]) != "" {
+		if updatedTask, snapErr := e.attachTaskMandateSnapshot(ctx, meta[sdk.MetaKeyTaskID], route.AgentName, p.gate, ev.ActorID, ev.Channel, ev.ThreadID, meta); snapErr == nil && updatedTask.PolicyVersion != "" {
 			meta[MetaKeyPolicyVersion] = updatedTask.PolicyVersion
 		}
 	}
@@ -924,7 +924,7 @@ func buildToolApprovalPayloadAndSummary(
 		fmt.Sprintf("Args: `%s`", redactedArgs),
 	}
 	payload := ApprovalPayload{
-		TaskID:       strings.TrimSpace(aprMeta["task_id"]),
+		TaskID:       strings.TrimSpace(aprMeta[sdk.MetaKeyTaskID]),
 		Prompt:       prompt,
 		OriginalText: originalText,
 		Question:     question,
@@ -1367,7 +1367,7 @@ func (e *Engine) retrieveKnowledge(ctx context.Context, p *dispatchPipeline, unt
 	cfg := e.currentConfig()
 	if kr := e.knowledgeRetriever(); kr != nil && cfg != nil && cfg.Knowledge.Enabled && cfg.Knowledge.Inject.IsEnabled() {
 		kbQuery := buildKBRetrievalQuery(route.Body, meta[sdk.MetaKeyQuotedText], meta[guard.MetaVisionOCRText], untrusted)
-		if meta["intent"] == intake.IntentKBQA {
+		if meta[guard.MetaKeyIntent] == intake.IntentKBQA {
 			if pubHit, pubErr := kr.RetrieveForDispatch(
 				ctx,
 				kbQuery,
@@ -1468,7 +1468,7 @@ func (e *Engine) completeAsyncDispatch(
 			dispRes.Metadata = make(map[string]string, 2)
 		}
 		if task.ID != "" {
-			dispRes.Metadata["task_id"] = task.ID
+			dispRes.Metadata[sdk.MetaKeyTaskID] = task.ID
 		}
 	}
 	durationMS := time.Since(start).Milliseconds()

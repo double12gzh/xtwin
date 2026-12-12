@@ -442,7 +442,7 @@ func (c *Channel) PollAliasGroupsOnce(ctx context.Context, onEvent func(context.
 
 		var recentAlerts []recentAlertItem
 		for _, item := range items {
-			mid := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
+			mid := firstNonEmptyString(item["message_id"], item["messageId"], item["openMessageId"], item["id"])
 			ts, hasTS := parseEventTimestampInLocation(item, c.localLoc())
 
 			if c.isBotAlertMessage(item, senderDenyRe) {
@@ -575,7 +575,7 @@ func (c *Channel) buildAliasPollEvent(
 	ev.ID = nonEmpty(ev.ID, mid)
 	ev.ThreadID = nonEmpty(ev.ThreadID, cid)
 	ev.Metadata[metaKeyConversationID] = nonEmpty(ev.Metadata[metaKeyConversationID], cid)
-	ev.Metadata[metaKeyMessageID] = nonEmpty(ev.Metadata[metaKeyMessageID], mid)
+	ev.Metadata[sdk.MetaKeyMessageID] = nonEmpty(ev.Metadata[sdk.MetaKeyMessageID], mid)
 	ev.Metadata[sdk.MetaKeyChatType] = sdk.ChatTypeGroup
 	ev.Metadata[sdk.MetaKeyBotAddressed] = strTrue
 	ev.Metadata["ingress_source"] = "poll_alias_group"
@@ -714,7 +714,7 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 	eventsToEmit := make([]sdk.Event, 0, len(items))
 
 	for _, item := range items {
-		mid := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
+		mid := firstNonEmptyString(item["message_id"], item["messageId"], item["openMessageId"], item["id"])
 		if mid == "" {
 			continue
 		}
@@ -771,7 +771,7 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 		ev.ID = nonEmpty(ev.ID, mid)
 		ev.ThreadID = ownerDMCID
 		ev.Metadata[metaKeyConversationID] = ownerDMCID
-		ev.Metadata[metaKeyMessageID] = mid
+		ev.Metadata[sdk.MetaKeyMessageID] = mid
 		ev.Metadata[sdk.MetaKeyChatType] = sdk.ChatTypeDirect
 		ev.Metadata["ingress_source"] = "poll_owner_dm"
 
@@ -1140,8 +1140,8 @@ func cloneHistoryEventMap(item map[string]any, convID, mid, defaultType, default
 	if firstNonEmptyString(cp["type"], cp[metaKeyEventType], cp["eventType"]) == "" && defaultType != "" {
 		cp["type"] = defaultType
 	}
-	if firstNonEmptyString(cp[metaKeyMessageID], cp["messageId"]) == "" && mid != "" {
-		cp[metaKeyMessageID] = mid
+	if firstNonEmptyString(cp["message_id"], cp["messageId"]) == "" && mid != "" {
+		cp["message_id"] = mid
 	}
 	if cp["content"] == nil {
 		if fallbackText := firstNonEmptyString(cp["text"], cp["msgText"]); fallbackText != "" {

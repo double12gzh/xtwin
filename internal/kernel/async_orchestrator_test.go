@@ -134,7 +134,7 @@ func (b *asyncOrchestratorBackend) Execute(_ context.Context, req sdk.DispatchRe
 		ExternalID:   extID,
 		AsyncPending: true,
 		Metadata: map[string]string{
-			"handoff_target": "coder-bot",
+			sdk.MetaKeyHandoffTarget: "coder-bot",
 		},
 		DurationMS: 12,
 	}, nil
@@ -305,7 +305,7 @@ func TestAsyncOrchestratorFullLoop(t *testing.T) {
 	}
 
 	// Verify persisted dispatched task.
-	taskID := dispRes.Dispatch.Metadata["task_id"]
+	taskID := dispRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 	if taskID == "" {
 		t.Fatalf("expected task_id recorded in DispatchResult.Metadata, got %#v", dispRes.Dispatch.Metadata)
 	}
@@ -474,7 +474,7 @@ func TestAsyncOrchestratorDraftSendClosesWithNoWake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleEvent failed: %v", err)
 	}
-	taskID := dispRes.Dispatch.Metadata["task_id"]
+	taskID := dispRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 
 	ingRes, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
 		RecordID:   "rec-send-1",
@@ -538,7 +538,7 @@ func TestAutoAttachInboundThreadFollowupAndTrackASilentClose(t *testing.T) {
 	if err != nil || dispRes.Status != kernel.TaskStatusDispatched {
 		t.Fatalf("initial dispatch failed: %+v err=%v", dispRes, err)
 	}
-	taskID := dispRes.Dispatch.Metadata["task_id"]
+	taskID := dispRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 
 	// 2. Subsequent inbound message in the same thread WITHOUT explicit followup_task_id
 	// must automatically attach to the active external task and call AppendFollowup!
@@ -657,7 +657,7 @@ func TestDirectDMSkipsAutoFollowupAndStaleGroupFollowupRecovers(t *testing.T) {
 	if err != nil || grpRes1.Status != kernel.TaskStatusDispatched {
 		t.Fatalf("initial group dispatch failed: %+v err=%v", grpRes1, err)
 	}
-	staleTaskID := grpRes1.Dispatch.Metadata["task_id"]
+	staleTaskID := grpRes1.Dispatch.Metadata[sdk.MetaKeyTaskID]
 
 	backendGrp.mu.Lock()
 	backendGrp.followupErr = errors.New("multica issue comment add failed: The requested resource was not found")
@@ -747,7 +747,7 @@ func TestIngestTrackerRecordResolvesCanonicalAgentKey(t *testing.T) {
 	if err != nil || dispRes.Status != kernel.TaskStatusDispatched {
 		t.Fatalf("HandleEvent dispatch failed: %+v err=%v", dispRes, err)
 	}
-	taskID := dispRes.Dispatch.Metadata["task_id"]
+	taskID := dispRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 
 	ingA, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
 		RecordID:   "rec-alias-a",
@@ -806,12 +806,12 @@ func TestIngestTrackerRecordResolvesCanonicalAgentKey(t *testing.T) {
 		Text:             "Unsolicited tracker completion",
 		UntrustedPayload: string(unsolicitedRec),
 		Metadata: map[string]string{
-			"tracker_name":   backend.Name(),
-			"record_id":      "rec-alias-b",
-			"external_id":    "ISS-999",
-			"source_channel": "dingtalk",
-			"source_chat_id": "cid_owner_dm",
-			"agent_name":     "Squad Triage Bot",
+			"tracker_name":          backend.Name(),
+			"record_id":             "rec-alias-b",
+			sdk.MetaKeyExternalID:   "ISS-999",
+			"source_channel":        "dingtalk",
+			sdk.MetaKeySourceChatID: "cid_owner_dm",
+			"agent_name":            "Squad Triage Bot",
 		},
 	})
 	if err != nil || ingB.Approval == nil {

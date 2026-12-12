@@ -44,17 +44,7 @@ var (
 	reRequestOrAsk     = regexp.MustCompile(`(?i)(?:\?|？|\b(?:please\s+(?:check|fix|help|review|investigate|look)|can\s+you|could\s+you|why\s+is|how\s+to|what\s+is)\b|请问|帮忙|请协助|排查|看看|看下|为什么|怎么|修复|处理一下)`)
 	reDeferredProvide  = regexp.MustCompile(`(?i)(?:^(?:wait(?:\s+a\s+(?:sec|second|min|minute|moment))?|hold\s+on|one\s+(?:sec|moment)|give\s+me\s+a\s+(?:sec|moment|minute))\b.*\b(?:grab|get|collect|fetch|pull|send|share|prepare)\b.*\b(?:log|logs|trace|screenshot|info|details)\b|(?:稍等|等下|等一下|稍后|马上).*(?:整理|捞|抓|发你|发出来|贴一下|提供|补充).*(?:日志|报错|截图|信息|堆栈)?)`)
 	reBroadcastMention = regexp.MustCompile(`(?i)(?:^|[\s,;:([{"'，。！？、])@(?:所有人(?:\(所有人\))?|all(?:$|[\s)\]}"'，。！？、,:;!?]))`)
-	reBroadcastTechURL = regexp.MustCompile(`(?i)https?://[^\s]*(?:grafana|gitlab|github|gitcode|sentry|kibana|loki|prometheus|jaeger|datadog|pagerduty|k8s|jenkins)[^\s]*`)
 	reGenericURL       = regexp.MustCompile(`(?i)https?://\S+`)
-	reBroadcastSignal  = regexp.MustCompile(`(?i)(?:\[图片消息\]|` + "```" + `|` +
-		`(?:^|[\s,;:([{"'=])(?:dlid|live[_-]?id|trace[_-]?id|req(?:uest)?[_-]?id|span[_-]?id|job[_-]?id|task[_-]?id|dag[_-]?id)(?:$|[\s)\]}"',.;:!?=])|` +
-		`(?:^|[\s,;:([{"'=])(?:job|task|dag|trace|req|request|live|seq|dlid)[_-][A-Za-z0-9_-]{2,}(?:$|[\s)\]}"',.;:!?])|` +
-		`(?:http(?:/[0-9.]+)?\s*[:=]?\s*|status(?:\s*code)?\s*[:=]?\s*|code\s*[:=]?\s*|状态码\s*[:：]?\s*|错误码\s*[:：]?\s*|报\s*)(?:400|401|403|404|429|5\d{2})(?:$|[^A-Za-z0-9_])|` +
-		`(?:^|[^A-Za-z0-9_])(?:502|503|504|429|5xx)(?:$|[^A-Za-z0-9_])|` +
-		`(?:^|[^A-Za-z0-9_])(?:bug|error|exception|traceback|stack\s*trace|caused\s+by|panic|fatal|timeout|timed?\s*out|deadline\s+exceeded|connection\s+refused|failed|failure|crash(?:ed|loop)?|oom|oomkilled|unhealthy|degraded|outage|incident|alert|rollback|k8s|pod|goroutine)(?:$|[^A-Za-z0-9_])|` +
-		`[A-Za-z0-9_]+(?:Exception|Error|Traceback)(?:$|[^A-Za-z0-9_])|` +
-		`\S+\.(?:go|py|js|ts|java|rs|rb|cpp|c|h):\d+|` +
-		`报错|错误|失败|异常|告警|报警|故障|宕机|断流|无声|卡死|卡住|超时|挂了|崩了|崩溃|跑不通|打不开|没反应|没生效|回滚|降级|排查|定位|查日志|查一下|查下|修一下|修复|压测)`)
 
 	// PureAckSet lists normalized pure acknowledgement/greeting utterances filtered by Stage-1 admission.
 	PureAckSet = map[string]struct{}{
@@ -172,6 +162,7 @@ type AdmissionFilter struct {
 	maxInlineChars        int
 	maxOtherMentions      int
 	ignorePatterns        []*regexp.Regexp
+	faultSignals          *FaultSignalSet
 	router                *Router
 }
 
@@ -201,6 +192,11 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 		compiled = append(compiled, re)
 	}
 
+	faultSignals, err := NewFaultSignalSet(cfg.ExtraFaultIDKeys)
+	if err != nil {
+		return nil, err
+	}
+
 	return &AdmissionFilter{
 		enabled:               cfg.Enabled,
 		filterPureAck:         cfg.PureAckEnabled(),
@@ -210,6 +206,7 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 		maxInlineChars:        maxInline,
 		maxOtherMentions:      cfg.MaxOtherMentions,
 		ignorePatterns:        compiled,
+		faultSignals:          faultSignals,
 		router:                router,
 	}, nil
 }
@@ -375,7 +372,7 @@ func (f *AdmissionFilter) evaluateEvent(ev sdk.Event, bypassNoiseFilters bool) A
 			}
 		}
 
-		if !hasAttachments && !explicitAddressed && isBroadcastNonTechNotice(ev, trimmed) {
+		if !hasAttachments && !explicitAddressed && f.isBroadcastNonTechNotice(ev, trimmed) {
 			return AdmissionResult{
 				Decision:          AdmissionDecisionIgnore,
 				Reason:            "broadcast_notice",
@@ -528,7 +525,7 @@ func isPureCCNoise(ev sdk.Event, utterance string) bool {
 	}
 	mentionCount := len(reAnyAtMention.FindAllStringSubmatch(utterance, -1))
 	if ev.Metadata != nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(ev.Metadata["mention_count"])); err == nil && n > mentionCount {
+		if n, err := strconv.Atoi(strings.TrimSpace(ev.Metadata[sdk.MetaKeyMentionCount])); err == nil && n > mentionCount {
 			mentionCount = n
 		}
 	}
@@ -554,8 +551,12 @@ func IsDeferredProvideAck(utterance string) bool {
 
 // isBroadcastNonTechNotice returns true for `@所有人` / `@all` administrative broadcast notices
 // that carry no fault, trace/dlid, HTTP 5xx, stacktrace, or incident/triage signals.
-func isBroadcastNonTechNotice(ev sdk.Event, utterance string) bool {
-	if ev.Metadata != nil && strings.TrimSpace(ev.Metadata["dlid"]) != "" {
+func (f *AdmissionFilter) isBroadcastNonTechNotice(ev sdk.Event, utterance string) bool {
+	fs := defaultFaultSignals
+	if f != nil && f.faultSignals != nil {
+		fs = f.faultSignals
+	}
+	if fs.HasMetadataFaultID(ev.Metadata) {
 		return false
 	}
 	hasBroadcastMention := reBroadcastMention.MatchString(utterance)
@@ -565,14 +566,14 @@ func isBroadcastNonTechNotice(ev sdk.Event, utterance string) bool {
 	if !hasBroadcastMention {
 		return false
 	}
-	if reBroadcastTechURL.MatchString(utterance) {
+	if fs.HasTechURL(utterance) {
 		return false
 	}
 	bareNoURLs := strings.TrimSpace(reGenericURL.ReplaceAllString(reBroadcastMention.ReplaceAllString(utterance, " "), " "))
 	if bareNoURLs == "" {
 		return true
 	}
-	return !reBroadcastSignal.MatchString(bareNoURLs)
+	return !fs.MatchesBroadcastSignal(bareNoURLs)
 }
 
 // HasExplicitAgentMention reports whether text contains an explicit @<agent> mention for any registered agent.

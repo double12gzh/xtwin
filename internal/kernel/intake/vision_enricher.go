@@ -37,9 +37,17 @@ const (
 )
 
 var (
-	reOCRMarker          = regexp.MustCompile(`(?i)(?:<<<)?(?:end_)?untrusted_image_ocr_data(?:>>>)?`)
-	reXMLUntrustedTag    = regexp.MustCompile(`(?i)</?xtwin_untrusted_data[^>]*>`)
-	reCompactFenceMarker = regexp.MustCompile(`(?i)(?:<<<)?xtwin_untrusted_data(?:>>>)?`)
+	compactFenceMarkerToken = strings.TrimSuffix(strings.TrimPrefix(guard.CompactFenceOpen, "<<<"), ">>>")
+	compactFenceEscapedMark = compactFenceMarkerToken + "_ESCAPED"
+	reOCRMarker             = regexp.MustCompile(`(?i)(?:<<<)?(?:end_)?untrusted_image_ocr_data(?:>>>)?`)
+	reCompactFenceDelimited = regexp.MustCompile(fmt.Sprintf(`(?i)(?:<<<%s(?:>>>)?|%s>>>|%s|%s)`,
+		regexp.QuoteMeta(compactFenceMarkerToken),
+		regexp.QuoteMeta(compactFenceMarkerToken),
+		regexp.QuoteMeta(guard.CompactFenceClose),
+		regexp.QuoteMeta(guard.CompactFenceOpen),
+	))
+	reXMLUntrustedTag    = regexp.MustCompile(`(?i)</?` + regexp.QuoteMeta(compactFenceMarkerToken) + `[^>]*>`)
+	reCompactFenceMarker = regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(compactFenceMarkerToken) + `\b`)
 )
 
 type visionEnrichedContextKey struct{}
@@ -521,7 +529,8 @@ func (v *VisionEnricher) writeOCRCacheFile(ctx context.Context, shaHex, text str
 // SanitizeOCRText escapes untrusted OCR boundary markers and XML tags from transcribed text.
 func SanitizeOCRText(raw string) string {
 	safe := reOCRMarker.ReplaceAllString(raw, "[ESCAPED_OCR_MARKER]")
+	safe = reCompactFenceDelimited.ReplaceAllString(safe, compactFenceEscapedMark)
 	safe = reXMLUntrustedTag.ReplaceAllString(safe, "[ESCAPED_XTWIN_TAG]")
-	safe = reCompactFenceMarker.ReplaceAllString(safe, "XTWIN_UNTRUSTED_DATA_ESCAPED")
+	safe = reCompactFenceMarker.ReplaceAllString(safe, compactFenceEscapedMark)
 	return strings.TrimSpace(safe)
 }

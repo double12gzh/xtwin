@@ -512,7 +512,7 @@ func TestPauseResumeCycleShiftsApprovalAndTaskDeadlinesInKernel(t *testing.T) {
 		TaskID: task.ID,
 		Prompt: "restart staging",
 		Metadata: map[string]string{
-			"actor_id":         "owner-1",
+			sdk.MetaKeyActorID: "owner-1",
 			MetaKeyApprovalTTL: "10m",
 		},
 	}, "feishu", "oc_ops")

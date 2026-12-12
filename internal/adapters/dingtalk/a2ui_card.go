@@ -1006,7 +1006,7 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 			field       *a2uiFieldSpec
 		)
 		if card.Metadata != nil {
-			existingBiz = nonEmpty(card.Metadata["existing_biz_id"], card.Metadata["existing_message_id"])
+			existingBiz = nonEmpty(card.Metadata["existing_biz_id"], card.Metadata[sdk.MetaKeyExistingMessageID])
 			if rawRev := strings.TrimSpace(card.Metadata["menu_revision"]); rawRev != "" {
 				if parsed, pErr := strconv.ParseUint(rawRev, 10, 64); pErr == nil {
 					rev = parsed
@@ -1440,7 +1440,7 @@ func buildApprovalCaptionBody(card sdk.ApprovalCard) string {
 
 func buildApprovalButtons(card sdk.ApprovalCard) []CardButtonSpec {
 	if card.Metadata != nil {
-		if rawMenu := strings.TrimSpace(card.Metadata["menu_buttons_json"]); rawMenu != "" {
+		if rawMenu := strings.TrimSpace(card.Metadata[sdk.MetaKeyMenuButtonsJSON]); rawMenu != "" {
 			var custom []CardButtonSpec
 			if json.Unmarshal([]byte(rawMenu), &custom) == nil && len(custom) > 0 {
 				return custom

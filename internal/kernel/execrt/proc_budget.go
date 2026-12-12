@@ -28,7 +28,6 @@ const (
 	metaKeyHumanPriority  = "human_priority"
 	metaKeyFollowupTaskID = "followup_task_id"
 	metaKeyFollowupExtID  = "followup_external_id"
-	metaKeyForceNewTask   = "force_new_task"
 	metaKeyBackground     = "background"
 	metaKeyWebhookSource  = "webhook_source"
 	metaKeySchedActionID  = "scheduled_action_id"
@@ -96,7 +95,7 @@ func IsHumanPriorityEvent(ev sdk.Event) bool {
 		return true
 	}
 	if ev.Metadata != nil {
-		if strings.EqualFold(strings.TrimSpace(ev.Metadata[metaKeyForceNewTask]), guard.MetaFlagTrue) {
+		if strings.EqualFold(strings.TrimSpace(ev.Metadata[guard.MetaKeyForceNewTask]), guard.MetaFlagTrue) {
 			return false
 		}
 		if strings.TrimSpace(ev.Metadata[metaKeyFollowupTaskID]) != "" ||
@@ -117,7 +116,7 @@ func IsInteractiveEvent(ev sdk.Event) bool {
 		return true
 	}
 	if ev.Metadata != nil {
-		if strings.TrimSpace(ev.Metadata["menu_intent_id"]) != "" || strings.TrimSpace(ev.Metadata["intent_id"]) != "" {
+		if strings.TrimSpace(ev.Metadata[sdk.MetaKeyMenuIntentID]) != "" || strings.TrimSpace(ev.Metadata[sdk.MetaKeyIntentID]) != "" {
 			return true
 		}
 		if strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {

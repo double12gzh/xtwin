@@ -390,7 +390,7 @@ func TestEngineHandleEvent_PolicyGuardsEndToEnd(t *testing.T) {
 	if resPrefixDowngrade.Route.Intent != guard.IntentTriage || !resPrefixDowngrade.Route.ReadOnly || !resPrefixDowngrade.Route.PolicyDowngraded {
 		t.Fatalf("expected downgraded route, got %+v", resPrefixDowngrade.Route)
 	}
-	if capExec.calls != 1 || capExec.lastReq.Metadata["intent"] != guard.IntentTriage ||
+	if capExec.calls != 1 || capExec.lastReq.Metadata[guard.MetaKeyIntent] != guard.IntentTriage ||
 		capExec.lastReq.Metadata[guard.MetaKeyReadOnly] != "true" ||
 		capExec.lastReq.Metadata[guard.MetaKeyCodeFixDowngraded] != "true" ||
 		capExec.lastReq.Metadata[guard.MetaKeyStopBoundary] != "" {
@@ -427,7 +427,7 @@ func TestEngineHandleEvent_PolicyGuardsEndToEnd(t *testing.T) {
 	if resS2Downgrade.Route.Intent != guard.IntentTriage || !resS2Downgrade.Route.ReadOnly || !resS2Downgrade.Route.PolicyDowngraded {
 		t.Fatalf("expected Stage-2 code_fix downgraded for non-allowlist actor, got %+v", resS2Downgrade.Route)
 	}
-	if capExec.calls != 2 || capExec.lastReq.Metadata["intent"] != guard.IntentTriage ||
+	if capExec.calls != 2 || capExec.lastReq.Metadata[guard.MetaKeyIntent] != guard.IntentTriage ||
 		capExec.lastReq.Metadata[guard.MetaKeyReadOnly] != "true" ||
 		capExec.lastReq.Metadata[guard.MetaKeyCodeFixDowngraded] != "true" {
 		t.Fatalf("expected Stage-2 downgraded metadata on executor request, got calls=%d meta=%#v", capExec.calls, capExec.lastReq.Metadata)
@@ -451,7 +451,7 @@ func TestEngineHandleEvent_PolicyGuardsEndToEnd(t *testing.T) {
 	if resS2Allow.Route.Intent != guard.IntentCodeFix || resS2Allow.Route.PolicyDowngraded || resS2Allow.Route.StopBoundary != guard.StopBoundaryDraftMR {
 		t.Fatalf("expected allowlisted Stage-2 code_fix with draft_mr boundary, got %+v", resS2Allow.Route)
 	}
-	if capExec.calls != 3 || capExec.lastReq.Metadata["intent"] != guard.IntentCodeFix ||
+	if capExec.calls != 3 || capExec.lastReq.Metadata[guard.MetaKeyIntent] != guard.IntentCodeFix ||
 		capExec.lastReq.Metadata[guard.MetaKeyStopBoundary] != guard.StopBoundaryDraftMR ||
 		capExec.lastReq.Metadata[guard.MetaKeyAutoFixStopBoundary] != guard.StopBoundaryDraftMR {
 		t.Fatalf("expected stop_boundary=draft_mr in executor metadata, got calls=%d meta=%#v", capExec.calls, capExec.lastReq.Metadata)
@@ -696,10 +696,10 @@ func TestEngineHandleEvent_PreSendMandateAndFollowupGate(t *testing.T) {
 		Kind:     "message",
 		Text:     "/ops investigate order-api failure job_id=job-100",
 	})
-	if err != nil || rootRes.Dispatch == nil || rootRes.Dispatch.Metadata["task_id"] == "" {
+	if err != nil || rootRes.Dispatch == nil || rootRes.Dispatch.Metadata[sdk.MetaKeyTaskID] == "" {
 		t.Fatalf("expected async root task created, got res=%+v err=%v", rootRes, err)
 	}
-	rootTaskID := rootRes.Dispatch.Metadata["task_id"]
+	rootTaskID := rootRes.Dispatch.Metadata[sdk.MetaKeyTaskID]
 
 	// Conflicting job_id=job-200 splits into a new task rather than calling AppendFollowup on job-100.
 	splitRes, err := engOrch.HandleEvent(ctx, sdk.Event{
@@ -717,7 +717,7 @@ func TestEngineHandleEvent_PreSendMandateAndFollowupGate(t *testing.T) {
 	if orchExec.followups != 0 {
 		t.Fatalf("expected 0 AppendFollowup calls when job_id conflicts, got %d", orchExec.followups)
 	}
-	if splitRes.Dispatch == nil || splitRes.Dispatch.Metadata["task_id"] == "" || splitRes.Dispatch.Metadata["task_id"] == rootTaskID {
+	if splitRes.Dispatch == nil || splitRes.Dispatch.Metadata[sdk.MetaKeyTaskID] == "" || splitRes.Dispatch.Metadata[sdk.MetaKeyTaskID] == rootTaskID {
 		t.Fatalf("expected split into a distinct task_id, got %+v", splitRes.Dispatch)
 	}
 

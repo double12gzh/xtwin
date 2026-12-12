@@ -146,7 +146,7 @@ func TestHumanPriorityEventClassificationAndSubprocessPromotion(t *testing.T) {
 		{Kind: sdk.EventKindTrackerReport, Channel: "feishu_base", ActorID: "tracker_watcher"},
 		{Kind: "trigger", Channel: "cli", Metadata: map[string]string{"scheduled_action_id": "SA-1"}},
 		{Kind: "message", Channel: "feishu", ActorID: "u-1", ThreadID: "oc_new", Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup}},
-		{Kind: "message", Channel: "feishu", ActorID: "u-1", ThreadID: "oc_new", Metadata: map[string]string{"force_new_task": "true", "followup_task_id": "T-1"}},
+		{Kind: "message", Channel: "feishu", ActorID: "u-1", ThreadID: "oc_new", Metadata: map[string]string{guard.MetaKeyForceNewTask: guard.MetaFlagTrue, "followup_task_id": "T-1"}},
 	}
 	for i, ev := range automatedCases {
 		if IsHumanPriorityEvent(ev) {

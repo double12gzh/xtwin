@@ -196,9 +196,9 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 		Kind:     "message",
 		Text:     "why is order-api returning 502?",
 		Metadata: map[string]string{
-			"chat_type":     "group",
-			"message_id":    "om_q1",
-			"bot_addressed": "true",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID:    "om_q1",
+			sdk.MetaKeyBotAddressed: "true",
 		},
 	}
 	if !eng.ShouldSkipProgress(colleagueEv1) {
@@ -239,9 +239,9 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 		Kind:     "message",
 		Text:     "is example-service healthy?",
 		Metadata: map[string]string{
-			"chat_type":     "group",
-			"message_id":    "om_q2",
-			"bot_addressed": "true",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID:    "om_q2",
+			sdk.MetaKeyBotAddressed: "true",
 		},
 	}
 	res2, err := eng.HandleEvent(ctx, colleagueEv2)
@@ -258,9 +258,9 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 		Kind:     "message",
 		Text:     "/ask summarize deployment status",
 		Metadata: map[string]string{
-			"chat_type":     "group",
-			"message_id":    "om_cmd_1",
-			"bot_addressed": "true",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID:    "om_cmd_1",
+			sdk.MetaKeyBotAddressed: "true",
 		},
 	}
 	cmdRes, err := eng.HandleEvent(ctx, ownerCmdEv)
@@ -279,10 +279,10 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 		Text:      "upstream timeout fixed, retry now",
 		Timestamp: time.Now().UTC().Add(2 * time.Second),
 		Metadata: map[string]string{
-			"chat_type":     "group",
-			"message_id":    "om_r1",
-			"reply_to":      "om_q1",
-			"bot_addressed": "false",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID:    "om_r1",
+			sdk.MetaKeyReplyTo:      "om_q1",
+			sdk.MetaKeyBotAddressed: "false",
 		},
 	}
 	rReply1, err := eng.HandleEvent(ctx, ownerQuoteReply)
@@ -314,9 +314,9 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 		Text:      "example-service is green as well",
 		Timestamp: time.Now().UTC().Add(5 * time.Second),
 		Metadata: map[string]string{
-			"chat_type":     "group",
-			"message_id":    "om_r2",
-			"bot_addressed": "false",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID:    "om_r2",
+			sdk.MetaKeyBotAddressed: "false",
 		},
 	}
 	rReply2, err := eng.HandleEvent(ctx, ownerGeneralMsg)
@@ -352,9 +352,9 @@ func TestRadarDMDraftInterceptionAndTrackAOwnerAutoResolve(t *testing.T) {
 		Kind:     "message",
 		Text:     "please confirm retry window",
 		Metadata: map[string]string{
-			"chat_type":     "group",
-			"message_id":    "om_q3",
-			"bot_addressed": "true",
+			sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID:    "om_q3",
+			sdk.MetaKeyBotAddressed: "true",
 		},
 	}
 	res3, err := eng.HandleEvent(ctx, colleagueEv3)
@@ -493,7 +493,7 @@ func TestRadarSoloFallbackPlainChannelAndDigestCommand(t *testing.T) {
 		ActorID:  "DdColleague01",
 		ThreadID: "cid_ops_group",
 		Text:     "please check gateway latency",
-		Metadata: map[string]string{"chat_type": "group", "message_id": "dt_m1", "bot_addressed": "true"},
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyMessageID: "dt_m1", sdk.MetaKeyBotAddressed: "true"},
 	})
 	if err != nil || !dtRes.SuppressSourceReply || dtRes.Approval == nil {
 		t.Fatalf("expected dingtalk group message intercepted to draft_reply, got res=%+v err=%v", dtRes, err)

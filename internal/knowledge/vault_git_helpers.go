@@ -492,7 +492,7 @@ func sanitizeRemoteURL(raw string) string {
 			return logger.RedactSecrets(trimmed[:colonIdx] + "@" + trimmed[atIdx+1:])
 		}
 	}
-	return logger.RedactSecrets(reURLUserInfoSecret.ReplaceAllString(trimmed, "${1}:***@"))
+	return logger.RedactSecrets(trimmed)
 }
 
 func parseOwnerRepoFromRemoteURL(raw string) (owner, repo string) {

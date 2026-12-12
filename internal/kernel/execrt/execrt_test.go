@@ -100,7 +100,7 @@ func TestIngressDispatcherLaneClassificationAndDispatch(t *testing.T) {
 		{name: "menu_callback_interactive", ev: sdk.Event{Text: "/menu mnu_123"}, want: LaneInteractive},
 		{name: "pause_interactive", ev: sdk.Event{Text: "/pause"}, want: LaneInteractive},
 		{name: "action_interactive", ev: sdk.Event{Kind: "action"}, want: LaneInteractive},
-		{name: "intent_meta_interactive", ev: sdk.Event{Metadata: map[string]string{"menu_intent_id": "mnu_abc"}}, want: LaneInteractive},
+		{name: "intent_meta_interactive", ev: sdk.Event{Metadata: map[string]string{sdk.MetaKeyMenuIntentID: "mnu_abc"}}, want: LaneInteractive},
 		{name: "normal_work", ev: sdk.Event{Text: "check pod logs"}, want: LaneWork},
 	}
 	for _, tc := range cases {

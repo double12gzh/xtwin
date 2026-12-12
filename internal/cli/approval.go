@@ -112,7 +112,7 @@ func (a *app) newApprovalCmd() *cobra.Command {
 			}
 			cardMeta := map[string]string{}
 			if sourceKind != "" {
-				cardMeta["source_kind"] = sourceKind
+				cardMeta[sdk.MetaKeySourceKind] = sourceKind
 			}
 			if sourceURL != "" {
 				cardMeta[sdk.MetaKeySourceURL] = sourceURL

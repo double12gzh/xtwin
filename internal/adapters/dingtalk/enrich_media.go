@@ -65,7 +65,7 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 	floor := afterTime.UTC().Truncate(time.Second)
 
 	for _, item := range items {
-		msgID := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
+		msgID := firstNonEmptyString(item["message_id"], item["messageId"], item["openMessageId"], item["id"])
 		if msgID != "" && msgID == refMsgID {
 			if reactorID := findDingTalkReactionActor(item, actors); reactorID != "" {
 				return true, reactorID, nil
@@ -277,10 +277,10 @@ func (c *Channel) EnrichEvent(ctx context.Context, ev sdk.Event) (sdk.Event, boo
 		hasTS bool
 		line  string
 	}
-	curMsgID := strings.TrimSpace(ev.Metadata[metaKeyMessageID])
+	curMsgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID])
 	entries := make([]windowLine, 0, len(items))
 	for _, item := range items {
-		msgID := firstNonEmptyString(item[metaKeyMessageID], item["messageId"], item["openMessageId"], item["id"])
+		msgID := firstNonEmptyString(item["message_id"], item["messageId"], item["openMessageId"], item["id"])
 		if curMsgID != "" && msgID == curMsgID {
 			continue
 		}
@@ -440,7 +440,7 @@ func (c *Channel) DownloadAttachment(ctx context.Context, ev sdk.Event, att sdk.
 	msgID := ""
 	convID := strings.TrimSpace(ev.ThreadID)
 	if ev.Metadata != nil {
-		msgID = strings.TrimSpace(ev.Metadata[metaKeyMessageID])
+		msgID = strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID])
 		if convID == "" {
 			convID = strings.TrimSpace(ev.Metadata[metaKeyConversationID])
 		}

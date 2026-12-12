@@ -273,7 +273,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route intake
 
 	arg := strings.TrimSpace(route.Arg)
 	if ev.Metadata != nil {
-		if metaTok := guard.NonEmpty(ev.Metadata["menu_intent_id"], ev.Metadata["intent_id"]); metaTok != "" {
+		if metaTok := guard.NonEmpty(ev.Metadata[sdk.MetaKeyMenuIntentID], ev.Metadata[sdk.MetaKeyIntentID]); metaTok != "" {
 			arg = metaTok
 		}
 	}
@@ -471,7 +471,7 @@ func extractEditedDraftFromEvent(ev sdk.Event) string {
 	if ev.Metadata == nil {
 		return ""
 	}
-	return strings.TrimSpace(guard.NonEmpty(ev.Metadata["edited_draft_reply"], ev.Metadata["context_value"]))
+	return strings.TrimSpace(guard.NonEmpty(ev.Metadata[sdk.MetaKeyEditedDraftReply], ev.Metadata[sdk.MetaKeyContextValue]))
 }
 
 func (m *MenuService) executeMenuIntent(ctx context.Context, ev sdk.Event, intent MenuIntent, start time.Time) (string, error) {
