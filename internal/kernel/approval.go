@@ -812,9 +812,9 @@ func (e *Engine) resolveToolApprovalResumer(ctx context.Context, apr store.Appro
 			return resumer, nil
 		}
 	}
-	if execName != "openai" {
-		if oa, ok := plugins.ResolveExecutor("openai"); ok {
-			if resumer, canResume := oa.(guard.ToolApprovalResumer); canResume {
+	if ep, ok := plugins.(ExecutorProvider); ok && ep != nil {
+		for _, ex := range ep.Executors() {
+			if resumer, canResume := ex.(guard.ToolApprovalResumer); canResume {
 				return resumer, nil
 			}
 		}

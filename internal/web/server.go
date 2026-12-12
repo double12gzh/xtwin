@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,7 +130,7 @@ type Options struct {
 	Config         *config.Config
 	Store          ServerStore
 	Host           *pluginhost.Host
-	Engine         *kernel.Engine
+	Engine         kernel.ControlPlaneEngine
 	Dispatcher     *execrt.IngressDispatcher
 	Tools          sdk.ToolProvider
 	Scheduler      *scheduler.Runner
@@ -166,7 +167,7 @@ type Server struct {
 // New constructs a validated Web Console Server.
 // Non-loopback bind addresses strictly require an auth token via auth_token_env to prevent accidental public exposure.
 func New(opts Options) (*Server, error) {
-	if opts.Config == nil || store.IsNil(opts.Store) || opts.Engine == nil {
+	if opts.Config == nil || store.IsNil(opts.Store) || isNilInterface(opts.Engine) {
 		return nil, errcode.ErrConfigInvalid.WithMsg("web server requires config, store, and engine")
 	}
 	addr := strings.TrimSpace(opts.Addr)
@@ -498,4 +499,17 @@ func (w *statusCaptureWriter) Write(p []byte) (int, error) {
 		w.status = http.StatusOK
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }

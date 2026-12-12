@@ -20,6 +20,12 @@ type DispatchPolicyProvider interface {
 	DispatchPolicies() []sdk.DispatchPolicy
 }
 
+// ExecutorProvider is an optional interface implemented by PluginResolver
+// to expose mounted sdk.Executor extensions in deterministic order.
+type ExecutorProvider interface {
+	Executors() []sdk.Executor
+}
+
 // EventHandler is the narrow microkernel ingress role interface for handling inbound events.
 type EventHandler interface {
 	HandleEvent(ctx context.Context, ev sdk.Event) (HandleResult, error)

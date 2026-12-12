@@ -15,6 +15,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -516,5 +517,137 @@ func TestKernelToolApprovalConcurrentApproveRace(t *testing.T) {
 	}
 	if execCounter.Load() != 1 || tools.callCount() != 1 {
 		t.Fatalf("expected guarded tool to execute exactly once under race, got counter=%d callCount=%d", execCounter.Load(), tools.callCount())
+	}
+}
+
+type stubNonResumingExecutor struct {
+	name string
+}
+
+func (e *stubNonResumingExecutor) Name() string { return e.name }
+func (e *stubNonResumingExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	return sdk.DispatchResult{Executor: e.name, AgentName: req.AgentName, Output: "ok"}, nil
+}
+func (e *stubNonResumingExecutor) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: e.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+
+type stubCustomResumerExecutor struct {
+	name    string
+	resumed atomic.Int32
+}
+
+func (e *stubCustomResumerExecutor) Name() string { return e.name }
+func (e *stubCustomResumerExecutor) Execute(_ context.Context, req sdk.DispatchRequest) (sdk.DispatchResult, error) {
+	return sdk.DispatchResult{Executor: e.name, AgentName: req.AgentName, Output: "ok"}, nil
+}
+func (e *stubCustomResumerExecutor) Health(_ context.Context) sdk.HealthReport {
+	return sdk.HealthReport{Name: e.name, Kind: string(sdk.PluginKindExecutor), State: sdk.HealthHealthy}
+}
+func (e *stubCustomResumerExecutor) ResumeApprovedTool(_ context.Context, req guard.ToolApprovalResumeRequest) (guard.ToolApprovalResumeResult, error) {
+	e.resumed.Add(1)
+	return guard.ToolApprovalResumeResult{
+		ToolName:   req.ToolName,
+		ToolOutput: "custom_resumed:" + req.ToolName,
+		Resumed:    true,
+		Dispatch:   sdk.DispatchResult{Executor: e.name, AgentName: req.AgentName, Output: "custom_resumed:" + req.ToolName},
+	}, nil
+}
+
+func TestResolveToolApprovalResumerViaExecutorProviderWithoutOpenAI(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), "T", config.GateAuto, "plain-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: t.TempDir(),
+		Workspace:     config.WorkspaceConfig{Name: "custom-resumer-test", TaskIDPrefix: "T", DataDir: t.TempDir()},
+		Gate:          config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:         config.RolesConfig{Default: "ops"},
+		Agents:        map[string]config.AgentConfig{"ops": {RoutePrefix: "/ops"}},
+		Executor:      config.ExecutorConfig{Type: "plain-exec"},
+	}
+
+	plainExec := &stubNonResumingExecutor{name: "plain-exec"}
+	customResumer := &stubCustomResumerExecutor{name: "custom-resumer"}
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), plainExec, customResumer)
+	if err != nil {
+		t.Fatalf("pluginhost.Load failed: %v", err)
+	}
+	if _, hasOpenAI := host.ResolveExecutor("openai"); hasOpenAI {
+		t.Fatal("test setup must not register an openai executor")
+	}
+
+	eng := NewEngine(cfg, st, host)
+	apr, err := eng.RequestApproval(ctx, store.ApprovalKindToolApproval, "ops", "run guarded tool", ApprovalPayload{
+		OriginalText: "/ops run",
+		Metadata: map[string]string{
+			store.ApprovalMetaToolName:     "mcp__write_file",
+			store.ApprovalMetaToolArgsJSON: `{"path":"a.txt"}`,
+			store.ApprovalMetaToolExecutor: "plain-exec",
+		},
+	}, "feishu", "th-custom-1")
+	if err != nil {
+		t.Fatalf("RequestApproval failed: %v", err)
+	}
+
+	resumer, resErr := eng.resolveToolApprovalResumer(ctx, apr, ApprovalPayload{
+		Metadata: map[string]string{store.ApprovalMetaToolExecutor: "plain-exec"},
+	})
+	if resErr != nil {
+		t.Fatalf("expected custom resumer resolved via ExecutorProvider, got err: %v", resErr)
+	}
+	if resumer != customResumer {
+		t.Fatalf("expected customResumer, got %T", resumer)
+	}
+
+	outcome, actErr := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: apr.ID,
+		Action:     "approve",
+		ActorID:    "owner-1",
+		Channel:    "feishu",
+	})
+	if actErr != nil {
+		t.Fatalf("HandleAction(approve) failed: %v", actErr)
+	}
+	if outcome.Status != store.ApprovalApproved || !strings.Contains(outcome.Body, "custom_resumed:mcp__write_file") {
+		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+	if customResumer.resumed.Load() != 1 {
+		t.Fatalf("expected custom resumer invoked once, got %d", customResumer.resumed.Load())
+	}
+}
+
+func TestResolveToolApprovalResumerReturnsErrorWhenNoneCapable(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), "T", config.GateAuto, "plain-exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: t.TempDir(),
+		Workspace:     config.WorkspaceConfig{Name: "no-resumer-test", TaskIDPrefix: "T", DataDir: t.TempDir()},
+		Roles:         config.RolesConfig{Default: "ops"},
+		Agents:        map[string]config.AgentConfig{"ops": {}},
+		Executor:      config.ExecutorConfig{Type: "plain-exec"},
+	}
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), &stubNonResumingExecutor{name: "plain-exec"})
+	if err != nil {
+		t.Fatalf("pluginhost.Load failed: %v", err)
+	}
+	eng := NewEngine(cfg, st, host)
+	_, resErr := eng.resolveToolApprovalResumer(ctx, store.Approval{ID: "APR-1", TargetAgent: "ops"}, ApprovalPayload{
+		Metadata: map[string]string{store.ApprovalMetaToolExecutor: "plain-exec"},
+	})
+	if !errors.Is(resErr, errcode.ErrExecutorFailed) {
+		t.Fatalf("expected ErrExecutorFailed when no resumer is mounted, got %v", resErr)
 	}
 }

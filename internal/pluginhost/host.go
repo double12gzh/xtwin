@@ -464,6 +464,23 @@ func (h *Host) upsertInfo(info PluginInfo) {
 	h.infos = append(h.infos, info)
 }
 
+// Executors returns all mounted Executors sorted deterministically by name.
+func (h *Host) Executors() []sdk.Executor {
+	if h == nil || len(h.executors) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(h.executors))
+	for name := range h.executors {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]sdk.Executor, 0, len(names))
+	for _, name := range names {
+		out = append(out, h.executors[name])
+	}
+	return out
+}
+
 // Channels returns all mounted Channels sorted by name.
 func (h *Host) Channels() []sdk.Channel {
 	names := make([]string, 0, len(h.channels))

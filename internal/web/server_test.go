@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/builtin"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
+	"github.com/double12gzh/xtwin/internal/kernel/intake"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/scheduler"
@@ -1286,5 +1288,94 @@ func TestEmbeddedConsoleIncludesReliabilityAndKnowledgeTabs(t *testing.T) {
 		if !strings.Contains(js, want) {
 			t.Fatalf("app.js missing endpoint wiring %q", want)
 		}
+	}
+}
+
+type stubControlPlaneEngine struct {
+	shadowRecorded bool
+	lastEvent      sdk.Event
+}
+
+func (s *stubControlPlaneEngine) HandleEvent(_ context.Context, ev sdk.Event) (kernel.HandleResult, error) {
+	s.lastEvent = ev
+	return kernel.HandleResult{RequestID: ev.RequestID, Status: "ok", Reply: "stub-ok"}, nil
+}
+
+func (s *stubControlPlaneEngine) HandleAction(_ context.Context, act sdk.ActionEvent) (sdk.ActionOutcome, error) {
+	return sdk.ActionOutcome{ApprovalID: act.ApprovalID, Status: store.ApprovalApproved}, nil
+}
+
+func (s *stubControlPlaneEngine) RequestApproval(_ context.Context, _, _, _ string, _ kernel.ApprovalPayload, _, _ string) (store.Approval, error) {
+	return store.Approval{}, nil
+}
+
+func (s *stubControlPlaneEngine) MintActionConfirmURL(apr store.Approval) string {
+	return "https://example.invalid/act/" + apr.ID
+}
+
+func (s *stubControlPlaneEngine) Router() *intake.Router {
+	return nil
+}
+
+func (s *stubControlPlaneEngine) MetricsSnapshot() kernel.EngineMetricsSnapshot {
+	return kernel.EngineMetricsSnapshot{ObserveShadowTotal: 3}
+}
+
+func (s *stubControlPlaneEngine) RecordObserveShadow() {
+	s.shadowRecorded = true
+}
+
+func TestNewAcceptsStubControlPlaneEngineAndRejectsTypedNil(t *testing.T) {
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Workspace: config.WorkspaceConfig{Name: "stub-engine-test", DataDir: ws},
+		Gate:      config.GateConfig{Mode: config.GateAuto},
+		Roles:     config.RolesConfig{Default: "assistant"},
+		Agents:    map[string]config.AgentConfig{"assistant": {}},
+	}
+	st, err := store.Open(context.Background(), ws, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var typedNilEngine *kernel.Engine
+	for _, tc := range []struct {
+		name   string
+		engine kernel.ControlPlaneEngine
+	}{
+		{name: "untyped_nil", engine: nil},
+		{name: "typed_nil_engine_ptr", engine: typedNilEngine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, newErr := New(Options{
+				Addr:   "127.0.0.1:0",
+				Config: cfg,
+				Store:  st,
+				Engine: tc.engine,
+			})
+			if !errors.Is(newErr, errcode.ErrConfigInvalid) {
+				t.Fatalf("expected ErrConfigInvalid for %s, got %v", tc.name, newErr)
+			}
+		})
+	}
+
+	stub := &stubControlPlaneEngine{}
+	srv, err := New(Options{
+		Addr:   "127.0.0.1:0",
+		Config: cfg,
+		Store:  st,
+		Engine: stub,
+	})
+	if err != nil {
+		t.Fatalf("expected New to accept stubControlPlaneEngine, got %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/metrics", http.NoBody)
+	req.Header.Set("Authorization", "Bearer "+srv.authToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "xtwin_admission_observe_shadow_total 3") {
+		t.Fatalf("expected metrics endpoint to read from stubControlPlaneEngine, status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

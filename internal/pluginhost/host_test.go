@@ -519,3 +519,32 @@ func TestHostExecutorCapabilitiesSurfacedAndConservativeDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestHostExecutorsSortedDeterministically(t *testing.T) {
+	var nilHost *Host
+	if got := nilHost.Executors(); got != nil {
+		t.Fatalf("expected nil from nil host, got %+v", got)
+	}
+
+	host, err := Load(
+		&config.Config{},
+		sdk.NewRegistry(),
+		capTestExecutor{name: "zeta"},
+		capTestExecutor{name: "alpha"},
+		capTestExecutor{name: "mid"},
+	)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	execs := host.Executors()
+	if len(execs) != 3 {
+		t.Fatalf("expected 3 executors, got %d", len(execs))
+	}
+	gotNames := []string{execs[0].Name(), execs[1].Name(), execs[2].Name()}
+	wantNames := []string{"alpha", "mid", "zeta"}
+	for i := range wantNames {
+		if gotNames[i] != wantNames[i] {
+			t.Fatalf("expected sorted executors %v, got %v", wantNames, gotNames)
+		}
+	}
+}
