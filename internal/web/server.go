@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/discovery"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
@@ -64,6 +65,7 @@ const (
 	routeV1KBDrafts         = "/api/v1/kb/drafts"
 	routeV1RuntimeDrain     = "/api/v1/runtime/drain"
 	routeV1RuntimeReload    = "/api/v1/runtime/reload"
+	routeV1HostWorkspaces   = "/api/v1/host/workspaces"
 	jsonKeyVaultID          = "vault_id"
 	queryParamVault         = "vault"
 
@@ -125,17 +127,18 @@ type RuntimeReloadResult struct {
 
 // Options bundles runtime dependencies injected into the embedded Web Console server.
 type Options struct {
-	Addr           string
-	AuthTokenEnv   string
-	Config         *config.Config
-	Store          ServerStore
-	Host           *pluginhost.Host
-	Engine         kernel.ControlPlaneEngine
-	Dispatcher     *execrt.IngressDispatcher
-	Tools          sdk.ToolProvider
-	Scheduler      *scheduler.Runner
-	OnDrainTrigger func(req DrainTriggerRequest)
-	OnReload       func(ctx context.Context) (RuntimeReloadResult, error)
+	Addr              string
+	AuthTokenEnv      string
+	Config            *config.Config
+	Store             ServerStore
+	Host              *pluginhost.Host
+	Engine            kernel.ControlPlaneEngine
+	Dispatcher        *execrt.IngressDispatcher
+	Tools             sdk.ToolProvider
+	Scheduler         *scheduler.Runner
+	OnDrainTrigger    func(req DrainTriggerRequest)
+	OnReload          func(ctx context.Context) (RuntimeReloadResult, error)
+	DiscoverPeersFunc func(ctx context.Context) (*discovery.Report, error)
 }
 
 type webRuntimeSnapshot struct {
@@ -394,6 +397,7 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET "+routeV1RuntimeDrain, s.handleRuntimeDrainGet)
 	apiMux.HandleFunc("POST "+routeV1RuntimeDrain, s.handleRuntimeDrainPost)
 	apiMux.HandleFunc("POST "+routeV1RuntimeReload, s.handleRuntimeReloadPost)
+	apiMux.HandleFunc("GET "+routeV1HostWorkspaces, s.handleHostWorkspaces)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 

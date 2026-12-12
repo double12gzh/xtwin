@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XTwin Multi-Workspace Hub</title>
+  <link rel="stylesheet" href="/hub.css" />
+</head>
+<body>
+  <div class="hub-shell">
+    <header class="hub-topbar">
+      <div class="hub-brand">
+        <div class="hub-mark">X</div>
+        <div>
+          <div class="hub-title" data-i18n="hub_title">XTwin 多工作区总控视图</div>
+          <div class="hub-sub" data-i18n="hub_sub">只读聚合 · 物理强隔离 · 30s 一次性票据直达单区控制台</div>
+        </div>
+      </div>
+      <div class="hub-actions">
+        <label class="toggle-chip">
+          <input type="checkbox" id="auto-refresh" checked />
+          <span data-i18n="auto_refresh">15s 自动刷新</span>
+        </label>
+        <button class="btn btn-ghost btn-sm" id="btn-lang">EN / 中文</button>
+        <button class="btn btn-ghost btn-sm" id="btn-token" data-i18n="btn_token">令牌</button>
+        <button class="btn btn-primary btn-sm" id="btn-refresh" data-i18n="btn_refresh">刷新</button>
+      </div>
+    </header>
+
+    <div id="banner-error" class="banner banner-danger hidden"></div>
+    <div id="banner-conflicts" class="banner banner-warn hidden"></div>
+
+    <section class="kpi-row">
+      <div class="kpi-card">
+        <div class="kpi-label" data-i18n="kpi_total">发现工作区</div>
+        <div class="kpi-value" id="kpi-total">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-i18n="kpi_running">运行中进程</div>
+        <div class="kpi-value" id="kpi-running">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-i18n="kpi_healthy">完全健康</div>
+        <div class="kpi-value" id="kpi-healthy">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-i18n="kpi_attention">待人工决策总计</div>
+        <div class="kpi-value" id="kpi-attention">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-i18n="kpi_conflicts">资源冲突</div>
+        <div class="kpi-value" id="kpi-conflicts">-</div>
+      </div>
+    </section>
+
+    <section id="ws-grid" class="ws-grid"></section>
+  </div>
+
+  <div class="modal-backdrop hidden" id="token-modal">
+    <div class="modal">
+      <h3 data-i18n="token_title">Hub 访问令牌</h3>
+      <p class="muted" data-i18n="token_desc">请输入 XTWIN_HUB_TOKEN 或 ~/.xtwin/.hub-token 内容（仅保存在当前标签页 sessionStorage），也可使用 xtwin hub login-url 免密登录。</p>
+      <input type="password" id="token-input" class="input" placeholder="Bearer token..." />
+      <div class="modal-actions">
+        <button class="btn btn-ghost btn-sm" id="token-cancel" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary btn-sm" id="token-save" data-i18n="btn_save">保存并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/hub.js"></script>
+</body>
+</html>
