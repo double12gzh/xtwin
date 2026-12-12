@@ -155,21 +155,7 @@ func (c *Channel) recordSentCardTitle(title string) {
 	if c == nil || norm == "" {
 		return
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	if c.sentCardTitles == nil {
-		c.sentCardTitles = make(map[string]struct{}, 32)
-	}
-	if _, exists := c.sentCardTitles[norm]; exists {
-		return
-	}
-	c.sentCardTitles[norm] = struct{}{}
-	c.sentCardTitleOrder = append(c.sentCardTitleOrder, norm)
-	if len(c.sentCardTitleOrder) > maxTrackedSentMessages {
-		drop := c.sentCardTitleOrder[0]
-		c.sentCardTitleOrder = c.sentCardTitleOrder[1:]
-		delete(c.sentCardTitles, drop)
-	}
+	c.dedup.sentCardTitles.Add(norm)
 }
 
 func (c *Channel) matchesSentCardTitle(text string) bool {
@@ -181,20 +167,9 @@ func (c *Channel) matchesSentCardTitle(text string) bool {
 	if firstLine == "" {
 		return false
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	if len(c.sentCardTitles) == 0 {
-		return false
-	}
-	if _, ok := c.sentCardTitles[firstLine]; ok {
-		return true
-	}
-	for title := range c.sentCardTitles {
-		if len(title) >= 4 && strings.HasPrefix(fullNorm, title) {
-			return true
-		}
-	}
-	return false
+	return c.dedup.sentCardTitles.ContainsOrAny(firstLine, func(title string) bool {
+		return len(title) >= 4 && strings.HasPrefix(fullNorm, title)
+	})
 }
 
 func isCommandReceiptEcho(text string, isSelf bool) bool {

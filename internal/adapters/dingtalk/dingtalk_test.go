@@ -1377,7 +1377,7 @@ func TestDingTalkDirectMessageCardTargetMenuSurfaceIDAndSIGTERMGraceEscalation(t
 	}
 
 	// Simulate daemon restart / fresh CardPool, then update existing_biz_id -> surfaceId must STILL match initial card!
-	ch.cardPool = NewCardPool(maxActiveCards)
+	ch.cards.pool = NewCardPool(maxActiveCards)
 	if _, err := ch.SendApprovalCard(ctx, "cid_grp", sdk.ApprovalCard{
 		ApprovalID: "MENU",
 		Kind:       "menu",
@@ -1408,7 +1408,7 @@ done
 	}
 	chWedged := NewChannel(config.DingTalkChannelConfig{Enabled: true, CLIBin: wedgedScript})
 	chWedged.setLeaseTimingForTest(50*time.Millisecond, 500*time.Millisecond, 15*time.Millisecond)
-	chWedged.leaseGraceOverride = 40 * time.Millisecond
+	chWedged.stream.graceOverride = 40 * time.Millisecond
 
 	wCtx, wCancel := context.WithTimeout(ctx, 4*time.Second)
 	defer wCancel()

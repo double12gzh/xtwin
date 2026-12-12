@@ -74,9 +74,9 @@ func (c *Channel) SetCursorStore(cs store.CursorStore) {
 	if c == nil {
 		return
 	}
-	c.pollMu.Lock()
-	c.cursorStore = cs
-	c.pollMu.Unlock()
+	c.poll.mu.Lock()
+	c.poll.cursorStore = cs
+	c.poll.mu.Unlock()
 }
 
 // SetPollStatePath configures the JSON file path used to persist polling watermarks and `dropped_messages`.
@@ -88,14 +88,14 @@ func (c *Channel) SetPollStatePath(path string) {
 	if cleaned != "" {
 		cleaned = filepath.Clean(cleaned)
 	}
-	c.pollMu.Lock()
-	c.pollStatePath = cleaned
-	c.pollState = nil
-	c.pollMu.Unlock()
+	c.poll.mu.Lock()
+	c.poll.statePath = cleaned
+	c.poll.state = nil
+	c.poll.mu.Unlock()
 	if cleaned != "" {
-		c.pollMu.Lock()
+		c.poll.mu.Lock()
 		_ = c.ensurePollStateLocked()
-		c.pollMu.Unlock()
+		c.poll.mu.Unlock()
 	}
 }
 
@@ -108,10 +108,10 @@ func (c *Channel) SetOwnerDMConversationID(cid string) {
 	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "dm:") || isUnexpandedEnvPlaceholder(trimmed) {
 		return
 	}
-	c.pollMu.Lock()
+	c.poll.mu.Lock()
 	st := c.ensurePollStateLocked()
 	st.OwnerDMCID = trimmed
-	c.pollMu.Unlock()
+	c.poll.mu.Unlock()
 }
 
 // SetAliasGroups configures group -> mention alias mappings for `poll-alias-groups`.
@@ -130,9 +130,9 @@ func (c *Channel) SetAliasGroups(groups map[string][]string) {
 			cloned[cid] = norm
 		}
 	}
-	c.aliasMu.Lock()
-	c.aliasGroups = cloned
-	c.aliasMu.Unlock()
+	c.poll.aliasMu.Lock()
+	c.poll.aliasGroups = cloned
+	c.poll.aliasMu.Unlock()
 }
 
 // SetAgents extracts `match_threads` + `mention_aliases` bindings from workspace AgentConfigs
@@ -240,9 +240,9 @@ func (c *Channel) effectiveAliasGroupMap() map[string][]string {
 		}
 	}
 	addMap(c.cfg.AliasGroups)
-	c.aliasMu.RLock()
-	addMap(c.aliasGroups)
-	c.aliasMu.RUnlock()
+	c.poll.aliasMu.RLock()
+	addMap(c.poll.aliasGroups)
+	c.poll.aliasMu.RUnlock()
 	if len(out) == 0 {
 		return nil
 	}
@@ -288,19 +288,19 @@ func (c *Channel) AlignOwnerIDs(ctx context.Context) (userID, openDingTalkID str
 		return "", ""
 	}
 
-	c.ownerMu.Lock()
-	if c.ownerSet == nil {
-		c.ownerSet = make(map[string]struct{}, 2)
+	c.owner.mu.Lock()
+	if c.owner.set == nil {
+		c.owner.set = make(map[string]struct{}, 2)
 	}
 	if userID != "" {
-		c.ownerUserID = userID
-		c.ownerSet[userID] = struct{}{}
+		c.owner.userID = userID
+		c.owner.set[userID] = struct{}{}
 	}
 	if openDingTalkID != "" {
-		c.ownerOpenID = openDingTalkID
-		c.ownerSet[openDingTalkID] = struct{}{}
+		c.owner.openID = openDingTalkID
+		c.owner.set[openDingTalkID] = struct{}{}
 	}
-	c.ownerMu.Unlock()
+	c.owner.mu.Unlock()
 
 	logger.Info(ctx, "aligned dingtalk owner identity from dws auth status",
 		zap.Bool("has_user_id", userID != ""),
@@ -314,9 +314,9 @@ func (c *Channel) AlignedOwnerIDs() (userID, openDingTalkID string) {
 	if c == nil {
 		return "", ""
 	}
-	c.ownerMu.RLock()
-	defer c.ownerMu.RUnlock()
-	return c.ownerUserID, c.ownerOpenID
+	c.owner.mu.RLock()
+	defer c.owner.mu.RUnlock()
+	return c.owner.userID, c.owner.openID
 }
 
 func extractAuthIdentityIDs(res map[string]any) (userID, openID string) {
@@ -343,16 +343,16 @@ func (c *Channel) currentOwnerOpenID() string {
 	if c == nil {
 		return ""
 	}
-	c.ownerMu.RLock()
-	oid := strings.TrimSpace(c.ownerOpenID)
+	c.owner.mu.RLock()
+	oid := strings.TrimSpace(c.owner.openID)
 	var fallback string
-	for id := range c.ownerSet {
+	for id := range c.owner.set {
 		if looksLikeOpenDingTalkID(id) {
 			fallback = id
 			break
 		}
 	}
-	c.ownerMu.RUnlock()
+	c.owner.mu.RUnlock()
 	if oid != "" {
 		return oid
 	}
@@ -386,11 +386,11 @@ func (c *Channel) PollAliasGroupsOnce(ctx context.Context, onEvent func(context.
 		return AliasPollResult{YieldedMenuActive: true}
 	}
 
-	c.pollMu.Lock()
+	c.poll.mu.Lock()
 	st := c.ensurePollStateLocked()
 	seenAliasSet := sliceToSet(st.AliasSeenIDs)
 	seenAliasOrder := append([]string(nil), st.AliasSeenIDs...)
-	c.pollMu.Unlock()
+	c.poll.mu.Unlock()
 
 	cids := make([]string, 0, len(groupAliases))
 	for cid := range groupAliases {
@@ -464,7 +464,7 @@ func (c *Channel) PollAliasGroupsOnce(ctx context.Context, onEvent func(context.
 			if mid == "" {
 				continue
 			}
-			if c.droppedCache.Has(mid, now) {
+			if c.poll.droppedCache.Has(mid, now) {
 				res.SkippedDedup++
 				continue
 			}
@@ -537,11 +537,11 @@ func (c *Channel) PollAliasGroupsOnce(ctx context.Context, onEvent func(context.
 	}
 
 	if stateModified {
-		c.pollMu.Lock()
+		c.poll.mu.Lock()
 		st := c.ensurePollStateLocked()
 		st.AliasSeenIDs = seenAliasOrder
 		c.savePollStateLocked(st, now)
-		c.pollMu.Unlock()
+		c.poll.mu.Unlock()
 	}
 	if res.Emitted > 0 {
 		if latestTS.IsZero() {
@@ -603,59 +603,120 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 		return OwnerDMPollResult{}
 	}
 	now := c.now()
+	pollCtx := sdk.WithInteractiveExecution(ctx, false)
 
-	c.pollMu.Lock()
+	ownerDMCID, prevScanFrom, seenList, early := c.prepareOwnerDMPoll(ctx, pollCtx, now)
+	if early != nil {
+		return *early
+	}
+
+	rawRes, cutoffStr, early := c.fetchOwnerDMHistory(ctx, pollCtx, now, ownerDMCID, prevScanFrom, seenList)
+	if early != nil {
+		return *early
+	}
+
+	complete := isOwnerDMPollComplete(rawRes)
+	summary := OwnerDMScanSummary{
+		CompleteRead: complete,
+		ResolvedCID:  true,
+	}
+
+	items := extractHistoryItems(rawRes)
+	c.sortHistoryItemsChronologically(items)
+
+	seenSet := sliceToSet(seenList)
+	var (
+		active      bool
+		latestMsgTS time.Time
+		latestMsgID string
+	)
+	eventsToEmit := make([]sdk.Event, 0, len(items))
+
+	for _, item := range items {
+		ev, hasTS, ok := c.evaluateOwnerDMHistoryItem(ctx, item, ownerDMCID, now, seenSet, &summary)
+		if !ok {
+			continue
+		}
+		mid := ev.Metadata[sdk.MetaKeyMessageID]
+		if !c.claimPolledMessageID(mid) {
+			continue
+		}
+		seenSet[mid] = struct{}{}
+		seenList = appendBoundedUnique(seenList, mid, maxSeenPollMessageIDs)
+		active = true
+		summary.Routed++
+
+		msgTS := ev.Timestamp
+		if !hasTS {
+			msgTS = now
+		}
+		if msgTS.After(latestMsgTS) || (msgTS.Equal(latestMsgTS) && mid > latestMsgID) {
+			latestMsgTS = msgTS
+			latestMsgID = mid
+		}
+		eventsToEmit = append(eventsToEmit, ev)
+	}
+
+	return c.finalizeOwnerDMPoll(ctx, now, ownerDMCID, cutoffStr, seenList, complete, active, latestMsgTS, latestMsgID, summary, eventsToEmit, onEvent)
+}
+
+func (c *Channel) prepareOwnerDMPoll(ctx, pollCtx context.Context, now time.Time) (ownerDMCID, prevScanFrom string, seenList []string, early *OwnerDMPollResult) {
+	c.poll.mu.Lock()
 	st := c.ensurePollStateLocked()
-	ownerDMCID := strings.TrimSpace(c.cfg.OwnerDMConversationID)
+	ownerDMCID = strings.TrimSpace(c.cfg.OwnerDMConversationID)
 	if isUnexpandedEnvPlaceholder(ownerDMCID) {
 		ownerDMCID = ""
 	}
 	if ownerDMCID == "" {
 		ownerDMCID = strings.TrimSpace(st.OwnerDMCID)
 	}
-	prevScanFrom := strings.TrimSpace(st.ScanFrom)
-	seenList := append([]string(nil), st.OwnerDMSeenIDs...)
-	c.pollMu.Unlock()
+	prevScanFrom = strings.TrimSpace(st.ScanFrom)
+	seenList = append([]string(nil), st.OwnerDMSeenIDs...)
+	c.poll.mu.Unlock()
 
-	pollCtx := sdk.WithInteractiveExecution(ctx, false)
-	if ownerDMCID == "" {
-		ownerOpenID := c.currentOwnerOpenID()
-		if ownerOpenID == "" {
-			summary := OwnerDMScanSummary{CompleteRead: false, ResolvedCID: false}
-			c.persistOwnerDMExitState(now, "", prevScanFrom, seenList, summary)
-			return OwnerDMPollResult{
-				SkippedNoTarget: true,
-				ScanFrom:        prevScanFrom,
-				Summary:         summary,
-			}
-		}
-		resolvedCID, err := c.resolveOwnerDMConversationID(pollCtx, ownerOpenID)
-		if err != nil || resolvedCID == "" {
-			errDetail := "owner_dm_cid_unresolved"
-			if err != nil {
-				errDetail = logger.RedactSecrets(err.Error())
-				logger.Warn(ctx, "failed resolving dingtalk owner dm conversation id",
-					zap.String("error", errDetail),
-				)
-			}
-			summary := OwnerDMScanSummary{
-				CompleteRead: false,
-				ReadError:    1,
-				ResolvedCID:  false,
-				ErrorDetail:  errDetail,
-			}
-			c.persistOwnerDMExitState(now, "", prevScanFrom, seenList, summary)
-			return OwnerDMPollResult{
-				Error:    true,
-				ScanFrom: prevScanFrom,
-				Summary:  summary,
-			}
-		}
-		ownerDMCID = resolvedCID
+	if ownerDMCID != "" {
+		return ownerDMCID, prevScanFrom, seenList, nil
 	}
 
+	ownerOpenID := c.currentOwnerOpenID()
+	if ownerOpenID == "" {
+		summary := OwnerDMScanSummary{CompleteRead: false, ResolvedCID: false}
+		c.persistOwnerDMExitState(now, "", prevScanFrom, seenList, summary)
+		return "", prevScanFrom, seenList, &OwnerDMPollResult{
+			SkippedNoTarget: true,
+			ScanFrom:        prevScanFrom,
+			Summary:         summary,
+		}
+	}
+
+	resolvedCID, err := c.resolveOwnerDMConversationID(pollCtx, ownerOpenID)
+	if err != nil || resolvedCID == "" {
+		errDetail := "owner_dm_cid_unresolved"
+		if err != nil {
+			errDetail = logger.RedactSecrets(err.Error())
+			logger.Warn(ctx, "failed resolving dingtalk owner dm conversation id",
+				zap.String("error", errDetail),
+			)
+		}
+		summary := OwnerDMScanSummary{
+			CompleteRead: false,
+			ReadError:    1,
+			ResolvedCID:  false,
+			ErrorDetail:  errDetail,
+		}
+		c.persistOwnerDMExitState(now, "", prevScanFrom, seenList, summary)
+		return "", prevScanFrom, seenList, &OwnerDMPollResult{
+			Error:    true,
+			ScanFrom: prevScanFrom,
+			Summary:  summary,
+		}
+	}
+	return resolvedCID, prevScanFrom, seenList, nil
+}
+
+func (c *Channel) fetchOwnerDMHistory(ctx, pollCtx context.Context, now time.Time, ownerDMCID, prevScanFrom string, seenList []string) (rawRes map[string]any, cutoffStr string, early *OwnerDMPollResult) {
 	window := c.cfg.PollOwnerDMWindowDuration()
-	cutoffStr := prevScanFrom
+	cutoffStr = prevScanFrom
 	if cutoffStr == "" {
 		cutoffStr = formatPollTime(now.Add(-window), c.localLoc())
 	}
@@ -688,112 +749,98 @@ func (c *Channel) PollOwnerDMOnce(ctx context.Context, onEvent func(context.Cont
 			ErrorDetail:  redacted,
 		}
 		c.persistOwnerDMExitState(now, ownerDMCID, cutoffStr, seenList, summary)
-		return OwnerDMPollResult{
+		return nil, cutoffStr, &OwnerDMPollResult{
 			Error:      true,
 			OwnerDMCID: ownerDMCID,
 			ScanFrom:   cutoffStr,
 			Summary:    summary,
 		}
 	}
+	return rawRes, cutoffStr, nil
+}
 
-	complete := isOwnerDMPollComplete(rawRes)
-	summary := OwnerDMScanSummary{
-		CompleteRead: complete,
-		ResolvedCID:  true,
+func (c *Channel) evaluateOwnerDMHistoryItem(
+	ctx context.Context,
+	item map[string]any,
+	ownerDMCID string,
+	now time.Time,
+	seenSet map[string]struct{},
+	summary *OwnerDMScanSummary,
+) (sdk.Event, bool, bool) {
+	mid := firstNonEmptyString(item["message_id"], item["messageId"], item["openMessageId"], item["id"])
+	if mid == "" {
+		return sdk.Event{}, false, false
+	}
+	if _, seen := seenSet[mid]; seen || c.hasStreamSeenMessageID(mid) {
+		return sdk.Event{}, false, false
+	}
+	if isBotPayload(item) || isA2UICardEchoPayload(item) || c.hasSentMessageID(mid) {
+		summary.BlockedByEcho++
+		return sdk.Event{}, false, false
 	}
 
-	items := extractHistoryItems(rawRes)
-	c.sortHistoryItemsChronologically(items)
-
-	seenSet := sliceToSet(seenList)
-	var (
-		active      bool
-		latestMsgTS time.Time
-		latestMsgID string
-	)
-	eventsToEmit := make([]sdk.Event, 0, len(items))
-
-	for _, item := range items {
-		mid := firstNonEmptyString(item["message_id"], item["messageId"], item["openMessageId"], item["id"])
-		if mid == "" {
-			continue
-		}
-		if _, seen := seenSet[mid]; seen || c.hasStreamSeenMessageID(mid) {
-			continue
-		}
-		if isBotPayload(item) || isA2UICardEchoPayload(item) || c.hasSentMessageID(mid) {
+	rawText, _, _, _ := extractDingTalkMessageAndAttachments(item)
+	if strings.TrimSpace(rawText) == "" {
+		rawText = extractHistoryItemText(item)
+	}
+	trimmedRaw := strings.TrimSpace(rawText)
+	if trimmedRaw != "" {
+		if c.replyPrefix != "" && strings.HasPrefix(trimmedRaw, c.replyPrefix) {
 			summary.BlockedByEcho++
-			continue
+			return sdk.Event{}, false, false
 		}
-
-		rawText, _, _, _ := extractDingTalkMessageAndAttachments(item)
-		if strings.TrimSpace(rawText) == "" {
-			rawText = extractHistoryItemText(item)
-		}
-		trimmedRaw := strings.TrimSpace(rawText)
-		if trimmedRaw != "" {
-			if c.replyPrefix != "" && strings.HasPrefix(trimmedRaw, c.replyPrefix) {
-				summary.BlockedByEcho++
-				continue
-			}
-			if isCommandReceiptEcho(trimmedRaw, true) || c.matchesSentCardTitle(trimmedRaw) {
-				summary.BlockedByEcho++
-				continue
-			}
-		}
-
-		cp := cloneHistoryEventMap(item, ownerDMCID, mid, eventTypeReceiveO2OAll, "")
-
-		ev, ok, hasTS := parseInboundEventMapInLocation(cp, now, c.localLoc())
-		if !ok {
-			continue
-		}
-		if c.matchesRobotCode(cp, ev.ActorID) {
+		if isCommandReceiptEcho(trimmedRaw, true) || c.matchesSentCardTitle(trimmedRaw) {
 			summary.BlockedByEcho++
-			continue
+			return sdk.Event{}, false, false
 		}
-		if c.hasConfiguredOwners() && !c.isConfiguredOwnerEvent(cp, ev) {
-			hasSenderID := ev.ActorID != "" ||
-				ev.Metadata[metaKeySenderOpenID] != "" ||
-				ev.Metadata[metaKeySenderUserID] != ""
-			if hasSenderID {
-				continue
-			}
-		}
-		if !c.checkCommandFreshness(ctx, ev, hasTS, now) {
-			summary.SkippedStale++
-			continue
-		}
-
-		if ev.Metadata == nil {
-			ev.Metadata = make(map[string]string, 4)
-		}
-		ev.ID = nonEmpty(ev.ID, mid)
-		ev.ThreadID = ownerDMCID
-		ev.Metadata[metaKeyConversationID] = ownerDMCID
-		ev.Metadata[sdk.MetaKeyMessageID] = mid
-		ev.Metadata[sdk.MetaKeyChatType] = sdk.ChatTypeDirect
-		ev.Metadata["ingress_source"] = "poll_owner_dm"
-
-		if !c.claimPolledMessageID(mid) {
-			continue
-		}
-		seenSet[mid] = struct{}{}
-		seenList = appendBoundedUnique(seenList, mid, maxSeenPollMessageIDs)
-		active = true
-		summary.Routed++
-
-		msgTS := ev.Timestamp
-		if !hasTS {
-			msgTS = now
-		}
-		if msgTS.After(latestMsgTS) || (msgTS.Equal(latestMsgTS) && mid > latestMsgID) {
-			latestMsgTS = msgTS
-			latestMsgID = mid
-		}
-		eventsToEmit = append(eventsToEmit, ev)
 	}
 
+	cp := cloneHistoryEventMap(item, ownerDMCID, mid, eventTypeReceiveO2OAll, "")
+	ev, ok, hasTS := parseInboundEventMapInLocation(cp, now, c.localLoc())
+	if !ok {
+		return sdk.Event{}, false, false
+	}
+	if c.matchesRobotCode(cp, ev.ActorID) {
+		summary.BlockedByEcho++
+		return sdk.Event{}, false, false
+	}
+	if c.hasConfiguredOwners() && !c.isConfiguredOwnerEvent(cp, ev) {
+		hasSenderID := ev.ActorID != "" ||
+			ev.Metadata[metaKeySenderOpenID] != "" ||
+			ev.Metadata[metaKeySenderUserID] != ""
+		if hasSenderID {
+			return sdk.Event{}, false, false
+		}
+	}
+	if !c.checkCommandFreshness(ctx, ev, hasTS, now) {
+		summary.SkippedStale++
+		return sdk.Event{}, false, false
+	}
+
+	if ev.Metadata == nil {
+		ev.Metadata = make(map[string]string, 4)
+	}
+	ev.ID = nonEmpty(ev.ID, mid)
+	ev.ThreadID = ownerDMCID
+	ev.Metadata[metaKeyConversationID] = ownerDMCID
+	ev.Metadata[sdk.MetaKeyMessageID] = mid
+	ev.Metadata[sdk.MetaKeyChatType] = sdk.ChatTypeDirect
+	ev.Metadata["ingress_source"] = "poll_owner_dm"
+	return ev, hasTS, true
+}
+
+func (c *Channel) finalizeOwnerDMPoll(
+	ctx context.Context,
+	now time.Time,
+	ownerDMCID, cutoffStr string,
+	seenList []string,
+	complete, active bool,
+	latestMsgTS time.Time,
+	latestMsgID string,
+	summary OwnerDMScanSummary,
+	eventsToEmit []sdk.Event,
+	onEvent func(context.Context, sdk.Event),
+) OwnerDMPollResult {
 	nextScanFrom := cutoffStr
 	watermarkAdvanced := false
 	if complete {

@@ -21,7 +21,19 @@ func (a *app) newTaskCmd() *cobra.Command {
 		Use:   "task",
 		Short: "Manage local SQLite source-of-truth tasks and concurrency resource slots",
 	}
+	taskCmd.AddCommand(
+		a.newTaskListCmd(),
+		a.newTaskCreateCmd(),
+		a.newTaskUpdateCmd(),
+		a.newTaskReviewCmd(),
+		a.newTaskReviewInspectCmd(),
+		a.newTaskSlotAcquireCmd(),
+		a.newTaskSlotReleaseCmd(),
+	)
+	return taskCmd
+}
 
+func (a *app) newTaskListCmd() *cobra.Command {
 	var listLimit int
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -45,7 +57,10 @@ func (a *app) newTaskCmd() *cobra.Command {
 		},
 	}
 	listCmd.Flags().IntVar(&listLimit, "limit", 50, "Maximum number of tasks to return")
+	return listCmd
+}
 
+func (a *app) newTaskCreateCmd() *cobra.Command {
 	var (
 		title            string
 		agent            string
@@ -114,7 +129,10 @@ func (a *app) newTaskCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&createExternalID, "external-id", "", "Optional external execution/issue ID")
 	createCmd.Flags().StringVar(&createWorktree, "worktree", "", "Optional Git worktree path")
 	_ = createCmd.MarkFlagRequired("title")
+	return createCmd
+}
 
+func (a *app) newTaskUpdateCmd() *cobra.Command {
 	var (
 		updID          string
 		updStatus      string
@@ -134,16 +152,9 @@ func (a *app) newTaskCmd() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			taskID := strings.TrimSpace(updID)
-			if len(args) == 1 {
-				argID := strings.TrimSpace(args[0])
-				if taskID != "" && !strings.EqualFold(taskID, argID) {
-					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("conflicting task IDs: arg=%q --id=%q", argID, taskID))
-				}
-				taskID = argID
-			}
-			if taskID == "" {
-				return errcode.ErrParamMissing.WithMsg("task id is required (pass positional <task_id> or --id)")
+			taskID, err := resolveTaskUpdateID(args, updID)
+			if err != nil {
+				return err
 			}
 			if updPRNumber < 0 {
 				return errcode.ErrParamInvalid.WithMsg("pr-number must be >= 0")
@@ -200,18 +211,7 @@ func (a *app) newTaskCmd() *cobra.Command {
 				"task":         task,
 				"task_updated": true,
 			}
-			if !wasTerminal && (task.Status == store.TaskStatusClosed || task.Status == store.TaskStatusMerged) &&
-				deps.cfg != nil && deps.cfg.Knowledge.Enabled && deps.cfg.Knowledge.AutoCurateOnClose {
-				if vaults, vErr := resolveRuntimeKBVaults(deps); vErr == nil && len(vaults) > 0 {
-					syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
-					searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
-					gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, vaults...)
-					gov.SetPluginsDir(deps.cfg.Workspace.PluginsDir)
-					if curated, curErr := gov.CurateFromResolvedTask(ctx, task, strings.TrimSpace(updProgress)); curErr == nil {
-						out["curated_draft"] = curated
-					}
-				}
-			}
+			maybeAutoCurateClosedTask(ctx, deps, wasTerminal, task, updProgress, out)
 			if updSyncTracker {
 				syncResults, syncErr := syncTaskTrackers(ctx, deps, task, strings.TrimSpace(updHead), strings.TrimSpace(updProgress))
 				out["tracker_sync"] = syncResults
@@ -234,7 +234,10 @@ func (a *app) newTaskCmd() *cobra.Command {
 	updateCmd.Flags().StringVar(&updHead, "head", "", "Optional Git branch name forwarded when --sync-tracker is set")
 	updateCmd.Flags().StringVar(&updProgress, "progress", "", "Optional progress note forwarded when --sync-tracker is set")
 	updateCmd.Flags().BoolVar(&updSyncTracker, "sync-tracker", false, "Sync updated task state to mounted trackers (e.g. feishu_base)")
+	return updateCmd
+}
 
+func (a *app) newTaskSlotAcquireCmd() *cobra.Command {
 	var (
 		slotResource string
 		slotHolder   string
@@ -268,7 +271,10 @@ func (a *app) newTaskCmd() *cobra.Command {
 	acqCmd.Flags().StringVar(&slotStage, "stage", "work", "Execution stage label")
 	_ = acqCmd.MarkFlagRequired("resource")
 	_ = acqCmd.MarkFlagRequired("holder")
+	return acqCmd
+}
 
+func (a *app) newTaskSlotReleaseCmd() *cobra.Command {
 	var (
 		relResource string
 		relHolder   string
@@ -298,7 +304,10 @@ func (a *app) newTaskCmd() *cobra.Command {
 	relCmd.Flags().StringVar(&relHolder, "holder", "", "Lock holder task/subtask ID")
 	_ = relCmd.MarkFlagRequired("resource")
 	_ = relCmd.MarkFlagRequired("holder")
+	return relCmd
+}
 
+func (a *app) newTaskReviewCmd() *cobra.Command {
 	var (
 		revTaskID    string
 		revToAgent   string
@@ -355,7 +364,10 @@ func (a *app) newTaskCmd() *cobra.Command {
 	_ = reviewCmd.MarkFlagRequired("reviewer")
 	_ = reviewCmd.MarkFlagRequired("commit-sha")
 	_ = reviewCmd.MarkFlagRequired("verdict")
+	return reviewCmd
+}
 
+func (a *app) newTaskReviewInspectCmd() *cobra.Command {
 	var (
 		inspRepo     string
 		inspPath     string
@@ -395,9 +407,49 @@ func (a *app) newTaskCmd() *cobra.Command {
 	reviewInspectCmd.Flags().StringVar(&inspHead, "head", "HEAD", "Head Git ref or SHA")
 	reviewInspectCmd.Flags().IntVar(&inspMaxBytes, "max-bytes", 0, "Optional maximum diff patch bytes")
 	_ = reviewInspectCmd.MarkFlagRequired("base")
+	return reviewInspectCmd
+}
 
-	taskCmd.AddCommand(listCmd, createCmd, updateCmd, reviewCmd, reviewInspectCmd, acqCmd, relCmd)
-	return taskCmd
+func resolveTaskUpdateID(args []string, updID string) (string, error) {
+	taskID := strings.TrimSpace(updID)
+	if len(args) == 1 {
+		argID := strings.TrimSpace(args[0])
+		if taskID != "" && !strings.EqualFold(taskID, argID) {
+			return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("conflicting task IDs: arg=%q --id=%q", argID, taskID))
+		}
+		taskID = argID
+	}
+	if taskID == "" {
+		return "", errcode.ErrParamMissing.WithMsg("task id is required (pass positional <task_id> or --id)")
+	}
+	return taskID, nil
+}
+
+func maybeAutoCurateClosedTask(
+	ctx context.Context,
+	deps *runtimeDeps,
+	wasTerminal bool,
+	task store.Task,
+	progress string,
+	out map[string]any,
+) {
+	if wasTerminal || (task.Status != store.TaskStatusClosed && task.Status != store.TaskStatusMerged) {
+		return
+	}
+	if deps.cfg == nil || !deps.cfg.Knowledge.Enabled || !deps.cfg.Knowledge.AutoCurateOnClose {
+		return
+	}
+	vaults, err := resolveRuntimeKBVaults(deps)
+	if err != nil || len(vaults) == 0 {
+		return
+	}
+	syncer := knowledge.NewConfiguredSyncer(deps.store, deps.cfg.Knowledge)
+	searcher := knowledge.NewConfiguredSearcher(deps.store, deps.cfg.Knowledge, vaults...)
+	gov := knowledge.NewGovernor(deps.cfg.Knowledge, deps.store, searcher, syncer, vaults...)
+	gov.SetPluginsDir(deps.cfg.Workspace.PluginsDir)
+	if curated, curErr := gov.CurateFromResolvedTask(ctx, task, strings.TrimSpace(progress)); curErr == nil {
+		out["curated_draft"] = curated
+	}
 }
 
 func validateTaskStatus(raw string) (string, error) {

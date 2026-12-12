@@ -33,20 +33,20 @@ var DefaultStreamEvents = []string{
 }
 
 func (c *Channel) setLeaseTimingForTest(idle, maxAge, tick time.Duration) {
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	c.leaseIdleOverride = idle
-	c.leaseMaxAgeOverride = maxAge
-	c.leaseTickOverride = tick
+	c.stream.leaseMu.Lock()
+	defer c.stream.leaseMu.Unlock()
+	c.stream.idleOverride = idle
+	c.stream.maxAgeOverride = maxAge
+	c.stream.tickOverride = tick
 }
 
 func (c *Channel) effectiveLeaseTiming() (idle, maxAge, tick, grace time.Duration) {
-	c.sentMu.Lock()
-	idle = c.leaseIdleOverride
-	maxAge = c.leaseMaxAgeOverride
-	tick = c.leaseTickOverride
-	grace = c.leaseGraceOverride
-	c.sentMu.Unlock()
+	c.stream.leaseMu.Lock()
+	idle = c.stream.idleOverride
+	maxAge = c.stream.maxAgeOverride
+	tick = c.stream.tickOverride
+	grace = c.stream.graceOverride
+	c.stream.leaseMu.Unlock()
 
 	if idle == 0 {
 		idle = c.cfg.StreamIdleTimeoutDuration()
@@ -64,7 +64,7 @@ func (c *Channel) effectiveLeaseTiming() (idle, maxAge, tick, grace time.Duratio
 }
 
 func (c *Channel) terminateOwnedChild(ctx context.Context, cmd *exec.Cmd, childPID int, doneCh <-chan struct{}) {
-	if cmd == nil || cmd.Process == nil || childPID <= 0 || cmd.Process.Pid != childPID || int(c.activeChildPID.Load()) != childPID {
+	if cmd == nil || cmd.Process == nil || childPID <= 0 || cmd.Process.Pid != childPID || int(c.stream.activeChildPID.Load()) != childPID {
 		return
 	}
 	// Always send SIGTERM first so `dws event consume` can cleanly unsubscribe.
@@ -75,7 +75,7 @@ func (c *Channel) terminateOwnedChild(ctx context.Context, cmd *exec.Cmd, childP
 		return
 	case <-time.After(grace):
 	}
-	if cmd.Process != nil && cmd.Process.Pid == childPID && int(c.activeChildPID.Load()) == childPID {
+	if cmd.Process != nil && cmd.Process.Pid == childPID && int(c.stream.activeChildPID.Load()) == childPID {
 		logger.Warn(ctx, "dingtalk dws event consumer did not exit after SIGTERM grace window; forcing termination",
 			zap.Int("child_pid", childPID),
 		)
@@ -121,7 +121,7 @@ func (c *Channel) startLeaseMonitor(
 					reason = "idle_timeout"
 				}
 				// Strictly verify the child process belongs to THIS adapter instance and send SIGTERM (never SIGKILL first).
-				if cmd.Process != nil && childPID > 0 && cmd.Process.Pid == childPID && int(c.activeChildPID.Load()) == childPID {
+				if cmd.Process != nil && childPID > 0 && cmd.Process.Pid == childPID && int(c.stream.activeChildPID.Load()) == childPID {
 					rotated.Store(true)
 					logger.Info(ctx, "rotating dingtalk dws event stream lease via SIGTERM",
 						zap.String("reason", reason),
@@ -215,7 +215,7 @@ func (c *Channel) inspectEventBusWarning(ctx context.Context) (sdk.HealthReport,
 	if err != nil {
 		return sdk.HealthReport{}, false
 	}
-	detail, hint, warn := InspectBusHealth(res, os.Getpid(), int(c.activeChildPID.Load()))
+	detail, hint, warn := InspectBusHealth(res, os.Getpid(), int(c.stream.activeChildPID.Load()))
 	if !warn {
 		return sdk.HealthReport{}, false
 	}

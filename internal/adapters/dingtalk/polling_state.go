@@ -348,29 +348,29 @@ func (c *Channel) RecordDroppedMessage(msgID string) {
 	}
 	now := c.now()
 	c.recordDroppedMessageAt(msgID, now)
-	c.pollMu.Lock()
+	c.poll.mu.Lock()
 	st := c.ensurePollStateLocked()
 	c.savePollStateLocked(st, now)
-	c.pollMu.Unlock()
+	c.poll.mu.Unlock()
 }
 
 // IsDroppedMessage reports whether msgID is active in the `dropped_messages` dedup cache.
 func (c *Channel) IsDroppedMessage(msgID string) bool {
-	if c == nil || c.droppedCache == nil {
+	if c == nil || c.poll.droppedCache == nil {
 		return false
 	}
-	return c.droppedCache.Has(msgID, c.now())
+	return c.poll.droppedCache.Has(msgID, c.now())
 }
 
 func (c *Channel) recordDroppedMessageAt(msgID string, now time.Time) {
-	if c == nil || c.droppedCache == nil {
+	if c == nil || c.poll.droppedCache == nil {
 		return
 	}
-	c.droppedCache.Record(msgID, now)
+	c.poll.droppedCache.Record(msgID, now)
 }
 
 func (c *Channel) persistOwnerDMExitState(now time.Time, ownerDMCID, scanFrom string, seenIDs []string, summary OwnerDMScanSummary) {
-	c.pollMu.Lock()
+	c.poll.mu.Lock()
 	st := c.ensurePollStateLocked()
 	if ownerDMCID != "" {
 		st.OwnerDMCID = ownerDMCID
@@ -385,13 +385,13 @@ func (c *Channel) persistOwnerDMExitState(now time.Time, ownerDMCID, scanFrom st
 	st.LastOwnerDMScan = summary
 	st.LastOwnerDMAt = now.UTC().Format(time.RFC3339Nano)
 	c.savePollStateLocked(st, now)
-	c.pollMu.Unlock()
+	c.poll.mu.Unlock()
 }
 
 func (c *Channel) advancePollCursor(ctx context.Context, key, cursorTime, cursorID string) {
-	c.pollMu.Lock()
-	cs := c.cursorStore
-	c.pollMu.Unlock()
+	c.poll.mu.Lock()
+	cs := c.poll.cursorStore
+	c.poll.mu.Unlock()
 	if cs == nil || strings.TrimSpace(cursorTime) == "" {
 		return
 	}
@@ -407,15 +407,15 @@ func (c *Channel) effectivePollStatePath() string {
 	if c == nil {
 		return ""
 	}
-	c.pollMu.Lock()
-	p := c.pollStatePath
-	c.pollMu.Unlock()
+	c.poll.mu.Lock()
+	p := c.poll.statePath
+	c.poll.mu.Unlock()
 	if p != "" {
 		return p
 	}
-	c.sentMu.Lock()
-	cardPath := c.cardPoolPath
-	c.sentMu.Unlock()
+	c.cards.mu.Lock()
+	cardPath := c.cards.poolPath
+	c.cards.mu.Unlock()
 	if strings.TrimSpace(cardPath) != "" {
 		return filepath.Join(filepath.Dir(cardPath), pollStateFileName)
 	}
@@ -423,18 +423,18 @@ func (c *Channel) effectivePollStatePath() string {
 }
 
 func (c *Channel) ensurePollStateLocked() *pollPersistentState {
-	if c.pollState != nil {
-		return c.pollState
+	if c.poll.state != nil {
+		return c.poll.state
 	}
 	st := &pollPersistentState{Version: 1}
-	targetPath := c.pollStatePath
+	targetPath := c.poll.statePath
 	if targetPath == "" {
-		c.sentMu.Lock()
-		cardPath := c.cardPoolPath
-		c.sentMu.Unlock()
+		c.cards.mu.Lock()
+		cardPath := c.cards.poolPath
+		c.cards.mu.Unlock()
 		if strings.TrimSpace(cardPath) != "" {
 			targetPath = filepath.Join(filepath.Dir(cardPath), pollStateFileName)
-			c.pollStatePath = targetPath
+			c.poll.statePath = targetPath
 		}
 	}
 	if targetPath != "" {
@@ -445,31 +445,31 @@ func (c *Channel) ensurePollStateLocked() *pollPersistentState {
 				if st.Version == 0 {
 					st.Version = 1
 				}
-				if c.droppedCache != nil && len(st.DroppedMessages) > 0 {
-					c.droppedCache.Load(st.DroppedMessages, c.now())
+				if c.poll.droppedCache != nil && len(st.DroppedMessages) > 0 {
+					c.poll.droppedCache.Load(st.DroppedMessages, c.now())
 				}
 			}
 		}
 	}
-	c.pollState = st
-	return c.pollState
+	c.poll.state = st
+	return c.poll.state
 }
 
 func (c *Channel) savePollStateLocked(st *pollPersistentState, now time.Time) {
 	if st == nil {
 		return
 	}
-	if c.droppedCache != nil {
-		st.DroppedMessages = c.droppedCache.Snapshot(now)
+	if c.poll.droppedCache != nil {
+		st.DroppedMessages = c.poll.droppedCache.Snapshot(now)
 	}
-	targetPath := c.pollStatePath
+	targetPath := c.poll.statePath
 	if targetPath == "" {
-		c.sentMu.Lock()
-		cardPath := c.cardPoolPath
-		c.sentMu.Unlock()
+		c.cards.mu.Lock()
+		cardPath := c.cards.poolPath
+		c.cards.mu.Unlock()
 		if strings.TrimSpace(cardPath) != "" {
 			targetPath = filepath.Join(filepath.Dir(cardPath), pollStateFileName)
-			c.pollStatePath = targetPath
+			c.poll.statePath = targetPath
 		}
 	}
 	if targetPath == "" {
@@ -485,8 +485,8 @@ func (c *Channel) savePollStateLocked(st *pollPersistentState, now time.Time) {
 		}
 	}
 
-	c.pollPersistMu.Lock()
-	defer c.pollPersistMu.Unlock()
+	c.poll.persistMu.Lock()
+	defer c.poll.persistMu.Unlock()
 	writeConfinedJSONAtomic(targetPath, ".dingtalk_poll_state.*.tmp", snap)
 }
 

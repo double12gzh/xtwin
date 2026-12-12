@@ -25,12 +25,27 @@ func (a *app) newForgeCmd() *cobra.Command {
 		Use:   "forge",
 		Short: "Unified Git Forge CLI across GitHub, GitCode, and GitLab repositories",
 	}
+	forgeCmd.AddCommand(
+		a.newForgePRCmd(),
+		a.newForgeCheckBranchCmd(),
+	)
+	return forgeCmd
+}
 
+func (a *app) newForgePRCmd() *cobra.Command {
 	prCmd := &cobra.Command{
 		Use:   "pr",
 		Short: "List, inspect, or create pull requests on configured repositories",
 	}
+	prCmd.AddCommand(
+		a.newForgePRListCmd(),
+		a.newForgePRCreateCmd(),
+		a.newForgePRInspectCmd(),
+	)
+	return prCmd
+}
 
+func (a *app) newForgePRListCmd() *cobra.Command {
 	var (
 		listRepo  string
 		listState string
@@ -71,7 +86,10 @@ func (a *app) newForgeCmd() *cobra.Command {
 	listCmd.Flags().StringVar(&listState, "state", "open", "PR state: open | closed | all")
 	listCmd.Flags().IntVar(&listLimit, "limit", 20, "Maximum number of PRs")
 	_ = listCmd.MarkFlagRequired("repo")
+	return listCmd
+}
 
+func (a *app) newForgePRCreateCmd() *cobra.Command {
 	var (
 		createRepo        string
 		createHead        string
@@ -106,59 +124,19 @@ func (a *app) newForgeCmd() *cobra.Command {
 			if taskID == "" && (createSyncTracker || strings.TrimSpace(createWorktree) != "" || strings.TrimSpace(createSourceRef) != "") {
 				return errcode.ErrParamInvalid.WithMsg("--worktree, --source-ref, and --sync-tracker require --task-id")
 			}
-			if repoCfg.RequireDistinctReviewer && taskID == "" {
-				return errcode.ErrGateBlocked.
-					WithMsg(fmt.Sprintf("repo %q sets require_distinct_reviewer=true; --task-id is required before creating PR/Draft MR", name)).
-					WithHint("pass --task-id <id> with a distinct reviewer APPROVE handoff")
-			}
-			if taskID != "" {
-				// Pre-validate task existence (and optional distinct-reviewer gate) before mutating remote Forge state.
-				existingTask, getErr := deps.store.GetTask(ctx, taskID)
-				if getErr != nil {
-					return getErr
-				}
-				if repoCfg.RequireDistinctReviewer {
-					headSHA := strings.TrimSpace(createHeadSHA)
-					if headSHA == "" {
-						for _, dir := range []string{strings.TrimSpace(createWorktree), strings.TrimSpace(existingTask.Worktree), strings.TrimSpace(repoCfg.Path)} {
-							if dir == "" {
-								continue
-							}
-							revCmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD") // #nosec G204 -- configured repo/worktree dir
-							revCmd.Env = gitutil.CleanGitEnv(os.Environ())
-							if outBytes, revErr := revCmd.Output(); revErr == nil {
-								headSHA = strings.TrimSpace(string(outBytes))
-								break
-							}
-						}
-					}
-					if revGateErr := execrt.VerifyTaskReviewGate(existingTask, headSHA); revGateErr != nil {
-						return revGateErr
-					}
-				}
+			if err := validateForgePRCreateTask(ctx, deps, name, repoCfg, taskID, createWorktree, createHeadSHA); err != nil {
+				return err
 			}
 			baseRes, baseErr := forge.ResolveBaseBranch(repoCfg, createBase, createContext, nil)
 			if baseErr != nil {
 				return baseErr
 			}
-			body := createBody
-			if rawIssue := strings.TrimSpace(createLinkedIssue); rawIssue != "" {
-				refs := forge.ParseLinkedIssueRefs(rawIssue, repoCfg.Owner, repoCfg.Repo)
-				for _, ref := range refs {
-					marker := ref.CrossRepoRef()
-					if !strings.Contains(body, marker) {
-						if strings.TrimSpace(body) != "" {
-							body += "\n\n"
-						}
-						body += marker
-					}
-				}
-			}
+			body := appendLinkedIssueRefs(createBody, createLinkedIssue, repoCfg.Owner, repoCfg.Repo)
 			fg, err := resolveRepoForge(deps, repoCfg)
 			if err != nil {
 				return err
 			}
-			prReq := sdk.CreatePRRequest{
+			createRes, err := createOrReuseForgePR(ctx, fg, sdk.CreatePRRequest{
 				Owner: repoCfg.Owner,
 				Repo:  repoCfg.Repo,
 				Head:  createHead,
@@ -166,22 +144,11 @@ func (a *app) newForgeCmd() *cobra.Command {
 				Title: createTitle,
 				Body:  body,
 				Draft: createDraft,
-			}
-			var createRes sdk.PRCreateResult
-			if reusable, ok := fg.(interface {
-				CreateOrReusePR(context.Context, sdk.CreatePRRequest) (sdk.PRCreateResult, error)
-			}); ok {
-				createRes, err = reusable.CreateOrReusePR(ctx, prReq)
-			} else {
-				var created sdk.PRSummary
-				created, err = fg.CreatePR(ctx, prReq)
-				createRes = sdk.PRCreateResult{PR: created, Status: "created"}
-			}
+			})
 			if err != nil {
 				return err
 			}
 			pr := createRes.PR
-
 			out := map[string]any{
 				"repo":                name,
 				"forge":               fg.Name(),
@@ -196,41 +163,8 @@ func (a *app) newForgeCmd() *cobra.Command {
 				out["prefilled_url"] = createRes.PrefilledURL
 			}
 			if taskID != "" && !createRes.CredentialsMissing {
-				updatedTask, updErr := deps.store.UpdateTask(ctx, taskID, store.TaskPatch{
-					Status:    store.TaskStatusPROpen,
-					Repo:      name,
-					PRNumber:  pr.Number,
-					PRURL:     pr.HTMLURL,
-					Worktree:  strings.TrimSpace(createWorktree),
-					SourceRef: strings.TrimSpace(createSourceRef),
-				})
-				if updErr != nil {
-					out["task_updated"] = false
-					hint := fmt.Sprintf("PR #%d was created (%s), but updating local task %s failed; bind it manually via 'xtwin task update %s --status pr_open --repo %s --pr-number %d --pr-url %s'", pr.Number, pr.HTMLURL, taskID, taskID, name, pr.Number, pr.HTMLURL)
-					return emitPartialFailure(ctx, out, hint, updErr)
-				}
-				_ = deps.store.RecordAudit(ctx, store.AuditEntry{
-					RequestID: logger.RequestIDFromContext(ctx),
-					Actor:     "cli",
-					Action:    "forge.pr_create",
-					Target:    updatedTask.ID,
-					Status:    "ok",
-					Summary:   fmt.Sprintf("opened %s PR #%d (%s)", name, pr.Number, pr.HTMLURL),
-				})
-				out["task"] = updatedTask
-				out["task_updated"] = true
-				if createSyncTracker {
-					headRef := strings.TrimSpace(pr.Head)
-					if headRef == "" {
-						headRef = strings.TrimSpace(createHead)
-					}
-					progress := fmt.Sprintf("PR #%d opened (%s)", pr.Number, pr.HTMLURL)
-					syncResults, syncErr := syncTaskTrackers(ctx, deps, updatedTask, headRef, progress)
-					out["tracker_sync"] = syncResults
-					if syncErr != nil {
-						hint := fmt.Sprintf("PR #%d was created (%s) and task %s updated to pr_open, but tracker sync failed; do NOT recreate the PR — retry tracker sync with 'xtwin task update %s --status pr_open --sync-tracker'", pr.Number, pr.HTMLURL, updatedTask.ID, updatedTask.ID)
-						return emitPartialFailure(ctx, out, hint, syncErr)
-					}
+				if bindErr := bindForgePRTask(ctx, deps, out, name, pr, taskID, createWorktree, createSourceRef, createHead, createSyncTracker); bindErr != nil {
+					return bindErr
 				}
 			}
 			return response.OK(ctx, out)
@@ -252,7 +186,10 @@ func (a *app) newForgeCmd() *cobra.Command {
 	_ = createCmd.MarkFlagRequired("repo")
 	_ = createCmd.MarkFlagRequired("head")
 	_ = createCmd.MarkFlagRequired("title")
+	return createCmd
+}
 
+func (a *app) newForgeCheckBranchCmd() *cobra.Command {
 	var (
 		chkRepo   string
 		chkBranch string
@@ -286,7 +223,10 @@ func (a *app) newForgeCmd() *cobra.Command {
 	checkCmd.Flags().StringVar(&chkBranch, "branch", "", "Branch name to validate")
 	_ = checkCmd.MarkFlagRequired("repo")
 	_ = checkCmd.MarkFlagRequired("branch")
+	return checkCmd
+}
 
+func (a *app) newForgePRInspectCmd() *cobra.Command {
 	var (
 		inspPRRepo string
 		inspPRURL  string
@@ -331,10 +271,126 @@ func (a *app) newForgeCmd() *cobra.Command {
 	inspectPRCmd.Flags().StringVar(&inspPRURL, "url", "", "External PR/MR URL to validate same-origin and inspect")
 	_ = inspectPRCmd.MarkFlagRequired("repo")
 	_ = inspectPRCmd.MarkFlagRequired("url")
+	return inspectPRCmd
+}
 
-	prCmd.AddCommand(listCmd, createCmd, inspectPRCmd)
-	forgeCmd.AddCommand(prCmd, checkCmd)
-	return forgeCmd
+func validateForgePRCreateTask(
+	ctx context.Context,
+	deps *runtimeDeps,
+	repoName string,
+	repoCfg config.RepoConfig,
+	taskID, worktree, headSHA string,
+) error {
+	if repoCfg.RequireDistinctReviewer && taskID == "" {
+		return errcode.ErrGateBlocked.
+			WithMsg(fmt.Sprintf("repo %q sets require_distinct_reviewer=true; --task-id is required before creating PR/Draft MR", repoName)).
+			WithHint("pass --task-id <id> with a distinct reviewer APPROVE handoff")
+	}
+	if taskID == "" {
+		return nil
+	}
+	// Pre-validate task existence (and optional distinct-reviewer gate) before mutating remote Forge state.
+	existingTask, err := deps.store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !repoCfg.RequireDistinctReviewer {
+		return nil
+	}
+	sha := strings.TrimSpace(headSHA)
+	if sha == "" {
+		for _, dir := range []string{strings.TrimSpace(worktree), strings.TrimSpace(existingTask.Worktree), strings.TrimSpace(repoCfg.Path)} {
+			if dir == "" {
+				continue
+			}
+			revCmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD") // #nosec G204 -- configured repo/worktree dir
+			revCmd.Env = gitutil.CleanGitEnv(os.Environ())
+			if outBytes, revErr := revCmd.Output(); revErr == nil {
+				sha = strings.TrimSpace(string(outBytes))
+				break
+			}
+		}
+	}
+	return execrt.VerifyTaskReviewGate(existingTask, sha)
+}
+
+func appendLinkedIssueRefs(body, rawIssue, owner, repo string) string {
+	trimmed := strings.TrimSpace(rawIssue)
+	if trimmed == "" {
+		return body
+	}
+	refs := forge.ParseLinkedIssueRefs(trimmed, owner, repo)
+	for _, ref := range refs {
+		marker := ref.CrossRepoRef()
+		if !strings.Contains(body, marker) {
+			if strings.TrimSpace(body) != "" {
+				body += "\n\n"
+			}
+			body += marker
+		}
+	}
+	return body
+}
+
+func createOrReuseForgePR(ctx context.Context, fg sdk.Forge, prReq sdk.CreatePRRequest) (sdk.PRCreateResult, error) {
+	if reusable, ok := fg.(interface {
+		CreateOrReusePR(context.Context, sdk.CreatePRRequest) (sdk.PRCreateResult, error)
+	}); ok {
+		return reusable.CreateOrReusePR(ctx, prReq)
+	}
+	created, err := fg.CreatePR(ctx, prReq)
+	if err != nil {
+		return sdk.PRCreateResult{}, err
+	}
+	return sdk.PRCreateResult{PR: created, Status: "created"}, nil
+}
+
+func bindForgePRTask(
+	ctx context.Context,
+	deps *runtimeDeps,
+	out map[string]any,
+	repoName string,
+	pr sdk.PRSummary,
+	taskID, worktree, sourceRef, head string,
+	syncTracker bool,
+) error {
+	updatedTask, updErr := deps.store.UpdateTask(ctx, taskID, store.TaskPatch{
+		Status:    store.TaskStatusPROpen,
+		Repo:      repoName,
+		PRNumber:  pr.Number,
+		PRURL:     pr.HTMLURL,
+		Worktree:  strings.TrimSpace(worktree),
+		SourceRef: strings.TrimSpace(sourceRef),
+	})
+	if updErr != nil {
+		out["task_updated"] = false
+		hint := fmt.Sprintf("PR #%d was created (%s), but updating local task %s failed; bind it manually via 'xtwin task update %s --status pr_open --repo %s --pr-number %d --pr-url %s'", pr.Number, pr.HTMLURL, taskID, taskID, repoName, pr.Number, pr.HTMLURL)
+		return emitPartialFailure(ctx, out, hint, updErr)
+	}
+	_ = deps.store.RecordAudit(ctx, store.AuditEntry{
+		RequestID: logger.RequestIDFromContext(ctx),
+		Actor:     "cli",
+		Action:    "forge.pr_create",
+		Target:    updatedTask.ID,
+		Status:    "ok",
+		Summary:   fmt.Sprintf("opened %s PR #%d (%s)", repoName, pr.Number, pr.HTMLURL),
+	})
+	out["task"] = updatedTask
+	out["task_updated"] = true
+	if syncTracker {
+		headRef := strings.TrimSpace(pr.Head)
+		if headRef == "" {
+			headRef = strings.TrimSpace(head)
+		}
+		progress := fmt.Sprintf("PR #%d opened (%s)", pr.Number, pr.HTMLURL)
+		syncResults, syncErr := syncTaskTrackers(ctx, deps, updatedTask, headRef, progress)
+		out["tracker_sync"] = syncResults
+		if syncErr != nil {
+			hint := fmt.Sprintf("PR #%d was created (%s) and task %s updated to pr_open, but tracker sync failed; do NOT recreate the PR — retry tracker sync with 'xtwin task update %s --status pr_open --sync-tracker'", pr.Number, pr.HTMLURL, updatedTask.ID, updatedTask.ID)
+			return emitPartialFailure(ctx, out, hint, syncErr)
+		}
+	}
+	return nil
 }
 
 func resolveRepoForge(deps *runtimeDeps, repoCfg config.RepoConfig) (sdk.Forge, error) {

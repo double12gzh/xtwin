@@ -68,49 +68,71 @@ const (
 
 // Channel implements sdk.ServeableChannel, sdk.InteractiveChannel, and sdk.ProgressChannel for DingTalk strictly via the `dws` CLI.
 type Channel struct {
-	cfg                 config.DingTalkChannelConfig
-	bin                 string
-	execFn              ExecFunc
-	replyPrefix         string
-	auditStore          AuditRecorder
-	cursorStore         store.CursorStore
-	nowFn               func() time.Time
-	cardPool            *CardPool
-	cardPoolPath        string
-	pollStatePath       string
-	pollMu              sync.Mutex
-	pollPersistMu       sync.Mutex
-	pollState           *pollPersistentState
-	activeChildPID      atomic.Int64
-	leaseIdleOverride   time.Duration
-	leaseMaxAgeOverride time.Duration
-	leaseTickOverride   time.Duration
-	leaseGraceOverride  time.Duration
-	sentMu              sync.Mutex
-	sentMsgOrder        []string
-	sentMsgIDs          map[string]struct{}
-	sentCardTitleOrder  []string
-	sentCardTitles      map[string]struct{}
-	streamSeenOrder     []string
-	streamSeenIDs       map[string]struct{}
-	pollClaimedOrder    []string
-	pollClaimedIDs      map[string]struct{}
-	ownerMu             sync.RWMutex
-	ownerSet            map[string]struct{}
-	ownerUserID         string
-	ownerOpenID         string
-	aliasMu             sync.RWMutex
-	aliasGroups         map[string][]string
-	lastMenuActiveNano  atomic.Int64
-	streamConnected     atomic.Bool
-	menuLockMu          sync.Mutex
-	menuBizLocks        map[string]*sync.Mutex
-	menuRevMu           sync.Mutex
-	menuLastRev         map[string]uint64
-	droppedCache        *droppedMessageCache
-	localLocation       *time.Location
-	limiterMu           sync.RWMutex
-	subprocessLimiter   sdk.SubprocessAcquireFunc
+	cfg                config.DingTalkChannelConfig
+	bin                string
+	execFn             ExecFunc
+	replyPrefix        string
+	auditStore         AuditRecorder
+	nowFn              func() time.Time
+	localLocation      *time.Location
+	lastMenuActiveNano atomic.Int64
+	dedup              channelDedupState
+	cards              channelCardState
+	poll               channelPollState
+	owner              channelOwnerState
+	stream             channelStreamState
+	limiter            channelLimiterState
+}
+
+type channelDedupState struct {
+	claimMu        sync.Mutex
+	sentMsgs       *boundedDedupSet
+	sentCardTitles *boundedDedupSet
+	streamSeen     *boundedDedupSet
+	pollClaimed    *boundedDedupSet
+}
+
+type channelCardState struct {
+	mu           sync.Mutex
+	pool         *CardPool
+	poolPath     string
+	menuLockMu   sync.Mutex
+	menuBizLocks map[string]*sync.Mutex
+	menuRevMu    sync.Mutex
+	menuLastRev  map[string]uint64
+}
+
+type channelPollState struct {
+	mu           sync.Mutex
+	persistMu    sync.Mutex
+	statePath    string
+	state        *pollPersistentState
+	cursorStore  store.CursorStore
+	droppedCache *droppedMessageCache
+	aliasMu      sync.RWMutex
+	aliasGroups  map[string][]string
+}
+
+type channelOwnerState struct {
+	mu     sync.RWMutex
+	set    map[string]struct{}
+	userID string
+	openID string
+}
+
+type channelStreamState struct {
+	connected      atomic.Bool
+	activeChildPID atomic.Int64
+	leaseMu        sync.Mutex
+	idleOverride   time.Duration
+	maxAgeOverride time.Duration
+	tickOverride   time.Duration
+	graceOverride  time.Duration
+}
+
+type channelLimiterState struct {
+	mu      sync.RWMutex
+	acquire sdk.SubprocessAcquireFunc
 }
 
 // NewChannel constructs a DingTalk Channel bound to cfg.
@@ -125,12 +147,21 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 		cfg.ReplyMode = replyModeQuote
 	}
 	return &Channel{
-		cfg:          cfg,
-		bin:          ResolveDWSBinary(cfg.CLIBin),
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		cardPool:     NewCardPool(maxActiveCards),
-		sentMsgIDs:   make(map[string]struct{}),
-		droppedCache: newDroppedMessageCache(defaultDroppedMessageTTL, defaultDroppedMessageMax),
+		cfg:   cfg,
+		bin:   ResolveDWSBinary(cfg.CLIBin),
+		nowFn: func() time.Time { return time.Now().UTC() },
+		dedup: channelDedupState{
+			sentMsgs:       newBoundedDedupSet(maxTrackedSentMessages),
+			sentCardTitles: newBoundedDedupSet(maxTrackedSentMessages),
+			streamSeen:     newBoundedDedupSet(maxTrackedSentMessages),
+			pollClaimed:    newBoundedDedupSet(maxTrackedSentMessages),
+		},
+		cards: channelCardState{
+			pool: NewCardPool(maxActiveCards),
+		},
+		poll: channelPollState{
+			droppedCache: newDroppedMessageCache(defaultDroppedMessageTTL, defaultDroppedMessageMax),
+		},
 	}
 }
 
@@ -156,7 +187,7 @@ func (c *Channel) ChannelCapabilities() sdk.ChannelCapabilities {
 // IsStreamConnected reports whether the DingTalk `dws event` stream consumer has signaled readiness
 // and is currently connected, reading purely from in-memory atomic state with zero subprocess calls.
 func (c *Channel) IsStreamConnected() bool {
-	return c != nil && c.streamConnected.Load()
+	return c != nil && c.stream.connected.Load()
 }
 
 // Binary returns the resolved `dws` executable path.
@@ -182,22 +213,22 @@ func (c *Channel) SetOwnerIDs(ids []string) {
 			set[trimmed] = struct{}{}
 		}
 	}
-	c.ownerMu.Lock()
-	c.ownerSet = set
-	c.ownerMu.Unlock()
+	c.owner.mu.Lock()
+	c.owner.set = set
+	c.owner.mu.Unlock()
 }
 
 func (c *Channel) ownerIDSet() map[string]struct{} {
 	if c == nil {
 		return nil
 	}
-	c.ownerMu.RLock()
-	defer c.ownerMu.RUnlock()
-	if len(c.ownerSet) == 0 {
+	c.owner.mu.RLock()
+	defer c.owner.mu.RUnlock()
+	if len(c.owner.set) == 0 {
 		return nil
 	}
-	cp := make(map[string]struct{}, len(c.ownerSet))
-	for k := range c.ownerSet {
+	cp := make(map[string]struct{}, len(c.owner.set))
+	for k := range c.owner.set {
 		cp[k] = struct{}{}
 	}
 	return cp
@@ -218,7 +249,9 @@ func (c *Channel) SetAuditStore(st AuditRecorder) {
 	}
 	c.auditStore = st
 	if cs, ok := st.(store.CursorStore); ok {
-		c.cursorStore = cs
+		c.poll.mu.Lock()
+		c.poll.cursorStore = cs
+		c.poll.mu.Unlock()
 	}
 }
 
@@ -227,9 +260,9 @@ func (c *Channel) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
 	if c == nil {
 		return
 	}
-	c.limiterMu.Lock()
-	c.subprocessLimiter = fn
-	c.limiterMu.Unlock()
+	c.limiter.mu.Lock()
+	c.limiter.acquire = fn
+	c.limiter.mu.Unlock()
 }
 
 func (c *Channel) acquireSubprocess(ctx context.Context) (func(), error) {
@@ -237,9 +270,9 @@ func (c *Channel) acquireSubprocess(ctx context.Context) (func(), error) {
 		return sdk.AcquireSubprocess(ctx)
 	}
 	if c != nil {
-		c.limiterMu.RLock()
-		fn := c.subprocessLimiter
-		c.limiterMu.RUnlock()
+		c.limiter.mu.RLock()
+		fn := c.limiter.acquire
+		c.limiter.mu.RUnlock()
 		if fn != nil {
 			return sdk.AcquireSubprocess(sdk.WithSubprocessLimiter(ctx, fn))
 		}
@@ -563,7 +596,7 @@ func (c *Channel) runConsumerOnce(ctx context.Context, args []string, onEvent fu
 }
 
 func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent func(context.Context, sdk.Event)) (ready, rotated bool) {
-	defer c.streamConnected.Store(false)
+	defer c.stream.connected.Store(false)
 	cmd := exec.Command(c.bin, args...) // #nosec G204 -- configured dws binary
 	cmd.Env = dwsEnv()
 	cmd.Stdin = nil
@@ -583,9 +616,9 @@ func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent
 	childPID := 0
 	if cmd.Process != nil {
 		childPID = cmd.Process.Pid
-		c.activeChildPID.Store(int64(childPID))
+		c.stream.activeChildPID.Store(int64(childPID))
 	}
-	defer c.activeChildPID.CompareAndSwap(int64(childPID), 0)
+	defer c.stream.activeChildPID.CompareAndSwap(int64(childPID), 0)
 
 	var (
 		lastActivityNano atomic.Int64
@@ -618,7 +651,7 @@ func (c *Channel) runConsumerSession(ctx context.Context, args []string, onEvent
 				continue
 			}
 			if strings.Contains(line, "[event] ready ") {
-				c.streamConnected.Store(true)
+				c.stream.connected.Store(true)
 				lastActivityNano.Store(time.Now().UTC().UnixNano())
 				readyMu.Lock()
 				sawReady = true
@@ -719,14 +752,13 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	}
 	if ev.Metadata != nil {
 		if msgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); msgID != "" {
-			if c.hasPollClaimedMessageID(msgID) {
+			if !c.claimStreamMessageID(msgID) {
 				logger.Debug(ctx, "ignoring dingtalk stream event already handled by poller",
 					zap.String("event_id", ev.ID),
 					zap.String("message_id", msgID),
 				)
 				return sdk.Event{}, false
 			}
-			c.recordStreamSeenMessageID(msgID)
 		}
 	}
 	return ev, true
@@ -737,32 +769,23 @@ func (c *Channel) recordStreamSeenMessageID(msgID string) {
 	if c == nil || id == "" {
 		return
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	if c.streamSeenIDs == nil {
-		c.streamSeenIDs = make(map[string]struct{}, 64)
-	}
-	if _, exists := c.streamSeenIDs[id]; exists {
-		return
-	}
-	c.streamSeenIDs[id] = struct{}{}
-	c.streamSeenOrder = append(c.streamSeenOrder, id)
-	if len(c.streamSeenOrder) > maxTrackedSentMessages {
-		drop := c.streamSeenOrder[0]
-		c.streamSeenOrder = c.streamSeenOrder[1:]
-		delete(c.streamSeenIDs, drop)
-	}
+	c.dedup.claimMu.Lock()
+	defer c.dedup.claimMu.Unlock()
+	c.dedup.streamSeen.Add(id)
 }
 
-func (c *Channel) hasPollClaimedMessageID(msgID string) bool {
+func (c *Channel) claimStreamMessageID(msgID string) bool {
 	id := strings.TrimSpace(msgID)
 	if c == nil || id == "" {
+		return true
+	}
+	c.dedup.claimMu.Lock()
+	defer c.dedup.claimMu.Unlock()
+	if c.dedup.pollClaimed.Has(id) {
 		return false
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	_, ok := c.pollClaimedIDs[id]
-	return ok
+	c.dedup.streamSeen.Add(id)
+	return true
 }
 
 func (c *Channel) claimPolledMessageID(msgID string) bool {
@@ -770,24 +793,12 @@ func (c *Channel) claimPolledMessageID(msgID string) bool {
 	if c == nil || id == "" {
 		return true
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	if _, seenByStream := c.streamSeenIDs[id]; seenByStream {
+	c.dedup.claimMu.Lock()
+	defer c.dedup.claimMu.Unlock()
+	if c.dedup.streamSeen.Has(id) || c.dedup.pollClaimed.Has(id) {
 		return false
 	}
-	if _, seenByPoll := c.pollClaimedIDs[id]; seenByPoll {
-		return false
-	}
-	if c.pollClaimedIDs == nil {
-		c.pollClaimedIDs = make(map[string]struct{}, 64)
-	}
-	c.pollClaimedIDs[id] = struct{}{}
-	c.pollClaimedOrder = append(c.pollClaimedOrder, id)
-	if len(c.pollClaimedOrder) > maxTrackedSentMessages {
-		drop := c.pollClaimedOrder[0]
-		c.pollClaimedOrder = c.pollClaimedOrder[1:]
-		delete(c.pollClaimedIDs, drop)
-	}
+	c.dedup.pollClaimed.Add(id)
 	return true
 }
 
@@ -796,10 +807,7 @@ func (c *Channel) hasStreamSeenMessageID(msgID string) bool {
 	if c == nil || id == "" {
 		return false
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	_, ok := c.streamSeenIDs[id]
-	return ok
+	return c.dedup.streamSeen.Has(id)
 }
 
 func (c *Channel) runJSON(ctx context.Context, args []string) (map[string]any, error) {
@@ -904,21 +912,7 @@ func (c *Channel) recordSentMessageID(id string) {
 	if c == nil || id == "" {
 		return
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	if c.sentMsgIDs == nil {
-		c.sentMsgIDs = make(map[string]struct{})
-	}
-	if _, exists := c.sentMsgIDs[id]; exists {
-		return
-	}
-	if len(c.sentMsgOrder) >= maxTrackedSentMessages {
-		oldest := c.sentMsgOrder[0]
-		c.sentMsgOrder = c.sentMsgOrder[1:]
-		delete(c.sentMsgIDs, oldest)
-	}
-	c.sentMsgOrder = append(c.sentMsgOrder, id)
-	c.sentMsgIDs[id] = struct{}{}
+	c.dedup.sentMsgs.Add(id)
 }
 
 func (c *Channel) hasSentMessageID(id string) bool {
@@ -926,10 +920,7 @@ func (c *Channel) hasSentMessageID(id string) bool {
 	if c == nil || id == "" {
 		return false
 	}
-	c.sentMu.Lock()
-	defer c.sentMu.Unlock()
-	_, ok := c.sentMsgIDs[id]
-	return ok
+	return c.dedup.sentMsgs.Has(id)
 }
 
 func extractSentMessageID(res map[string]any) string {
