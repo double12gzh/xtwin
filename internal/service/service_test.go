@@ -239,7 +239,7 @@ func TestServiceStopAndStartManuallyStoppedSentinel(t *testing.T) {
 						return nil, nil
 					case "print":
 						if running {
-							return []byte("state = running"), nil
+							return []byte("state = running\npid = 4242\n"), nil
 						}
 						return []byte("not loaded"), errors.New("exit 113")
 					case "bootstrap":
@@ -260,6 +260,12 @@ func TestServiceStopAndStartManuallyStoppedSentinel(t *testing.T) {
 							return []byte("active\n"), nil
 						}
 						return []byte("inactive\n"), errors.New("exit 3")
+					}
+					if len(args) >= 2 && args[1] == "show" {
+						if running {
+							return []byte("4242\n"), nil
+						}
+						return []byte("0\n"), nil
 					}
 				}
 				return nil, nil
@@ -297,8 +303,16 @@ func TestServiceStopAndStartManuallyStoppedSentinel(t *testing.T) {
 			}
 
 			stRunning := Status(context.Background(), spec)
-			if stRunning["installed"] != true || stRunning["running"] != true || stRunning["manually_stopped"] != false {
-				t.Fatalf("expected Status to report running=true & manually_stopped=false after Start, got %#v (calls=%v)", stRunning, calls)
+			if stRunning["installed"] != true || stRunning["running"] != true || stRunning["manually_stopped"] != false || stRunning["pid"] != 4242 {
+				t.Fatalf("expected Status to report running=true, pid=4242 & manually_stopped=false after Start, got %#v (calls=%v)", stRunning, calls)
+			}
+
+			restarted, err := Restart(context.Background(), spec)
+			if err != nil {
+				t.Fatalf("Restart failed: %v", err)
+			}
+			if restarted["restarted"] != true || restarted["running"] != true || restarted["pid"] != 4242 {
+				t.Fatalf("unexpected Restart result: %#v", restarted)
 			}
 		})
 	}

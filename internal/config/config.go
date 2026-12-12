@@ -442,8 +442,18 @@ type WebConfig struct {
 	PublicURL                    string                         `json:"public_url,omitempty" yaml:"public_url,omitempty"`
 	AuthTokenEnv                 string                         `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
 	AllowUnauthenticatedLoopback bool                           `json:"allow_unauthenticated_loopback,omitempty" yaml:"allow_unauthenticated_loopback,omitempty"`
+	DiscoverPeers                *bool                          `json:"discover_peers,omitempty" yaml:"discover_peers,omitempty"`
 	ExpectedHosts                []string                       `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`
 	Webhooks                     map[string]WebhookSourceConfig `json:"webhooks,omitempty" yaml:"webhooks,omitempty"`
+}
+
+// EffectiveDiscoverPeers reports whether the single-workspace Web Console should surface
+// non-secret peer workspaces in the top switcher (defaults to true unless explicitly disabled).
+func (w WebConfig) EffectiveDiscoverPeers() bool {
+	if w.DiscoverPeers != nil {
+		return *w.DiscoverPeers
+	}
+	return true
 }
 
 // BudgetConfig controls monthly cost attribution, soft warnings, and optional hard-stop circuit breaking.
@@ -941,12 +951,32 @@ func (c *Config) IsRDPolicyEnabled() bool {
 // Load resolves workspaceRoot/configPath, loads .env without overwriting existing process env vars,
 // parses YAML, applies sane defaults, and validates required invariants.
 func Load(workspaceDir, explicitConfigPath string) (*Config, error) {
+	return loadWithEnv(workspaceDir, explicitConfigPath, false)
+}
+
+// LoadIsolated resolves workspaceRoot/configPath using only that workspace's own .env values
+// without reading or mutating process-wide environment variables. Safe for cross-workspace inspection.
+func LoadIsolated(workspaceDir, explicitConfigPath string) (*Config, error) {
+	return loadWithEnv(workspaceDir, explicitConfigPath, true)
+}
+
+func loadWithEnv(workspaceDir, explicitConfigPath string, isolated bool) (*Config, error) {
 	cfgPath, wsRoot, err := resolvePaths(workspaceDir, explicitConfigPath)
 	if err != nil {
 		return nil, err
 	}
 
-	LoadDotEnv(filepath.Join(wsRoot, ".env"))
+	var lookup func(string) (string, bool)
+	if isolated {
+		dotEnv := parseDotEnvFile(filepath.Join(wsRoot, ".env"))
+		lookup = func(k string) (string, bool) {
+			v, ok := dotEnv[k]
+			return v, ok
+		}
+	} else {
+		LoadDotEnv(filepath.Join(wsRoot, ".env"))
+		lookup = os.LookupEnv
+	}
 
 	raw, err := os.ReadFile(cfgPath) // #nosec G304 -- user-selected workspace config file
 	if err != nil {
@@ -963,7 +993,7 @@ func Load(workspaceDir, explicitConfigPath string) (*Config, error) {
 	if err := mergeLocalOverlayYAML(&doc, filepath.Dir(cfgPath)); err != nil {
 		return nil, err
 	}
-	expandYAMLStringEnvPlaceholders(&doc)
+	expandYAMLStringEnvPlaceholdersWithLookup(&doc, lookup)
 
 	var cfg Config
 	if doc.Kind != 0 {
@@ -975,7 +1005,7 @@ func Load(workspaceDir, explicitConfigPath string) (*Config, error) {
 	cfg.WorkspaceRoot = wsRoot
 	cfg.ConfigPath = cfgPath
 	applyDefaults(&cfg)
-	applyEnvOverrides(&cfg)
+	applyEnvOverridesWithLookup(&cfg, lookup)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -1068,6 +1098,16 @@ func (c *Config) ReadAgentSoul(agentName string) string {
 // CLI adapters resolve credentials by env-var name at dispatch time; real environment
 // variables always win over .env entries.
 func LoadDotEnv(path string) map[string]string {
+	loaded := parseDotEnvFile(path)
+	for k, v := range loaded {
+		if _, exists := os.LookupEnv(k); !exists {
+			_ = os.Setenv(k, v)
+		}
+	}
+	return loaded
+}
+
+func parseDotEnvFile(path string) map[string]string {
 	loaded := make(map[string]string)
 	raw, err := os.ReadFile(path) // #nosec G304 -- explicit workspace .env file
 	if err != nil {
@@ -1091,9 +1131,6 @@ func LoadDotEnv(path string) map[string]string {
 			continue
 		}
 		loaded[k] = v
-		if _, exists := os.LookupEnv(k); !exists {
-			_ = os.Setenv(k, v)
-		}
 	}
 	return loaded
 }

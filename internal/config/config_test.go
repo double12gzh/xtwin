@@ -1527,3 +1527,42 @@ web:
 		t.Fatalf("expected ErrConfigInvalid for symlinked config.local.yaml, got %v", err)
 	}
 }
+
+func TestLoadIsolatedDoesNotMutateOrBleedEnv(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+roles:
+  default: assistant
+executor:
+  type: echo
+web:
+  enabled: false
+  addr: 127.0.0.1:8080
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("XTWIN_WEB_ENABLED=true\nXTWIN_WEB_ADDR=127.0.0.1:8888\nXTWIN_SECRET_ISOLATED_TEST=peer-only\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Process env has another workspace's settings; LoadIsolated must ignore it and not overwrite it.
+	t.Setenv("XTWIN_WEB_ADDR", "127.0.0.1:9999")
+
+	cfg, err := LoadIsolated(ws, "")
+	if err != nil {
+		t.Fatalf("LoadIsolated failed: %v", err)
+	}
+	if !cfg.Web.Enabled || cfg.Web.Addr != "127.0.0.1:8888" {
+		t.Fatalf("expected peer .env values, got web=%+v", cfg.Web)
+	}
+	if _, leaked := os.LookupEnv("XTWIN_SECRET_ISOLATED_TEST"); leaked {
+		t.Fatal("LoadIsolated leaked .env key into process environment")
+	}
+	if got := os.Getenv("XTWIN_WEB_ADDR"); got != "127.0.0.1:9999" {
+		t.Fatalf("LoadIsolated mutated existing process env: %q", got)
+	}
+}

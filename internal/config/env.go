@@ -53,144 +53,151 @@ func resolvePaths(workspaceDir, explicitConfigPath string) (cfgPath, wsRoot stri
 	return filepath.Join(absWS, "config.yaml"), absWS, nil
 }
 
-func applyEnvOverrides(cfg *Config) {
-	if owners := strings.TrimSpace(os.Getenv("XTWIN_OWNER_IDS")); owners != "" {
+func applyEnvOverridesWithLookup(cfg *Config, lookup func(string) (string, bool)) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	getenv := func(key string) string {
+		v, _ := lookup(key)
+		return v
+	}
+	if owners := strings.TrimSpace(getenv("XTWIN_OWNER_IDS")); owners != "" {
 		cfg.Gate.OwnerIDs = ParseCSV(owners)
 	}
-	if dmThread := strings.TrimSpace(os.Getenv("XTWIN_OWNER_DM_THREAD_ID")); dmThread != "" {
+	if dmThread := strings.TrimSpace(getenv("XTWIN_OWNER_DM_THREAD_ID")); dmThread != "" {
 		cfg.Gate.OwnerDMThreadID = dmThread
 	}
-	if mode := strings.TrimSpace(os.Getenv("XTWIN_GATE_MODE")); mode != "" {
+	if mode := strings.TrimSpace(getenv("XTWIN_GATE_MODE")); mode != "" {
 		cfg.Gate.Mode = strings.ToUpper(mode)
 	}
-	if execType := strings.TrimSpace(os.Getenv("XTWIN_EXECUTOR_TYPE")); execType != "" {
+	if execType := strings.TrimSpace(getenv("XTWIN_EXECUTOR_TYPE")); execType != "" {
 		cfg.Executor.Type = strings.ToLower(execType)
 	}
-	if storeDriver := strings.TrimSpace(os.Getenv("XTWIN_STORE_DRIVER")); storeDriver != "" {
+	if storeDriver := strings.TrimSpace(getenv("XTWIN_STORE_DRIVER")); storeDriver != "" {
 		cfg.Store.Driver = strings.ToLower(storeDriver)
 	}
-	if rawEnforce := strings.TrimSpace(os.Getenv("XTWIN_SECURITY_ENFORCE_ON_LOAD")); rawEnforce != "" {
+	if rawEnforce := strings.TrimSpace(getenv("XTWIN_SECURITY_ENFORCE_ON_LOAD")); rawEnforce != "" {
 		if b, err := strconv.ParseBool(rawEnforce); err == nil {
 			cfg.Security.EnforceOnLoad = b
 		}
 	}
 	if cfg.Channels.Feishu != nil {
-		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("FEISHU_APP_ID")); v != "" {
 			cfg.Channels.Feishu.AppID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_BOT_OPEN_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("FEISHU_BOT_OPEN_ID")); v != "" {
 			cfg.Channels.Feishu.BotOpenID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_TENANT_DOMAIN")); v != "" {
+		if v := strings.TrimSpace(getenv("FEISHU_TENANT_DOMAIN")); v != "" {
 			cfg.Channels.Feishu.TenantDomain = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_CHAT_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("FEISHU_DEFAULT_CHAT_ID")); v != "" {
 			cfg.Channels.Feishu.DefaultChatID = v
-		} else if v := strings.TrimSpace(os.Getenv("FEISHU_GROUP_CHAT_ID")); v != "" && cfg.Channels.Feishu.DefaultChatID == "" {
+		} else if v := strings.TrimSpace(getenv("FEISHU_GROUP_CHAT_ID")); v != "" && cfg.Channels.Feishu.DefaultChatID == "" {
 			cfg.Channels.Feishu.DefaultChatID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("LARK_CLI_COMMAND")); v != "" {
+		if v := strings.TrimSpace(getenv("LARK_CLI_COMMAND")); v != "" {
 			cfg.Channels.Feishu.CLIBin = v
 		}
 	}
 	if cfg.Channels.Telegram != nil {
-		if v := strings.TrimSpace(os.Getenv("TELEGRAM_DEFAULT_CHAT_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("TELEGRAM_DEFAULT_CHAT_ID")); v != "" {
 			cfg.Channels.Telegram.DefaultChatID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")); v != "" {
+		if v := strings.TrimSpace(getenv("TELEGRAM_API_BASE")); v != "" {
 			cfg.Channels.Telegram.APIBase = v
 		}
 	}
 	if cfg.Channels.DingTalk != nil {
-		if v := strings.TrimSpace(os.Getenv("XTWIN_CHANNEL_DINGTALK_ENABLED")); v != "" {
+		if v := strings.TrimSpace(getenv("XTWIN_CHANNEL_DINGTALK_ENABLED")); v != "" {
 			if b, err := strconv.ParseBool(v); err == nil {
 				cfg.Channels.DingTalk.Enabled = b
 			}
 		}
-		if v := strings.TrimSpace(os.Getenv("DWS_CLI_COMMAND")); v != "" {
+		if v := strings.TrimSpace(getenv("DWS_CLI_COMMAND")); v != "" {
 			cfg.Channels.DingTalk.CLIBin = v
 		}
-		if v := strings.TrimSpace(os.Getenv("DWS_PROFILE")); v != "" {
+		if v := strings.TrimSpace(getenv("DWS_PROFILE")); v != "" {
 			cfg.Channels.DingTalk.Profile = v
 		}
-		if v := strings.TrimSpace(os.Getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" {
 			cfg.Channels.DingTalk.DefaultChatID = v
 		}
 	}
 	if cfg.Channels.DingTalkBroadcast != nil {
-		if v := strings.TrimSpace(os.Getenv("XTWIN_CHANNEL_DINGTALK_BROADCAST_ENABLED")); v != "" {
+		if v := strings.TrimSpace(getenv("XTWIN_CHANNEL_DINGTALK_BROADCAST_ENABLED")); v != "" {
 			if b, err := strconv.ParseBool(v); err == nil {
 				cfg.Channels.DingTalkBroadcast.Enabled = b
 			}
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("XTWIN_WEB_ENABLED")); v != "" {
+	if v := strings.TrimSpace(getenv("XTWIN_WEB_ENABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.Web.Enabled = b
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("XTWIN_WEB_ADDR")); v != "" {
+	if v := strings.TrimSpace(getenv("XTWIN_WEB_ADDR")); v != "" {
 		cfg.Web.Addr = v
 	}
 	if cfg.Web.Enabled && strings.TrimSpace(cfg.Web.Addr) == "" {
 		cfg.Web.Addr = "127.0.0.1:8080"
 	}
 	if cfg.Trackers.FeishuBase != nil {
-		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" {
+		if v := strings.TrimSpace(getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" {
 			cfg.Trackers.FeishuBase.BaseToken = v
 		}
-		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_TABLE_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("FEISHU_DEFAULT_TABLE_ID")); v != "" {
 			cfg.Trackers.FeishuBase.TableID = v
 		}
 	}
 	if cfg.Executors.Multica != nil {
-		if v := strings.TrimSpace(os.Getenv("MULTICA_PROFILE")); v != "" {
+		if v := strings.TrimSpace(getenv("MULTICA_PROFILE")); v != "" {
 			cfg.Executors.Multica.Profile = v
 		}
-		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_ID")); v != "" {
+		if v := strings.TrimSpace(getenv("MULTICA_WORKSPACE_ID")); v != "" {
 			cfg.Executors.Multica.WorkspaceID = v
 		}
-		if v := strings.TrimSpace(os.Getenv("MULTICA_WORKSPACE_SLUG")); v != "" {
+		if v := strings.TrimSpace(getenv("MULTICA_WORKSPACE_SLUG")); v != "" {
 			cfg.Executors.Multica.WorkspaceSlug = v
 		}
-		if v := strings.TrimSpace(os.Getenv("MULTICA_CLI_COMMAND")); v != "" {
+		if v := strings.TrimSpace(getenv("MULTICA_CLI_COMMAND")); v != "" {
 			cfg.Executors.Multica.CLIBin = v
 		}
 	}
 	for name, rn := range cfg.RemoteNodes {
 		prefix := "XTWIN_NODE_" + strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_")) + "_"
-		if v := strings.TrimSpace(os.Getenv(prefix + "HOST")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "HOST")); v != "" {
 			rn.Host = v
 		}
-		if v := strings.TrimSpace(os.Getenv(prefix + "USER")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "USER")); v != "" {
 			rn.User = v
 		}
-		if v := strings.TrimSpace(os.Getenv(prefix + "PORT")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "PORT")); v != "" {
 			if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
 				rn.Port = p
 			}
 		}
-		if v := strings.TrimSpace(os.Getenv(prefix + "XTWIN_BIN")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "XTWIN_BIN")); v != "" {
 			rn.XTwinBin = v
 		}
-		if v := strings.TrimSpace(os.Getenv(prefix + "UNIX_SOCKET")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "UNIX_SOCKET")); v != "" {
 			rn.UnixSocket = v
 		}
-		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
 			rn.AllowedRepoRoots = ParseCSV(v)
 		}
-		if v := strings.TrimSpace(os.Getenv(prefix + "ALLOWED_WORKTREE_ROOTS")); v != "" {
+		if v := strings.TrimSpace(getenv(prefix + "ALLOWED_WORKTREE_ROOTS")); v != "" {
 			rn.AllowedWorktreeRoots = ParseCSV(v)
 		}
 		cfg.RemoteNodes[name] = rn
 	}
 	if cfg.Executors.Pi != nil {
-		if v := strings.TrimSpace(os.Getenv("PI_CLI_COMMAND")); v != "" {
+		if v := strings.TrimSpace(getenv("PI_CLI_COMMAND")); v != "" {
 			cfg.Executors.Pi.CLIBin = v
 		}
 	}
 	if cfg.Executors.ACP != nil {
-		if v := strings.TrimSpace(os.Getenv("ACP_CLI_COMMAND")); v != "" {
+		if v := strings.TrimSpace(getenv("ACP_CLI_COMMAND")); v != "" {
 			cfg.Executors.ACP.CLIBin = v
 		}
 	}
@@ -252,24 +259,27 @@ var reYAMLEnvPlaceholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 // expandYAMLStringEnvPlaceholders expands ${VAR_NAME} placeholders inside YAML string scalar values
 // when the corresponding environment variable is set and non-empty (leaving unset placeholders intact
 // for offline verification and preventing YAML structural injection).
-func expandYAMLStringEnvPlaceholders(node *yaml.Node) {
+func expandYAMLStringEnvPlaceholdersWithLookup(node *yaml.Node, lookup func(string) (string, bool)) {
 	if node == nil {
 		return
+	}
+	if lookup == nil {
+		lookup = os.LookupEnv
 	}
 	switch node.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, child := range node.Content {
-			expandYAMLStringEnvPlaceholders(child)
+			expandYAMLStringEnvPlaceholdersWithLookup(child, lookup)
 		}
 	case yaml.MappingNode:
 		for i := 1; i < len(node.Content); i += 2 {
-			expandYAMLStringEnvPlaceholders(node.Content[i])
+			expandYAMLStringEnvPlaceholdersWithLookup(node.Content[i], lookup)
 		}
 	case yaml.ScalarNode:
 		if (node.Tag == "!!str" || node.Tag == "") && strings.Contains(node.Value, "${") {
 			node.Value = reYAMLEnvPlaceholder.ReplaceAllStringFunc(node.Value, func(match string) string {
 				name := match[2 : len(match)-1]
-				if val, ok := os.LookupEnv(name); ok && strings.TrimSpace(val) != "" {
+				if val, ok := lookup(name); ok && strings.TrimSpace(val) != "" {
 					return val
 				}
 				return match
