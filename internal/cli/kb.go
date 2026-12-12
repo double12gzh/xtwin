@@ -680,92 +680,16 @@ func (a *app) newKBCmd() *cobra.Command {
 }
 
 func resolveRuntimeKBVaults(deps *runtimeDeps) ([]knowledge.VaultProvider, error) {
-	if deps != nil && deps.kbVaults != nil {
-		return deps.kbVaults, nil
-	}
-	if deps == nil || deps.cfg == nil {
+	if deps == nil || deps.Container == nil {
 		return nil, nil
 	}
-	vaults, _, err := knowledge.BuildVaults(deps.cfg.Knowledge, buildGitVaultOptions(deps.cfg, deps.store)...)
-	return vaults, err
+	return deps.Container.ResolveKBVaults()
 }
 
 func knowledgeDisabledError() error {
 	return errcode.ErrConfigInvalid.
 		WithMsg(errMsgKnowledgeDisabled).
 		WithHint(errHintKnowledgeDisabled)
-}
-
-type kernelKBPromoterAdapter struct {
-	gov        *knowledge.Governor
-	pluginsDir string
-}
-
-func (a *kernelKBPromoterAdapter) VerifyDraft(ctx context.Context, req kernel.KBPromoteRequest) error {
-	pluginsDir := strings.TrimSpace(req.PluginsDir)
-	if pluginsDir == "" {
-		pluginsDir = a.pluginsDir
-	}
-	return a.gov.VerifyDraft(ctx, knowledge.PromoteRequest{
-		ApprovalID:        req.ApprovalID,
-		TargetFingerprint: req.TargetFingerprint,
-		ActorID:           req.ActorID,
-		VaultID:           req.VaultID,
-		DraftID:           req.DraftID,
-		DraftRelPath:      req.DraftRelPath,
-		TargetRelPath:     req.TargetRelPath,
-		DraftSHA256:       req.DraftSHA256,
-		AllowOverwrite:    req.AllowOverwrite,
-		SelectedOption:    req.SelectedOption,
-		ArchiveMode:       req.ArchiveMode,
-		KBDir:             req.KBDir,
-		RunbooksDir:       req.RunbooksDir,
-		PluginsDir:        pluginsDir,
-		TargetSkill:       req.TargetSkill,
-		TargetRefFile:     req.TargetRefFile,
-	})
-}
-
-func (a *kernelKBPromoterAdapter) Promote(ctx context.Context, req kernel.KBPromoteRequest) (kernel.KBPromoteResult, error) {
-	pluginsDir := strings.TrimSpace(req.PluginsDir)
-	if pluginsDir == "" {
-		pluginsDir = a.pluginsDir
-	}
-	res, err := a.gov.PromoteDraft(ctx, knowledge.PromoteRequest{
-		ApprovalID:        req.ApprovalID,
-		TargetFingerprint: req.TargetFingerprint,
-		ActorID:           req.ActorID,
-		VaultID:           req.VaultID,
-		DraftID:           req.DraftID,
-		DraftRelPath:      req.DraftRelPath,
-		TargetRelPath:     req.TargetRelPath,
-		DraftSHA256:       req.DraftSHA256,
-		AllowOverwrite:    req.AllowOverwrite,
-		SelectedOption:    req.SelectedOption,
-		ArchiveMode:       req.ArchiveMode,
-		KBDir:             req.KBDir,
-		RunbooksDir:       req.RunbooksDir,
-		PluginsDir:        pluginsDir,
-		TargetSkill:       req.TargetSkill,
-		TargetRefFile:     req.TargetRefFile,
-	})
-	if err != nil {
-		return kernel.KBPromoteResult{}, err
-	}
-	return kernel.KBPromoteResult{
-		DraftID:        res.DraftID,
-		VaultID:        res.VaultID,
-		DraftRelPath:   res.DraftRelPath,
-		TargetRelPath:  res.TargetRelPath,
-		Status:         res.Status,
-		ArchiveMode:    res.ArchiveMode,
-		TargetSkill:    res.TargetSkill,
-		SkillRefPath:   res.SkillRefPath,
-		RewrittenFiles: res.RewrittenFiles,
-		Ref:            res.Ref,
-		Mode:           res.Mode,
-		DeepLink:       res.DeepLink,
-	}, nil
 }
 
 func filterVaultProviders(vaults []knowledge.VaultProvider, rawVaultID string) ([]knowledge.VaultProvider, error) {

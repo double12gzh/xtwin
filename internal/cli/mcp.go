@@ -181,9 +181,9 @@ func attachCallerContextFromEnv(ctx context.Context, deps *runtimeDeps) context.
 		}
 		return ctx
 	}
-	if envAgent != "" && deps != nil && deps.handoffs != nil {
+	if envAgent != "" && deps != nil && deps.Handoffs != nil {
 		// Reject unsigned XTWIN_AGENT / XTWIN_CALLER_AGENT spoofing when calling task__handoff.
-		deps.handoffs.SetRequireCallerToken(true)
+		deps.Handoffs.SetRequireCallerToken(true)
 	}
 	return ctx
 }

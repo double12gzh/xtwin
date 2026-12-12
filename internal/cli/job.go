@@ -1,151 +1,25 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
-	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
-	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
-	cooldown := config.ParseDurationOr(deps.cfg.Scheduler.AlertCooldown, 12*time.Hour)
-	runner := scheduler.NewRunner(deps.store, deps.host.Channels(), deps.cfg.Gate.OwnerIDs, cooldown)
-	budget := execrt.DefaultSubprocessBudget()
-	if eng != nil && eng.SubprocessBudget() != nil {
-		budget = eng.SubprocessBudget()
+	if deps == nil || deps.Container == nil {
+		return nil
 	}
-	runner.SetSubprocessLimiter(budget.Acquire)
-
-	trackers := deps.host.Trackers()
-	watchables := make([]sdk.WatchableTracker, 0, len(trackers))
-	for _, tr := range trackers {
-		if wt, ok := tr.(sdk.WatchableTracker); ok {
-			watchables = append(watchables, wt)
-		}
-	}
-
-	var sink scheduler.TrackerEventSink
-	if eng != nil {
-		sink = func(ctx context.Context, ev sdk.Event) error {
-			_, err := eng.HandleEvent(sdk.WithInteractiveExecution(ctx, false), ev)
-			return err
-		}
-	}
-
-	prJob := scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers)
-	prJob.SetChannels(deps.host.Channels())
-	prJob.SetForgeResolver(deps.host.ResolveForge)
-	runner.Register(prJob)
-	runner.Register(scheduler.NewTrackerWatcherJob(deps.cfg, deps.store, watchables, sink))
-	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.tools))
-	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
-	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
-	if dlSt, ok := deps.store.(store.DeadlineExpiryStore); ok {
-		runner.Register(scheduler.NewDeadlineExpiryJob(deps.cfg, dlSt))
-	}
-	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))
-
-	radarJob := scheduler.NewRadarAutoResolveJob(deps.cfg, deps.store, deps.host.Channels())
-	radarJob.SetTrackers(trackers)
-	if eng != nil {
-		radarJob.SetFollowupWatermarks(eng.Router().FollowupWatermarks())
-	}
-	runner.Register(radarJob)
-
-	schedJob := scheduler.NewScheduledActionsJob(deps.cfg, deps.store, deps.host.Channels(), sink)
-	schedJob.SetHookEvaluator(deps.host)
-	postCheckTimeout := config.ParseDurationOr(deps.cfg.Scheduler.PostCheckTimeout, 30*time.Second)
-	if len(deps.cfg.Scheduler.PostCheckCommand) > 0 {
-		schedJob.SetPostCheckCommand(deps.cfg.Scheduler.PostCheckCommand, postCheckTimeout)
-	}
-	if len(deps.cfg.Scheduler.PostCheckCommands) > 0 {
-		schedJob.SetPostCheckCommands(deps.cfg.Scheduler.PostCheckCommands, postCheckTimeout)
-	}
-	runner.Register(schedJob)
-
-	var slaEval scheduler.SLAAlertEvaluator
-	if eng != nil {
-		slaEval = eng
-	}
-	slaJob := scheduler.NewTaskSLAReminderJob(deps.cfg, slaEval)
-	slaJob.SetGateStore(deps.store)
-	runner.Register(slaJob)
-	registerConfiguredCronJobs(runner, deps.cfg, sink)
-
-	runner.RegisterHostJobs(deps.host)
-	for _, customJob := range sdk.DefaultRegistry().Jobs() {
-		runner.Register(customJob)
-	}
-	return runner
-}
-
-func registerConfiguredCronJobs(runner *scheduler.Runner, cfg *config.Config, sink scheduler.TrackerEventSink) {
-	if runner == nil || cfg == nil || len(cfg.Scheduler.CronJobs) == 0 {
-		return
-	}
-	for _, cj := range cfg.Scheduler.CronJobs {
-		if !cj.IsEnabled() || strings.TrimSpace(cj.Name) == "" || strings.TrimSpace(cj.Schedule) == "" {
-			continue
-		}
-		specCopy := cj
-		targetAgent := strings.TrimSpace(specCopy.TargetAgent)
-		if targetAgent == "" {
-			targetAgent = strings.TrimSpace(cfg.Roles.Default)
-		}
-		_ = runner.RegisterCron(scheduler.CronJobSpec{
-			Name:     specCopy.Name,
-			Schedule: specCopy.Schedule,
-			Timezone: specCopy.Timezone,
-			Fn: func(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
-				if dryRun {
-					return sdk.JobResult{
-						Checked: 1,
-						Summary: fmt.Sprintf("dry-run: would dispatch cron %q to %s", specCopy.Name, targetAgent),
-					}, nil
-				}
-				if sink == nil {
-					return sdk.JobResult{Checked: 1, Summary: "cron event sink not attached"}, nil
-				}
-				ev := sdk.Event{
-					ID:        fmt.Sprintf("cron:%s:%d", strings.TrimSpace(specCopy.Name), time.Now().UTC().Unix()),
-					RequestID: logger.RequestIDFromContext(ctx),
-					Channel:   strings.TrimSpace(specCopy.Channel),
-					ThreadID:  strings.TrimSpace(specCopy.ThreadID),
-					ActorID:   "cron:" + strings.TrimSpace(specCopy.Name),
-					Kind:      "trigger",
-					Text:      specCopy.Prompt,
-					Metadata: map[string]string{
-						"cron_job":     strings.TrimSpace(specCopy.Name),
-						"target_agent": targetAgent,
-					},
-					Timestamp: time.Now().UTC(),
-				}
-				if ev.Channel == "" {
-					ev.Channel = "cron"
-				}
-				if err := sink(ctx, ev); err != nil {
-					return sdk.JobResult{Checked: 1}, err
-				}
-				return sdk.JobResult{
-					Checked: 1,
-					Changed: 1,
-					Summary: fmt.Sprintf("dispatched cron %q to %s", specCopy.Name, targetAgent),
-				}, nil
-			},
-		})
-	}
+	return deps.Container.BuildScheduler(eng)
 }
 
 func (a *app) newJobCmd() *cobra.Command {
