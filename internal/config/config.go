@@ -960,6 +960,9 @@ func Load(workspaceDir, explicitConfigPath string) (*Config, error) {
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", cfgPath, err)).Wrap(err)
 	}
+	if err := mergeLocalOverlayYAML(&doc, filepath.Dir(cfgPath)); err != nil {
+		return nil, err
+	}
 	expandYAMLStringEnvPlaceholders(&doc)
 
 	var cfg Config

@@ -154,7 +154,13 @@ func publishWorkspaceSnapshot(
 			continue
 		}
 		oldClean := filepath.ToSlash(filepath.Clean(oldRel))
-		if oldClean == "." || strings.HasPrefix(oldClean, "../") || strings.HasPrefix(oldClean, "data/") || strings.HasPrefix(oldClean, "logs/") {
+		if oldClean == "." ||
+			strings.HasPrefix(oldClean, "../") ||
+			strings.HasPrefix(oldClean, "data/") ||
+			strings.HasPrefix(oldClean, "logs/") ||
+			oldClean == ".env" ||
+			oldClean == "config.local.yaml" ||
+			oldClean == "config.local.yml" {
 			continue
 		}
 		oldPath := filepath.Join(targetDir, filepath.FromSlash(oldClean))

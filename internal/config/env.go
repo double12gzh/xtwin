@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -101,6 +102,11 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	if cfg.Channels.DingTalk != nil {
+		if v := strings.TrimSpace(os.Getenv("XTWIN_CHANNEL_DINGTALK_ENABLED")); v != "" {
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.Channels.DingTalk.Enabled = b
+			}
+		}
 		if v := strings.TrimSpace(os.Getenv("DWS_CLI_COMMAND")); v != "" {
 			cfg.Channels.DingTalk.CLIBin = v
 		}
@@ -110,6 +116,24 @@ func applyEnvOverrides(cfg *Config) {
 		if v := strings.TrimSpace(os.Getenv("DINGTALK_DEFAULT_CHAT_ID")); v != "" {
 			cfg.Channels.DingTalk.DefaultChatID = v
 		}
+	}
+	if cfg.Channels.DingTalkBroadcast != nil {
+		if v := strings.TrimSpace(os.Getenv("XTWIN_CHANNEL_DINGTALK_BROADCAST_ENABLED")); v != "" {
+			if b, err := strconv.ParseBool(v); err == nil {
+				cfg.Channels.DingTalkBroadcast.Enabled = b
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("XTWIN_WEB_ENABLED")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Web.Enabled = b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("XTWIN_WEB_ADDR")); v != "" {
+		cfg.Web.Addr = v
+	}
+	if cfg.Web.Enabled && strings.TrimSpace(cfg.Web.Addr) == "" {
+		cfg.Web.Addr = "127.0.0.1:8080"
 	}
 	if cfg.Trackers.FeishuBase != nil {
 		if v := strings.TrimSpace(os.Getenv("FEISHU_DEFAULT_BASE_TOKEN")); v != "" {
@@ -251,5 +275,88 @@ func expandYAMLStringEnvPlaceholders(node *yaml.Node) {
 				return match
 			})
 		}
+	}
+}
+
+func mergeLocalOverlayYAML(baseDoc *yaml.Node, dir string) error {
+	if baseDoc == nil || strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	for _, name := range []string{"config.local.yaml", "config.local.yml"} {
+		overlayPath := filepath.Join(dir, name)
+		fi, err := os.Lstat(overlayPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed inspecting %s: %v", overlayPath, err)).Wrap(err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("local overlay %s must be a regular non-symlink file", overlayPath))
+		}
+		raw, readErr := os.ReadFile(overlayPath) // #nosec G304 -- Lstat-verified regular file beside config.yaml
+		if readErr != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed reading %s: %v", overlayPath, readErr)).Wrap(readErr)
+		}
+		var overlayDoc yaml.Node
+		if yamlErr := yaml.Unmarshal(raw, &overlayDoc); yamlErr != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", overlayPath, yamlErr)).Wrap(yamlErr)
+		}
+		if overlayDoc.Kind == 0 || len(overlayDoc.Content) == 0 {
+			return nil
+		}
+		if baseDoc.Kind == 0 || len(baseDoc.Content) == 0 {
+			*baseDoc = overlayDoc
+			return nil
+		}
+		mergeYAMLNodes(baseDoc, &overlayDoc)
+		return nil
+	}
+	return nil
+}
+
+func mergeYAMLNodes(base, overlay *yaml.Node) {
+	if base == nil || overlay == nil {
+		return
+	}
+	if base.Kind == yaml.AliasNode && base.Alias != nil {
+		base = base.Alias
+	}
+	if overlay.Kind == yaml.AliasNode && overlay.Alias != nil {
+		overlay = overlay.Alias
+	}
+	if base.Kind == yaml.DocumentNode && overlay.Kind == yaml.DocumentNode {
+		if len(base.Content) == 0 || len(overlay.Content) == 0 {
+			return
+		}
+		if base.Content[0].Kind != yaml.MappingNode && overlay.Content[0].Kind == yaml.MappingNode {
+			*base.Content[0] = *overlay.Content[0]
+			return
+		}
+		mergeYAMLNodes(base.Content[0], overlay.Content[0])
+		return
+	}
+	if base.Kind != yaml.MappingNode || overlay.Kind != yaml.MappingNode {
+		*base = *overlay
+		return
+	}
+	indexByKey := make(map[string]int, len(base.Content)/2)
+	for i := 0; i+1 < len(base.Content); i += 2 {
+		indexByKey[base.Content[i].Value] = i + 1
+	}
+	for j := 0; j+1 < len(overlay.Content); j += 2 {
+		kNode := overlay.Content[j]
+		vNode := overlay.Content[j+1]
+		if vIdx, exists := indexByKey[kNode.Value]; exists {
+			baseVal := base.Content[vIdx]
+			if baseVal.Kind == yaml.MappingNode && vNode.Kind == yaml.MappingNode {
+				mergeYAMLNodes(baseVal, vNode)
+			} else {
+				base.Content[vIdx] = vNode
+			}
+			continue
+		}
+		indexByKey[kNode.Value] = len(base.Content) + 1
+		base.Content = append(base.Content, kNode, vNode)
 	}
 }
