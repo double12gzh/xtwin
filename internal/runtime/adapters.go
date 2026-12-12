@@ -98,7 +98,7 @@ func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repositor
 			dc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
 			dc.SetOwnerIDs(cfg.Gate.OwnerIDs)
 			dc.SetAgents(cfg.Agents)
-			if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" {
+			if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" && !strings.HasPrefix(strings.ToLower(ownerDM), "dm:") {
 				dc.SetOwnerDMConversationID(ownerDM)
 			}
 			dc.SetSubprocessLimiter(budget.Acquire)

@@ -558,6 +558,27 @@ func TestOwnerDMBackoffAndStartupAuthUnavailable(t *testing.T) {
 	if _, statErr := os.Stat(statePath); statErr != nil {
 		t.Fatalf("expected poll state persisted even on no-target exit branch: %v", statErr)
 	}
+
+	// 4. SetOwnerDMConversationID ignores dm: thread labels so auto-resolution still kicks in.
+	chResolve := NewChannel(config.DingTalkChannelConfig{CLIBin: "dws"})
+	chResolve.SetOwnerIDs([]string{"DdOwner01"})
+	chResolve.SetOwnerDMConversationID("dm:DdOwner01")
+	chResolve.SetOwnerDMConversationID("${DINGTALK_OWNER_DM_CONVERSATION_ID}")
+	var seenCmds [][]string
+	chResolve.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		seenCmds = append(seenCmds, append([]string(nil), args...))
+		if len(args) >= 2 && args[0] == "chat" && args[1] == "+conversation-info" {
+			return `{"success":true,"conversationInfo":{"openConversationId":"cidResolvedDM"}}`, "", nil
+		}
+		if len(args) >= 3 && args[0] == "chat" && args[1] == "message" && args[2] == "list" {
+			return `{"complete":true,"hasMore":false,"messages":[]}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+	resResolved := chResolve.PollOwnerDMOnce(ctx, nil)
+	if resResolved.Error || resResolved.OwnerDMCID != "cidResolvedDM" {
+		t.Fatalf("expected dm: prefix ignored and resolved to cidResolvedDM, got %#v (cmds=%v)", resResolved, seenCmds)
+	}
 }
 
 func writeJSONFileForTest(t *testing.T, path string, v any) {

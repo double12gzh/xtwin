@@ -112,7 +112,14 @@ func NewGitLab(token, tokenEnv, apiBase string) *Client {
 	if trimmedBase == "" {
 		trimmedBase = defaultGitLabAPIBase
 	}
-	webBase := strings.TrimSuffix(trimmedBase, "/api/v4")
+	const apiV4Suffix = "/api/v4"
+	var webBase string
+	if strings.HasSuffix(strings.ToLower(trimmedBase), apiV4Suffix) {
+		webBase = trimmedBase[:len(trimmedBase)-len(apiV4Suffix)]
+	} else {
+		webBase = trimmedBase
+		trimmedBase += apiV4Suffix
+	}
 	if webBase == "" {
 		webBase = defaultGitLabWebBase
 	}

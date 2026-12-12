@@ -105,14 +105,12 @@ func (c *Channel) SetOwnerDMConversationID(cid string) {
 		return
 	}
 	trimmed := strings.TrimSpace(cid)
-	if isUnexpandedEnvPlaceholder(trimmed) {
+	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "dm:") || isUnexpandedEnvPlaceholder(trimmed) {
 		return
 	}
 	c.pollMu.Lock()
 	st := c.ensurePollStateLocked()
-	if trimmed != "" {
-		st.OwnerDMCID = trimmed
-	}
+	st.OwnerDMCID = trimmed
 	c.pollMu.Unlock()
 }
 

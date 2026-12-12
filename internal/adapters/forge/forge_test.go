@@ -903,3 +903,27 @@ func TestTrailersAndIssueForgeCrossRepoLinkAndClose(t *testing.T) {
 		t.Fatalf("unexpected issue notes: %#v", notesCopy)
 	}
 }
+
+func TestNewGitLabNormalizesAPIBaseWithoutV4Suffix(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"iid": 7, "title": "Fix bug", "state": "opened", "source_branch": "agent/fix/1", "target_branch": "main"},
+		})
+	}))
+	defer srv.Close()
+
+	gl := NewGitLab("glpat-norm", "GITLAB_TOKEN", srv.URL+"/")
+	prs, err := gl.ListPRs(context.Background(), "ai-math", "coagent", "open", 5)
+	if err != nil {
+		t.Fatalf("ListPRs failed: %v", err)
+	}
+	if gotPath != "/api/v4/projects/ai-math%2Fcoagent/merge_requests" {
+		t.Fatalf("expected normalized /api/v4 path, got %q", gotPath)
+	}
+	if len(prs) != 1 || prs[0].HTMLURL != srv.URL+"/ai-math/coagent/-/merge_requests/7" {
+		t.Fatalf("unexpected PR summary: %+v", prs)
+	}
+}
