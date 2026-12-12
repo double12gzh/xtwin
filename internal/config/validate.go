@@ -126,10 +126,31 @@ func (c *Config) Validate() error {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.control_path must not start with '-'", nodeName))
 		}
 	}
+	if err := c.validateExecutors(); err != nil {
+		return err
+	}
 	if err := c.validateStore(); err != nil {
 		return err
 	}
 	return c.validateKnowledge()
+}
+
+func (c *Config) validateExecutors() error {
+	if c.Executors.ACP == nil {
+		return nil
+	}
+	if err := validatePositiveDuration("executors.acp.timeout", c.Executors.ACP.Timeout); err != nil {
+		return err
+	}
+	if err := validatePositiveDuration("executors.acp.session_ttl", c.Executors.ACP.SessionTTL); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Executors.ACP.ApprovalMode)) {
+	case "", "auto", "read_only", "read-only", "deny_all", "deny-all", "deny", "interactive", "always-ask", "write":
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executors.acp.approval_mode %q is invalid", c.Executors.ACP.ApprovalMode))
+	}
+	return nil
 }
 
 var reSQLIdent = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)

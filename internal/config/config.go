@@ -921,6 +921,11 @@ func (c *Config) EventTimeoutDuration() time.Duration {
 			best = d
 		}
 	}
+	if c.Executors.ACP != nil && (c.Executors.ACP.Enabled || c.Executor.Type == "acp" || c.HasAgentUsingExecutor("acp")) {
+		if d := c.Executors.ACP.TimeoutDuration(); d > best {
+			best = d
+		}
+	}
 	return best
 }
 
@@ -1015,6 +1020,11 @@ func (c *Config) CodeRoots() []string {
 	}
 	if c.Executors.Pi != nil {
 		if p := strings.TrimSpace(c.Executors.Pi.CWD); p != "" {
+			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
+		}
+	}
+	if c.Executors.ACP != nil {
+		if p := strings.TrimSpace(c.Executors.ACP.CWD); p != "" {
 			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
 		}
 	}

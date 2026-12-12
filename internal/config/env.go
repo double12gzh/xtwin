@@ -162,6 +162,11 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Executors.Pi.CLIBin = v
 		}
 	}
+	if cfg.Executors.ACP != nil {
+		if v := strings.TrimSpace(os.Getenv("ACP_CLI_COMMAND")); v != "" {
+			cfg.Executors.ACP.CLIBin = v
+		}
+	}
 	for name, repo := range cfg.Repos {
 		if repo.Path != "" {
 			repo.Path = resolveRelPath(cfg.WorkspaceRoot, repo.Path, "")

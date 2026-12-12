@@ -18,6 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	acpadapter "github.com/double12gzh/xtwin/internal/adapters/acp"
 	"github.com/double12gzh/xtwin/internal/adapters/dingtalk"
 	"github.com/double12gzh/xtwin/internal/adapters/feishu"
 	"github.com/double12gzh/xtwin/internal/adapters/forge"
@@ -421,6 +422,11 @@ func mountConfiguredAdapters(cfg *config.Config, st store.Repository, host *plug
 		piExec.SetCallerTokenMinter(execrt.NewCallerTokenMinter(cfg.Workspace.DataDir))
 		host.MountExecutor(piExec, "adapter")
 	}
+	if acpCfg, mountACP := resolveACPMountConfig(cfg); mountACP {
+		acpExec := acpadapter.New(acpCfg, cfg.WorkspaceRoot, st)
+		acpExec.SetCallerTokenMinter(execrt.NewCallerTokenMinter(cfg.Workspace.DataDir))
+		host.MountExecutor(acpExec, "adapter")
+	}
 	if cfg.Channels.Feishu != nil && cfg.Channels.Feishu.Enabled {
 		fc := feishu.NewChannel(*cfg.Channels.Feishu)
 		fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
@@ -484,6 +490,20 @@ func resolvePiMountConfig(cfg *config.Config) (config.PiExecutorConfig, bool) {
 		return config.PiExecutorConfig{Enabled: true}, true
 	}
 	return config.PiExecutorConfig{}, false
+}
+
+func resolveACPMountConfig(cfg *config.Config) (config.ACPExecutorConfig, bool) {
+	wantsACP := cfg.Executor.Type == "acp" || cfg.HasAgentUsingExecutor("acp")
+	if cfg.Executors.ACP != nil {
+		if cfg.Executors.ACP.Enabled || wantsACP {
+			return *cfg.Executors.ACP, true
+		}
+		return config.ACPExecutorConfig{}, false
+	}
+	if wantsACP {
+		return config.ACPExecutorConfig{Enabled: true}, true
+	}
+	return config.ACPExecutorConfig{}, false
 }
 
 func (a *app) newVersionCmd() *cobra.Command {

@@ -1140,3 +1140,89 @@ func TestServeConfigDrainTimeoutDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestACPExecutorConfigDefaultsEnvOverrideAndValidation(t *testing.T) {
+	ws := t.TempDir()
+	acpRepo := filepath.Join(ws, "repos", "app")
+	if err := os.MkdirAll(acpRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  coder:
+    route_prefix: /code
+    executor: acp
+executors:
+  acp:
+    enabled: true
+    cli_bin: custom-acp
+    args: ["--acp"]
+    dialect: claude
+    cwd: ./repos/app
+    timeout: 5m
+    session_ttl: 12h
+    approval_mode: read_only
+    tools: ["read", "search"]
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACP_CLI_COMMAND", "/usr/local/bin/acp-override")
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Executors.ACP == nil || !cfg.Executors.ACP.Enabled {
+		t.Fatalf("expected executors.acp enabled, got %+v", cfg.Executors.ACP)
+	}
+	if cfg.Executors.ACP.CLIBin != "/usr/local/bin/acp-override" {
+		t.Fatalf("expected ACP_CLI_COMMAND override, got %q", cfg.Executors.ACP.CLIBin)
+	}
+	if cfg.Executors.ACP.CWD != acpRepo {
+		t.Fatalf("expected resolved CWD %q, got %q", acpRepo, cfg.Executors.ACP.CWD)
+	}
+	if cfg.Executors.ACP.TimeoutDuration() != 5*time.Minute {
+		t.Fatalf("expected 5m timeout, got %s", cfg.Executors.ACP.TimeoutDuration())
+	}
+	if cfg.Executors.ACP.SessionTTLDuration() != 12*time.Hour {
+		t.Fatalf("expected 12h session_ttl, got %s", cfg.Executors.ACP.SessionTTLDuration())
+	}
+	if cfg.EventTimeoutDuration() != 5*time.Minute {
+		t.Fatalf("expected EventTimeoutDuration=5m, got %s", cfg.EventTimeoutDuration())
+	}
+	roots := cfg.CodeRoots()
+	if len(roots) != 1 || roots[0] != acpRepo {
+		t.Fatalf("expected CodeRoots to include %q, got %v", acpRepo, roots)
+	}
+
+	// Default solo config leaves Executors.ACP nil and default executor as echo.
+	wsSolo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsSolo, "config.yaml"), []byte("version: \"1\"\npreset: solo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	soloCfg, err := Load(wsSolo, "")
+	if err != nil {
+		t.Fatalf("Load solo failed: %v", err)
+	}
+	if soloCfg.Executors.ACP != nil || soloCfg.Executor.Type != "echo" {
+		t.Fatalf("expected untouched solo defaults, got type=%q acp=%+v", soloCfg.Executor.Type, soloCfg.Executors.ACP)
+	}
+
+	// Invalid duration & approval mode should fail validation cleanly.
+	badTimeout := *cfg
+	badACP := *cfg.Executors.ACP
+	badACP.Timeout = "not-a-duration"
+	badTimeout.Executors.ACP = &badACP
+	if err := badTimeout.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for invalid acp timeout, got %v", err)
+	}
+
+	badMode := *cfg
+	badACP2 := *cfg.Executors.ACP
+	badACP2.ApprovalMode = "bogus-mode"
+	badMode.Executors.ACP = &badACP2
+	if err := badMode.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for invalid acp approval_mode, got %v", err)
+	}
+}

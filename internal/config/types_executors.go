@@ -101,6 +101,33 @@ func (p PiExecutorConfig) SessionTTLDuration() time.Duration {
 	return ParseDurationOr(p.SessionTTL, 24*time.Hour)
 }
 
+// ACPExecutorConfig configures the optional generic ACP (Agent Client Protocol) CLI execution backend.
+type ACPExecutorConfig struct {
+	Enabled      bool              `json:"enabled" yaml:"enabled"`
+	CLIBin       string            `json:"cli_bin,omitempty" yaml:"cli_bin,omitempty"`
+	Args         []string          `json:"args,omitempty" yaml:"args,omitempty"`
+	Dialect      string            `json:"dialect,omitempty" yaml:"dialect,omitempty"` // auto | generic | claude | codex | gemini
+	Model        string            `json:"model,omitempty" yaml:"model,omitempty"`
+	CWD          string            `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	SessionTTL   string            `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty"`
+	Timeout      string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Tools        []string          `json:"tools,omitempty" yaml:"tools,omitempty"`
+	ExcludeTools []string          `json:"exclude_tools,omitempty" yaml:"exclude_tools,omitempty"`
+	ApprovalMode string            `json:"approval_mode,omitempty" yaml:"approval_mode,omitempty"` // auto | read_only | deny_all | interactive | write
+	AuthMethod   string            `json:"auth_method,omitempty" yaml:"auth_method,omitempty"`
+	Env          map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+// TimeoutDuration parses ACPExecutorConfig.Timeout with a 10m coding-agent default.
+func (a ACPExecutorConfig) TimeoutDuration() time.Duration {
+	return ParseDurationOr(a.Timeout, 10*time.Minute)
+}
+
+// SessionTTLDuration parses ACPExecutorConfig.SessionTTL with a 24h default.
+func (a ACPExecutorConfig) SessionTTLDuration() time.Duration {
+	return ParseDurationOr(a.SessionTTL, 24*time.Hour)
+}
+
 // HybridExecutorConfig maps event kinds to specific executor names.
 type HybridExecutorConfig struct {
 	Enabled     bool              `json:"enabled" yaml:"enabled"`
@@ -113,5 +140,6 @@ type ExecutorsConfig struct {
 	Multica *MulticaExecutorConfig `json:"multica,omitempty" yaml:"multica,omitempty"`
 	Orca    *OrcaExecutorConfig    `json:"orca,omitempty" yaml:"orca,omitempty"`
 	Pi      *PiExecutorConfig      `json:"pi,omitempty" yaml:"pi,omitempty"`
+	ACP     *ACPExecutorConfig     `json:"acp,omitempty" yaml:"acp,omitempty"`
 	Hybrid  *HybridExecutorConfig  `json:"hybrid,omitempty" yaml:"hybrid,omitempty"`
 }
