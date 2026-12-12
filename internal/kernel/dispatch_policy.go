@@ -167,8 +167,8 @@ func (e *Engine) verifyPreSendMandateStage(
 		recordedFP = strings.TrimSpace(meta[guard.MetaKeyMandateFingerprint])
 	}
 	inCfg := false
-	if e.cfg != nil {
-		_, inCfg = guard.LookupAgentConfigCaseInsensitive(e.cfg.Agents, route.AgentName)
+	if cfg := e.currentConfig(); cfg != nil {
+		_, inCfg = guard.LookupAgentConfigCaseInsensitive(cfg.Agents, route.AgentName)
 	}
 	if recordedFP == "" && !inCfg {
 		return nil

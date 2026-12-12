@@ -452,20 +452,26 @@ func isAffirmativeSubscribedAck(raw string) bool {
 	}
 }
 
-func (e *Engine) reopenEndedTaskForOwnerSubscription(ctx context.Context, task store.Task) {
+func (e *Engine) reopenEndedTaskForOwnerSubscription(ctx context.Context, task store.Task, ev sdk.Event) bool {
 	if e == nil || e.store == nil || task.ID == "" {
-		return
+		return false
 	}
 	if intake.IsActiveSubscriptionTaskStatus(task.Status) {
-		return
+		return true
+	}
+	if reval := e.RevalidateMandate(ctx, task, ev); !reval.Valid {
+		e.recordAudit(ctx, ev.ActorID, "mandate.revalidate_rejected", task.ID, "rejected",
+			fmt.Sprintf("reason=%s %s", guard.NonEmpty(reval.ReasonCode, "invalid"), logger.RedactSecrets(reval.Reason)), 0)
+		return false
 	}
 	if err := e.store.UpdateTaskStatus(ctx, task.ID, store.TaskStatusInProgress, "", 0, "", ""); err != nil {
 		logger.Warn(ctx, "failed reopening ended task for owner subscription",
 			zap.String("task_id", task.ID),
 			zap.String("error", logger.RedactSecrets(err.Error())),
 		)
-		return
+		return false
 	}
 	e.recordAudit(ctx, "system", "task.subscription_resumed", task.ID, store.TaskStatusInProgress,
 		fmt.Sprintf("previous_status=%s", task.Status), 0)
+	return true
 }

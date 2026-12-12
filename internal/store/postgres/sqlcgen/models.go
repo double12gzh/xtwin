@@ -42,21 +42,26 @@ type AlertCooldown struct {
 }
 
 type Approval struct {
-	ID                string
-	Kind              string
-	Status            string
-	TargetAgent       string
-	Subject           string
-	PayloadJson       string
-	TargetFingerprint string
-	Channel           string
-	ThreadID          string
-	ExternalRef       string
-	DecidedBy         string
-	DecidedAt         string
-	RequestID         string
-	CreatedAt         string
-	UpdatedAt         string
+	ID                 string
+	Kind               string
+	Status             string
+	TargetAgent        string
+	Subject            string
+	PayloadJson        string
+	TargetFingerprint  string
+	Channel            string
+	ThreadID           string
+	ExternalRef        string
+	DecidedBy          string
+	DecidedAt          string
+	RequestID          string
+	CreatedAt          string
+	UpdatedAt          string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	ExpiresAt          string
 }
 
 type AuditLog struct {
@@ -137,6 +142,7 @@ type GateState struct {
 	RadarMode    string
 	UpdatedAt    string
 	UpdatedBy    string
+	PausedAt     string
 }
 
 type InboundDedup struct {
@@ -250,25 +256,30 @@ type SyncCursor struct {
 }
 
 type Task struct {
-	ID            string
-	Title         string
-	AgentName     string
-	Status        string
-	Channel       string
-	ExternalID    string
-	RequestID     string
-	Repo          string
-	PrNumber      int32
-	PrUrl         string
-	Worktree      string
-	SourceRef     string
-	CreatedAt     string
-	UpdatedAt     string
-	HopCount      int32
-	CoderAgent    string
-	ReviewedBy    string
-	ReviewSha     string
-	ReviewVerdict string
+	ID                 string
+	Title              string
+	AgentName          string
+	Status             string
+	Channel            string
+	ExternalID         string
+	RequestID          string
+	Repo               string
+	PrNumber           int32
+	PrUrl              string
+	Worktree           string
+	SourceRef          string
+	CreatedAt          string
+	UpdatedAt          string
+	HopCount           int32
+	CoderAgent         string
+	ReviewedBy         string
+	ReviewSha          string
+	ReviewVerdict      string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	DeadlineAt         string
 }
 
 type TaskReview struct {

@@ -235,6 +235,16 @@ func NewRouter(cfg *config.Config) *Router {
 	return r
 }
 
+// Config returns the Router's active base Config under its internal lock.
+func (r *Router) Config() *config.Config {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.baseCfg
+}
+
 // DirectoryCache returns the Router's persistent group directory cache.
 func (r *Router) DirectoryCache() *DirectoryCache {
 	if r == nil {

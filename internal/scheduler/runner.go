@@ -32,6 +32,28 @@ type JobInfo struct {
 	Timezone string `json:"timezone,omitempty"`
 }
 
+// ExpiryCheckJob is an optional interface implemented by background jobs that scan and
+// expire overdue records (tasks, approvals, scheduled actions, retention records).
+// Runner exempts ExpiryCheckJobs while the workspace gate is paused.
+type ExpiryCheckJob interface {
+	IsExpiryCheckJob() bool
+}
+
+func isWorkspacePaused(ctx context.Context, st any) bool {
+	if st == nil {
+		return false
+	}
+	gs, ok := st.(store.GateStore)
+	if !ok || store.IsNil(gs) {
+		return false
+	}
+	gate, err := gs.GetGateState(ctx)
+	if err != nil {
+		return false
+	}
+	return gate.Paused
+}
+
 // OverlapGuard provides non-blocking per-key mutual exclusion so overlapping
 // background or cron ticks are skipped instead of piling up concurrently.
 type OverlapGuard struct {
@@ -257,6 +279,20 @@ func (r *Runner) RunOnce(ctx context.Context, name string, dryRun bool) (sdk.Job
 
 	start := time.Now()
 	jobCtx, reqID := logger.EnsureRequestID(r.backgroundJobContext(ctx), "job-"+key)
+
+	if ej, isExpiry := job.(ExpiryCheckJob); isExpiry && ej.IsExpiryCheckJob() && isWorkspacePaused(jobCtx, r.store) {
+		res := sdk.JobResult{
+			JobName:    key,
+			DryRun:     dryRun,
+			Summary:    "skipped: workspace is paused",
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+		if r.store != nil && !dryRun {
+			_, _ = r.store.AdvanceCursor(jobCtx, "job:"+key, time.Now().UTC().Format(time.RFC3339), reqID)
+		}
+		return res, nil
+	}
+
 	res, err := runJobSafely(jobCtx, job, dryRun)
 	res.JobName = key
 	res.DryRun = dryRun

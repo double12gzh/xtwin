@@ -75,6 +75,8 @@ var (
 	_ store.DistributedJobLocker       = (*Store)(nil)
 	_ store.TaskReviewStore            = (*Store)(nil)
 	_ store.TaskAuditSearchStore       = (*Store)(nil)
+	_ store.PauseLifecycleStore        = (*Store)(nil)
+	_ store.DeadlineExpiryStore        = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL, configures the pool, applies embedded idempotent migrations,
@@ -278,25 +280,30 @@ func (s *Store) BackendInfo() string {
 
 func taskFromSQLC(row sqlcgen.Task) store.Task {
 	return store.Task{
-		ID:            row.ID,
-		Title:         row.Title,
-		AgentName:     row.AgentName,
-		Status:        row.Status,
-		Channel:       row.Channel,
-		ExternalID:    row.ExternalID,
-		RequestID:     row.RequestID,
-		Repo:          row.Repo,
-		PRNumber:      int(row.PrNumber),
-		PRURL:         row.PrUrl,
-		Worktree:      row.Worktree,
-		SourceRef:     row.SourceRef,
-		HopCount:      int(row.HopCount),
-		CoderAgent:    row.CoderAgent,
-		ReviewedBy:    row.ReviewedBy,
-		ReviewSHA:     row.ReviewSha,
-		ReviewVerdict: row.ReviewVerdict,
-		CreatedAt:     row.CreatedAt,
-		UpdatedAt:     row.UpdatedAt,
+		ID:                 row.ID,
+		Title:              row.Title,
+		AgentName:          row.AgentName,
+		Status:             row.Status,
+		Channel:            row.Channel,
+		ExternalID:         row.ExternalID,
+		RequestID:          row.RequestID,
+		Repo:               row.Repo,
+		PRNumber:           int(row.PrNumber),
+		PRURL:              row.PrUrl,
+		Worktree:           row.Worktree,
+		SourceRef:          row.SourceRef,
+		HopCount:           int(row.HopCount),
+		CoderAgent:         row.CoderAgent,
+		ReviewedBy:         row.ReviewedBy,
+		ReviewSHA:          row.ReviewSha,
+		ReviewVerdict:      row.ReviewVerdict,
+		PolicyVersion:      row.PolicyVersion,
+		MandateBasisJSON:   row.MandateBasisJson,
+		PausedAt:           row.PausedAt,
+		PauseAccumulatedMS: row.PauseAccumulatedMs,
+		DeadlineAt:         row.DeadlineAt,
+		CreatedAt:          row.CreatedAt,
+		UpdatedAt:          row.UpdatedAt,
 	}
 }
 
@@ -309,6 +316,7 @@ func (s *Store) GetGateState(ctx context.Context) (store.GateState, error) {
 	gs := store.GateState{
 		Mode:         row.Mode,
 		Paused:       row.Paused != 0,
+		PausedAt:     row.PausedAt,
 		ExecutorType: row.ExecutorType,
 		RadarMode:    row.RadarMode,
 		UpdatedAt:    row.UpdatedAt,
@@ -339,22 +347,7 @@ func (s *Store) SetGateMode(ctx context.Context, mode, actor string) (store.Gate
 
 // SetPaused toggles the global emergency pause flag and broadcasts a LISTEN/NOTIFY update.
 func (s *Store) SetPaused(ctx context.Context, paused bool, actor string) (store.GateState, error) {
-	var p int32
-	if paused {
-		p = 1
-	}
-	if actor == "" {
-		actor = defaultSystemActor
-	}
-	if err := s.queries.UpdateGatePaused(ctx, sqlcgen.UpdateGatePausedParams{
-		Paused:    p,
-		UpdatedAt: nowRFC3339(),
-		UpdatedBy: actor,
-	}); err != nil {
-		return store.GateState{}, errcode.ErrInternal.Wrap(err)
-	}
-	_ = s.NotifyChange(ctx, store.ChangeEventGatePausedChanged, strconv.FormatBool(paused), actor)
-	return s.GetGateState(ctx)
+	return s.SetPausedAt(ctx, paused, actor, time.Now().UTC())
 }
 
 // SetExecutorType updates the persisted active executor backend.
@@ -444,6 +437,16 @@ func (s *Store) CreateTask(ctx context.Context, title, agentName, status, channe
 		UpdatedAt:  t.UpdatedAt,
 	}); err != nil {
 		return store.Task{}, errcode.ErrInternal.Wrap(err)
+	}
+	if gs, gsErr := qtx.GetGateState(ctx); gsErr == nil && gs.Paused != 0 && !isTerminalPauseTaskStatusPG(t.Status) {
+		pausedAt := strings.TrimSpace(gs.PausedAt)
+		if pausedAt == "" {
+			pausedAt = store.FormatTimestampFlexible(time.Now().UTC())
+		}
+		if _, pErr := tx.ExecContext(ctx, `UPDATE tasks SET paused_at = $1 WHERE id = $2`, pausedAt, t.ID); pErr != nil {
+			return store.Task{}, errcode.ErrInternal.Wrap(pErr)
+		}
+		t.PausedAt = pausedAt
 	}
 	if err := upsertTaskFTSTx(ctx, tx, t); err != nil {
 		return store.Task{}, err

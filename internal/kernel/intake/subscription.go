@@ -47,7 +47,7 @@ type ThreadSubscriptionResolution struct {
 // IsActiveSubscriptionTaskStatus reports whether status represents an active (non-terminal) task.
 func IsActiveSubscriptionTaskStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case store.TaskStatusClosed, store.TaskStatusMerged, "done", "cancelled", "canceled", "failed":
+	case store.TaskStatusClosed, store.TaskStatusMerged, store.TaskStatusExpired, "done", "cancelled", "canceled", "failed":
 		return false
 	default:
 		return true
@@ -56,10 +56,10 @@ func IsActiveSubscriptionTaskStatus(status string) bool {
 
 // IsResumableOwnerTaskStatus reports whether an owner subscription can resume or continue a task in status.
 // Completed/closed tasks remain resumable for owner threads unless stopped_by_human=true;
-// explicitly cancelled or failed tasks are not auto-resumed.
+// explicitly cancelled, failed, or expired tasks are not auto-resumed.
 func IsResumableOwnerTaskStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "cancelled", "canceled", "failed":
+	case "cancelled", "canceled", "failed", store.TaskStatusExpired:
 		return false
 	default:
 		return true

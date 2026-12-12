@@ -1,28 +1,33 @@
 -- name: CreateApproval :exec
 INSERT INTO approvals (
 	id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-	channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?);
+	channel, thread_id, external_ref, decided_by, decided_at, request_id,
+	policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at,
+	created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: ListApprovalIDs :many
 SELECT id FROM approvals;
 
 -- name: GetApproval :one
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 WHERE id = ?;
 
 -- name: ListApprovals :many
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
 
 -- name: ListApprovalsByStatus :many
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 WHERE status = ?
 ORDER BY created_at DESC, id DESC

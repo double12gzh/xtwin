@@ -124,6 +124,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s gate mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.Mode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_mode", gate.Mode, "ok", reply, time.Since(start).Milliseconds())
+		e.NotifyPolicyChanged(ctx, "gate.set_mode")
 	case intake.ActionEngineSet:
 		if e.plugins != nil {
 			if _, ok := e.plugins.ResolveExecutor(route.ExecutorType); !ok {
@@ -145,8 +146,9 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		e.InvalidateMenuCache()
 		reply = fmt.Sprintf("%s mention radar mode updated to %s", e.cfg.Identity.ReplyPrefix, gate.RadarMode)
 		e.recordAudit(ctx, ev.ActorID, "gate.set_radar", gate.RadarMode, "ok", reply, time.Since(start).Milliseconds())
+		e.NotifyPolicyChanged(ctx, "gate.set_radar")
 	case intake.ActionPause:
-		gate, err = e.store.SetPaused(ctx, true, ev.ActorID)
+		gate, err = e.setWorkspacePaused(ctx, true, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
 		}
@@ -154,7 +156,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		reply = fmt.Sprintf("%s workspace paused", e.cfg.Identity.ReplyPrefix)
 		e.recordAudit(ctx, ev.ActorID, "gate.pause", "workspace", "ok", reply, time.Since(start).Milliseconds())
 	case intake.ActionResume:
-		gate, err = e.store.SetPaused(ctx, false, ev.ActorID)
+		gate, err = e.setWorkspacePaused(ctx, false, ev.ActorID)
 		if err != nil {
 			return HandleResult{}, err
 		}

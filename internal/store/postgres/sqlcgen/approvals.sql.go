@@ -12,24 +12,31 @@ import (
 const createApproval = `-- name: CreateApproval :exec
 INSERT INTO approvals (
 	id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-	channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', '', $11, $12, $13)
+	channel, thread_id, external_ref, decided_by, decided_at, request_id,
+	policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at,
+	created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', '', $11, $12, $13, $14, $15, $16, $17, $18)
 `
 
 type CreateApprovalParams struct {
-	ID                string
-	Kind              string
-	Status            string
-	TargetAgent       string
-	Subject           string
-	PayloadJson       string
-	TargetFingerprint string
-	Channel           string
-	ThreadID          string
-	ExternalRef       string
-	RequestID         string
-	CreatedAt         string
-	UpdatedAt         string
+	ID                 string
+	Kind               string
+	Status             string
+	TargetAgent        string
+	Subject            string
+	PayloadJson        string
+	TargetFingerprint  string
+	Channel            string
+	ThreadID           string
+	ExternalRef        string
+	RequestID          string
+	PolicyVersion      string
+	MandateBasisJson   string
+	PausedAt           string
+	PauseAccumulatedMs int64
+	ExpiresAt          string
+	CreatedAt          string
+	UpdatedAt          string
 }
 
 func (q *Queries) CreateApproval(ctx context.Context, arg CreateApprovalParams) error {
@@ -45,6 +52,11 @@ func (q *Queries) CreateApproval(ctx context.Context, arg CreateApprovalParams) 
 		arg.ThreadID,
 		arg.ExternalRef,
 		arg.RequestID,
+		arg.PolicyVersion,
+		arg.MandateBasisJson,
+		arg.PausedAt,
+		arg.PauseAccumulatedMs,
+		arg.ExpiresAt,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -66,7 +78,8 @@ func (q *Queries) GetAlertCooldownLastSent(ctx context.Context, alertKey string)
 
 const getApproval = `-- name: GetApproval :one
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 WHERE id = $1
 `
@@ -90,6 +103,11 @@ func (q *Queries) GetApproval(ctx context.Context, id string) (Approval, error) 
 		&i.RequestID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PolicyVersion,
+		&i.MandateBasisJson,
+		&i.PausedAt,
+		&i.PauseAccumulatedMs,
+		&i.ExpiresAt,
 	)
 	return i, err
 }
@@ -123,7 +141,8 @@ func (q *Queries) ListApprovalIDs(ctx context.Context) ([]string, error) {
 
 const listApprovals = `-- name: ListApprovals :many
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 ORDER BY created_at DESC, id DESC
 LIMIT $1
@@ -154,6 +173,11 @@ func (q *Queries) ListApprovals(ctx context.Context, limit int32) ([]Approval, e
 			&i.RequestID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.PolicyVersion,
+			&i.MandateBasisJson,
+			&i.PausedAt,
+			&i.PauseAccumulatedMs,
+			&i.ExpiresAt,
 		); err != nil {
 			return nil, err
 		}
@@ -170,7 +194,8 @@ func (q *Queries) ListApprovals(ctx context.Context, limit int32) ([]Approval, e
 
 const listApprovalsByStatus = `-- name: ListApprovalsByStatus :many
 SELECT id, kind, status, target_agent, subject, payload_json, target_fingerprint,
-       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at
+       channel, thread_id, external_ref, decided_by, decided_at, request_id, created_at, updated_at,
+       policy_version, mandate_basis_json, paused_at, pause_accumulated_ms, expires_at
 FROM approvals
 WHERE status = $1
 ORDER BY created_at DESC, id DESC
@@ -207,6 +232,11 @@ func (q *Queries) ListApprovalsByStatus(ctx context.Context, arg ListApprovalsBy
 			&i.RequestID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.PolicyVersion,
+			&i.MandateBasisJson,
+			&i.PausedAt,
+			&i.PauseAccumulatedMs,
+			&i.ExpiresAt,
 		); err != nil {
 			return nil, err
 		}

@@ -86,6 +86,18 @@ func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject
 		targetAgent = guard.NonEmpty(e.cfg.Roles.Coordinator, e.cfg.Roles.Default)
 	}
 	effKind := guard.NonEmpty(kind, defaultApprovalKind)
+	var gate store.GateState
+	if e.store != nil {
+		gate, _ = e.store.GetGateState(ctx)
+	}
+	if payload.Metadata == nil {
+		payload.Metadata = make(map[string]string, 1)
+	}
+	polVer, basisJSON, _ := e.CaptureMandateBasis(ctx, targetAgent, gate, payload.Metadata["actor_id"], channel, threadID, payload.Metadata)
+	if strings.TrimSpace(payload.Metadata[MetaKeyPolicyVersion]) == "" && polVer != "" {
+		payload.Metadata[MetaKeyPolicyVersion] = polVer
+	}
+	expiresAt := resolveDeadlineTimestamp(e.now(), payload.Metadata, MetaKeyApprovalExpiresAt, MetaKeyApprovalTTL)
 	fp := ComputeTargetFingerprint(effKind, targetAgent, payload)
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
@@ -100,6 +112,9 @@ func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject
 		Channel:           channel,
 		ThreadID:          threadID,
 		RequestID:         reqID,
+		PolicyVersion:     polVer,
+		MandateBasisJSON:  basisJSON,
+		ExpiresAt:         expiresAt,
 	})
 	if err != nil {
 		return store.Approval{}, err
@@ -151,6 +166,22 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		)
 	}
 	if current.Status == store.ApprovalPending {
+		if strings.TrimSpace(current.ExpiresAt) != "" {
+			var gsPaused bool
+			if e.store != nil {
+				if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+					gsPaused = gs.Paused
+				}
+			}
+			if !gsPaused {
+				if expAt, expErr := store.ParseTimestampFlexible(current.ExpiresAt); expErr == nil && !expAt.After(e.now()) {
+					_, _, _ = e.store.TransitionApproval(ctx, current.ID, store.ApprovalExpired, "system")
+					e.recordAudit(ctx, act.ActorID, "approval.expired", current.ID, store.ApprovalExpired,
+						fmt.Sprintf("expired at %s", current.ExpiresAt), time.Since(start).Milliseconds())
+					return sdk.ActionOutcome{}, errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("approval %s expired at %s", current.ID, current.ExpiresAt))
+				}
+			}
+		}
 		if targetStatus == store.ApprovalApproved && action != actionConvertDraftToTask {
 			if err := e.verifyApprovalExecutionAllowed(ctx, current, act.ActorID, start); err != nil {
 				return sdk.ActionOutcome{}, err
@@ -374,8 +405,8 @@ func (e *Engine) verifyApprovalExecutionAllowed(ctx context.Context, apr store.A
 		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 		recordedFP := strings.TrimSpace(payload.Metadata[guard.MetaKeyMandateFingerprint])
 		inCfg := false
-		if e.cfg != nil {
-			_, inCfg = guard.LookupAgentConfigCaseInsensitive(e.cfg.Agents, apr.TargetAgent)
+		if cfg := e.currentConfig(); cfg != nil {
+			_, inCfg = guard.LookupAgentConfigCaseInsensitive(cfg.Agents, apr.TargetAgent)
 		}
 		if recordedFP != "" || inCfg {
 			if mRes, mErr := e.router.VerifyPreSendMandate(apr.TargetAgent, gs, recordedFP, false); mErr != nil {
@@ -532,6 +563,11 @@ func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approv
 	if err != nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		return sdk.ActionOutcome{}, err
+	}
+	if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+		if updatedTask, snapErr := e.attachTaskMandateSnapshot(ctx, task.ID, agent, gs, act.ActorID, apr.Channel, apr.ThreadID, payload.Metadata); snapErr == nil && updatedTask.ID != "" {
+			task = updatedTask
+		}
 	}
 
 	promptParts := []string{fmt.Sprintf("[Converted from draft %s]", apr.ID)}

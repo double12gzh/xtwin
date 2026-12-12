@@ -52,6 +52,9 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.tools))
 	runner.Register(scheduler.NewDeferredReplayerJob(deps.cfg, deps.store, deps.host, sink))
 	runner.Register(scheduler.NewDataRetentionPrunerJob(deps.cfg, deps.store))
+	if dlSt, ok := deps.store.(store.DeadlineExpiryStore); ok {
+		runner.Register(scheduler.NewDeadlineExpiryJob(deps.cfg, dlSt))
+	}
 	runner.Register(scheduler.NewKBVaultSyncJob(deps.cfg, deps.store))
 
 	radarJob := scheduler.NewRadarAutoResolveJob(deps.cfg, deps.store, deps.host.Channels())
@@ -76,7 +79,9 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	if eng != nil {
 		slaEval = eng
 	}
-	runner.Register(scheduler.NewTaskSLAReminderJob(deps.cfg, slaEval))
+	slaJob := scheduler.NewTaskSLAReminderJob(deps.cfg, slaEval)
+	slaJob.SetGateStore(deps.store)
+	runner.Register(slaJob)
 	registerConfiguredCronJobs(runner, deps.cfg, sink)
 
 	runner.RegisterHostJobs(deps.host)

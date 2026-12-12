@@ -65,6 +65,9 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	t.Run("thread_subscriptions_lifecycle_and_stop", func(t *testing.T) {
 		testThreadSubscriptionsConformance(ctx, t, repo)
 	})
+	t.Run("mandate_snapshot_and_pause_deadline_shift", func(t *testing.T) {
+		testMandateSnapshotAndPauseConformance(ctx, t, repo)
+	})
 	if ftsRepo, ok := repo.(store.TaskAuditSearchStore); ok {
 		t.Run("tasks_and_audit_fts_search", func(t *testing.T) {
 			testTasksAndAuditFTSConformance(ctx, t, repo, ftsRepo)
@@ -1559,4 +1562,75 @@ func testThreadSubscriptionsConformance(ctx context.Context, t *testing.T, repo 
 		}(i)
 	}
 	wg.Wait()
+}
+
+func testMandateSnapshotAndPauseConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+	pauseRepo, ok := repo.(store.PauseLifecycleStore)
+	if !ok {
+		return
+	}
+	expRepo, hasExp := repo.(store.DeadlineExpiryStore)
+
+	const polConf1 = "pol-conf1"
+	base := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+	task, err := repo.CreateTask(ctx, "Conformance mandate task", "coder", store.TaskStatusInProgress, "feishu", "ext-conf-1", "req-conf-mp")
+	if err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+	dl := store.FormatTimestampFlexible(base.Add(10 * time.Minute))
+	task, err = repo.UpdateTask(ctx, task.ID, store.TaskPatch{
+		PolicyVersion:    polConf1,
+		MandateBasisJSON: `{"policy_version":"` + polConf1 + `","actor_id":"alice"}`,
+		DeadlineAt:       &dl,
+	})
+	if err != nil || task.PolicyVersion != polConf1 || task.DeadlineAt != dl {
+		t.Fatalf("UpdateTask mandate snapshot failed: %+v err=%v", task, err)
+	}
+	// Immutable snapshot cannot be overwritten.
+	task2, err := repo.UpdateTask(ctx, task.ID, store.TaskPatch{
+		PolicyVersion:    "pol-conf2",
+		MandateBasisJSON: `{"policy_version":"pol-conf2"}`,
+	})
+	if err != nil || task2.PolicyVersion != polConf1 {
+		t.Fatalf("expected immutable policy_version preserved, got %+v err=%v", task2, err)
+	}
+
+	apr, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:             store.ApprovalKindTaskDispatch,
+		TargetAgent:      "coder",
+		Subject:          "Conformance approval",
+		PayloadJSON:      `{"task_id":"` + task.ID + `","prompt":"check"}`,
+		PolicyVersion:    polConf1,
+		MandateBasisJSON: `{"policy_version":"` + polConf1 + `"}`,
+		ExpiresAt:        dl,
+	})
+	if err != nil || apr.PolicyVersion != polConf1 || apr.ExpiresAt != dl {
+		t.Fatalf("CreateApproval mandate snapshot failed: %+v err=%v", apr, err)
+	}
+
+	if _, err := pauseRepo.SetPausedAt(ctx, true, "tester", base.Add(2*time.Minute)); err != nil {
+		t.Fatalf("SetPausedAt(true) failed: %v", err)
+	}
+	if hasExp {
+		if n, err := expRepo.ExpireOverdueTasks(ctx, base.Add(20*time.Minute)); err != nil || n != 0 {
+			t.Fatalf("expected 0 expired tasks while paused, got %d err=%v", n, err)
+		}
+		if n, err := expRepo.ExpireOverdueApprovals(ctx, base.Add(20*time.Minute)); err != nil || n != 0 {
+			t.Fatalf("expected 0 expired approvals while paused, got %d err=%v", n, err)
+		}
+	}
+	if _, err := pauseRepo.SetPausedAt(ctx, false, "tester", base.Add(7*time.Minute)); err != nil {
+		t.Fatalf("SetPausedAt(false) failed: %v", err)
+	}
+
+	wantShifted := store.FormatTimestampFlexible(base.Add(15 * time.Minute))
+	gotTask, err := repo.GetTask(ctx, task.ID)
+	if err != nil || gotTask.DeadlineAt != wantShifted || gotTask.PauseAccumulatedMS != 300000 {
+		t.Fatalf("unexpected task after resume shift: %+v err=%v", gotTask, err)
+	}
+	gotApr, err := repo.GetApproval(ctx, apr.ID)
+	if err != nil || gotApr.ExpiresAt != wantShifted || gotApr.PauseAccumulatedMS != 300000 {
+		t.Fatalf("unexpected approval after resume shift: %+v err=%v", gotApr, err)
+	}
 }

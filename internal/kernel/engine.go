@@ -106,6 +106,9 @@ type Engine struct {
 	tools          toolDeps
 	metrics        metricsState
 	contextNotes   contextOnlyNotesState
+	clockMu        sync.RWMutex
+	nowFunc        func() time.Time
+	mandateState   mandateRuntimeState
 }
 
 // NewEngine creates an Engine wired with workspace config, persistence store, and plugin host.

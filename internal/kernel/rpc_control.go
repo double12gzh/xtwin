@@ -27,19 +27,21 @@ const (
 )
 
 type activeRunEntry struct {
-	id         uint64
-	channel    string
-	threadID   string
-	topicRoot  string
-	agentName  string
-	actorID    string
-	sessionKey string
-	executor   string
-	caps       sdk.ExecutorCapabilities
-	steerable  sdk.SteerableExecutor
-	cancel     context.CancelFunc
-	doneCh     chan struct{}
-	startedAt  time.Time
+	id            uint64
+	taskID        string
+	policyVersion string
+	channel       string
+	threadID      string
+	topicRoot     string
+	agentName     string
+	actorID       string
+	sessionKey    string
+	executor      string
+	caps          sdk.ExecutorCapabilities
+	steerable     sdk.SteerableExecutor
+	cancel        context.CancelFunc
+	doneCh        chan struct{}
+	startedAt     time.Time
 }
 
 type activeRunsState struct {
@@ -151,18 +153,20 @@ func (e *Engine) registerActiveRun(
 	}
 
 	entry := &activeRunEntry{
-		channel:    strings.TrimSpace(ev.Channel),
-		threadID:   strings.TrimSpace(ev.ThreadID),
-		topicRoot:  resolveEventTopicRoot(ev),
-		agentName:  strings.TrimSpace(agentName),
-		actorID:    strings.TrimSpace(ev.ActorID),
-		sessionKey: sessionKey,
-		executor:   execImpl.Name(),
-		caps:       caps,
-		steerable:  steerable,
-		cancel:     cancel,
-		doneCh:     make(chan struct{}),
-		startedAt:  time.Now(),
+		taskID:        strings.TrimSpace(req.Metadata["task_id"]),
+		policyVersion: strings.TrimSpace(req.Metadata[MetaKeyPolicyVersion]),
+		channel:       strings.TrimSpace(ev.Channel),
+		threadID:      strings.TrimSpace(ev.ThreadID),
+		topicRoot:     resolveEventTopicRoot(ev),
+		agentName:     strings.TrimSpace(agentName),
+		actorID:       strings.TrimSpace(ev.ActorID),
+		sessionKey:    sessionKey,
+		executor:      execImpl.Name(),
+		caps:          caps,
+		steerable:     steerable,
+		cancel:        cancel,
+		doneCh:        make(chan struct{}),
+		startedAt:     time.Now(),
 	}
 
 	st.mu.Lock()
@@ -208,6 +212,20 @@ func (e *Engine) findMatchingActiveRuns(channel, threadID, agentFilter string) [
 		matched = append(matched, run)
 	}
 	return matched
+}
+
+func (e *Engine) allActiveRuns() []*activeRunEntry {
+	if e == nil {
+		return nil
+	}
+	st := getActiveRunsState(e)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]*activeRunEntry, 0, len(st.runs))
+	for _, run := range st.runs {
+		out = append(out, run)
+	}
+	return out
 }
 
 func (e *Engine) findSteerableRunForEvent(ev sdk.Event, agentName string, strictAgent bool) *activeRunEntry {

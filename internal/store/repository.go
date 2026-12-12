@@ -25,19 +25,24 @@ type GateStore interface {
 
 // TaskPatch specifies optional non-empty metadata fields to update on an existing task.
 type TaskPatch struct {
-	AgentName     string
-	Status        string
-	Repo          string
-	PRNumber      int
-	PRURL         string
-	Worktree      string
-	SourceRef     string
-	ExternalID    string
-	HopCount      *int
-	CoderAgent    string
-	ReviewedBy    string
-	ReviewSHA     string
-	ReviewVerdict string
+	AgentName          string
+	Status             string
+	Repo               string
+	PRNumber           int
+	PRURL              string
+	Worktree           string
+	SourceRef          string
+	ExternalID         string
+	HopCount           *int
+	CoderAgent         string
+	ReviewedBy         string
+	ReviewSHA          string
+	ReviewVerdict      string
+	PolicyVersion      string
+	MandateBasisJSON   string
+	PausedAt           *string
+	PauseAccumulatedMS *int64
+	DeadlineAt         *string
 }
 
 // TaskHandoffRequest specifies parameters for an atomic multi-agent task handoff.
@@ -299,6 +304,19 @@ type TaskReviewStore interface {
 	ListTaskReviews(ctx context.Context, taskID string, limit int) ([]TaskReview, error)
 }
 
+// PauseLifecycleStore is an optional capability implemented by stores that record
+// pause timestamps and shift active task, approval, and scheduled deadlines upon resume.
+type PauseLifecycleStore interface {
+	SetPausedAt(ctx context.Context, paused bool, actor string, at time.Time) (GateState, error)
+}
+
+// DeadlineExpiryStore is an optional capability implemented by stores supporting
+// deterministic expiry scanning for tasks and approvals with deadlines.
+type DeadlineExpiryStore interface {
+	ExpireOverdueTasks(ctx context.Context, now time.Time) (int64, error)
+	ExpireOverdueApprovals(ctx context.Context, now time.Time) (int64, error)
+}
+
 // TaskSearchMatch pairs a matched Task with its relevance score (BM25 on SQLite, ts_rank_cd on PostgreSQL).
 type TaskSearchMatch struct {
 	Task  Task    `json:"task"`
@@ -377,4 +395,6 @@ var (
 	_ LocalBackupable      = (*Store)(nil)
 	_ TaskReviewStore      = (*Store)(nil)
 	_ TaskAuditSearchStore = (*Store)(nil)
+	_ PauseLifecycleStore  = (*Store)(nil)
+	_ DeadlineExpiryStore  = (*Store)(nil)
 )

@@ -153,10 +153,17 @@ func (j *ScheduledActionsJob) Name() string { return "scheduled_actions" }
 // Interval returns the polling period for due scheduled actions and post-checks.
 func (j *ScheduledActionsJob) Interval() time.Duration { return j.interval }
 
+// IsExpiryCheckJob reports that ScheduledActionsJob performs overdue expiry checks and must be
+// exempted while the workspace gate is paused.
+func (j *ScheduledActionsJob) IsExpiryCheckJob() bool { return true }
+
 // Run expires overdue scheduled actions, claims due unexpired actions, and evaluates due delayed post-checks.
 func (j *ScheduledActionsJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
 	if j == nil || j.store == nil {
 		return sdk.JobResult{Summary: "scheduled_actions store not configured"}, nil
+	}
+	if isWorkspacePaused(ctx, j.store) {
+		return sdk.JobResult{Summary: "skipped expiry and dispatch: workspace is paused"}, nil
 	}
 	now := time.Now().UTC()
 	if j.nowFunc != nil {

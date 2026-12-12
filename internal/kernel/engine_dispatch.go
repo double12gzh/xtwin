@@ -297,11 +297,26 @@ func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (
 	subRes := e.resolveThreadSubscription(ctx, ev, meta)
 	switch subRes.Kind {
 	case intake.SubscriptionMatchOwner:
-		p.subscription = &subRes
-		p.skipAdmissionNoise = true
-		meta[intake.MetaKeySubscribedFollowup] = guard.MetaFlagTrue
-		meta[intake.MetaKeySubscribedTaskID] = subRes.Subscription.TaskID
-		meta[intake.MetaKeySubscriptionRole] = store.ThreadSubscriptionRoleOwner
+		allowResume := true
+		if subRes.HasTask && !intake.IsActiveSubscriptionTaskStatus(subRes.Task.Status) {
+			reval := e.RevalidateMandate(ctx, subRes.Task, ev)
+			if !reval.Valid {
+				allowResume = false
+				meta["mandate_revalidation_rejected"] = guard.MetaFlagTrue
+				if reval.ReasonCode != "" {
+					meta["mandate_revalidation_reason"] = reval.ReasonCode
+				}
+				e.recordAudit(ctx, ev.ActorID, "mandate.revalidate_rejected", subRes.Task.ID, "rejected",
+					fmt.Sprintf("reason=%s %s", guard.NonEmpty(reval.ReasonCode, "invalid"), logger.RedactSecrets(reval.Reason)), 0)
+			}
+		}
+		if allowResume {
+			p.subscription = &subRes
+			p.skipAdmissionNoise = true
+			meta[intake.MetaKeySubscribedFollowup] = guard.MetaFlagTrue
+			meta[intake.MetaKeySubscribedTaskID] = subRes.Subscription.TaskID
+			meta[intake.MetaKeySubscriptionRole] = store.ThreadSubscriptionRoleOwner
+		}
 	case intake.SubscriptionMatchContextOnly:
 		p.subscription = &subRes
 	}
@@ -469,9 +484,12 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 			meta["followup_external_id"] = p.subscription.Task.ExternalID
 			autoAttachedFollowup = true
 		} else if strings.TrimSpace(meta["task_id"]) == "" && strings.TrimSpace(p.subscription.Subscription.TaskID) != "" {
-			meta["task_id"] = p.subscription.Subscription.TaskID
 			if p.subscription.HasTask {
-				e.reopenEndedTaskForOwnerSubscription(ctx, p.subscription.Task)
+				if e.reopenEndedTaskForOwnerSubscription(ctx, p.subscription.Task, ev) {
+					meta["task_id"] = p.subscription.Subscription.TaskID
+				}
+			} else {
+				meta["task_id"] = p.subscription.Subscription.TaskID
 			}
 		}
 	}
@@ -664,6 +682,11 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 					zap.String("error", logger.RedactSecrets(bindErr.Error())),
 				)
 			}
+		}
+	}
+	if e.store != nil && strings.TrimSpace(meta["task_id"]) != "" {
+		if updatedTask, snapErr := e.attachTaskMandateSnapshot(ctx, meta["task_id"], route.AgentName, p.gate, ev.ActorID, ev.Channel, ev.ThreadID, meta); snapErr == nil && updatedTask.PolicyVersion != "" {
+			meta[MetaKeyPolicyVersion] = updatedTask.PolicyVersion
 		}
 	}
 

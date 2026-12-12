@@ -77,10 +77,13 @@ const (
 	JobDeferredReplayer = "deferred_replayer"
 	// JobDataRetentionPruner is the registered name of the reliability data retention pruner job.
 	JobDataRetentionPruner = "data_retention_pruner"
+	// JobDeadlineExpiry is the registered name of the task & approval deadline expiry job.
+	JobDeadlineExpiry = "deadline_expiry"
 
 	defaultRetentionDays       = 30
 	defaultDeferredBatchLimit  = 200
 	defaultDeferredReplayEvery = 2 * time.Minute
+	defaultDeadlineExpiryEvery = 1 * time.Minute
 	// Keep <= 60m so sync_cursors["job:data_retention_pruner"] does not trip doctor's >60m freshness check.
 	defaultRetentionPruneEvery = 30 * time.Minute
 )
@@ -292,8 +295,15 @@ func (j *DataRetentionPrunerJob) Name() string { return JobDataRetentionPruner }
 // Interval returns the polling period (<= 60m to preserve sync_freshness).
 func (j *DataRetentionPrunerJob) Interval() time.Duration { return j.interval }
 
+// IsExpiryCheckJob reports that DataRetentionPrunerJob performs TTL expiry pruning and must be
+// exempted while the workspace gate is paused.
+func (j *DataRetentionPrunerJob) IsExpiryCheckJob() bool { return true }
+
 // Run prunes expired dedup keys, expired deferred events, and aged terminal effects.
 func (j *DataRetentionPrunerJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if isWorkspacePaused(ctx, j.store) {
+		return sdk.JobResult{Summary: "skipped expiry pruning: workspace is paused"}, nil
+	}
 	retentionDays := defaultRetentionDays
 	if j.cfg != nil && j.cfg.Outbox.RetentionDays > 0 {
 		retentionDays = j.cfg.Outbox.RetentionDays
@@ -387,4 +397,88 @@ func pruneExpiredResourceFiles(dataDir string, olderThan time.Duration, now time
 		}
 	}
 	return deleted
+}
+
+// DeadlineExpiryJob scans active tasks and pending approvals with explicit deadlines and
+// transitions overdue items to `expired` when the workspace is not paused.
+type DeadlineExpiryJob struct {
+	cfg      *config.Config
+	store    store.DeadlineExpiryStore
+	interval time.Duration
+	nowFunc  func() time.Time
+}
+
+// NewDeadlineExpiryJob builds the 0-Token task & approval deadline expiry background job.
+func NewDeadlineExpiryJob(cfg *config.Config, st store.DeadlineExpiryStore) *DeadlineExpiryJob {
+	if store.IsNil(st) {
+		st = nil
+	}
+	return &DeadlineExpiryJob{
+		cfg:      cfg,
+		store:    st,
+		interval: defaultDeadlineExpiryEvery,
+		nowFunc:  func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetNowFunc overrides the reference clock used by DeadlineExpiryJob (for deterministic tests).
+func (j *DeadlineExpiryJob) SetNowFunc(fn func() time.Time) {
+	if j == nil {
+		return
+	}
+	j.nowFunc = fn
+}
+
+// Name returns "deadline_expiry".
+func (j *DeadlineExpiryJob) Name() string { return JobDeadlineExpiry }
+
+// Interval returns the polling period.
+func (j *DeadlineExpiryJob) Interval() time.Duration { return j.interval }
+
+// IsExpiryCheckJob reports that DeadlineExpiryJob must be exempted while the workspace is paused.
+func (j *DeadlineExpiryJob) IsExpiryCheckJob() bool { return true }
+
+// Run expires overdue unpaused task and approval deadlines unless the workspace is paused.
+func (j *DeadlineExpiryJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult, error) {
+	if j == nil || j.store == nil {
+		return sdk.JobResult{Summary: "deadline expiry store not configured"}, nil
+	}
+	if isWorkspacePaused(ctx, j.store) {
+		return sdk.JobResult{Summary: "skipped expiry checks: workspace is paused"}, nil
+	}
+	if dryRun {
+		return sdk.JobResult{
+			Summary: "dry-run: would expire overdue task and approval deadlines",
+		}, nil
+	}
+	now := time.Now().UTC()
+	if j.nowFunc != nil {
+		now = j.nowFunc().UTC()
+	}
+	expTasks, err := j.store.ExpireOverdueTasks(ctx, now)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	expApprovals, err := j.store.ExpireOverdueApprovals(ctx, now)
+	if err != nil {
+		return sdk.JobResult{}, err
+	}
+	changed := int(expTasks + expApprovals)
+	if changed > 0 {
+		if auditSt, ok := j.store.(store.AuditStore); ok {
+			_ = auditSt.RecordAudit(ctx, store.AuditEntry{
+				RequestID: logger.RequestIDFromContext(ctx),
+				Actor:     "scheduler",
+				Action:    "deadline.expire",
+				Target:    "deadlines",
+				Status:    "expired",
+				Summary:   fmt.Sprintf("expired %d task(s) and %d approval(s)", expTasks, expApprovals),
+			})
+		}
+	}
+	return sdk.JobResult{
+		Checked: changed,
+		Changed: changed,
+		Summary: fmt.Sprintf("expired %d task(s) and %d approval(s)", expTasks, expApprovals),
+	}, nil
 }

@@ -145,6 +145,16 @@ func (e *Engine) persistAsyncDispatchTask(
 		}
 	}
 
+	if task.ID != "" {
+		var gate store.GateState
+		if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+			gate = gs
+		}
+		if snapped, snapErr := e.attachTaskMandateSnapshot(ctx, task.ID, effAgent, gate, ev.ActorID, ev.Channel, ev.ThreadID, meta); snapErr == nil && snapped.ID != "" {
+			task = snapped
+		}
+	}
+
 	_, sourceKind := isRadarInterceptSource(ev)
 	if sourceKind == "" && meta != nil {
 		sourceKind = strings.TrimSpace(meta["source_kind"])
@@ -271,7 +281,7 @@ func (e *Engine) lookupAsyncTask(ctx context.Context, taskID, externalID string)
 
 func isTerminalTaskStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case store.TaskStatusClosed, store.TaskStatusMerged, store.ScheduledActionStatusCancelled, "canceled", taskStatusDone, store.ScheduledActionStatusFailed:
+	case store.TaskStatusClosed, store.TaskStatusMerged, store.TaskStatusExpired, store.ScheduledActionStatusCancelled, "canceled", taskStatusDone, store.ScheduledActionStatusFailed:
 		return true
 	default:
 		return false
@@ -462,8 +472,8 @@ func (e *Engine) ingestTrackerReport(
 				agentName = canonical
 				break
 			}
-		} else if e.cfg != nil {
-			if canonical, _, ok := guard.LookupAgentConfigNamedCaseInsensitive(e.cfg.Agents, trimmed); ok {
+		} else if cfg := e.currentConfig(); cfg != nil {
+			if canonical, _, ok := guard.LookupAgentConfigNamedCaseInsensitive(cfg.Agents, trimmed); ok {
 				agentName = canonical
 				break
 			}
@@ -471,8 +481,8 @@ func (e *Engine) ingestTrackerReport(
 	}
 	if agentName == "" {
 		defaultAgent := defaultFallbackAgent
-		if e.cfg != nil {
-			defaultAgent = guard.NonEmpty(e.cfg.Roles.Default, defaultFallbackAgent)
+		if cfg := e.currentConfig(); cfg != nil {
+			defaultAgent = guard.NonEmpty(cfg.Roles.Default, defaultFallbackAgent)
 		}
 		agentName = strings.TrimSpace(guard.NonEmpty(asyncCtx.AgentName, guard.NonEmpty(task.AgentName, guard.NonEmpty(ev.Metadata["agent_name"], guard.NonEmpty(report.AgentName, defaultAgent)))))
 	}

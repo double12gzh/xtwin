@@ -592,6 +592,9 @@ func (r *RadarService) EvaluateTaskSLAAlerts(
 	if r == nil || r.deps.Store == nil {
 		return guard.SLAEvalResult{}, nil
 	}
+	if gs, gsErr := r.deps.Store.GetGateState(ctx); gsErr == nil && gs.Paused {
+		return guard.SLAEvalResult{}, nil
+	}
 	tasks, err := r.deps.Store.ListTasks(ctx, 200)
 	if err != nil {
 		return guard.SLAEvalResult{}, err
