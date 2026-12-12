@@ -107,6 +107,11 @@ func TestEngineReloadRuntimeConcurrencyRace(t *testing.T) {
 		stop    atomic.Bool
 		counter atomic.Int64
 	)
+	stopWorkers := sync.OnceFunc(func() {
+		stop.Store(true)
+		wg.Wait()
+	})
+	defer stopWorkers()
 
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
@@ -184,8 +189,7 @@ func TestEngineReloadRuntimeConcurrencyRace(t *testing.T) {
 		t.Fatalf("final ReloadRuntimeWithSouls failed: %v", rErr)
 	}
 
-	stop.Store(true)
-	wg.Wait()
+	stopWorkers()
 
 	finalRes, err := eng.HandleEvent(ctx, sdk.Event{
 		ID:       "kr-final-ask",

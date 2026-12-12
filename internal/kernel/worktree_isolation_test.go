@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
@@ -42,29 +43,37 @@ func (w *wtCaptureExecutor) Execute(_ context.Context, req sdk.DispatchRequest) 
 	return sdk.DispatchResult{Executor: "wt-exec", AgentName: req.AgentName, Output: "cwd=" + req.CWD}, nil
 }
 
+const worktreeTestGitTimeout = 15 * time.Second
+
+func runCleanGitForTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), worktreeTestGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- controlled test git command
+	cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func initCleanGitRepoForTest(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	runGit := func(args ...string) {
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-		cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
-		}
-	}
-	runGit("init", "-b", "main")
+	runCleanGitForTest(t, dir, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "main.go")
-	runGit("commit", "-m", "initial commit")
+	runCleanGitForTest(t, dir, "add", "main.go")
+	runCleanGitForTest(t, dir, "commit", "-m", "initial commit")
 }
 
 func TestAgentIsolateWorktreeCreatesConfinedBranchRecordsTaskAndSanitizesGit(t *testing.T) {
@@ -119,13 +128,7 @@ func TestAgentIsolateWorktreeCreatesConfinedBranchRecordsTaskAndSanitizesGit(t *
 	if _, statErr := os.Stat(filepath.Join(wt1, "main.go")); statErr != nil {
 		t.Fatalf("expected isolated worktree to contain checked-out main.go: %v", statErr)
 	}
-	branchCmd := exec.Command("git", "-C", wt1, "rev-parse", "--abbrev-ref", "HEAD")
-	branchCmd.Env = gitutil.CleanGitEnv(os.Environ())
-	branchOut, branchErr := branchCmd.CombinedOutput()
-	if branchErr != nil {
-		t.Fatalf("git rev-parse branch failed: %v (%s)", branchErr, string(branchOut))
-	}
-	wtBranch := strings.TrimSpace(string(branchOut))
+	wtBranch := runCleanGitForTest(t, wt1, "rev-parse", "--abbrev-ref", "HEAD")
 	if strings.HasPrefix(wtBranch, "xtwin/") || len(strings.Split(wtBranch, "/")) != 3 {
 		t.Fatalf("expected compliant 3-segment branch name (never xtwin/<seg>), got %q", wtBranch)
 	}
@@ -227,11 +230,7 @@ func TestAgentIsolateWorktreeRejectsSymlinkAndReusesPreExistingBranch(t *testing
 		t.Fatal(err)
 	}
 	recoverBranch := BuildWorktreeBranchName(config.RepoConfig{DefaultBranch: "main", BranchPrefix: "agent"}, taskRecover.ID, "retry task after crash")
-	branchCmd := exec.Command("git", "-C", repoDir, "branch", recoverBranch, "HEAD")
-	branchCmd.Env = gitutil.CleanGitEnv(os.Environ())
-	if out, bErr := branchCmd.CombinedOutput(); bErr != nil {
-		t.Fatalf("git branch setup failed: %v (%s)", bErr, string(out))
-	}
+	runCleanGitForTest(t, repoDir, "branch", recoverBranch, "HEAD")
 	if _, recErr := eng.HandleEvent(ctx, sdk.Event{
 		ID:       "ev-wt-recover",
 		Channel:  "cli",
@@ -300,28 +299,14 @@ func TestAgentIsolateWorktreeBranchesFromConfiguredDefaultBranchAnd3Segments(t *
 	repoDir := filepath.Join(wsRoot, "repos", "billing-api")
 	initCleanGitRepoForTest(t, repoDir)
 
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
-		cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
-		}
-	}
-
 	// Create `develop` branch ahead of `main`, then keep base repo HEAD on `main`.
-	runGit("checkout", "-b", "develop")
+	runCleanGitForTest(t, repoDir, "checkout", "-b", "develop")
 	if err := os.WriteFile(filepath.Join(repoDir, "develop_only.txt"), []byte("from develop\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "develop_only.txt")
-	runGit("commit", "-m", "feat: develop base commit")
-	runGit("checkout", "main")
+	runCleanGitForTest(t, repoDir, "add", "develop_only.txt")
+	runCleanGitForTest(t, repoDir, "commit", "-m", "feat: develop base commit")
+	runCleanGitForTest(t, repoDir, "checkout", "main")
 
 	dataDir := filepath.Join(wsRoot, "data")
 	st, err := store.Open(ctx, dataDir, "T", config.GateAuto, "wt-exec")
@@ -372,13 +357,7 @@ func TestAgentIsolateWorktreeBranchesFromConfiguredDefaultBranchAnd3Segments(t *
 	if _, statErr := os.Stat(filepath.Join(wtDir, "develop_only.txt")); statErr != nil {
 		t.Fatalf("expected worktree to branch from configured default_branch 'develop', got statErr=%v", statErr)
 	}
-	bCmd := exec.Command("git", "-C", wtDir, "rev-parse", "--abbrev-ref", "HEAD")
-	bCmd.Env = gitutil.CleanGitEnv(os.Environ())
-	bOut, bErr := bCmd.CombinedOutput()
-	if bErr != nil {
-		t.Fatalf("git rev-parse failed: %v (%s)", bErr, string(bOut))
-	}
-	branchName := strings.TrimSpace(string(bOut))
+	branchName := runCleanGitForTest(t, wtDir, "rev-parse", "--abbrev-ref", "HEAD")
 	parts := strings.Split(branchName, "/")
 	if len(parts) != 3 || parts[0] != "bot" || parts[1] != "fix" || !strings.HasPrefix(parts[2], "XT-") {
 		t.Fatalf("expected compliant 3-segment branch bot/fix/XT-..., got %q", branchName)
@@ -542,29 +521,16 @@ func TestAgentIsolateWorktreeNormalizesMainCheckoutAcrossWorktrees(t *testing.T)
 	mainRepo := filepath.Join(wsRoot, "repos", "billing-api")
 	initCleanGitRepoForTest(t, mainRepo)
 
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", mainRepo}, args...)...)
-		cmd.Env = append(gitutil.CleanGitEnv(os.Environ()),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
-		}
-	}
-	runGit("checkout", "-b", "develop")
+	runCleanGitForTest(t, mainRepo, "checkout", "-b", "develop")
 	if err := os.WriteFile(filepath.Join(mainRepo, "develop_only.txt"), []byte("from develop\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "develop_only.txt")
-	runGit("commit", "-m", "feat: develop base commit")
-	runGit("checkout", "main")
+	runCleanGitForTest(t, mainRepo, "add", "develop_only.txt")
+	runCleanGitForTest(t, mainRepo, "commit", "-m", "feat: develop base commit")
+	runCleanGitForTest(t, mainRepo, "checkout", "main")
 
 	linkedWT := filepath.Join(t.TempDir(), "existing-linked-wt")
-	runGit("worktree", "add", "-b", "feat/base-wt", linkedWT, "main")
+	runCleanGitForTest(t, mainRepo, "worktree", "add", "-b", "feat/base-wt", linkedWT, "main")
 
 	wantMainCheckout := gitutil.ResolveMainCheckout(ctx, mainRepo)
 	if gotWT := gitutil.ResolveMainCheckout(ctx, linkedWT); gotWT != wantMainCheckout {
