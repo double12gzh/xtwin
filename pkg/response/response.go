@@ -14,6 +14,33 @@ import (
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
 
+type rendererCtxKey struct{}
+
+// Renderer formats normalized CLI response payloads into an alternative presentation
+// (such as human-readable terminal tables) when attached to a command context.
+type Renderer interface {
+	RenderOK(w io.Writer, payload map[string]any) error
+	RenderJSON(w io.Writer, payload any) error
+	RenderFail(w io.Writer, payload map[string]any) error
+}
+
+// WithRenderer attaches an optional response Renderer to ctx.
+func WithRenderer(ctx context.Context, r Renderer) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rendererCtxKey{}, r)
+}
+
+// RendererFromContext returns the Renderer attached to ctx, or nil if unset.
+func RendererFromContext(ctx context.Context) Renderer {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(rendererCtxKey{}).(Renderer)
+	return r
+}
+
 // OK emits a successful JSON object to os.Stdout.
 func OK(ctx context.Context, fields map[string]any) error {
 	return WriteOK(ctx, os.Stdout, fields)
@@ -36,6 +63,9 @@ func WriteOK(ctx context.Context, w io.Writer, fields map[string]any) error {
 			out["request_id"] = reqID
 		}
 	}
+	if r := RendererFromContext(ctx); r != nil {
+		return r.RenderOK(w, out)
+	}
 	return writeIndentedJSON(w, out)
 }
 
@@ -57,7 +87,13 @@ func WriteJSON(ctx context.Context, w io.Writer, payload any) error {
 				out["code"] = errcode.OK.Code
 			}
 		}
+		if r := RendererFromContext(ctx); r != nil {
+			return r.RenderJSON(w, out)
+		}
 		return writeIndentedJSON(w, out)
+	}
+	if r := RendererFromContext(ctx); r != nil {
+		return r.RenderJSON(w, payload)
 	}
 	return writeIndentedJSON(w, payload)
 }
@@ -126,6 +162,9 @@ func WriteFail(ctx context.Context, w io.Writer, err error) error {
 	}
 	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
 		out["request_id"] = reqID
+	}
+	if r := RendererFromContext(ctx); r != nil {
+		return r.RenderFail(w, out)
 	}
 	return writeIndentedJSON(w, out)
 }
