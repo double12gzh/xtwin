@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/gitutil"
+	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -151,6 +152,16 @@ func (r *Runner) Register(j sdk.Job) {
 	r.mu.Lock()
 	r.jobs[name] = j
 	r.mu.Unlock()
+}
+
+// RegisterHostJobs registers all L2 and L3 jobs mounted on host onto the Runner.
+func (r *Runner) RegisterHostJobs(host *pluginhost.Host) {
+	if r == nil || host == nil {
+		return
+	}
+	for _, j := range host.Jobs() {
+		r.Register(j)
+	}
 }
 
 // RegisterCron validates and registers a 5-field timezone-aware cron job on Runner.

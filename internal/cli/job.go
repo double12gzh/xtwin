@@ -46,6 +46,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 
 	prJob := scheduler.NewForgePRReconcilerJob(deps.cfg, deps.store, trackers)
 	prJob.SetChannels(deps.host.Channels())
+	prJob.SetForgeResolver(deps.host.ResolveForge)
 	runner.Register(prJob)
 	runner.Register(scheduler.NewTrackerWatcherJob(deps.cfg, deps.store, watchables, sink))
 	runner.Register(scheduler.NewHealthWatchdogJob(deps.cfg, deps.store, deps.host, deps.tools))
@@ -78,6 +79,7 @@ func buildScheduler(deps *runtimeDeps, eng *kernel.Engine) *scheduler.Runner {
 	runner.Register(scheduler.NewTaskSLAReminderJob(deps.cfg, slaEval))
 	registerConfiguredCronJobs(runner, deps.cfg, sink)
 
+	runner.RegisterHostJobs(deps.host)
 	for _, customJob := range sdk.DefaultRegistry().Jobs() {
 		runner.Register(customJob)
 	}

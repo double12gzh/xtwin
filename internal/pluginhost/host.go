@@ -19,16 +19,17 @@ import (
 
 // PluginInfo summarizes one loaded plugin across L1, L2, and L3 tiers.
 type PluginInfo struct {
-	Name         string                    `json:"name"`
-	Version      string                    `json:"version"`
-	Kind         sdk.PluginKind            `json:"kind"`
-	Transport    sdk.PluginTransport       `json:"transport"`
-	Description  string                    `json:"description,omitempty"`
-	Source       string                    `json:"source"`
-	Hooks        []sdk.HookStage           `json:"hooks,omitempty"`
-	SHA256       string                    `json:"sha256,omitempty"`
-	AuditStatus  string                    `json:"audit_status,omitempty"`
-	Capabilities *sdk.ExecutorCapabilities `json:"capabilities,omitempty"`
+	Name                string                    `json:"name"`
+	Version             string                    `json:"version"`
+	Kind                sdk.PluginKind            `json:"kind"`
+	Transport           sdk.PluginTransport       `json:"transport"`
+	Description         string                    `json:"description,omitempty"`
+	Source              string                    `json:"source"`
+	Hooks               []sdk.HookStage           `json:"hooks,omitempty"`
+	SHA256              string                    `json:"sha256,omitempty"`
+	AuditStatus         string                    `json:"audit_status,omitempty"`
+	Capabilities        *sdk.ExecutorCapabilities `json:"capabilities,omitempty"`
+	ChannelCapabilities *sdk.ChannelCapabilities  `json:"channel_capabilities,omitempty"`
 }
 
 // Host manages unified discovery, invocation, and health probing across L1, L2, and L3 plugins.
@@ -38,6 +39,7 @@ type Host struct {
 	channels  map[string]sdk.Channel
 	trackers  map[string]sdk.Tracker
 	forges    map[string]sdk.Forge
+	jobs      map[string]sdk.Job
 	packs     []DeclarativePack
 	infos     []PluginInfo
 }
@@ -58,6 +60,7 @@ func LoadWithContext(ctx context.Context, cfg *config.Config, reg *sdk.Registry,
 		channels:  make(map[string]sdk.Channel),
 		trackers:  make(map[string]sdk.Tracker),
 		forges:    make(map[string]sdk.Forge),
+		jobs:      make(map[string]sdk.Job),
 	}
 
 	// 1. Register built-in zero-dependency executors.
@@ -89,6 +92,9 @@ func LoadWithContext(ctx context.Context, cfg *config.Config, reg *sdk.Registry,
 		}
 		for _, fg := range reg.Forges() {
 			h.MountForge(fg, "pkg/sdk")
+		}
+		for _, jb := range reg.Jobs() {
+			h.MountJob(jb, "pkg/sdk")
 		}
 	}
 
@@ -224,55 +230,13 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string, locked *Locked
 		if strings.TrimSpace(m.Endpoint) == "" {
 			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("webhook plugin %q missing endpoint", m.Name))
 		}
-		wp := newWebhookPlugin(m)
-		var execCaps *sdk.ExecutorCapabilities
-		if m.Kind == sdk.PluginKindHook {
-			h.hooks = append(h.hooks, wp)
-		} else if m.Kind == sdk.PluginKindExecutor {
-			h.executors[m.Name] = wp
-			caps := sdk.ResolveExecutorCapabilities(wp)
-			execCaps = &caps
-		}
-		h.infos = append(h.infos, PluginInfo{
-			Name:         m.Name,
-			Version:      m.Version,
-			Kind:         m.Kind,
-			Transport:    m.Transport,
-			Description:  m.Description,
-			Source:       m.SourcePath,
-			Hooks:        m.Hooks,
-			SHA256:       lockedSHA,
-			AuditStatus:  lockedAudit,
-			Capabilities: execCaps,
-		})
-		return nil
+		return h.mountL2Plugin(m, lockedSHA, lockedAudit, newWebhookPlugin(m))
 
 	case sdk.TransportStdio:
 		if len(m.Command) == 0 {
 			return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("stdio plugin %q missing command", m.Name))
 		}
-		sp := newStdioPlugin(m)
-		var execCaps *sdk.ExecutorCapabilities
-		if m.Kind == sdk.PluginKindHook {
-			h.hooks = append(h.hooks, sp)
-		} else if m.Kind == sdk.PluginKindExecutor {
-			h.executors[m.Name] = sp
-			caps := sdk.ResolveExecutorCapabilities(sp)
-			execCaps = &caps
-		}
-		h.infos = append(h.infos, PluginInfo{
-			Name:         m.Name,
-			Version:      m.Version,
-			Kind:         m.Kind,
-			Transport:    m.Transport,
-			Description:  m.Description,
-			Source:       m.SourcePath,
-			Hooks:        m.Hooks,
-			SHA256:       lockedSHA,
-			AuditStatus:  lockedAudit,
-			Capabilities: execCaps,
-		})
-		return nil
+		return h.mountL2Plugin(m, lockedSHA, lockedAudit, newStdioPlugin(m))
 
 	default:
 		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("unsupported plugin transport %q for %q", m.Transport, m.Name))
@@ -310,12 +274,14 @@ func (h *Host) MountChannel(ch sdk.Channel, source string) {
 		return
 	}
 	h.channels[key] = ch
+	caps := sdk.ResolveChannelCapabilities(ch)
 	h.upsertInfo(PluginInfo{
-		Name:      key,
-		Version:   source,
-		Kind:      sdk.PluginKindChannel,
-		Transport: sdk.TransportBuiltin,
-		Source:    source,
+		Name:                key,
+		Version:             source,
+		Kind:                sdk.PluginKindChannel,
+		Transport:           sdk.TransportBuiltin,
+		Source:              source,
+		ChannelCapabilities: &caps,
 	})
 }
 
@@ -357,6 +323,71 @@ func (h *Host) MountForge(fg sdk.Forge, source string) {
 	})
 }
 
+// MountJob registers a Job implementation on h.
+func (h *Host) MountJob(jb sdk.Job, source string) {
+	if jb == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(jb.Name()))
+	if key == "" {
+		return
+	}
+	h.jobs[key] = jb
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindJob,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+func (h *Host) mountL2Plugin(m sdk.PluginManifest, lockedSHA, lockedAudit string, client l2Client) error {
+	opts, err := resolveL2ManifestOptions(m)
+	if err != nil {
+		return err
+	}
+	var (
+		execCaps    *sdk.ExecutorCapabilities
+		channelCaps *sdk.ChannelCapabilities
+	)
+	switch m.Kind {
+	case sdk.PluginKindHook:
+		h.hooks = append(h.hooks, client)
+	case sdk.PluginKindExecutor:
+		h.executors[m.Name] = client
+		caps := sdk.ResolveExecutorCapabilities(client)
+		execCaps = &caps
+	case sdk.PluginKindChannel:
+		ch := newL2Channel(client, opts)
+		h.channels[m.Name] = ch
+		caps := sdk.ResolveChannelCapabilities(ch)
+		channelCaps = &caps
+	case sdk.PluginKindTracker:
+		h.trackers[m.Name] = newL2Tracker(client, opts)
+	case sdk.PluginKindForge:
+		h.forges[m.Name] = newL2Forge(client, opts)
+	case sdk.PluginKindJob:
+		h.jobs[m.Name] = newL2Job(client, opts)
+	default:
+		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("unsupported L2 plugin kind %q for %q", m.Kind, m.Name))
+	}
+	h.infos = append(h.infos, PluginInfo{
+		Name:                m.Name,
+		Version:             m.Version,
+		Kind:                m.Kind,
+		Transport:           m.Transport,
+		Description:         m.Description,
+		Source:              m.SourcePath,
+		Hooks:               m.Hooks,
+		SHA256:              lockedSHA,
+		AuditStatus:         lockedAudit,
+		Capabilities:        execCaps,
+		ChannelCapabilities: channelCaps,
+	})
+	return nil
+}
+
 func (h *Host) upsertInfo(info PluginInfo) {
 	for i := range h.infos {
 		if h.infos[i].Kind == info.Kind && h.infos[i].Name == info.Name {
@@ -391,6 +422,20 @@ func (h *Host) Trackers() []sdk.Tracker {
 	out := make([]sdk.Tracker, 0, len(names))
 	for _, name := range names {
 		out = append(out, h.trackers[name])
+	}
+	return out
+}
+
+// Jobs returns all mounted Jobs sorted by name.
+func (h *Host) Jobs() []sdk.Job {
+	names := make([]string, 0, len(h.jobs))
+	for name := range h.jobs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]sdk.Job, 0, len(names))
+	for _, name := range names {
+		out = append(out, h.jobs[name])
 	}
 	return out
 }
@@ -492,6 +537,18 @@ func (h *Host) HealthReports(ctx context.Context) []sdk.HealthReport {
 	sort.Strings(exNames)
 	for _, name := range exNames {
 		reports = append(reports, h.executors[name].Health(ctx))
+	}
+	jbNames := make([]string, 0, len(h.jobs))
+	for name := range h.jobs {
+		jbNames = append(jbNames, name)
+	}
+	sort.Strings(jbNames)
+	for _, name := range jbNames {
+		if hp, ok := h.jobs[name].(interface {
+			Health(context.Context) sdk.HealthReport
+		}); ok {
+			reports = append(reports, hp.Health(ctx))
+		}
 	}
 	return reports
 }

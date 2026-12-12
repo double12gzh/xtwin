@@ -1048,3 +1048,63 @@ func TestCronRunnerOverlapGuardAndAgentWakeup(t *testing.T) {
 		t.Fatalf("unexpected woken agent event: %+v", wokenEvents)
 	}
 }
+
+func TestSchedulerRunsL2JobPlugin(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	pluginsDir := filepath.Join(t.TempDir(), "plugins")
+	jobDir := filepath.Join(pluginsDir, "l2-sync-job")
+	if err := os.MkdirAll(jobDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"checked\":4,\"changed\":2,\"summary\":\"l2 sync completed\"}}\\n'\n"
+	if err := os.WriteFile(filepath.Join(jobDir, "job.sh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "api_version: xtwin.io/v1alpha1\nname: l2-sync-job\nversion: 0.1.0\nkind: job\ntransport: stdio\ncommand: [\"sh\", \"job.sh\"]\ninterval: 90s\n"
+	if err := os.WriteFile(filepath.Join(jobDir, "plugin.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := pluginhost.Load(&config.Config{
+		Workspace: config.WorkspaceConfig{PluginsDir: pluginsDir},
+	}, sdk.NewRegistry())
+	if err != nil {
+		t.Fatalf("pluginhost.Load failed: %v", err)
+	}
+
+	runner := NewRunner(st, nil, nil, time.Hour)
+	runner.RegisterHostJobs(host)
+
+	listed := runner.List()
+	if len(listed) != 1 || listed[0].Name != "l2-sync-job" || listed[0].Interval != "1m30s" {
+		t.Fatalf("expected l2-sync-job listed with 1m30s interval, got %+v", listed)
+	}
+
+	res, err := runner.RunOnce(ctx, "l2-sync-job", false)
+	if err != nil {
+		t.Fatalf("RunOnce(l2-sync-job) failed: %v", err)
+	}
+	if res.Checked != 4 || res.Changed != 2 || res.Summary != "l2 sync completed" {
+		t.Fatalf("unexpected L2 job result: %+v", res)
+	}
+	cursors, err := st.ListCursors(ctx)
+	if err != nil {
+		t.Fatalf("ListCursors failed: %v", err)
+	}
+	foundCursor := false
+	for _, cur := range cursors {
+		if cur.Key == "job:l2-sync-job" && cur.CursorTime != "" {
+			foundCursor = true
+			break
+		}
+	}
+	if !foundCursor {
+		t.Fatalf("expected sync cursor advanced for job:l2-sync-job, got %+v", cursors)
+	}
+}
