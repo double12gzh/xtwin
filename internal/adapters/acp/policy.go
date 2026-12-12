@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/double12gzh/xtwin/internal/adapters/executil"
 )
 
 const (
@@ -35,11 +37,11 @@ type permissionToolCall struct {
 }
 
 func (t permissionToolCall) resolvedID() string {
-	return firstNonEmpty(t.ToolCallID, t.ToolCallSnake)
+	return executil.FirstNonEmpty(t.ToolCallID, t.ToolCallSnake)
 }
 
 func (t permissionToolCall) resolvedName() string {
-	return firstNonEmpty(t.ToolName, t.Name, t.Title, t.Kind, t.resolvedID(), "unknown_tool")
+	return executil.FirstNonEmpty(t.ToolName, t.Name, t.Title, t.Kind, t.resolvedID(), "unknown_tool")
 }
 
 type permissionOption struct {
@@ -104,7 +106,7 @@ func (p permissionPolicy) evaluate(ctx context.Context, req permissionRequestPar
 
 	if p.decider != nil {
 		dec, handled := p.decider(ctx, PermissionRequestContext{
-			SessionID: firstNonEmpty(req.SessionID, req.SessionIDSnake),
+			SessionID: executil.FirstNonEmpty(req.SessionID, req.SessionIDSnake),
 			ToolCall:  req.ToolCall,
 			Options:   req.Options,
 			ReadOnly:  p.readOnly,

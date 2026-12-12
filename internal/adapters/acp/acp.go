@@ -1,24 +1,21 @@
 package acp
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/adapters/executil"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/gitutil"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
@@ -61,13 +58,8 @@ type Executor struct {
 	permissionDecider PermissionDecider
 
 	mu             sync.Mutex
-	keyLocks       map[string]*keyLock
+	keyLocks       *executil.KeyLocker
 	lockdownPolicy guard.SubprocessLockdownPolicy
-}
-
-type keyLock struct {
-	mu   sync.Mutex
-	refs int
 }
 
 // New constructs an ACP Executor bound to workspace configuration and optional session storage.
@@ -80,7 +72,7 @@ func New(cfg config.ACPExecutorConfig, workspaceRoot string, sessions SessionSto
 		workspaceRoot: workspaceRoot,
 		sessions:      sessions,
 		transport:     &stdioTransport{},
-		keyLocks:      make(map[string]*keyLock),
+		keyLocks:      executil.NewKeyLocker(),
 	}
 }
 
@@ -278,7 +270,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	}
 
 	mainCheckout := resolveMainCheckout(ctx, cwd, req.Metadata)
-	sessionCWD := firstNonEmpty(mainCheckout, cwd)
+	sessionCWD := executil.FirstNonEmpty(mainCheckout, cwd)
 	sessionKey := BuildSessionKey(req)
 	if sessionKey != "" {
 		unlock := e.lockSession(sessionKey)
@@ -313,7 +305,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 
 	spec := RunSpec{
 		Bin:  bin,
-		Args: cleanNonEmpty(e.cfg.Args),
+		Args: executil.CleanNonEmpty(e.cfg.Args),
 		CWD:  cwd,
 		Env:  e.buildEnvWithMainCheckout(req, mainCheckout),
 	}
@@ -333,7 +325,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		return sdk.DispatchResult{}, execErr
 	}
 
-	activeSessionID := firstNonEmpty(outcome.SessionID, prep.resumeID)
+	activeSessionID := executil.FirstNonEmpty(outcome.SessionID, prep.resumeID)
 	if sessionKey != "" && activeSessionID != "" && e.sessions != nil {
 		if upErr := e.sessions.UpsertSession(ctx, store.AgentSession{
 			SessionKey:       sessionKey,
@@ -360,7 +352,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	if taskID != "" {
 		meta[sdk.MetaKeyTaskID] = taskID
 	}
-	if model := firstNonEmpty(outcome.Model, req.Model, e.cfg.Model); model != "" {
+	if model := executil.FirstNonEmpty(outcome.Model, req.Model, e.cfg.Model); model != "" {
 		meta["model"] = model
 	}
 	if activeSessionID != "" {
@@ -378,7 +370,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 	}
 	if outcome.State.ToolCount > 0 {
 		meta[sdk.MetaKeyToolCallsCount] = strconv.Itoa(outcome.State.ToolCount)
-		meta[sdk.MetaKeyToolsUsed] = strings.Join(uniqueStrings(outcome.State.ToolsUsed), ",")
+		meta[sdk.MetaKeyToolsUsed] = strings.Join(executil.UniqueStrings(outcome.State.ToolsUsed), ",")
 	}
 	if len(outcome.State.PermissionDenials) > 0 {
 		meta["permission_denials"] = strconv.Itoa(len(outcome.State.PermissionDenials))
@@ -386,7 +378,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		for _, d := range outcome.State.PermissionDenials {
 			deniedNames = append(deniedNames, d.ToolName)
 		}
-		meta["denied_tools"] = strings.Join(uniqueStrings(deniedNames), ",")
+		meta["denied_tools"] = strings.Join(executil.UniqueStrings(deniedNames), ",")
 	}
 
 	return sdk.DispatchResult{
@@ -479,7 +471,7 @@ func (e *Executor) runACPSession(
 		ProtocolVersion: ACPProtocolVersion,
 		ClientInfo: clientInfo{
 			Name:    "xtwin",
-			Version: firstNonEmpty(version.Version, "dev"),
+			Version: executil.FirstNonEmpty(version.Version, "dev"),
 		},
 		ClientCapabilities: clientCapabilities{
 			FS:       fsCapabilities{ReadTextFile: false, WriteTextFile: false},
@@ -520,7 +512,7 @@ func (e *Executor) runACPSession(
 			if len(loadRaw) > 0 {
 				_ = json.Unmarshal(loadRaw, &sessRes)
 			}
-			sessionID = firstNonEmpty(sessRes.resolvedSessionID(), resumeID)
+			sessionID = executil.FirstNonEmpty(sessRes.resolvedSessionID(), resumeID)
 			resumed = true
 		} else {
 			logger.Warn(ctx, "acp session/load failed; creating new session",
@@ -542,13 +534,13 @@ func (e *Executor) runACPSession(
 		if err := json.Unmarshal(newRaw, &sessRes); err != nil {
 			return finalize(fmt.Errorf("invalid ACP session/new result: %w", err), "")
 		}
-		sessionID = firstNonEmpty(sessRes.resolvedSessionID(), state.sessionID())
+		sessionID = executil.FirstNonEmpty(sessRes.resolvedSessionID(), state.sessionID())
 		if sessionID == "" {
 			return finalize(errors.New("ACP session/new returned empty sessionId"), "")
 		}
 	}
 
-	targetModel := firstNonEmpty(req.Model, e.cfg.Model)
+	targetModel := executil.FirstNonEmpty(req.Model, e.cfg.Model)
 	currentModel := ""
 	if sessRes.Models != nil {
 		currentModel = strings.TrimSpace(sessRes.Models.CurrentModelID)
@@ -618,13 +610,13 @@ func (e *Executor) runACPSession(
 	usage, _ := state.finalizeUsage(promptRes)
 	agentName := ""
 	if initRes.AgentInfo != nil {
-		agentName = firstNonEmpty(initRes.AgentInfo.Name, initRes.AgentInfo.Title)
+		agentName = executil.FirstNonEmpty(initRes.AgentInfo.Name, initRes.AgentInfo.Title)
 	}
 
 	return sessionOutcome{
-		SessionID:  firstNonEmpty(state.SessionID, sessionID),
+		SessionID:  executil.FirstNonEmpty(state.SessionID, sessionID),
 		AgentName:  agentName,
-		Model:      firstNonEmpty(promptRes.Model, state.Model, currentModel),
+		Model:      executil.FirstNonEmpty(promptRes.Model, state.Model, currentModel),
 		StopReason: stopReason,
 		State:      state,
 		Usage:      usage,
@@ -670,269 +662,6 @@ func buildPromptBlocks(req sdk.DispatchRequest, resumed bool) []contentBlock {
 	return blocks
 }
 
-type pendingCall struct {
-	ch chan rpcMessage
-}
-
-type rpcClient struct {
-	ctx        context.Context
-	stream     Stream
-	state      *streamState
-	permPol    permissionPolicy
-	onProgress func(string)
-
-	nextID atomic.Int64
-
-	mu      sync.Mutex
-	pending map[int64]*pendingCall
-	readErr error
-	doneCh  chan struct{}
-}
-
-func newRPCClient(ctx context.Context, stream Stream, state *streamState, permPol permissionPolicy, onProgress func(string)) *rpcClient {
-	return &rpcClient{
-		ctx:        ctx,
-		stream:     stream,
-		state:      state,
-		permPol:    permPol,
-		onProgress: onProgress,
-		pending:    make(map[int64]*pendingCall),
-		doneCh:     make(chan struct{}),
-	}
-}
-
-func (c *rpcClient) startReader() {
-	go c.readLoop()
-}
-
-func (c *rpcClient) waitReader() {
-	<-c.doneCh
-}
-
-func (c *rpcClient) readLoop() {
-	defer close(c.doneCh)
-	br := bufio.NewReaderSize(c.stream.Reader(), 64*1024)
-	var permWG sync.WaitGroup
-	defer permWG.Wait()
-
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(bytes.TrimRight(line, "\r\n"))
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				var msg rpcMessage
-				if jErr := json.Unmarshal(trimmed, &msg); jErr == nil {
-					c.state.recordParsed()
-					c.dispatchInbound(msg, &permWG)
-				} else {
-					c.state.recordMalformed()
-				}
-			} else if len(trimmed) > 0 {
-				c.state.recordMalformed()
-			}
-		}
-		if err != nil {
-			var finalErr error
-			if !errors.Is(err, io.EOF) {
-				finalErr = err
-			} else {
-				finalErr = io.EOF
-			}
-			c.failAllPending(finalErr)
-			return
-		}
-	}
-}
-
-func (c *rpcClient) dispatchInbound(msg rpcMessage, permWG *sync.WaitGroup) {
-	hasMethod := strings.TrimSpace(msg.Method) != ""
-	hasID := len(bytes.TrimSpace(msg.ID)) > 0 && !bytes.Equal(bytes.TrimSpace(msg.ID), []byte("null"))
-
-	switch {
-	case !hasMethod && hasID:
-		idVal, ok := parseNumericID(msg.ID)
-		if !ok {
-			return
-		}
-		c.mu.Lock()
-		waiter, exists := c.pending[idVal]
-		if exists {
-			delete(c.pending, idVal)
-		}
-		c.mu.Unlock()
-		if exists {
-			waiter.ch <- msg
-		}
-
-	case hasMethod && !hasID:
-		if msg.Method == methodSessionUpdate {
-			var env sessionUpdateEnvelope
-			if err := json.Unmarshal(msg.Params, &env); err == nil {
-				c.state.applyUpdate(env, c.onProgress)
-			}
-		}
-
-	case hasMethod && hasID:
-		if msg.Method == methodRequestPermission {
-			var params permissionRequestParams
-			if err := json.Unmarshal(msg.Params, &params); err != nil {
-				_ = c.sendErrorResponse(msg.ID, -32602, "invalid permission request params")
-				return
-			}
-			dec := c.permPol.evaluate(c.ctx, params)
-			if !dec.Allow {
-				c.state.recordPermissionDenial(PermissionDenial{
-					ToolCallID: params.ToolCall.resolvedID(),
-					ToolName:   dec.ToolName,
-					ToolKind:   dec.ToolKind,
-					Reason:     dec.Reason,
-				})
-				if c.onProgress != nil {
-					c.onProgress(fmt.Sprintf("Permission denied: %s", dec.ToolName))
-				}
-			}
-			resp := rpcOutboundResponse{
-				JSONRPC: "2.0",
-				ID:      msg.ID,
-				Result:  dec.toRPCResult(),
-			}
-			if raw, mErr := json.Marshal(resp); mErr == nil {
-				permWG.Add(1)
-				go func() {
-					defer permWG.Done()
-					_ = c.stream.Send(raw)
-				}()
-			}
-			return
-		}
-		_ = c.sendErrorResponse(msg.ID, jsonRPCMethodNotFound, fmt.Sprintf("unsupported client method %q", msg.Method))
-	}
-}
-
-func (c *rpcClient) sendErrorResponse(id json.RawMessage, code int, message string) error {
-	resp := rpcOutboundResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error: &rpcError{
-			Code:    code,
-			Message: message,
-		},
-	}
-	raw, err := json.Marshal(resp)
-	if err != nil {
-		return err
-	}
-	return c.stream.Send(raw)
-}
-
-func (c *rpcClient) failAllPending(err error) {
-	c.mu.Lock()
-	c.readErr = err
-	pending := c.pending
-	c.pending = make(map[int64]*pendingCall)
-	c.mu.Unlock()
-	for _, p := range pending {
-		close(p.ch)
-	}
-}
-
-func (c *rpcClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	return c.callInternal(ctx, method, params, "")
-}
-
-func (c *rpcClient) callPrompt(ctx context.Context, sessionID string, params sessionPromptParams) (json.RawMessage, error) {
-	return c.callInternal(ctx, methodSessionPrompt, params, sessionID)
-}
-
-func (c *rpcClient) callInternal(ctx context.Context, method string, params any, cancelSessionID string) (json.RawMessage, error) {
-	id := c.nextID.Add(1)
-	waiter := &pendingCall{ch: make(chan rpcMessage, 1)}
-
-	c.mu.Lock()
-	if c.readErr != nil {
-		readErr := c.readErr
-		c.mu.Unlock()
-		return nil, fmt.Errorf("ACP stream closed before %s: %w", method, readErr)
-	}
-	c.pending[id] = waiter
-	c.mu.Unlock()
-
-	reqBytes, err := json.Marshal(rpcOutboundRequest{
-		JSONRPC: "2.0",
-		ID:      id,
-		Method:  method,
-		Params:  params,
-	})
-	if err != nil {
-		c.removePending(id)
-		return nil, err
-	}
-	if err := c.stream.Send(reqBytes); err != nil {
-		c.removePending(id)
-		return nil, fmt.Errorf("failed sending ACP %s: %w", method, err)
-	}
-
-	select {
-	case msg, ok := <-waiter.ch:
-		if !ok {
-			c.mu.Lock()
-			rErr := c.readErr
-			c.mu.Unlock()
-			if errors.Is(rErr, io.EOF) {
-				return nil, fmt.Errorf("ACP stream ended unexpectedly during %s", method)
-			}
-			return nil, fmt.Errorf("ACP stream error during %s: %w", method, rErr)
-		}
-		if msg.Error != nil {
-			return nil, msg.Error
-		}
-		return msg.Result, nil
-
-	case <-ctx.Done():
-		c.removePending(id)
-		if cancelSessionID != "" {
-			_ = c.notify(methodSessionCancel, sessionCancelParams{SessionID: cancelSessionID})
-		}
-		return nil, ctx.Err()
-	}
-}
-
-func (c *rpcClient) notify(method string, params any) error {
-	raw, err := json.Marshal(rpcOutboundNotification{
-		JSONRPC: "2.0",
-		Method:  method,
-		Params:  params,
-	})
-	if err != nil {
-		return err
-	}
-	return c.stream.Send(raw)
-}
-
-func (c *rpcClient) removePending(id int64) {
-	c.mu.Lock()
-	delete(c.pending, id)
-	c.mu.Unlock()
-}
-
-func parseNumericID(raw json.RawMessage) (int64, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return 0, false
-	}
-	var num int64
-	if err := json.Unmarshal(trimmed, &num); err == nil {
-		return num, true
-	}
-	var str string
-	if err := json.Unmarshal(trimmed, &str); err == nil {
-		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(str), 10, 64); pErr == nil {
-			return parsed, true
-		}
-	}
-	return 0, false
-}
-
 // BuildSessionKey derives a deterministic ACP session key scoped under `<channel>:<threadID>:acp:...`
 // so thread-level /reset operations clear ACP sessions cleanly alongside other thread sessions.
 func BuildSessionKey(req sdk.DispatchRequest) string {
@@ -940,10 +669,10 @@ func BuildSessionKey(req sdk.DispatchRequest) string {
 	if th == "" {
 		return ""
 	}
-	ch := firstNonEmpty(req.Channel, defaultSegment)
-	ag := firstNonEmpty(req.AgentName, defaultSegment)
+	ch := executil.FirstNonEmpty(req.Channel, defaultSegment)
+	ag := executil.FirstNonEmpty(req.AgentName, defaultSegment)
 	if strings.EqualFold(strings.TrimSpace(req.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
-		topicRoot := firstNonEmpty(
+		topicRoot := executil.FirstNonEmpty(
 			req.Metadata[sdk.MetaKeyRootMessageID],
 			req.Metadata[sdk.MetaKeyReplyTo],
 			req.Metadata[sdk.MetaKeyMessageID],
@@ -992,10 +721,10 @@ func (e *Executor) recordSessionRotation(ctx context.Context, sessionKey, agentN
 		zap.String("new_instructions_hash", shortHash(newHash)),
 	)
 	if as, ok := e.sessions.(store.AuditStore); ok && !store.IsNil(as) {
-		reqID := firstNonEmpty(logger.RequestIDFromContext(ctx), requestID)
+		reqID := executil.FirstNonEmpty(logger.RequestIDFromContext(ctx), requestID)
 		if err := as.RecordAudit(ctx, store.AuditEntry{
 			RequestID: reqID,
-			Actor:     firstNonEmpty(agentName, "system"),
+			Actor:     executil.FirstNonEmpty(agentName, "system"),
 			Action:    "session.rotate",
 			Target:    sessionKey,
 			Status:    "rotated",
@@ -1102,9 +831,9 @@ func (e *Executor) ensureBoundTask(ctx context.Context, req sdk.DispatchRequest)
 			created, err := ts.CreateTask(
 				ctx,
 				title,
-				firstNonEmpty(req.AgentName, defaultSegment),
+				executil.FirstNonEmpty(req.AgentName, defaultSegment),
 				store.TaskStatusInProgress,
-				firstNonEmpty(req.Channel, "cli"),
+				executil.FirstNonEmpty(req.Channel, "cli"),
 				"",
 				strings.TrimSpace(req.RequestID),
 			)
@@ -1124,7 +853,7 @@ func (e *Executor) ensureBoundTask(ctx context.Context, req sdk.DispatchRequest)
 }
 
 func deriveTaskTitle(req sdk.DispatchRequest) string {
-	raw := firstNonEmpty(req.UntrustedContent, req.RenderedPrompt)
+	raw := executil.FirstNonEmpty(req.UntrustedContent, req.RenderedPrompt)
 	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "```") {
@@ -1136,7 +865,7 @@ func deriveTaskTitle(req sdk.DispatchRequest) string {
 		}
 		return trimmed
 	}
-	return "Agent dispatch: " + firstNonEmpty(req.AgentName, defaultSegment)
+	return "Agent dispatch: " + executil.FirstNonEmpty(req.AgentName, defaultSegment)
 }
 
 func acpStrippedEnvKeys() []string {
@@ -1183,7 +912,7 @@ func (e *Executor) buildEnvWithMainCheckout(req sdk.DispatchRequest, mainCheckou
 	}
 
 	policy := e.getLockdownPolicy()
-	workerBinDir := firstNonEmpty(req.Metadata[config.MetaKeyWorkerBinDir], e.cfg.Env[config.EnvWorkerBinDir])
+	workerBinDir := executil.FirstNonEmpty(req.Metadata[config.MetaKeyWorkerBinDir], e.cfg.Env[config.EnvWorkerBinDir])
 	outboxToken := strings.TrimSpace(req.Metadata[config.MetaKeyOutboxAuthToken])
 	sanitized, _ := guard.SanitizeSubprocessEnv(guard.SubprocessEnvSpec{
 		BaseEnv:      os.Environ(),
@@ -1208,7 +937,7 @@ func (e *Executor) mintCallerToken(agentName, taskID string) (string, error) {
 }
 
 func splitToolsAllowlist(raw []string) (nativeTools, mcpTools []string) {
-	for _, item := range cleanNonEmpty(raw) {
+	for _, item := range executil.CleanNonEmpty(raw) {
 		switch {
 		case item == "*":
 			nativeTools = append(nativeTools, item)
@@ -1223,54 +952,12 @@ func splitToolsAllowlist(raw []string) (nativeTools, mcpTools []string) {
 }
 
 func (e *Executor) lockSession(sessionKey string) func() {
-	e.mu.Lock()
-	lk, ok := e.keyLocks[sessionKey]
-	if !ok {
-		lk = &keyLock{}
-		e.keyLocks[sessionKey] = lk
-	}
-	lk.refs++
-	e.mu.Unlock()
-	lk.mu.Lock()
-	return func() {
-		lk.mu.Unlock()
+	if e.keyLocks == nil {
 		e.mu.Lock()
-		lk.refs--
-		if lk.refs == 0 {
-			delete(e.keyLocks, sessionKey)
+		if e.keyLocks == nil {
+			e.keyLocks = executil.NewKeyLocker()
 		}
 		e.mu.Unlock()
 	}
-}
-
-func cleanNonEmpty(items []string) []string {
-	out := make([]string, 0, len(items))
-	for _, s := range items {
-		if t := strings.TrimSpace(s); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func uniqueStrings(items []string) []string {
-	seen := make(map[string]struct{}, len(items))
-	out := make([]string, 0, len(items))
-	for _, s := range items {
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	return out
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
+	return e.keyLocks.Lock(sessionKey)
 }

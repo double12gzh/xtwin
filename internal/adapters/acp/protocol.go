@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/double12gzh/xtwin/internal/adapters/executil"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -264,7 +265,7 @@ func (u sessionUpdatePayload) toolCallID() string {
 }
 
 func (u sessionUpdatePayload) toolLabel() string {
-	return firstNonEmpty(u.Title, u.ToolName, u.Name, u.Kind, u.toolCallID())
+	return executil.FirstNonEmpty(u.Title, u.ToolName, u.Name, u.Kind, u.toolCallID())
 }
 
 type rawCost struct {
@@ -519,7 +520,7 @@ func (s *streamState) recordPermissionDenial(d PermissionDenial) {
 func (s *streamState) applyUpdate(env sessionUpdateEnvelope, onProgress func(string)) {
 	var progressMsg string
 	s.mu.Lock()
-	if sid := firstNonEmpty(env.SessionID, env.SessionIDSnake); sid != "" {
+	if sid := executil.FirstNonEmpty(env.SessionID, env.SessionIDSnake); sid != "" {
 		s.SessionID = sid
 	}
 	if len(bytes.TrimSpace(env.Update)) == 0 {

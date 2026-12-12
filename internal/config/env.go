@@ -13,44 +13,46 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
-func resolvePaths(workspaceDir, explicitConfigPath string) (cfgPath, wsRoot string, err error) {
-	if explicit := strings.TrimSpace(explicitConfigPath); explicit != "" {
-		absCfg, absErr := filepath.Abs(explicit)
-		if absErr != nil {
-			return "", "", errcode.ErrParamInvalid.Wrap(absErr)
+// LoadDotEnv parses a simple KEY=VALUE .env file without overwriting existing env vars.
+// It deliberately exports parsed keys into the process environment because executors and
+// CLI adapters resolve credentials by env-var name at dispatch time; real environment
+// variables always win over .env entries.
+func LoadDotEnv(path string) map[string]string {
+	loaded := parseDotEnvFile(path)
+	for k, v := range loaded {
+		if _, exists := os.LookupEnv(k); !exists {
+			_ = os.Setenv(k, v)
 		}
-		if ws := strings.TrimSpace(workspaceDir); ws != "" {
-			absWS, wsErr := filepath.Abs(ws)
-			if wsErr != nil {
-				return "", "", errcode.ErrParamInvalid.Wrap(wsErr)
-			}
-			return absCfg, absWS, nil
-		}
-		return absCfg, filepath.Dir(absCfg), nil
 	}
+	return loaded
+}
 
-	ws := strings.TrimSpace(workspaceDir)
-	if ws == "" {
-		ws = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
+func parseDotEnvFile(path string) map[string]string {
+	loaded := make(map[string]string)
+	raw, err := os.ReadFile(path) // #nosec G304 -- explicit workspace .env file
+	if err != nil {
+		return loaded
 	}
-	if ws == "" {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil {
-			return "", "", errcode.ErrInternal.Wrap(wdErr)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
-		ws = wd
-	}
-	absWS, absErr := filepath.Abs(ws)
-	if absErr != nil {
-		return "", "", errcode.ErrParamInvalid.Wrap(absErr)
-	}
-	for _, candidate := range []string{"config.yaml", "config.yml", filepath.Join("config", "config.yaml")} {
-		p := filepath.Join(absWS, candidate)
-		if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
-			return p, absWS, nil
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
 		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		if k == "" {
+			continue
+		}
+		loaded[k] = v
 	}
-	return filepath.Join(absWS, "config.yaml"), absWS, nil
+	return loaded
 }
 
 func applyEnvOverridesWithLookup(cfg *Config, lookup func(string) (string, bool)) {
@@ -230,28 +232,6 @@ func ParseCSV(raw string) []string {
 		}
 	}
 	return out
-}
-
-func resolveRelPath(root, configured, fallbackRel string) string {
-	val := strings.TrimSpace(configured)
-	if val == "" || (strings.HasPrefix(val, "${") && strings.HasSuffix(val, "}")) {
-		if fallbackRel == "" {
-			return ""
-		}
-		val = fallbackRel
-	}
-	if val == "~" || strings.HasPrefix(val, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			if val == "~" {
-				return filepath.Clean(home)
-			}
-			return filepath.Clean(filepath.Join(home, strings.TrimPrefix(val, "~/")))
-		}
-	}
-	if filepath.IsAbs(val) {
-		return filepath.Clean(val)
-	}
-	return filepath.Join(root, val)
 }
 
 var reYAMLEnvPlaceholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

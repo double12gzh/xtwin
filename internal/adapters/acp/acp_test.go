@@ -511,9 +511,7 @@ func TestACPConcurrentSessionsAndSubprocessStdioTransport(t *testing.T) {
 	for err := range errs {
 		t.Fatalf("concurrent stdio subprocess execution failed: %v", err)
 	}
-	ex.mu.Lock()
-	leakedLocks := len(ex.keyLocks)
-	ex.mu.Unlock()
+	leakedLocks := ex.keyLocks.Len()
 	if leakedLocks != 0 {
 		t.Fatalf("expected all keyLocks reclaimed, found %d", leakedLocks)
 	}

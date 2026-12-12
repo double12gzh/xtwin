@@ -20,158 +20,18 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
-// composeDispatch builds the fenced payload, rendered prompt, agent config, and capability-gated system prompt for the executor.
-func (e *Engine) composeDispatch(p *dispatchPipeline, untrusted, knowledgeCtx string, execImpl sdk.Executor) (string, string, config.AgentConfig, string) {
-	ev, meta, route := p.ev, p.meta, p.route
-	instruction := fmt.Sprintf("Respond concisely as agent %q following your SOUL.md boundaries.", route.AgentName)
-	payload := guard.PromptPayload{
-		SourceLabel:      guard.NonEmpty(ev.Channel, "cli"),
-		UntrustedContent: untrusted,
-		KnowledgeContext: knowledgeCtx,
-		Instruction:      instruction,
-		Meta:             meta,
-	}
-	renderMode := ""
-	if cfg := e.currentConfig(); cfg != nil {
-		renderMode = cfg.Executor.RenderMode
-	}
-	rendered := payload.Render(renderMode)
-	canonicalAgent, agentCfg := e.lookupAgentConfig(route.AgentName)
-	systemPrompt := e.resolveSystemPromptForExecutor(canonicalAgent, execImpl)
-	return rendered, instruction, agentCfg, systemPrompt
-}
-
-func (e *Engine) resolveSystemPromptForExecutor(canonicalAgent string, execImpl sdk.Executor) string {
-	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
-		if !capExec.Capabilities().SupportsSystemPrompt {
-			return ""
-		}
-	}
-	snap := e.currentSnapshot()
-	var systemPrompt string
-	if snap.agentSouls != nil {
-		systemPrompt = snap.agentSouls[strings.ToLower(strings.TrimSpace(canonicalAgent))]
-	} else if snap.cfg != nil {
-		systemPrompt = snap.cfg.ReadAgentSoul(canonicalAgent)
-	}
-	if dp, ok := snap.plugins.(intake.DeclarativeProvider); ok && dp != nil {
-		if addendum := strings.TrimSpace(dp.SystemPromptAddendum(canonicalAgent)); addendum != "" {
-			if systemPrompt != "" {
-				systemPrompt = systemPrompt + "\n\n---\n\n" + addendum
-			} else {
-				systemPrompt = addendum
-			}
-		}
-	}
-	return systemPrompt
-}
-
-func (e *Engine) prepareExecutorCWD(
-	ctx context.Context,
-	execImpl sdk.Executor,
-	agentName string,
-	agentCfg config.AgentConfig,
-	title, channel, reqID string,
-	meta map[string]string,
-) (string, func(), error) {
-	noop := func() {}
-	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
-		if !capExec.Capabilities().SupportsCWD {
-			return "", noop, nil
-		}
-	}
-	return e.prepareAgentIsolatedWorktree(ctx, agentName, agentCfg, title, channel, reqID, meta)
-}
-
-func buildDispatchRequest(
-	execImpl sdk.Executor,
-	agentCfg config.AgentConfig,
-	reqID, agentName, channel, threadID, cwd, systemPrompt, instruction, untrusted, rendered string,
-	meta map[string]string,
-	renderMode string,
-) (sdk.DispatchRequest, string) {
-	toolsAllowlist := agentCfg.Tools
-	if capExec, ok := execImpl.(sdk.CapabilityExecutor); ok {
-		caps := capExec.Capabilities()
-		if !caps.SupportsToolsAllowlist {
-			toolsAllowlist = nil
-		}
-		if !caps.SupportsCWD {
-			cwd = ""
-		}
-		if !caps.SupportsSystemPrompt {
-			systemPrompt = ""
-		}
-	}
-	reqMeta := applyOrchestratorTargetMeta(meta, agentCfg.OrchestratorTarget)
-	instructionsHash := sdk.ComputeInstructionsHash(systemPrompt)
-	reqMeta[sdk.MetaKeyInstructionsHash] = instructionsHash
-	req := sdk.DispatchRequest{
-		RequestID:        reqID,
-		AgentName:        agentName,
-		Channel:          channel,
-		ThreadID:         threadID,
-		CWD:              cwd,
-		Model:            agentCfg.Model,
-		ToolsAllowlist:   toolsAllowlist,
-		SystemPrompt:     systemPrompt,
-		Instruction:      instruction,
-		UntrustedContent: untrusted,
-		RenderedPrompt:   rendered,
-		RenderMode:       renderMode,
-		Metadata:         reqMeta,
-	}
-	return req, instructionsHash
-}
-
 // HandleEvent runs Event through: dedup -> before_route hooks -> router -> control/gate ->
 // before_dispatch hooks -> fenced prompt -> executor -> after_result hooks -> audit log -> on_audit hooks.
 func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResult, retErr error) {
 	start := time.Now()
 	var (
-		claimedDedupID    string
-		claimedStoreDedup bool
-		claimedMemDedup   bool
-		dedupTTL          time.Duration
-		p                 *dispatchPipeline
+		claim inboundDedupClaim
+		p     *dispatchPipeline
 	)
 	defer func() {
-		if claimedDedupID != "" {
-			shouldCommitDedup := p != nil && p.executed || res.Approval != nil || retErr == nil
-			if shouldCommitDedup {
-				if claimedStoreDedup && e.store != nil {
-					promCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execrt.OutboxFinalizeTimeout)
-					if promErr := e.store.PromoteInboundDedup(promCtx, ev.Channel, claimedDedupID, store.InboundDedupAccepted, dedupTTL); promErr != nil {
-						logger.Warn(ctx, "failed promoting inbound dedup claim to accepted", zap.Error(promErr))
-					}
-					cancel()
-				}
-			} else {
-				if claimedStoreDedup && e.store != nil {
-					delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execrt.OutboxFinalizeTimeout)
-					if delErr := e.store.DeleteInboundDedup(delCtx, ev.Channel, claimedDedupID); delErr != nil {
-						logger.Warn(ctx, "failed releasing inbound dedup claim after error", zap.Error(delErr))
-					}
-					cancel()
-				}
-				if claimedMemDedup && e.dedup != nil {
-					e.dedup.Delete(dedupFallbackKey(ev.Channel, claimedDedupID))
-				}
-			}
-		}
-		status := res.Status
-		if status == "" {
-			if retErr != nil {
-				if errors.Is(retErr, errcode.ErrHookDenied) || errors.Is(retErr, errcode.ErrUnauthorized) {
-					status = metricStatusDenied
-				} else {
-					status = metricStatusError
-				}
-			} else {
-				status = metricOtherLabel
-			}
-		}
-		e.recordEventMetric(ev.Channel, status)
+		shouldCommitDedup := (p != nil && p.executed) || res.Approval != nil || retErr == nil
+		e.finalizeInboundDedup(ctx, claim, shouldCommitDedup)
+		e.recordEventMetric(ev.Channel, resolveEventMetricStatus(res, retErr))
 	}()
 	ctx, reqID := logger.EnsureRequestID(ctx, "evt")
 	ctx = e.AttachSubprocessContext(ctx, ev)
@@ -182,66 +42,20 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		ev.Timestamp = time.Now().UTC()
 	}
 
-	if evID := strings.TrimSpace(ev.ID); evID != "" {
-		var (
-			isDup            bool
-			existingDecision string
-		)
-		if e.store != nil {
-			if cfg := e.currentConfig(); cfg != nil {
-				dedupTTL = cfg.Outbox.DedupTTLDuration()
-			}
-			dup, prevDec, dupErr := e.store.ClaimInboundDedup(ctx, ev.Channel, evID, store.InboundDedupInFlight, dedupTTL)
-			if dupErr != nil {
-				logger.Warn(ctx, "persistent inbound dedup failed; falling back to memory cache", zap.Error(dupErr))
-				isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
-				if !isDup {
-					claimedDedupID = evID
-					claimedMemDedup = true
-				}
-			} else {
-				isDup = dup
-				existingDecision = prevDec
-				if !isDup {
-					claimedDedupID = evID
-					claimedStoreDedup = true
-				}
-			}
-		} else {
-			isDup = e.dedup.HasOrAdd(dedupFallbackKey(ev.Channel, evID))
-			if !isDup {
-				claimedDedupID = evID
-				claimedMemDedup = true
-			}
-		}
-		if isDup {
-			if guard.IsDeferredReplayContext(ctx) && existingDecision == store.InboundDedupInFlight {
-				return HandleResult{
-					RequestID:  ev.RequestID,
-					Status:     metricStatusInFlight,
-					DurationMS: time.Since(start).Milliseconds(),
-				}, ErrEventInFlight
-			}
-			return HandleResult{
-				RequestID:  ev.RequestID,
-				Status:     metricStatusDuplicate,
-				DurationMS: time.Since(start).Milliseconds(),
-			}, nil
-		}
+	var (
+		dupRes *HandleResult
+		dupErr error
+	)
+	claim, dupRes, dupErr = e.claimInboundDedup(ctx, ev, start)
+	if dupRes != nil {
+		return *dupRes, dupErr
 	}
 
 	if strings.EqualFold(strings.TrimSpace(ev.Kind), sdk.EventKindTrackerReport) {
 		return e.handleTrackerReportEvent(ctx, ev, start)
 	}
 
-	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
-		ev.Text = sdk.PlaceholderImageAttachment
-	}
-	if vis := e.VisionEnricher(); !intake.IsVisionEnriched(ctx) && vis != nil && vis.Enabled() && len(ev.Attachments) > 0 {
-		ev = vis.EnrichEvent(ctx, e.Radar().ResolveChannelWithContext(ctx, ev.Channel), ev)
-		ctx = intake.WithVisionEnriched(ctx)
-	}
-
+	ctx, ev = e.enrichInboundEvent(ctx, ev)
 	text := ev.Text
 	meta := cloneMap(ev.Metadata)
 	delete(meta, guard.MetaTrustedControlPlane)
@@ -265,6 +79,45 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 			logger.Warn(ctx, "failed observing owner group activity for radar auto-resolve", zap.Error(obsErr))
 		}
 	}
+	e.populateInboundMeta(ev, meta)
+
+	p = &dispatchPipeline{
+		start:    start,
+		ev:       ev,
+		text:     text,
+		meta:     meta,
+		rawEvent: ev,
+		rawText:  text,
+		rawMeta:  cloneMap(meta),
+	}
+	return e.runPostInitPipeline(ctx, p)
+}
+
+func resolveEventMetricStatus(res HandleResult, retErr error) string {
+	if res.Status != "" {
+		return res.Status
+	}
+	if retErr == nil {
+		return metricOtherLabel
+	}
+	if errors.Is(retErr, errcode.ErrHookDenied) || errors.Is(retErr, errcode.ErrUnauthorized) {
+		return metricStatusDenied
+	}
+	return metricStatusError
+}
+
+func (e *Engine) enrichInboundEvent(ctx context.Context, ev sdk.Event) (context.Context, sdk.Event) {
+	if strings.TrimSpace(ev.Text) == "" && len(ev.Attachments) > 0 {
+		ev.Text = sdk.PlaceholderImageAttachment
+	}
+	if vis := e.VisionEnricher(); !intake.IsVisionEnriched(ctx) && vis != nil && vis.Enabled() && len(ev.Attachments) > 0 {
+		ev = vis.EnrichEvent(ctx, e.Radar().ResolveChannelWithContext(ctx, ev.Channel), ev)
+		ctx = intake.WithVisionEnriched(ctx)
+	}
+	return ctx, ev
+}
+
+func (e *Engine) populateInboundMeta(ev sdk.Event, meta map[string]string) {
 	meta["request_id"] = ev.RequestID
 	if ev.Channel != "" {
 		meta["channel"] = ev.Channel
@@ -291,17 +144,6 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if extractedQuote != "" && strings.TrimSpace(meta[sdk.MetaKeyQuotedText]) == "" {
 		meta[sdk.MetaKeyQuotedText] = extractedQuote
 	}
-
-	p = &dispatchPipeline{
-		start:    start,
-		ev:       ev,
-		text:     text,
-		meta:     meta,
-		rawEvent: ev,
-		rawText:  text,
-		rawMeta:  cloneMap(meta),
-	}
-	return e.runPostInitPipeline(ctx, p)
 }
 
 func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (HandleResult, error) {
@@ -980,32 +822,6 @@ func (e *Engine) consolidateStormLeader(ctx context.Context, p *dispatchPipeline
 		dispRes.Metadata["storm_coalesced_count"] = fmt.Sprintf("%d", len(followers))
 	}
 	return dispRes
-}
-
-// HasSeenEventFor returns true if (channel, id) has already been recorded in persistent inbound_dedup (or fallback cache).
-func (e *Engine) HasSeenEventFor(ctx context.Context, channel, id string) bool {
-	evID := strings.TrimSpace(id)
-	if evID == "" {
-		return false
-	}
-	if e.store != nil {
-		chkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		seen, err := e.store.HasInboundDedup(chkCtx, channel, evID)
-		if err == nil {
-			return seen
-		}
-		logger.Warn(ctx, "persistent inbound dedup lookup failed; falling back to memory cache", zap.Error(err))
-	}
-	if strings.TrimSpace(channel) != "" {
-		return e.dedup.Has(dedupFallbackKey(channel, evID))
-	}
-	return e.dedup.Has(evID) || e.dedup.Has(dedupFallbackKey("", evID))
-}
-
-// HasSeenEvent returns true if an event ID has already been recorded in persistent inbound_dedup (or fallback cache).
-func (e *Engine) HasSeenEvent(id string) bool {
-	return e.HasSeenEventFor(context.Background(), "", id)
 }
 
 // ShouldSkipProgressContext evaluates ShouldSkipProgress using the caller's context.

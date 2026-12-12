@@ -583,18 +583,13 @@ func TestPiSessionLocksAreReclaimed(t *testing.T) {
 	ex := New(config.PiExecutorConfig{CLIBin: "pi"}, t.TempDir(), nil)
 	for _, key := range []string{"a", "b", "c"} {
 		unlock := ex.lockSession(key)
-		ex.mu.Lock()
-		if len(ex.keyLocks) == 0 {
-			ex.mu.Unlock()
+		if ex.keyLocks.Len() == 0 {
 			t.Fatalf("expected an active lock entry for %q", key)
 		}
-		ex.mu.Unlock()
 		unlock()
 	}
-	ex.mu.Lock()
-	defer ex.mu.Unlock()
-	if len(ex.keyLocks) != 0 {
-		t.Fatalf("expected idle session locks reclaimed, still have %d entries", len(ex.keyLocks))
+	if ex.keyLocks.Len() != 0 {
+		t.Fatalf("expected idle session locks reclaimed, still have %d entries", ex.keyLocks.Len())
 	}
 }
 

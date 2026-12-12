@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -96,91 +95,6 @@ func (g GateConfig) EffectiveMaxHandoffHops() int {
 	return g.MaxHandoffHops
 }
 
-var defaultAllowedOpsEnvs = []string{"dev", "test", "uat"}
-var defaultProdEnvKeywords = []string{"prod", "production", "prd"}
-
-var reProdEnvSegment = regexp.MustCompile(`(?i)(?:^|[-_.:/])(prod|production|prd)(?:$|[-_.:/])`)
-
-// OpsPolicyConfig configures domain-specific operational policy guardrails and vocabularies.
-type OpsPolicyConfig struct {
-	Enabled         bool     `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	ProdEnvKeywords []string `json:"prod_env_keywords,omitempty" yaml:"prod_env_keywords,omitempty"`
-	DecisionOptions []string `json:"decision_options,omitempty" yaml:"decision_options,omitempty"`
-}
-
-// DefaultProdEnvKeywords returns the safe ASCII production environment keywords.
-func DefaultProdEnvKeywords() []string {
-	out := make([]string, len(defaultProdEnvKeywords))
-	copy(out, defaultProdEnvKeywords)
-	return out
-}
-
-// IsProductionOpsEnv reports whether env designates a production environment using
-// safe ASCII defaults that must be protected against automated ops/deploy mutations.
-func IsProductionOpsEnv(env string) bool {
-	return IsProductionOpsEnvWithKeywords(env, nil)
-}
-
-// IsProductionOpsEnvWithKeywords reports whether env designates a production environment
-// against the safe ASCII defaults plus any configured preset/policy keywords.
-func IsProductionOpsEnvWithKeywords(env string, extraKeywords []string) bool {
-	norm := strings.ToLower(strings.TrimSpace(env))
-	if norm == "" {
-		return false
-	}
-	switch norm {
-	case "prod", "production", "prd":
-		return true
-	}
-	if reProdEnvSegment.MatchString(norm) {
-		return true
-	}
-	for _, rawKW := range extraKeywords {
-		kw := strings.ToLower(strings.TrimSpace(rawKW))
-		if kw == "" {
-			continue
-		}
-		if norm == kw || strings.Contains(norm, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-// EffectiveAllowedOpsEnvs returns normalized non-production ops environments from g.AllowedOpsEnvs,
-// defaulting to ["dev", "test", "uat"] when unset and always stripping production aliases.
-func (g GateConfig) EffectiveAllowedOpsEnvs() []string {
-	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs, nil)
-}
-
-// EffectiveAllowedOpsEnvsWithKeywords returns normalized non-production ops environments from
-// g.AllowedOpsEnvs, stripping both ASCII defaults and extraProdKeywords.
-func (g GateConfig) EffectiveAllowedOpsEnvsWithKeywords(extraProdKeywords []string) []string {
-	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs, extraProdKeywords)
-}
-
-func normalizeAllowedOpsEnvs(raw, extraProdKeywords []string) []string {
-	if len(raw) == 0 {
-		out := make([]string, len(defaultAllowedOpsEnvs))
-		copy(out, defaultAllowedOpsEnvs)
-		return out
-	}
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		norm := strings.ToLower(strings.TrimSpace(item))
-		if norm == "" || IsProductionOpsEnvWithKeywords(norm, extraProdKeywords) {
-			continue
-		}
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	return out
-}
-
 // RolesConfig binds canonical framework roles to named agents in Agents.
 type RolesConfig struct {
 	Default     string `json:"default" yaml:"default"`
@@ -230,21 +144,6 @@ func (a AgentConfig) AutoReplyOverride() (allowed bool, explicit bool) {
 		return true, false
 	}
 	return *a.AutoReply, true
-}
-
-// EffectiveAllowedOpsEnvs returns the route's permitted non-production ops environments,
-// falling back to global GateConfig.EffectiveAllowedOpsEnvs when unset on the agent.
-func (a AgentConfig) EffectiveAllowedOpsEnvs(global GateConfig) []string {
-	return a.EffectiveAllowedOpsEnvsWithKeywords(global, nil)
-}
-
-// EffectiveAllowedOpsEnvsWithKeywords returns the route's permitted non-production ops environments,
-// stripping both ASCII defaults and extraProdKeywords.
-func (a AgentConfig) EffectiveAllowedOpsEnvsWithKeywords(global GateConfig, extraProdKeywords []string) []string {
-	if len(a.AllowedOpsEnvs) > 0 {
-		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs, extraProdKeywords)
-	}
-	return global.EffectiveAllowedOpsEnvsWithKeywords(extraProdKeywords)
 }
 
 // ResolveThreadEnv resolves a configured environment label from GroupEnvMap using an exact
@@ -901,54 +800,6 @@ func (c *Config) EffectiveVision() VisionConfig {
 	return c.Vision
 }
 
-// EffectiveProdEnvKeywords returns the merged list of ASCII default production keywords
-// and configured OpsPolicy.ProdEnvKeywords.
-func (c *Config) EffectiveProdEnvKeywords() []string {
-	if c == nil || len(c.OpsPolicy.ProdEnvKeywords) == 0 {
-		return DefaultProdEnvKeywords()
-	}
-	seen := make(map[string]struct{}, len(defaultProdEnvKeywords)+len(c.OpsPolicy.ProdEnvKeywords))
-	out := make([]string, 0, len(defaultProdEnvKeywords)+len(c.OpsPolicy.ProdEnvKeywords))
-	for _, kw := range append(DefaultProdEnvKeywords(), c.OpsPolicy.ProdEnvKeywords...) {
-		norm := strings.ToLower(strings.TrimSpace(kw))
-		if norm == "" {
-			continue
-		}
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	return out
-}
-
-// IsRDPolicyEnabled reports whether R&D dispatch/approval policy extensions should be mounted.
-func (c *Config) IsRDPolicyEnabled() bool {
-	if c == nil {
-		return false
-	}
-	if c.OpsPolicy.Enabled {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(c.Preset), "rd-team") {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(c.Preset), PresetSolo) {
-		return false
-	}
-	if len(c.OpsPolicy.ProdEnvKeywords) > 0 || len(c.OpsPolicy.DecisionOptions) > 0 ||
-		len(c.Repos) > 0 || len(c.Gate.AllowedOpsEnvs) > 0 {
-		return true
-	}
-	for _, ag := range c.Agents {
-		if len(ag.CodeFixAllowlist) > 0 || len(ag.AllowedOpsEnvs) > 0 || len(ag.GroupEnvMap) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // Load resolves workspaceRoot/configPath, loads .env without overwriting existing process env vars,
 // parses YAML, applies sane defaults, and validates required invariants.
 func Load(workspaceDir, explicitConfigPath string) (*Config, error) {
@@ -1058,133 +909,4 @@ func (c *Config) EventTimeoutDuration() time.Duration {
 		}
 	}
 	return best
-}
-
-// ReadAgentSoul loads an agent's SOUL.md (and optional MEMORY.md) if present, expanding confined {{fragment:<name>}} directives.
-func (c *Config) ReadAgentSoul(agentName string) string {
-	agent, ok := c.Agents[agentName]
-	if !ok {
-		return ""
-	}
-	fragDirs := make([]string, 0, 2)
-	if strings.TrimSpace(c.WorkspaceRoot) != "" {
-		fragDirs = append(fragDirs, filepath.Join(c.WorkspaceRoot, "agents", "fragments"))
-	} else if strings.TrimSpace(agent.SoulFile) != "" {
-		fragDirs = append(fragDirs, filepath.Join(filepath.Dir(filepath.Dir(agent.SoulFile)), "fragments"))
-	}
-
-	var parts []string
-	if agent.SoulFile != "" {
-		if b, err := os.ReadFile(agent.SoulFile); err == nil { // #nosec G304 -- workspace-scoped agent persona file
-			if s := strings.TrimSpace(string(b)); s != "" {
-				if expanded, expErr := ExpandPromptFragments(s, fragDirs...); expErr == nil {
-					s = expanded
-				}
-				parts = append(parts, s)
-			}
-		}
-	}
-	if agent.MemoryFile != "" {
-		if b, err := os.ReadFile(agent.MemoryFile); err == nil { // #nosec G304 -- workspace-scoped agent memory file
-			if s := strings.TrimSpace(string(b)); s != "" {
-				parts = append(parts, s)
-			}
-		}
-	}
-	return strings.Join(parts, "\n\n---\n\n")
-}
-
-// LoadDotEnv parses a simple KEY=VALUE .env file without overwriting existing env vars.
-// It deliberately exports parsed keys into the process environment because executors and
-// CLI adapters resolve credentials by env-var name at dispatch time; real environment
-// variables always win over .env entries.
-func LoadDotEnv(path string) map[string]string {
-	loaded := parseDotEnvFile(path)
-	for k, v := range loaded {
-		if _, exists := os.LookupEnv(k); !exists {
-			_ = os.Setenv(k, v)
-		}
-	}
-	return loaded
-}
-
-func parseDotEnvFile(path string) map[string]string {
-	loaded := make(map[string]string)
-	raw, err := os.ReadFile(path) // #nosec G304 -- explicit workspace .env file
-	if err != nil {
-		return loaded
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
-		}
-		if k == "" {
-			continue
-		}
-		loaded[k] = v
-	}
-	return loaded
-}
-
-// CodeRoots returns deduplicated existing directory paths from configured repository paths and agent CWDs.
-func (c *Config) CodeRoots() []string {
-	if c == nil {
-		return nil
-	}
-	var raw []string
-	repoKeys := make([]string, 0, len(c.Repos))
-	for k := range c.Repos {
-		repoKeys = append(repoKeys, k)
-	}
-	for _, k := range repoKeys {
-		if p := strings.TrimSpace(c.Repos[k].Path); p != "" {
-			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
-		}
-	}
-	for _, ag := range c.Agents {
-		if p := strings.TrimSpace(ag.CWD); p != "" {
-			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
-		}
-	}
-	if c.Executors.Pi != nil {
-		if p := strings.TrimSpace(c.Executors.Pi.CWD); p != "" {
-			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
-		}
-	}
-	if c.Executors.ACP != nil {
-		if p := strings.TrimSpace(c.Executors.ACP.CWD); p != "" {
-			raw = append(raw, resolveRelPath(c.WorkspaceRoot, p, ""))
-		}
-	}
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, cand := range raw {
-		if cand == "" {
-			continue
-		}
-		abs, err := filepath.Abs(cand)
-		if err != nil {
-			continue
-		}
-		info, statErr := os.Stat(abs)
-		if statErr != nil || !info.IsDir() {
-			continue
-		}
-		if _, dup := seen[abs]; dup {
-			continue
-		}
-		seen[abs] = struct{}{}
-		out = append(out, abs)
-	}
-	return out
 }
