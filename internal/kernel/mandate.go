@@ -218,6 +218,7 @@ func (e *Engine) ReloadPolicy(ctx context.Context, newCfg *config.Config, reason
 			vision:     cur.vision,
 			agentSouls: cur.agentSouls,
 		})
+		e.updatePolicyConfigs(newCfg)
 		e.reloadMu.Unlock()
 	}
 	return e.NotifyPolicyChanged(ctx, guard.NonEmpty(strings.TrimSpace(reason), "config_reload")), nil

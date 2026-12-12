@@ -307,8 +307,6 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 
 	decisionMeta := cloneMap(meta)
 	decisionMeta["intent"] = guard.IntentDecision
-	decisionMeta[metaKeyDecisionGate] = guard.MetaFlagTrue
-	decisionMeta[metaKeyDecisionDownstream] = guard.IntentTriage
 	if sourceKind != "" {
 		decisionMeta["source_kind"] = sourceKind
 	}
@@ -322,6 +320,23 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		decisionMeta["llm_reason"] = strings.TrimSpace(verdict.Reason)
 	}
 
+	decisionOptions := []string{"Approve", "Ignore"}
+	if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+		Stage:     sdk.DispatchPolicyStageDecisionGate,
+		Event:     ev,
+		Text:      guard.NonEmpty(route.Body, ev.Text),
+		AgentName: route.AgentName,
+		Reason:    strings.TrimSpace(verdict.Reason),
+		Metadata:  decisionMeta,
+	}); handled {
+		for k, v := range polDec.MetaSet {
+			decisionMeta[k] = v
+		}
+		if len(polDec.DecisionOptions) > 0 {
+			decisionOptions = append([]string(nil), polDec.DecisionOptions...)
+		}
+	}
+
 	payload := ApprovalPayload{
 		SourceKind:      sourceKind,
 		SourceChatID:    ev.ThreadID,
@@ -333,7 +348,7 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		OriginalText:    ev.Text,
 		Prompt:          prompt,
 		Question:        question,
-		Options:         []string{approvalOptionDecisionDispatch, approvalOptionDecisionIgnore},
+		Options:         decisionOptions,
 		Metadata:        decisionMeta,
 	}
 
@@ -381,11 +396,11 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 	}
 	confirmURL := e.MintActionConfirmURL(*apr)
 	cardMeta := map[string]string{
-		metaKeyDecisionGate: guard.MetaFlagTrue,
-		"source_kind":       payload.SourceKind,
-		"source_chat_id":    payload.SourceChatID,
-		"original_text":     payload.OriginalText,
-		"question":          payload.Question,
+		"decision_gate":  guard.MetaFlagTrue,
+		"source_kind":    payload.SourceKind,
+		"source_chat_id": payload.SourceChatID,
+		"original_text":  payload.OriginalText,
+		"question":       payload.Question,
 	}
 	if payload.SourceURL != "" {
 		cardMeta[sdk.MetaKeySourceURL] = payload.SourceURL

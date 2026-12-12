@@ -52,11 +52,38 @@ type Hook interface {
 	Health(ctx context.Context) HealthReport
 }
 
+// ChannelSender is the minimal write-only outbound messaging role interface.
+type ChannelSender interface {
+	Send(ctx context.Context, threadID, text string, meta map[string]string) error
+}
+
 // Channel connects an external messaging surface (Feishu, Slack, Telegram, CLI, Web) to XTwin.
 type Channel interface {
 	Name() string
-	Send(ctx context.Context, threadID, text string, meta map[string]string) error
+	ChannelSender
 	Health(ctx context.Context) HealthReport
+}
+
+// ActionDecider is the narrow role interface for external consumers (channels, web, CLI)
+// submitting human-in-the-loop approval decisions.
+type ActionDecider interface {
+	HandleAction(ctx context.Context, act ActionEvent) (ActionOutcome, error)
+}
+
+// ApprovalCardSender is the narrow role interface for delivering and updating interactive approval cards.
+type ApprovalCardSender interface {
+	SendApprovalCard(ctx context.Context, threadID string, card ApprovalCard) (string, error)
+	UpdateCallbackCard(ctx context.Context, callbackToken string, outcome ActionOutcome, operatorID string) error
+}
+
+// ExecutorResolver is a narrow read-only role interface for resolving mounted Executors by name.
+type ExecutorResolver interface {
+	ResolveExecutor(name string) (Executor, bool)
+}
+
+// HookEvaluator is a narrow role interface for evaluating mounted governance Hooks at a pipeline stage.
+type HookEvaluator interface {
+	EvaluateHooks(ctx context.Context, stage HookStage, payload HookPayload) (HookDecision, error)
 }
 
 // CapabilityChannel is an optional extension of Channel that declares which
@@ -291,10 +318,54 @@ type IssueForge interface {
 	CloseIssue(ctx context.Context, req CloseIssueRequest) (IssueSummary, error)
 }
 
+// ToolCatalog is the narrow read-only tool discovery role interface.
+type ToolCatalog interface {
+	ListTools(ctx context.Context) ([]ToolDefinition, error)
+}
+
+// ToolCaller is the narrow tool invocation role interface.
+type ToolCaller interface {
+	CallTool(ctx context.Context, qualifiedName string, argsJSON string) (ToolCallResult, error)
+}
+
 // ToolProvider exposes discoverable, callable external tools (such as MCP servers) to Executors.
 type ToolProvider interface {
-	ListTools(ctx context.Context) ([]ToolDefinition, error)
-	CallTool(ctx context.Context, qualifiedName string, argsJSON string) (ToolCallResult, error)
+	ToolCatalog
+	ToolCaller
 	Health(ctx context.Context) []HealthReport
 	Close() error
+}
+
+// DispatchPolicy is an optional microkernel extension point for domain-specific routing guards,
+// intent downgrades, environment protections, and approval option vocabularies.
+type DispatchPolicy interface {
+	Name() string
+	EvaluatePolicy(ctx context.Context, req DispatchPolicyRequest) (DispatchPolicyDecision, error)
+}
+
+// SyncDispatchPolicy is an optional narrow role interface for deterministic,
+// context-free DispatchPolicy implementations used during synchronous routing and admission preview.
+type SyncDispatchPolicy interface {
+	EvaluatePolicySync(req DispatchPolicyRequest) (DispatchPolicyDecision, error)
+}
+
+// ApprovalExecutionHost exposes narrow post-commit execution capabilities to an ApprovalHandler
+// after the kernel has atomically committed the approval state transition.
+type ApprovalExecutionHost interface {
+	VerifyExecutionAllowed(ctx context.Context, apr ApprovalRecord, actorID string) error
+	CheckBudget(ctx context.Context, actorID, agentName string) error
+	CoordinatorAgent(fallback string) string
+	RunOutbox(ctx context.Context, effectKind, idempotencyKey string, payload map[string]string, fn func(context.Context) (string, error)) (cachedResultJSON string, cached bool, effectID string, err error)
+	CreateTaskAndFollowupApproval(ctx context.Context, req FollowupApprovalRequest) (taskID string, followApprovalID string, err error)
+	HandoffTask(ctx context.Context, req HandoffRequest) (HandoffResult, error)
+	AppendFollowup(ctx context.Context, req FollowupRequest) (FollowupResult, error)
+	RecordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64)
+}
+
+// ApprovalHandler is an optional microkernel extension point for domain-specific approval
+// transition classification and post-commit execution workflows.
+type ApprovalHandler interface {
+	Name() string
+	PlanAction(ctx context.Context, apr ApprovalRecord, act ActionEvent) (ApprovalPlan, bool, error)
+	ExecuteAction(ctx context.Context, host ApprovalExecutionHost, apr ApprovalRecord, act ActionEvent) (ActionOutcome, bool, error)
 }

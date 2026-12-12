@@ -464,7 +464,7 @@ func resolveMenuApproveActionVerb(apr store.Approval, editedReply string) (strin
 	if strings.TrimSpace(editedReply) != "" || strings.TrimSpace(payload.DraftReply) != "" {
 		return actionSendDraftReply, nil
 	}
-	return actionConvertDraftToTask, nil
+	return sdk.ApprovalActionConvertDraftToTask, nil
 }
 
 func extractEditedDraftFromEvent(ev sdk.Event) string {

@@ -120,6 +120,11 @@ type Engine struct {
 	clockMu        sync.RWMutex
 	nowFunc        func() time.Time
 	mandateState   mandateRuntimeState
+	extMu          sync.RWMutex
+	pluginPolicies []sdk.DispatchPolicy
+	customPolicies []sdk.DispatchPolicy
+	pluginHandlers []sdk.ApprovalHandler
+	customHandlers []sdk.ApprovalHandler
 }
 
 // NewEngine creates an Engine wired with workspace config, persistence store, and plugin host.
@@ -212,6 +217,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 		admission: admFilter,
 		vision:    vision,
 	})
+	eng.syncPluginExtensions(plugins)
 	eng.menu = eng.newMenuService()
 	eng.radar = eng.newRadarService()
 	return eng
@@ -334,6 +340,8 @@ func (e *Engine) ReloadRuntimeWithSouls(
 		vision:     newVision,
 		agentSouls: cloneSoulSnapshot(agentSouls),
 	})
+	e.syncPluginExtensions(newPlugins)
+	e.updatePolicyConfigs(newCfg)
 	e.InvalidateMenuCache()
 
 	currPolicyVer := e.CurrentPolicyVersion(ctx)
@@ -630,4 +638,119 @@ func (e *Engine) hasConfiguredOwners() bool {
 		return false
 	}
 	return guard.HasConfiguredOwnerIDs(cfg.Gate.OwnerIDs)
+}
+
+func (e *Engine) syncPluginExtensions(plugins PluginResolver) {
+	if e == nil {
+		return
+	}
+	var policies []sdk.DispatchPolicy
+	if dp, ok := plugins.(DispatchPolicyProvider); ok && dp != nil {
+		policies = dp.DispatchPolicies()
+	}
+	var handlers []sdk.ApprovalHandler
+	if ah, ok := plugins.(ApprovalHandlerProvider); ok && ah != nil {
+		handlers = ah.ApprovalHandlers()
+	}
+	e.extMu.Lock()
+	e.pluginPolicies = append([]sdk.DispatchPolicy(nil), policies...)
+	e.pluginHandlers = append([]sdk.ApprovalHandler(nil), handlers...)
+	e.extMu.Unlock()
+	e.refreshRouterPolicies()
+}
+
+func (e *Engine) refreshRouterPolicies() {
+	if e == nil || e.router == nil {
+		return
+	}
+	e.router.SetDispatchPolicies(e.dispatchPolicies()...)
+}
+
+// SetDispatchPolicies replaces explicitly attached DispatchPolicy extensions on Engine.
+func (e *Engine) SetDispatchPolicies(policies ...sdk.DispatchPolicy) {
+	if e == nil {
+		return
+	}
+	clean := make([]sdk.DispatchPolicy, 0, len(policies))
+	for _, p := range policies {
+		if p != nil {
+			clean = append(clean, p)
+		}
+	}
+	e.extMu.Lock()
+	e.customPolicies = clean
+	e.extMu.Unlock()
+	e.refreshRouterPolicies()
+}
+
+// RegisterDispatchPolicy appends an explicit DispatchPolicy extension onto Engine.
+func (e *Engine) RegisterDispatchPolicy(p sdk.DispatchPolicy) {
+	if e == nil || p == nil {
+		return
+	}
+	e.extMu.Lock()
+	e.customPolicies = append(e.customPolicies, p)
+	e.extMu.Unlock()
+	e.refreshRouterPolicies()
+}
+
+// SetApprovalHandlers replaces explicitly attached ApprovalHandler extensions on Engine.
+func (e *Engine) SetApprovalHandlers(handlers ...sdk.ApprovalHandler) {
+	if e == nil {
+		return
+	}
+	clean := make([]sdk.ApprovalHandler, 0, len(handlers))
+	for _, h := range handlers {
+		if h != nil {
+			clean = append(clean, h)
+		}
+	}
+	e.extMu.Lock()
+	e.customHandlers = clean
+	e.extMu.Unlock()
+}
+
+// RegisterApprovalHandler appends an explicit ApprovalHandler extension onto Engine.
+func (e *Engine) RegisterApprovalHandler(h sdk.ApprovalHandler) {
+	if e == nil || h == nil {
+		return
+	}
+	e.extMu.Lock()
+	e.customHandlers = append(e.customHandlers, h)
+	e.extMu.Unlock()
+}
+
+func (e *Engine) dispatchPolicies() []sdk.DispatchPolicy {
+	if e == nil {
+		return nil
+	}
+	e.extMu.RLock()
+	defer e.extMu.RUnlock()
+	out := make([]sdk.DispatchPolicy, 0, len(e.pluginPolicies)+len(e.customPolicies))
+	out = append(out, e.pluginPolicies...)
+	out = append(out, e.customPolicies...)
+	return out
+}
+
+func (e *Engine) approvalHandlers() []sdk.ApprovalHandler {
+	if e == nil {
+		return nil
+	}
+	e.extMu.RLock()
+	defer e.extMu.RUnlock()
+	out := make([]sdk.ApprovalHandler, 0, len(e.pluginHandlers)+len(e.customHandlers))
+	out = append(out, e.pluginHandlers...)
+	out = append(out, e.customHandlers...)
+	return out
+}
+
+func (e *Engine) updatePolicyConfigs(cfg *config.Config) {
+	if e == nil || cfg == nil {
+		return
+	}
+	for _, pol := range e.dispatchPolicies() {
+		if updater, ok := pol.(interface{ SetConfig(*config.Config) }); ok {
+			updater.SetConfig(cfg)
+		}
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/adapters/multica"
 	"github.com/double12gzh/xtwin/internal/adapters/orca"
 	piadapter "github.com/double12gzh/xtwin/internal/adapters/pi"
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/adapters/telegram"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
@@ -126,6 +127,10 @@ func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repositor
 			host.MountForge(fg, adapterPluginSource)
 			seenForges[key] = struct{}{}
 		}
+	}
+	if cfg.IsRDPolicyEnabled() {
+		host.MountDispatchPolicy(rdpolicy.NewPolicy(cfg), adapterPluginSource)
+		host.MountApprovalHandler(rdpolicy.NewApprovalHandler(), adapterPluginSource)
 	}
 	return closers
 }

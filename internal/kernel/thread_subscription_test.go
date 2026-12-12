@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
@@ -161,6 +162,8 @@ func TestThreadSubscriptionZeroTokenBypassAndNoPrivilegeEscalation(t *testing.T)
 		channels:  []sdk.Channel{ch},
 		trackers:  []sdk.Tracker{backend},
 	})
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 	cls := &countingIntentClassifier{
 		verdict: intake.IntentClassification{
 			Intent:         intake.IntentIgnore,

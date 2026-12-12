@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/scheduler"
@@ -255,6 +256,8 @@ func newAsyncTestSetup(t *testing.T) (*kernel.Engine, *store.Store, *config.Conf
 		trackers:  []sdk.Tracker{backend},
 	}
 	eng := kernel.NewEngine(cfg, st, resolver)
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
+	eng.SetApprovalHandlers(rdpolicy.NewApprovalHandler())
 	return eng, st, cfg, backend, ch
 }
 

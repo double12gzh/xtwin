@@ -27,27 +27,16 @@ const (
 	// ApprovalKindKBGraduate identifies human-in-the-loop approvals for graduating a knowledge note to an L1 SKILL.md pack.
 	ApprovalKindKBGraduate = store.ApprovalKindKBGraduate
 
-	defaultApprovalKind            = store.ApprovalKindTaskDispatch
-	approvalKeyPrefix              = "approval:"
-	metaExpectedFingerprint        = "expected_fingerprint"
-	metaAllowOverwrite             = "allow_overwrite"
-	approvalAuditDenied            = "denied"
-	approvalAuditError             = "error"
-	auditActionToolApproval        = "event.tool_approval"
-	effectKindToolApproval         = "approval." + store.ApprovalKindToolApproval
-	actionSendDraftReply           = "send_draft_reply"
-	actionConvertDraftToTask       = "convert_draft_to_task"
-	actionHandoffTask              = "handoff_task"
-	actionHandoffFix               = "handoff_fix"
-	actionHandoff                  = "handoff"
-	actionAppendFollowup           = "append_followup"
-	actionFollowup                 = "followup"
-	actionResolveByOwner           = "resolve_by_owner"
-	metaKeyOwnerDecisionNote       = "owner_decision_note"
-	metaKeyDecisionGate            = "decision_gate"
-	metaKeyDecisionDownstream      = "decision_downstream_intent"
-	approvalOptionDecisionDispatch = "[放行建单排障]"
-	approvalOptionDecisionIgnore   = "[忽略]"
+	defaultApprovalKind     = store.ApprovalKindTaskDispatch
+	approvalKeyPrefix       = "approval:"
+	metaExpectedFingerprint = "expected_fingerprint"
+	metaAllowOverwrite      = "allow_overwrite"
+	approvalAuditDenied     = "denied"
+	approvalAuditError      = "error"
+	auditActionToolApproval = "event.tool_approval"
+	effectKindToolApproval  = "approval." + store.ApprovalKindToolApproval
+	actionSendDraftReply    = "send_draft_reply"
+	actionResolveByOwner    = "resolve_by_owner"
 
 	// DefaultActionConfirmTTL is the default 24-hour expiration window for signed `/act/{token}` links.
 	DefaultActionConfirmTTL = 24 * time.Hour
@@ -139,35 +128,66 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		return sdk.ActionOutcome{}, errcode.ErrUnauthorized
 	}
 
-	action := strings.ToLower(strings.TrimSpace(act.Action))
-	var targetStatus string
-	switch action {
-	case "approve", "approve_task", actionSendDraftReply, actionConvertDraftToTask,
-		actionHandoffTask, actionHandoffFix, actionHandoff,
-		actionAppendFollowup, actionFollowup:
-		targetStatus = store.ApprovalApproved
-	case "defer", "defer_task":
-		targetStatus = store.ApprovalDeferred
-	case "reject", "cancel", "cancel_task", "ignore_draft":
-		targetStatus = store.ApprovalRejected
-	case actionResolveByOwner, store.ApprovalResolvedByOwner:
-		targetStatus = store.ApprovalResolvedByOwner
-	default:
-		return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported approval action %q", act.Action))
-	}
-
 	current, getErr := e.store.GetApproval(ctx, act.ApprovalID)
 	if getErr != nil {
 		return sdk.ActionOutcome{}, getErr
-	}
-	if targetStatus == store.ApprovalApproved && isDecisionIgnoreOption(act.SelectedOption) {
-		targetStatus = store.ApprovalRejected
 	}
 	if current.Status == store.ApprovalUncertain {
 		return sdk.ActionOutcome{}, errcode.ErrEffectUncertain.WithMsg(
 			fmt.Sprintf("approval %s outcome is uncertain; reconcile outbox effect before acting", current.ID),
 		)
 	}
+
+	var pendingPayload ApprovalPayload
+	if current.Status == store.ApprovalPending {
+		if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
+			return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
+				fmt.Sprintf("approval %s carries corrupt payload json: %s", current.ID, logger.RedactSecrets(decodeErr.Error())),
+			)
+		}
+		if strings.TrimSpace(act.SelectedOption) == "" && act.Metadata != nil {
+			if mSel := strings.TrimSpace(act.Metadata[sdk.MetaKeySelectedOption]); mSel != "" {
+				act.SelectedOption = mSel
+			} else if rawIdx := strings.TrimSpace(act.Metadata[sdk.MetaKeySelectedOptionIndex]); rawIdx != "" {
+				idx, idxErr := strconv.Atoi(rawIdx)
+				if idxErr != nil || idx < 0 || idx >= len(pendingPayload.Options) {
+					return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("selected_option_index %q is out of range", rawIdx))
+				}
+				act.SelectedOption = strings.TrimSpace(pendingPayload.Options[idx])
+			}
+		}
+	}
+
+	action := strings.ToLower(strings.TrimSpace(act.Action))
+	var (
+		targetStatus   string
+		skipExecGate   bool
+		plannedHandler sdk.ApprovalHandler
+	)
+	if h, plan, handled, planErr := e.planApprovalAction(ctx, approvalRecordFromStore(current, pendingPayload), act); planErr != nil {
+		return sdk.ActionOutcome{}, planErr
+	} else if handled {
+		plannedHandler = h
+		targetStatus = plan.TargetStatus
+		skipExecGate = plan.SkipExecutionGate
+	} else {
+		switch action {
+		case "approve", "approve_task", actionSendDraftReply:
+			targetStatus = store.ApprovalApproved
+		case "defer", "defer_task":
+			targetStatus = store.ApprovalDeferred
+		case "reject", "cancel", "cancel_task", "ignore_draft":
+			targetStatus = store.ApprovalRejected
+		case actionResolveByOwner, store.ApprovalResolvedByOwner:
+			targetStatus = store.ApprovalResolvedByOwner
+		default:
+			return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported approval action %q", act.Action))
+		}
+		if targetStatus == store.ApprovalApproved && isIgnoreSelectedOption(act.SelectedOption) {
+			targetStatus = store.ApprovalRejected
+		}
+	}
+
 	if current.Status == store.ApprovalPending {
 		if strings.TrimSpace(current.ExpiresAt) != "" {
 			var gsPaused bool
@@ -185,30 +205,13 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 				}
 			}
 		}
-		if targetStatus == store.ApprovalApproved && action != actionConvertDraftToTask {
+		if targetStatus == store.ApprovalApproved && !skipExecGate {
 			if err := e.verifyApprovalExecutionAllowed(ctx, current, act.ActorID, start); err != nil {
 				return sdk.ActionOutcome{}, err
 			}
 		}
 		if err := e.verifyPendingApprovalFingerprint(ctx, current, act, start); err != nil {
 			return sdk.ActionOutcome{}, err
-		}
-		var pendingPayload ApprovalPayload
-		if decodeErr := json.Unmarshal([]byte(current.PayloadJSON), &pendingPayload); decodeErr != nil {
-			return sdk.ActionOutcome{}, errcode.ErrStoreCorrupt.WithMsg(
-				fmt.Sprintf("approval %s carries corrupt payload json: %s", current.ID, logger.RedactSecrets(decodeErr.Error())),
-			)
-		}
-		if strings.TrimSpace(act.SelectedOption) == "" && act.Metadata != nil {
-			if mSel := strings.TrimSpace(act.Metadata[sdk.MetaKeySelectedOption]); mSel != "" {
-				act.SelectedOption = mSel
-			} else if rawIdx := strings.TrimSpace(act.Metadata[sdk.MetaKeySelectedOptionIndex]); rawIdx != "" {
-				idx, idxErr := strconv.Atoi(rawIdx)
-				if idxErr != nil || idx < 0 || idx >= len(pendingPayload.Options) {
-					return sdk.ActionOutcome{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("selected_option_index %q is out of range", rawIdx))
-				}
-				act.SelectedOption = strings.TrimSpace(pendingPayload.Options[idx])
-			}
 		}
 		if targetStatus == store.ApprovalApproved && strings.TrimSpace(act.SelectedOption) != "" {
 			if _, ok := validateSelectedOption(act.SelectedOption, pendingPayload.Options); !ok {
@@ -265,16 +268,7 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		)
 	}
 
-	switch action {
-	case actionSendDraftReply:
-		return e.executeDraftReply(ctx, apr, payload, act, start)
-	case actionConvertDraftToTask:
-		return e.executeConvertDraftToTask(ctx, apr, payload, act, start)
-	case actionAppendFollowup, actionFollowup:
-		return e.executeApprovalFollowup(ctx, apr, payload, act, start)
-	case actionHandoffTask, actionHandoffFix, actionHandoff:
-		return e.executeDraftHandoff(ctx, apr, payload, act, start)
-	case "ignore_draft":
+	if action == "ignore_draft" {
 		if payload.TaskID != "" || strings.TrimSpace(payload.Metadata["external_id"]) != "" {
 			e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata["external_id"], "ignore_draft", act.ActorID)
 		}
@@ -337,6 +331,24 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 		}, nil
 
 	default:
+		if plannedHandler != nil {
+			execHost := &kernelApprovalExecutionHost{engine: e, start: start}
+			out, handled, execErr := plannedHandler.ExecuteAction(ctx, execHost, approvalRecordFromStore(apr, payload), act)
+			if execErr != nil {
+				if errors.Is(execErr, errcode.ErrEffectUncertain) {
+					_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, execHost.lastUncertainEffectID)
+				} else {
+					_ = e.store.ReopenApproval(ctx, apr.ID)
+				}
+				return sdk.ActionOutcome{}, execErr
+			}
+			if handled {
+				return out, nil
+			}
+		}
+		if action == actionSendDraftReply {
+			return e.executeDraftReply(ctx, apr, payload, act, start)
+		}
 		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
 			return e.executeKBPromote(ctx, apr, payload, act, start)
 		}
@@ -344,9 +356,6 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 			return e.executeKBGraduate(ctx, apr, payload, act, start)
 		}
 		if strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply) {
-			if isHandoffOptionSelected(act, payload) {
-				return e.executeDraftHandoff(ctx, apr, payload, act, start)
-			}
 			return e.executeDraftReply(ctx, apr, payload, act, start)
 		}
 		if strings.EqualFold(apr.Kind, store.ApprovalKindToolApproval) {
@@ -559,94 +568,6 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 	}, nil
 }
 
-func (e *Engine) executeConvertDraftToTask(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
-	title := guard.TruncateRunes(guard.NonEmpty(payload.OriginalText, apr.Subject), 72)
-	if title == "" {
-		title = fmt.Sprintf("Task from %s", apr.ID)
-	}
-	cfg := e.currentConfig()
-	defaultAgent := ""
-	if cfg != nil {
-		defaultAgent = guard.NonEmpty(cfg.Roles.Coordinator, cfg.Roles.Default)
-	}
-	agent := guard.NonEmpty(apr.TargetAgent, defaultAgent)
-	reqID := logger.RequestIDFromContext(ctx)
-
-	task, err := e.store.CreateTask(ctx, title, agent, store.TaskStatusPending, apr.Channel, "", reqID)
-	if err != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, err
-	}
-	if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
-		if updatedTask, snapErr := e.attachTaskMandateSnapshot(ctx, task.ID, agent, gs, act.ActorID, apr.Channel, apr.ThreadID, payload.Metadata); snapErr == nil && updatedTask.ID != "" {
-			task = updatedTask
-		}
-	}
-
-	promptParts := []string{fmt.Sprintf("[Converted from draft %s]", apr.ID)}
-	if strings.TrimSpace(payload.OriginalText) != "" {
-		promptParts = append(promptParts, "Original request:\n"+payload.OriginalText)
-	} else if strings.TrimSpace(apr.Subject) != "" {
-		promptParts = append(promptParts, "Subject:\n"+apr.Subject)
-	}
-	if strings.TrimSpace(payload.SourceURL) != "" {
-		promptParts = append(promptParts, "Source URL: "+payload.SourceURL)
-	}
-	if strings.TrimSpace(payload.DraftReply) != "" {
-		promptParts = append(promptParts, "Draft analysis:\n"+payload.DraftReply)
-	}
-	followPrompt := strings.Join(promptParts, "\n\n")
-	followMeta := cloneMap(payload.Metadata)
-	followMeta["source_draft_id"] = apr.ID
-	if payload.SourceURL != "" {
-		followMeta[sdk.MetaKeySourceURL] = payload.SourceURL
-	}
-	followThread := guard.NonEmpty(act.ActorID, apr.ThreadID)
-
-	followApr, aprErr := e.RequestApproval(ctx, defaultApprovalKind, agent, task.Title, ApprovalPayload{
-		TaskID:   task.ID,
-		Prompt:   followPrompt,
-		Metadata: followMeta,
-	}, apr.Channel, followThread)
-	if aprErr == nil {
-		if confirmURL := e.MintActionConfirmURL(followApr); confirmURL != "" {
-			followMeta[sdk.MetaKeyConfirmURL] = confirmURL
-		}
-		if ch := e.resolveChannel(guard.NonEmpty(apr.Channel, act.Channel)); ch != nil {
-			if ic, ok := channelAsInteractive(ch); ok {
-				if ref, sendErr := e.sendApprovalCardWithOutbox(ctx, ic, followThread, sdk.ApprovalCard{
-					ApprovalID: followApr.ID,
-					Kind:       followApr.Kind,
-					Subject:    followApr.Subject,
-					AgentName:  followApr.TargetAgent,
-					Summary:    guard.TruncateRunes(followPrompt, 400),
-					Metadata:   followMeta,
-				}); sendErr == nil && ref != "" {
-					_ = e.store.SetApprovalExternalRef(ctx, followApr.ID, ref)
-				}
-			}
-		}
-	}
-
-	summary := fmt.Sprintf("converted to task %s", task.ID)
-	if aprErr == nil {
-		summary = fmt.Sprintf("converted to task %s (approval %s)", task.ID, followApr.ID)
-	}
-	e.recordAudit(ctx, act.ActorID, "approval.convert_draft_to_task", apr.ID, "ok", summary, time.Since(start).Milliseconds())
-
-	body := fmt.Sprintf("Converted draft **%s** into task **%s** (`pending_approval`) assigned to `%s`.", apr.ID, task.ID, agent)
-	if aprErr == nil {
-		body += fmt.Sprintf("\n- **Follow-up Approval**: `%s` (confirmation card sent to operator)", followApr.ID)
-	}
-	return sdk.ActionOutcome{
-		ApprovalID: apr.ID,
-		Status:     "converted",
-		Title:      fmt.Sprintf("Converted to Task %s | %s", task.ID, apr.ID),
-		Theme:      "orange",
-		Body:       body,
-	}, nil
-}
-
 func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
 	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
@@ -693,19 +614,23 @@ func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, 
 	}
 
 	untrusted := guard.NonEmpty(payload.Prompt, apr.Subject)
-	if payload.Metadata[metaKeyDecisionGate] == guard.MetaFlagTrue {
-		meta["approved_by_owner"] = guard.MetaFlagTrue
-		meta["decision_approved"] = guard.MetaFlagTrue
-		if meta["intent"] == "" || meta["intent"] == guard.IntentDecision {
-			meta["intent"] = guard.NonEmpty(payload.Metadata[metaKeyDecisionDownstream], guard.IntentTriage)
+	if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+		Stage:            sdk.DispatchPolicyStageApprovalDispatch,
+		Event:            sdk.Event{Channel: apr.Channel, ThreadID: apr.ThreadID, ActorID: act.ActorID, Text: untrusted},
+		Text:             untrusted,
+		AgentName:        apr.TargetAgent,
+		Metadata:         meta,
+		ActionMetadata:   act.Metadata,
+		EditedDraftReply: act.EditedDraftReply,
+	}); handled {
+		for k, v := range polDec.MetaSet {
+			meta[k] = v
 		}
-		if ownerNote := strings.TrimSpace(guard.NonEmpty(act.Metadata[metaKeyOwnerDecisionNote], guard.NonEmpty(act.EditedDraftReply, act.Metadata["context_value"]))); ownerNote != "" {
-			meta[metaKeyOwnerDecisionNote] = ownerNote
-			if untrusted != "" {
-				untrusted = untrusted + "\n\n[Owner Decision Note]\n" + ownerNote
-			} else {
-				untrusted = ownerNote
-			}
+		for _, k := range polDec.MetaDelete {
+			delete(meta, k)
+		}
+		if polDec.MutatedText != "" {
+			untrusted = polDec.MutatedText
 		}
 	}
 	dec, err := plugins.EvaluateHooks(ctx, sdk.HookStageBeforeDispatch, sdk.HookPayload{
@@ -1077,143 +1002,178 @@ func (e *Engine) verifyPendingApprovalFingerprint(ctx context.Context, current s
 
 var reKernelPackSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)
 
-func isHandoffOptionSelected(act sdk.ActionEvent, _ ApprovalPayload) bool {
-	sel := strings.ToLower(strings.TrimSpace(act.SelectedOption))
-	if sel == "" {
-		return false
-	}
-	norm := strings.Trim(sel, "[] ")
-	return strings.Contains(norm, "转交修复") ||
-		strings.Contains(norm, "handoff") ||
-		strings.Contains(norm, "fix")
-}
-
-func isDecisionIgnoreOption(selected string) bool {
+func isIgnoreSelectedOption(selected string) bool {
 	sel := strings.ToLower(strings.TrimSpace(selected))
 	if sel == "" {
 		return false
 	}
 	norm := strings.Trim(sel, "[] ")
-	return norm == "忽略" || norm == "ignore" || norm == "dismiss"
+	return norm == "ignore" || norm == "dismiss"
 }
 
-func (e *Engine) executeDraftHandoff(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
-	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, err
-	}
-	if err := e.checkBudget(ctx, act.ActorID, apr.TargetAgent, start); err != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, err
-	}
-
-	taskID := strings.TrimSpace(guard.NonEmpty(payload.TaskID, payload.Metadata["task_id"]))
-	externalID := strings.TrimSpace(payload.Metadata["external_id"])
-	coordFallback := apr.TargetAgent
-	if cfg := e.currentConfig(); cfg != nil {
-		coordFallback = guard.NonEmpty(cfg.Roles.Coordinator, apr.TargetAgent)
-	}
-	toAgent := strings.TrimSpace(guard.NonEmpty(act.Metadata["to_agent"], guard.NonEmpty(payload.Metadata["handoff_target"], coordFallback)))
-	summary := strings.TrimSpace(guard.NonEmpty(act.EditedDraftReply, guard.NonEmpty(payload.DraftReply, apr.Subject)))
-
-	handoffIn := ExternalHandoffInput{
-		TaskID:     taskID,
-		ExternalID: externalID,
-		Executor:   strings.TrimSpace(payload.Metadata["executor"]),
-		FromAgent:  apr.TargetAgent,
-		ToAgent:    toAgent,
-		Role:       strings.TrimSpace(act.Metadata["role"]),
-		Summary:    summary,
-		ActorID:    act.ActorID,
-		Wake:       true,
-		Metadata:   payload.Metadata,
-	}
-
-	var hRes sdk.HandoffResult
-	runHandoff := func(runCtx context.Context) error {
-		var callErr error
-		hRes, callErr = e.HandoffExternalTask(runCtx, handoffIn)
-		return callErr
-	}
-
-	if e.outbox != nil {
-		idemKey := approvalKeyPrefix + apr.ID + ":handoff:" + apr.TargetFingerprint
-		effPayload := map[string]string{
-			sdk.MetaKeyApprovalID: apr.ID,
-			"task_id":             taskID,
-			"external_id":         externalID,
-			"to_agent":            toAgent,
+func (e *Engine) planApprovalAction(ctx context.Context, apr sdk.ApprovalRecord, act sdk.ActionEvent) (sdk.ApprovalHandler, sdk.ApprovalPlan, bool, error) {
+	for _, h := range e.approvalHandlers() {
+		if h == nil {
+			continue
 		}
-		out, execErr := e.outbox.RunWithOptions(ctx, "approval.handoff_task", idemKey, effPayload, execrt.EffectRunOptions{
-			MaxAttempts:       3,
-			AllowRetryDropped: true,
-		}, func(runCtx context.Context) (string, error) {
-			if err := runHandoff(runCtx); err != nil {
-				return "", err
-			}
-			raw, _ := json.Marshal(hRes)
-			return string(raw), nil
-		})
-		if execErr != nil {
-			if errors.Is(execErr, errcode.ErrEffectUncertain) {
-				_, _ = e.store.MarkApprovalUncertain(ctx, apr.ID, act.ActorID, out.Effect.ID)
-			} else {
-				_ = e.store.ReopenApproval(ctx, apr.ID)
-			}
-			return sdk.ActionOutcome{}, execErr
+		plan, handled, err := h.PlanAction(ctx, apr, act)
+		if err != nil {
+			return nil, sdk.ApprovalPlan{}, false, err
 		}
-		if out.Cached && out.ResultJSON != "" {
-			_ = json.Unmarshal([]byte(out.ResultJSON), &hRes)
+		if handled && plan.Handled {
+			return h, plan, true, nil
 		}
-	} else if err := runHandoff(ctx); err != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, err
 	}
-
-	target := guard.NonEmpty(hRes.ToAgent, toAgent)
-	e.recordAudit(ctx, act.ActorID, "approval.handoff_task", apr.ID, "ok", fmt.Sprintf("handed off external_id=%s to=%s", guard.NonEmpty(hRes.ExternalID, externalID), target), time.Since(start).Milliseconds())
-	return sdk.ActionOutcome{
-		ApprovalID: apr.ID,
-		Status:     "handed_off",
-		Title:      fmt.Sprintf("Handed Off | %s", apr.ID),
-		Theme:      "orange",
-		Body:       fmt.Sprintf("Task `%s` (external `%s`) handed off to `%s` by `%s`.", guard.NonEmpty(taskID, apr.ID), guard.NonEmpty(hRes.ExternalID, externalID), target, act.ActorID),
-	}, nil
+	return nil, sdk.ApprovalPlan{}, false, nil
 }
 
-func (e *Engine) executeApprovalFollowup(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
-	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, err
+func approvalRecordFromStore(apr store.Approval, payload ApprovalPayload) sdk.ApprovalRecord {
+	return sdk.ApprovalRecord{
+		ID:                apr.ID,
+		Kind:              apr.Kind,
+		Status:            apr.Status,
+		TargetAgent:       apr.TargetAgent,
+		Subject:           apr.Subject,
+		Channel:           apr.Channel,
+		ThreadID:          apr.ThreadID,
+		RequestID:         apr.RequestID,
+		TargetFingerprint: apr.TargetFingerprint,
+		TaskID:            payload.TaskID,
+		Prompt:            payload.Prompt,
+		DraftReply:        payload.DraftReply,
+		OriginalText:      payload.OriginalText,
+		Question:          payload.Question,
+		SourceKind:        payload.SourceKind,
+		SourceChatID:      payload.SourceChatID,
+		SourceMessageID:   payload.SourceMessageID,
+		SourceURL:         payload.SourceURL,
+		Options:           append([]string(nil), payload.Options...),
+		Metadata:          cloneMap(payload.Metadata),
 	}
-	content := strings.TrimSpace(guard.NonEmpty(act.EditedDraftReply, guard.NonEmpty(act.Metadata["followup_text"], payload.Prompt)))
-	if content == "" {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, errcode.ErrParamMissing.WithMsg("followup content is required")
+}
+
+type kernelApprovalExecutionHost struct {
+	engine                *Engine
+	start                 time.Time
+	lastUncertainEffectID string
+}
+
+func (h *kernelApprovalExecutionHost) VerifyExecutionAllowed(ctx context.Context, apr sdk.ApprovalRecord, actorID string) error {
+	return h.engine.verifyApprovalExecutionAllowed(ctx, store.Approval{
+		ID:          apr.ID,
+		Kind:        apr.Kind,
+		TargetAgent: apr.TargetAgent,
+		Channel:     apr.Channel,
+		ThreadID:    apr.ThreadID,
+	}, actorID, h.start)
+}
+
+func (h *kernelApprovalExecutionHost) CheckBudget(ctx context.Context, actorID, agentName string) error {
+	return h.engine.checkBudget(ctx, actorID, agentName, h.start)
+}
+
+func (h *kernelApprovalExecutionHost) CoordinatorAgent(fallback string) string {
+	if cfg := h.engine.currentConfig(); cfg != nil {
+		return guard.NonEmpty(cfg.Roles.Coordinator, guard.NonEmpty(cfg.Roles.Default, fallback))
 	}
-	wake := !strings.EqualFold(strings.TrimSpace(act.Metadata["wake"]), "false")
-	fRes, err := e.AppendTaskFollowup(ctx, FollowupTaskInput{
-		TaskID:     strings.TrimSpace(guard.NonEmpty(payload.TaskID, payload.Metadata["task_id"])),
-		ExternalID: strings.TrimSpace(payload.Metadata["external_id"]),
-		Executor:   strings.TrimSpace(payload.Metadata["executor"]),
-		AgentName:  apr.TargetAgent,
-		Channel:    apr.Channel,
-		ThreadID:   guard.NonEmpty(payload.SourceChatID, apr.ThreadID),
-		ActorID:    act.ActorID,
-		Content:    content,
-		Wake:       wake,
-		Metadata:   payload.Metadata,
-	})
+	return fallback
+}
+
+func (h *kernelApprovalExecutionHost) RunOutbox(
+	ctx context.Context,
+	effectKind, idempotencyKey string,
+	payload map[string]string,
+	fn func(context.Context) (string, error),
+) (string, bool, string, error) {
+	if h.engine.outbox == nil {
+		resJSON, err := fn(ctx)
+		return resJSON, false, "", err
+	}
+	out, err := h.engine.outbox.RunWithOptions(ctx, effectKind, idempotencyKey, payload, execrt.EffectRunOptions{
+		MaxAttempts:       3,
+		AllowRetryDropped: true,
+	}, fn)
+	if err != nil && errors.Is(err, errcode.ErrEffectUncertain) {
+		h.lastUncertainEffectID = out.Effect.ID
+	}
+	return out.ResultJSON, out.Cached, out.Effect.ID, err
+}
+
+func (h *kernelApprovalExecutionHost) CreateTaskAndFollowupApproval(ctx context.Context, req sdk.FollowupApprovalRequest) (string, string, error) {
+	reqID := logger.RequestIDFromContext(ctx)
+	task, err := h.engine.store.CreateTask(ctx, req.Title, req.TargetAgent, store.TaskStatusPending, req.Channel, "", reqID)
 	if err != nil {
-		_ = e.store.ReopenApproval(ctx, apr.ID)
-		return sdk.ActionOutcome{}, err
+		return "", "", err
 	}
-	e.recordAudit(ctx, act.ActorID, "approval.append_followup", apr.ID, "ok", fmt.Sprintf("appended followup external_id=%s", fRes.ExternalID), time.Since(start).Milliseconds())
-	return sdk.ActionOutcome{
-		ApprovalID: apr.ID,
-		Status:     "followup_sent",
-		Title:      fmt.Sprintf("Follow-up Sent | %s", apr.ID),
-		Theme:      "green",
-		Body:       fmt.Sprintf("Follow-up appended to external session `%s` by `%s`.", fRes.ExternalID, act.ActorID),
-	}, nil
+	if gs, gsErr := h.engine.store.GetGateState(ctx); gsErr == nil {
+		if updatedTask, snapErr := h.engine.attachTaskMandateSnapshot(ctx, task.ID, req.TargetAgent, gs, req.ActorID, req.Channel, req.ThreadID, req.Metadata); snapErr == nil && updatedTask.ID != "" {
+			task = updatedTask
+		}
+	}
+	followMeta := cloneMap(req.Metadata)
+	followKind := guard.NonEmpty(req.Kind, defaultApprovalKind)
+	followApr, aprErr := h.engine.RequestApproval(ctx, followKind, req.TargetAgent, task.Title, ApprovalPayload{
+		TaskID:   task.ID,
+		Prompt:   req.Prompt,
+		Metadata: followMeta,
+	}, req.Channel, req.ThreadID)
+	if aprErr != nil {
+		logger.Warn(ctx, "failed creating follow-up approval for converted task",
+			zap.String("task_id", task.ID),
+			zap.String("error", logger.RedactSecrets(aprErr.Error())),
+		)
+		return task.ID, "", nil //nolint:nilerr // task creation succeeded; follow-up approval card is best-effort
+	}
+	if confirmURL := h.engine.MintActionConfirmURL(followApr); confirmURL != "" {
+		followMeta[sdk.MetaKeyConfirmURL] = confirmURL
+	}
+	if ch := h.engine.resolveChannel(req.Channel); ch != nil {
+		if ic, ok := channelAsInteractive(ch); ok {
+			if ref, sendErr := h.engine.sendApprovalCardWithOutbox(ctx, ic, req.ThreadID, sdk.ApprovalCard{
+				ApprovalID: followApr.ID,
+				Kind:       followApr.Kind,
+				Subject:    followApr.Subject,
+				AgentName:  followApr.TargetAgent,
+				Summary:    guard.TruncateRunes(req.Prompt, 400),
+				Metadata:   followMeta,
+			}); sendErr == nil && ref != "" {
+				_ = h.engine.store.SetApprovalExternalRef(ctx, followApr.ID, ref)
+			}
+		}
+	}
+	return task.ID, followApr.ID, nil
+}
+
+func (h *kernelApprovalExecutionHost) HandoffTask(ctx context.Context, req sdk.HandoffRequest) (sdk.HandoffResult, error) {
+	return h.engine.HandoffExternalTask(ctx, ExternalHandoffInput{
+		TaskID:     req.TaskID,
+		ExternalID: req.ExternalID,
+		Executor:   req.Metadata["executor"],
+		FromAgent:  req.FromAgent,
+		ToAgent:    req.ToAgent,
+		Role:       req.Role,
+		Summary:    req.Summary,
+		ActorID:    req.Metadata["actor_id"],
+		Wake:       req.Wake,
+		Metadata:   req.Metadata,
+	})
+}
+
+func (h *kernelApprovalExecutionHost) AppendFollowup(ctx context.Context, req sdk.FollowupRequest) (sdk.FollowupResult, error) {
+	return h.engine.AppendTaskFollowup(ctx, FollowupTaskInput{
+		TaskID:     req.TaskID,
+		ExternalID: req.ExternalID,
+		Executor:   req.Metadata["executor"],
+		AgentName:  req.AgentName,
+		Channel:    req.Channel,
+		ThreadID:   req.ThreadID,
+		ActorID:    req.Metadata["actor_id"],
+		Content:    req.Content,
+		Wake:       req.Wake,
+		Metadata:   req.Metadata,
+	})
+}
+
+func (h *kernelApprovalExecutionHost) RecordAudit(ctx context.Context, actor, action, target, status, summary string, durationMS int64) {
+	h.engine.recordAudit(ctx, actor, action, target, status, summary, durationMS)
 }

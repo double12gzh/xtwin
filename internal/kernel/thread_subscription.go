@@ -222,9 +222,7 @@ func (e *Engine) applySubscribedRouteAndClamp(ctx context.Context, p *dispatchPi
 				v := allowed
 				route.AutoReply = &v
 			}
-			if guard.DetectCodeFixRequest(route.Body, p.meta) {
-				e.router.ApplyCodeFixPolicy(p.ev, &route, nil, guard.IntentCodeFix)
-			}
+			e.applyRouteDispatchPolicies(ctx, p.ev, route.Body, &route)
 		}
 	}
 

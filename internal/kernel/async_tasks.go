@@ -497,8 +497,21 @@ func (e *Engine) ingestTrackerReport(
 			options = append(options, clean)
 		}
 	}
-	if len(options) == 0 && (externalID != "" || taskID != "" || strings.TrimSpace(report.HandoffTarget) != "") {
-		options = []string{sdk.ApprovalOptionSendReply, sdk.ApprovalOptionHandoffFix}
+	if len(options) == 0 {
+		hasExtRef := externalID != "" || taskID != "" || strings.TrimSpace(report.HandoffTarget) != ""
+		if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+			Stage:          sdk.DispatchPolicyStageDraftOptions,
+			Event:          ev,
+			AgentName:      agentName,
+			HasExternalRef: hasExtRef,
+			Metadata: map[string]string{
+				"task_id":        taskID,
+				"external_id":    externalID,
+				"handoff_target": strings.TrimSpace(report.HandoffTarget),
+			},
+		}); handled && len(polDec.DraftOptions) > 0 {
+			options = append(options, polDec.DraftOptions...)
+		}
 	}
 
 	payloadMeta := cloneMap(asyncCtx.Metadata)

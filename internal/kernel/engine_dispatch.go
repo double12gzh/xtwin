@@ -1257,9 +1257,9 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 	if ex := e.classifyAmbiguousIntent(ctx, p); ex != nil {
 		return ex
 	}
-	e.applyCodeFixPolicyStage(ctx, p)
+	e.applyDispatchPolicyStage(ctx, p)
 	e.clampSubscribedPrivileges(p)
-	if ex := e.checkOpsEnvStage(ctx, p, false, ""); ex != nil {
+	if ex := e.checkDispatchPolicyOpsStage(ctx, p, false, ""); ex != nil {
 		return ex
 	}
 	return e.queueAllManualApproval(ctx, p)
@@ -1315,7 +1315,7 @@ func (e *Engine) stageBeforeDispatch(ctx context.Context, p *dispatchPipeline) *
 	p.untrusted = untrusted
 	p.meta = meta
 	if hookMutatedText || hookMutatedMeta {
-		if ex := e.checkOpsEnvStage(ctx, p, hookMutatedText, untrusted); ex != nil {
+		if ex := e.checkDispatchPolicyOpsStage(ctx, p, hookMutatedText, untrusted); ex != nil {
 			return ex
 		}
 	}

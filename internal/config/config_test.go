@@ -1336,3 +1336,46 @@ executor:
 		})
 	}
 }
+
+func TestOpsPolicyConfigurableVocabularyAndPresetEnablement(t *testing.T) {
+	// Default IsProductionOpsEnv checks only safe ASCII defaults, not hardcoded localized terms.
+	for _, asciiProd := range []string{"prod", "production", "prd", "prod-us-east", "k8s_prd"} {
+		if !IsProductionOpsEnv(asciiProd) {
+			t.Fatalf("expected ASCII prod env %q detected", asciiProd)
+		}
+	}
+	if IsProductionOpsEnv("生产环境") || IsProductionOpsEnv("线上") {
+		t.Fatal("expected IsProductionOpsEnv default to contain zero hardcoded localized keywords")
+	}
+	if !IsProductionOpsEnvWithKeywords("生产环境", []string{"生产", "线上"}) {
+		t.Fatal("expected IsProductionOpsEnvWithKeywords to match configured keyword")
+	}
+
+	presetsRoot := filepath.Join("..", "..", "presets")
+	soloCfg, err := Load(filepath.Join(presetsRoot, "solo"), "")
+	if err != nil {
+		t.Fatalf("load solo preset: %v", err)
+	}
+	if soloCfg.IsRDPolicyEnabled() {
+		t.Fatal("expected solo preset to have IsRDPolicyEnabled=false")
+	}
+
+	teamCfg, err := Load(filepath.Join(presetsRoot, "team"), "")
+	if err != nil {
+		t.Fatalf("load team preset: %v", err)
+	}
+	if teamCfg.IsRDPolicyEnabled() {
+		t.Fatal("expected generic team preset to have IsRDPolicyEnabled=false by default")
+	}
+
+	rdCfg, err := Load(filepath.Join(presetsRoot, "rd-team"), "")
+	if err != nil {
+		t.Fatalf("load rd-team preset: %v", err)
+	}
+	if !rdCfg.IsRDPolicyEnabled() || !rdCfg.OpsPolicy.Enabled {
+		t.Fatalf("expected rd-team preset to enable ops_policy, got %+v", rdCfg.OpsPolicy)
+	}
+	if len(rdCfg.OpsPolicy.ProdEnvKeywords) == 0 || len(rdCfg.OpsPolicy.DecisionOptions) != 2 {
+		t.Fatalf("expected rd-team ops_policy vocabularies configured, got %+v", rdCfg.OpsPolicy)
+	}
+}

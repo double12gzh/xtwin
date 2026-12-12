@@ -34,14 +34,16 @@ type PluginInfo struct {
 
 // Host manages unified discovery, invocation, and health probing across L1, L2, and L3 plugins.
 type Host struct {
-	executors map[string]sdk.Executor
-	hooks     []sdk.Hook
-	channels  map[string]sdk.Channel
-	trackers  map[string]sdk.Tracker
-	forges    map[string]sdk.Forge
-	jobs      map[string]sdk.Job
-	packs     []DeclarativePack
-	infos     []PluginInfo
+	executors        map[string]sdk.Executor
+	hooks            []sdk.Hook
+	channels         map[string]sdk.Channel
+	trackers         map[string]sdk.Tracker
+	forges           map[string]sdk.Forge
+	jobs             map[string]sdk.Job
+	approvalHandlers []sdk.ApprovalHandler
+	dispatchPolicies []sdk.DispatchPolicy
+	packs            []DeclarativePack
+	infos            []PluginInfo
 }
 
 // Load discovers workspace manifests (L1/L2), mounts config inline plugins, and merges L3 SDK registrations.
@@ -95,6 +97,12 @@ func LoadWithContext(ctx context.Context, cfg *config.Config, reg *sdk.Registry,
 		}
 		for _, jb := range reg.Jobs() {
 			h.MountJob(jb, "pkg/sdk")
+		}
+		for _, ah := range reg.ApprovalHandlers() {
+			h.MountApprovalHandler(ah, "pkg/sdk")
+		}
+		for _, dp := range reg.DispatchPolicies() {
+			h.MountDispatchPolicy(dp, "pkg/sdk")
 		}
 	}
 
@@ -340,6 +348,64 @@ func (h *Host) MountJob(jb sdk.Job, source string) {
 		Transport: sdk.TransportBuiltin,
 		Source:    source,
 	})
+}
+
+// MountApprovalHandler registers an ApprovalHandler extension on h.
+func (h *Host) MountApprovalHandler(ah sdk.ApprovalHandler, source string) {
+	if h == nil || ah == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(ah.Name()))
+	if key == "" {
+		return
+	}
+	h.approvalHandlers = append(h.approvalHandlers, ah)
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindApprovalHandler,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// MountDispatchPolicy registers a DispatchPolicy extension on h.
+func (h *Host) MountDispatchPolicy(dp sdk.DispatchPolicy, source string) {
+	if h == nil || dp == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(dp.Name()))
+	if key == "" {
+		return
+	}
+	h.dispatchPolicies = append(h.dispatchPolicies, dp)
+	h.upsertInfo(PluginInfo{
+		Name:      key,
+		Version:   source,
+		Kind:      sdk.PluginKindDispatchPolicy,
+		Transport: sdk.TransportBuiltin,
+		Source:    source,
+	})
+}
+
+// ApprovalHandlers returns all mounted ApprovalHandler extensions.
+func (h *Host) ApprovalHandlers() []sdk.ApprovalHandler {
+	if h == nil || len(h.approvalHandlers) == 0 {
+		return nil
+	}
+	out := make([]sdk.ApprovalHandler, len(h.approvalHandlers))
+	copy(out, h.approvalHandlers)
+	return out
+}
+
+// DispatchPolicies returns all mounted DispatchPolicy extensions.
+func (h *Host) DispatchPolicies() []sdk.DispatchPolicy {
+	if h == nil || len(h.dispatchPolicies) == 0 {
+		return nil
+	}
+	out := make([]sdk.DispatchPolicy, len(h.dispatchPolicies))
+	copy(out, h.dispatchPolicies)
+	return out
 }
 
 func (h *Host) mountL2Plugin(m sdk.PluginManifest, lockedSHA, lockedAudit string, client l2Client) error {

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -65,7 +64,6 @@ const (
 	StopBoundaryDraftMR = "draft_mr"
 	// StopBoundaryReadOnly restricts execution to read-only inspection.
 	StopBoundaryReadOnly = "read_only"
-	opsEnvProd           = "prod"
 
 	// MetaKeyStopBoundary stores the effective execution stop boundary in dispatch metadata.
 	MetaKeyStopBoundary = "stop_boundary"
@@ -85,22 +83,6 @@ const (
 	oncePerThresholdCooldown = 3650 * 24 * time.Hour
 )
 
-var (
-	reCodeFixRequest = regexp.MustCompile(`(?i)(?:` +
-		`\bcode_fix\b|\bdraft_mr\b|` +
-		`\b(?:open|create|submit|raise|make)\s+(?:a\s+)?(?:draft\s+)?(?:pr|mr|pull\s+request|merge\s+request)\b|` +
-		`\b(?:fix|patch|modify|update)\s+(?:the\s+)?(?:code|bug|config)\b.*\b(?:pr|mr|pull\s+request|merge\s+request)\b|` +
-		`(?:提|创建|发起|提交)(?:一个|个)?\s*(?:draft\s*)?(?:pr|mr)|` +
-		`(?:修改|改一下|改下|修复|重构)(?:一下|下)?代码` +
-		`)`)
-
-	reOpsMutationVerb = regexp.MustCompile(`(?i)(?:^|\s)(?:/?(?:deploy|rollback|restart|scale|migrate|release|promote|undeploy)\b|部署|发布|回滚|重启|扩容|缩容|下线|切流|变更)`)
-	reOpsPastSymptom  = regexp.MustCompile(`(?i)\b(?:after|since|before|during)\s+(?:the\s+)?(?:deploy|deployment|release|rollback|restart)\b`)
-	reOpsEnvKV        = regexp.MustCompile(`(?i)(?:--env|-e|\benv(?:ironment)?|\btarget_env|\bdeploy_env)\s*(?:[:=：\s]+)\s*["']?([A-Za-z0-9_.-]+|生产环境|生产|线上环境|线上)["']?`)
-	reOpsEnvPrep      = regexp.MustCompile(`(?i)(?:\b(?:to|in|into|onto)\s+|到|在)(prod(?:uction)?|prd|uat|staging|stage|dev|test|qa|pre|gray|canary|生产环境|生产|线上环境|线上)(?:$|[\s,.;:!?，。！？])`)
-	reOpsDirectProd   = regexp.MustCompile(`(?i)(?:^|[\s,;:([{"'，。！？])(?:prod|production|prd|生产环境|生产|线上环境|线上)(?:$|[\s)\]}"',.;:!?，。！？])`)
-)
-
 // CodeFixPolicyDecision captures the deterministic authorization result for a code_fix request.
 type CodeFixPolicyDecision struct {
 	RequestedIntent string `json:"requested_intent"`
@@ -113,75 +95,6 @@ type CodeFixPolicyDecision struct {
 	AuditReason     string `json:"audit_reason"`
 	ActorID         string `json:"actor_id,omitempty"`
 	AgentName       string `json:"agent_name,omitempty"`
-}
-
-// DetectCodeFixRequest reports whether an event explicitly requests code modification or MR/PR creation.
-func DetectCodeFixRequest(utterance string, meta map[string]string) bool {
-	if meta != nil && strings.EqualFold(strings.TrimSpace(meta["intent"]), IntentCodeFix) {
-		return true
-	}
-	return reCodeFixRequest.MatchString(strings.TrimSpace(utterance))
-}
-
-// EvaluateCodeFixPolicy enforces per-route code_fix_allowlist and configured owner IDs.
-// External group/channel actors outside the allowlist are deterministically downgraded to read-only triage;
-// allowlisted actors receive stop_boundary="draft_mr".
-func EvaluateCodeFixPolicy(
-	ev sdk.Event,
-	agentName string,
-	agentCfg config.AgentConfig,
-	ownerIDs []string,
-	requestedIntent string,
-) CodeFixPolicyDecision {
-	effReq := strings.ToLower(strings.TrimSpace(requestedIntent))
-	if effReq == "" && ev.Metadata != nil {
-		effReq = strings.ToLower(strings.TrimSpace(ev.Metadata["intent"]))
-	}
-	if effReq == "" {
-		utterance, _ := SplitQuotedUtterance(ev)
-		if DetectCodeFixRequest(utterance, ev.Metadata) {
-			effReq = IntentCodeFix
-		}
-	}
-
-	if effReq != IntentCodeFix {
-		return CodeFixPolicyDecision{
-			RequestedIntent: effReq,
-			EffectiveIntent: effReq,
-			Authorized:      true,
-			ActorID:         strings.TrimSpace(ev.ActorID),
-			AgentName:       strings.TrimSpace(agentName),
-		}
-	}
-
-	authorized := IsActorAllowedForCodeFix(ev, agentCfg.CodeFixAllowlist, ownerIDs)
-	if authorized {
-		return CodeFixPolicyDecision{
-			RequestedIntent: IntentCodeFix,
-			EffectiveIntent: IntentCodeFix,
-			Authorized:      true,
-			Downgraded:      false,
-			ReadOnly:        false,
-			StopBoundary:    StopBoundaryDraftMR,
-			ReasonCode:      ReasonCodeFixAuthorized,
-			AuditReason:     fmt.Sprintf("actor %q authorized for code_fix on route %q (stop_boundary=%s)", strings.TrimSpace(ev.ActorID), strings.TrimSpace(agentName), StopBoundaryDraftMR),
-			ActorID:         strings.TrimSpace(ev.ActorID),
-			AgentName:       strings.TrimSpace(agentName),
-		}
-	}
-
-	return CodeFixPolicyDecision{
-		RequestedIntent: IntentCodeFix,
-		EffectiveIntent: IntentTriage,
-		Authorized:      false,
-		Downgraded:      true,
-		ReadOnly:        true,
-		StopBoundary:    "",
-		ReasonCode:      ReasonCodeFixUnauthorizedDowngraded,
-		AuditReason:     fmt.Sprintf("actor %q not in route %q code_fix_allowlist; downgraded to read-only %s", strings.TrimSpace(ev.ActorID), strings.TrimSpace(agentName), IntentTriage),
-		ActorID:         strings.TrimSpace(ev.ActorID),
-		AgentName:       strings.TrimSpace(agentName),
-	}
 }
 
 // IsActorAllowedForCodeFix reports whether ev's actor is authorized to perform code_fix
@@ -272,162 +185,6 @@ type OpsGuardDecision struct {
 	ReasonCode  string   `json:"reason_code,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
 	Err         error    `json:"-"`
-}
-
-// IsOpsMutationRequest reports whether utterance or metadata represents an automated ops/deploy mutation.
-func IsOpsMutationRequest(utterance string, meta map[string]string) bool {
-	if meta != nil {
-		if act := strings.ToLower(strings.TrimSpace(meta["ops_action"])); act != "" {
-			return true
-		}
-		if kind := strings.ToLower(strings.TrimSpace(meta["ops_kind"])); kind != "" {
-			return true
-		}
-	}
-	trimmed := strings.TrimSpace(utterance)
-	if trimmed == "" || reOpsPastSymptom.MatchString(trimmed) {
-		return false
-	}
-	return reOpsMutationVerb.MatchString(trimmed)
-}
-
-// ExtractOpsEnvFromEvent extracts the requested target environment from explicit parameter,
-// event metadata, or ops mutation text.
-func ExtractOpsEnvFromEvent(ev sdk.Event, requestedEnv string) string {
-	if env := strings.ToLower(strings.TrimSpace(requestedEnv)); env != "" {
-		return env
-	}
-	if ev.Metadata != nil {
-		for _, k := range []string{"env", "target_env", "deploy_env", "ops_env", "environment"} {
-			if v := strings.ToLower(strings.TrimSpace(ev.Metadata[k])); v != "" {
-				return v
-			}
-		}
-	}
-	utterance, _ := SplitQuotedUtterance(ev)
-	if !IsOpsMutationRequest(utterance, ev.Metadata) {
-		return ""
-	}
-	if m := reOpsEnvKV.FindStringSubmatch(utterance); len(m) > 1 {
-		return strings.ToLower(strings.TrimSpace(m[1]))
-	}
-	if m := reOpsEnvPrep.FindStringSubmatch(utterance); len(m) > 1 {
-		return strings.ToLower(strings.TrimSpace(m[1]))
-	}
-	if reOpsDirectProd.MatchString(utterance) {
-		return opsEnvProd
-	}
-	return ""
-}
-
-// EvaluateOpsEnvGuard deterministically enforces allowed_ops_envs (defaulting to ["dev", "test", "uat"])
-// and unconditionally rejects prod/production automated ops mutations.
-func EvaluateOpsEnvGuard(cfg *config.Config, agentName string, ev sdk.Event, requestedEnv string) OpsGuardDecision {
-	var globalGate config.GateConfig
-	var agentCfg config.AgentConfig
-	if cfg != nil {
-		globalGate = cfg.Gate
-		if ag, ok := LookupAgentConfigCaseInsensitive(cfg.Agents, agentName); ok {
-			agentCfg = ag
-		}
-	}
-	allowedEnvs := agentCfg.EffectiveAllowedOpsEnvs(globalGate)
-	utterance, _ := SplitQuotedUtterance(ev)
-	isOps := IsOpsMutationRequest(utterance, ev.Metadata) || strings.TrimSpace(requestedEnv) != ""
-	targetEnv := ExtractOpsEnvFromEvent(ev, requestedEnv)
-	if isOps && targetEnv == "" {
-		targetEnv = strings.ToLower(strings.TrimSpace(agentCfg.ResolveThreadEnv(ev.ThreadID, ExtractEventThreadTitle(ev))))
-	}
-
-	if isProdTargetEnv(targetEnv) {
-		msg := fmt.Sprintf("automated ops mutation rejected for production environment %q (allowed_ops_envs: %s)", targetEnv, strings.Join(allowedEnvs, ", "))
-		return OpsGuardDecision{
-			Allowed:     false,
-			Rejected:    true,
-			IsOpsAction: isOps,
-			IsProd:      true,
-			TargetEnv:   targetEnv,
-			AllowedEnvs: allowedEnvs,
-			ReasonCode:  ReasonOpsProdForbidden,
-			Reason:      msg,
-			Err:         errcode.ErrGateBlocked.WithMsg(msg),
-		}
-	}
-
-	if !isOps || targetEnv == "" {
-		return OpsGuardDecision{
-			Allowed:     true,
-			IsOpsAction: isOps,
-			TargetEnv:   targetEnv,
-			AllowedEnvs: allowedEnvs,
-		}
-	}
-
-	if matchesAllowedOpsEnv(targetEnv, allowedEnvs) {
-		return OpsGuardDecision{
-			Allowed:     true,
-			IsOpsAction: true,
-			TargetEnv:   targetEnv,
-			AllowedEnvs: allowedEnvs,
-		}
-	}
-
-	msg := fmt.Sprintf("ops environment %q is not in allowed_ops_envs (%s)", targetEnv, strings.Join(allowedEnvs, ", "))
-	return OpsGuardDecision{
-		Allowed:     false,
-		Rejected:    true,
-		IsOpsAction: true,
-		TargetEnv:   targetEnv,
-		AllowedEnvs: allowedEnvs,
-		ReasonCode:  ReasonOpsEnvNotAllowlist,
-		Reason:      msg,
-		Err:         errcode.ErrGateBlocked.WithMsg(msg),
-	}
-}
-
-func isProdTargetEnv(targetEnv string) bool {
-	if config.IsProductionOpsEnv(targetEnv) {
-		return true
-	}
-	for _, seg := range strings.Split(targetEnv, "/") {
-		if config.IsProductionOpsEnv(seg) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesAllowedOpsEnv(targetEnv string, allowedEnvs []string) bool {
-	if targetEnv == "" || len(allowedEnvs) == 0 {
-		return false
-	}
-	for _, env := range allowedEnvs {
-		if strings.EqualFold(env, targetEnv) {
-			return true
-		}
-	}
-	if !strings.Contains(targetEnv, "/") {
-		return false
-	}
-	var segments int
-	for _, rawSeg := range strings.Split(targetEnv, "/") {
-		seg := strings.TrimSpace(rawSeg)
-		if seg == "" {
-			continue
-		}
-		segments++
-		matched := false
-		for _, env := range allowedEnvs {
-			if strings.EqualFold(env, seg) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return segments > 0
 }
 
 // AutoReplyPolicyDecision summarizes whether automatic outbound reply is allowed for a route.
@@ -546,7 +303,7 @@ func BuildRouteMandate(cfg *config.Config, agentName string, gate store.GateStat
 		admMode = config.AdmissionModeAuto
 	}
 	allowlist := normalizeSortedUnique(agentCfg.CodeFixAllowlist, false)
-	opsEnvs := agentCfg.EffectiveAllowedOpsEnvs(cfg.Gate)
+	opsEnvs := agentCfg.EffectiveAllowedOpsEnvsWithKeywords(cfg.Gate, cfg.EffectiveProdEnvKeywords())
 	sort.Strings(opsEnvs)
 
 	var arCopy *bool
@@ -731,7 +488,7 @@ func ComputePolicyVersion(cfg *config.Config, gate store.GateState) string {
 			payload.ExecutorType = strings.ToLower(strings.TrimSpace(cfg.Executor.Type))
 		}
 		payload.OwnerIDs = normalizeSortedUnique(cfg.Gate.OwnerIDs, false)
-		payload.GlobalAllowedOpsEnvs = normalizeSortedUnique(cfg.Gate.EffectiveAllowedOpsEnvs(), true)
+		payload.GlobalAllowedOpsEnvs = normalizeSortedUnique(cfg.Gate.EffectiveAllowedOpsEnvsWithKeywords(cfg.EffectiveProdEnvKeywords()), true)
 
 		if len(cfg.Agents) > 0 {
 			keys := make([]string, 0, len(cfg.Agents))
@@ -761,7 +518,7 @@ func ComputePolicyVersion(cfg *config.Config, gate store.GateState) string {
 					AdmissionMode:    adm,
 					AutoReply:        arCopy,
 					CodeFixAllowlist: normalizeSortedUnique(ag.CodeFixAllowlist, false),
-					AllowedOpsEnvs:   normalizeSortedUnique(ag.EffectiveAllowedOpsEnvs(cfg.Gate), true),
+					AllowedOpsEnvs:   normalizeSortedUnique(ag.EffectiveAllowedOpsEnvsWithKeywords(cfg.Gate, cfg.EffectiveProdEnvKeywords()), true),
 					Tools:            normalizeSortedUnique(ag.Tools, true),
 					Executor:         strings.ToLower(strings.TrimSpace(ag.Executor)),
 					IsolateWorktree:  ag.IsolateWorktree,

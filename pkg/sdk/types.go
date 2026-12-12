@@ -468,14 +468,118 @@ type PluginKind string
 
 // Supported plugin kinds.
 const (
-	PluginKindHook     PluginKind = "hook"
-	PluginKindExecutor PluginKind = "executor"
-	PluginKindChannel  PluginKind = "channel"
-	PluginKindTracker  PluginKind = "tracker"
-	PluginKindForge    PluginKind = "forge"
-	PluginKindJob      PluginKind = "job"
-	PluginKindPack     PluginKind = "pack" // L1 declarative persona / skill pack
+	PluginKindHook            PluginKind = "hook"
+	PluginKindExecutor        PluginKind = "executor"
+	PluginKindChannel         PluginKind = "channel"
+	PluginKindTracker         PluginKind = "tracker"
+	PluginKindForge           PluginKind = "forge"
+	PluginKindJob             PluginKind = "job"
+	PluginKindPack            PluginKind = "pack" // L1 declarative persona / skill pack
+	PluginKindApprovalHandler PluginKind = "approval_handler"
+	PluginKindDispatchPolicy  PluginKind = "dispatch_policy"
 )
+
+// DispatchPolicyStage identifies which microkernel pipeline stage is consulting a DispatchPolicy.
+type DispatchPolicyStage string
+
+// Standard dispatch policy evaluation stages.
+const (
+	DispatchPolicyStageRoute            DispatchPolicyStage = "route"
+	DispatchPolicyStagePostClassify     DispatchPolicyStage = "post_classify"
+	DispatchPolicyStageOpsGuard         DispatchPolicyStage = "ops_guard"
+	DispatchPolicyStageDecisionGate     DispatchPolicyStage = "decision_gate"
+	DispatchPolicyStageDraftOptions     DispatchPolicyStage = "draft_options"
+	DispatchPolicyStageApprovalDispatch DispatchPolicyStage = "approval_dispatch"
+)
+
+// DispatchPolicyRequest carries normalized event, route, and metadata context
+// evaluated by pluggable DispatchPolicy extensions without coupling to kernel internals.
+type DispatchPolicyRequest struct {
+	Stage            DispatchPolicyStage `json:"stage"`
+	Event            Event               `json:"event"`
+	Text             string              `json:"text,omitempty"`
+	AgentName        string              `json:"agent_name,omitempty"`
+	RouteIntent      string              `json:"route_intent,omitempty"`
+	RouteAction      string              `json:"route_action,omitempty"`
+	RequestedIntent  string              `json:"requested_intent,omitempty"`
+	RequestedEnv     string              `json:"requested_env,omitempty"`
+	PolicyDowngraded bool                `json:"policy_downgraded,omitempty"`
+	OverrideAgent    string              `json:"override_agent,omitempty"`
+	Reason           string              `json:"reason,omitempty"`
+	HasExternalRef   bool                `json:"has_external_ref,omitempty"`
+	Metadata         map[string]string   `json:"metadata,omitempty"`
+	ActionMetadata   map[string]string   `json:"action_metadata,omitempty"`
+	EditedDraftReply string              `json:"edited_draft_reply,omitempty"`
+}
+
+// DispatchPolicyDecision captures route mutations, guard verdicts, and domain options
+// returned by a DispatchPolicy extension.
+type DispatchPolicyDecision struct {
+	Handled          bool              `json:"handled,omitempty"`
+	Block            bool              `json:"block,omitempty"`
+	BlockCode        string            `json:"block_code,omitempty"`
+	BlockReason      string            `json:"block_reason,omitempty"`
+	EffectiveIntent  string            `json:"effective_intent,omitempty"`
+	RouteAction      string            `json:"route_action,omitempty"`
+	StopBoundary     string            `json:"stop_boundary,omitempty"`
+	ReadOnly         *bool             `json:"read_only,omitempty"`
+	PolicyDowngraded *bool             `json:"policy_downgraded,omitempty"`
+	PolicyReason     string            `json:"policy_reason,omitempty"`
+	AuditAction      string            `json:"audit_action,omitempty"`
+	AuditStatus      string            `json:"audit_status,omitempty"`
+	AuditReason      string            `json:"audit_reason,omitempty"`
+	MutatedText      string            `json:"mutated_text,omitempty"`
+	MetaSet          map[string]string `json:"meta_set,omitempty"`
+	MetaDelete       []string          `json:"meta_delete,omitempty"`
+	DecisionOptions  []string          `json:"decision_options,omitempty"`
+	DraftOptions     []string          `json:"draft_options,omitempty"`
+}
+
+// ApprovalRecord is a storage-agnostic projection of a persisted approval record
+// passed to ApprovalHandler extensions without leaking internal store models.
+type ApprovalRecord struct {
+	ID                string            `json:"id"`
+	Kind              string            `json:"kind"`
+	Status            string            `json:"status"`
+	TargetAgent       string            `json:"target_agent"`
+	Subject           string            `json:"subject"`
+	Channel           string            `json:"channel,omitempty"`
+	ThreadID          string            `json:"thread_id,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	TargetFingerprint string            `json:"target_fingerprint,omitempty"`
+	TaskID            string            `json:"task_id,omitempty"`
+	Prompt            string            `json:"prompt,omitempty"`
+	DraftReply        string            `json:"draft_reply,omitempty"`
+	OriginalText      string            `json:"original_text,omitempty"`
+	Question          string            `json:"question,omitempty"`
+	SourceKind        string            `json:"source_kind,omitempty"`
+	SourceChatID      string            `json:"source_chat_id,omitempty"`
+	SourceMessageID   string            `json:"source_message_id,omitempty"`
+	SourceURL         string            `json:"source_url,omitempty"`
+	Options           []string          `json:"options,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
+}
+
+// ApprovalPlan classifies how an ActionEvent transitions an approval before any
+// store state mutation commits (zero external I/O during planning).
+type ApprovalPlan struct {
+	Handled           bool   `json:"handled"`
+	TargetStatus      string `json:"target_status,omitempty"` // approved | deferred | rejected | resolved_by_owner
+	SkipExecutionGate bool   `json:"skip_execution_gate,omitempty"`
+}
+
+// FollowupApprovalRequest specifies a local task and follow-up approval created from an existing approval.
+type FollowupApprovalRequest struct {
+	SourceApprovalID string            `json:"source_approval_id"`
+	Title            string            `json:"title"`
+	TargetAgent      string            `json:"target_agent"`
+	Channel          string            `json:"channel,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	ActorID          string            `json:"actor_id,omitempty"`
+	Kind             string            `json:"kind,omitempty"`
+	Prompt           string            `json:"prompt"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
+}
 
 // ActionEvent represents a channel-agnostic human decision (card click, button press, or CLI approval).
 type ActionEvent struct {

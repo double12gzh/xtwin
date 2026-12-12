@@ -18,6 +18,14 @@ gate:
   paused: false
   owner_ids: [] # Populate allowed operator IDs (e.g. from .env XTWIN_OWNER_IDS); with no owners, channel actors never auto-pass and only the web/CLI control plane may approve
 
+# Optional operational policy extension & environment vocabulary (disabled in generic team mode)
+# ops_policy:
+#   enabled: true
+#   prod_env_keywords:
+#     - prod
+#     - production
+#     - prd
+
 roles:
   default: triage
   coordinator: coordinator

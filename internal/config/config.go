@@ -97,30 +97,69 @@ func (g GateConfig) EffectiveMaxHandoffHops() int {
 }
 
 var defaultAllowedOpsEnvs = []string{"dev", "test", "uat"}
+var defaultProdEnvKeywords = []string{"prod", "production", "prd"}
 
 var reProdEnvSegment = regexp.MustCompile(`(?i)(?:^|[-_.:/])(prod|production|prd)(?:$|[-_.:/])`)
 
-// IsProductionOpsEnv reports whether env designates a production environment that must be
-// protected against automated ops/deploy mutations.
+// OpsPolicyConfig configures domain-specific operational policy guardrails and vocabularies.
+type OpsPolicyConfig struct {
+	Enabled         bool     `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	ProdEnvKeywords []string `json:"prod_env_keywords,omitempty" yaml:"prod_env_keywords,omitempty"`
+	DecisionOptions []string `json:"decision_options,omitempty" yaml:"decision_options,omitempty"`
+}
+
+// DefaultProdEnvKeywords returns the safe ASCII production environment keywords.
+func DefaultProdEnvKeywords() []string {
+	out := make([]string, len(defaultProdEnvKeywords))
+	copy(out, defaultProdEnvKeywords)
+	return out
+}
+
+// IsProductionOpsEnv reports whether env designates a production environment using
+// safe ASCII defaults that must be protected against automated ops/deploy mutations.
 func IsProductionOpsEnv(env string) bool {
+	return IsProductionOpsEnvWithKeywords(env, nil)
+}
+
+// IsProductionOpsEnvWithKeywords reports whether env designates a production environment
+// against the safe ASCII defaults plus any configured preset/policy keywords.
+func IsProductionOpsEnvWithKeywords(env string, extraKeywords []string) bool {
 	norm := strings.ToLower(strings.TrimSpace(env))
 	if norm == "" {
 		return false
 	}
 	switch norm {
-	case "prod", "production", "prd", "生产", "生产环境", "线上", "线上环境":
+	case "prod", "production", "prd":
 		return true
 	}
-	return reProdEnvSegment.MatchString(norm)
+	if reProdEnvSegment.MatchString(norm) {
+		return true
+	}
+	for _, rawKW := range extraKeywords {
+		kw := strings.ToLower(strings.TrimSpace(rawKW))
+		if kw == "" {
+			continue
+		}
+		if norm == kw || strings.Contains(norm, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectiveAllowedOpsEnvs returns normalized non-production ops environments from g.AllowedOpsEnvs,
 // defaulting to ["dev", "test", "uat"] when unset and always stripping production aliases.
 func (g GateConfig) EffectiveAllowedOpsEnvs() []string {
-	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs)
+	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs, nil)
 }
 
-func normalizeAllowedOpsEnvs(raw []string) []string {
+// EffectiveAllowedOpsEnvsWithKeywords returns normalized non-production ops environments from
+// g.AllowedOpsEnvs, stripping both ASCII defaults and extraProdKeywords.
+func (g GateConfig) EffectiveAllowedOpsEnvsWithKeywords(extraProdKeywords []string) []string {
+	return normalizeAllowedOpsEnvs(g.AllowedOpsEnvs, extraProdKeywords)
+}
+
+func normalizeAllowedOpsEnvs(raw, extraProdKeywords []string) []string {
 	if len(raw) == 0 {
 		out := make([]string, len(defaultAllowedOpsEnvs))
 		copy(out, defaultAllowedOpsEnvs)
@@ -130,7 +169,7 @@ func normalizeAllowedOpsEnvs(raw []string) []string {
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
 		norm := strings.ToLower(strings.TrimSpace(item))
-		if norm == "" || IsProductionOpsEnv(norm) {
+		if norm == "" || IsProductionOpsEnvWithKeywords(norm, extraProdKeywords) {
 			continue
 		}
 		if _, dup := seen[norm]; dup {
@@ -196,10 +235,16 @@ func (a AgentConfig) AutoReplyOverride() (allowed bool, explicit bool) {
 // EffectiveAllowedOpsEnvs returns the route's permitted non-production ops environments,
 // falling back to global GateConfig.EffectiveAllowedOpsEnvs when unset on the agent.
 func (a AgentConfig) EffectiveAllowedOpsEnvs(global GateConfig) []string {
+	return a.EffectiveAllowedOpsEnvsWithKeywords(global, nil)
+}
+
+// EffectiveAllowedOpsEnvsWithKeywords returns the route's permitted non-production ops environments,
+// stripping both ASCII defaults and extraProdKeywords.
+func (a AgentConfig) EffectiveAllowedOpsEnvsWithKeywords(global GateConfig, extraProdKeywords []string) []string {
 	if len(a.AllowedOpsEnvs) > 0 {
-		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs)
+		return normalizeAllowedOpsEnvs(a.AllowedOpsEnvs, extraProdKeywords)
 	}
-	return global.EffectiveAllowedOpsEnvs()
+	return global.EffectiveAllowedOpsEnvsWithKeywords(extraProdKeywords)
 }
 
 // ResolveThreadEnv resolves a configured environment label from GroupEnvMap using an exact
@@ -805,6 +850,7 @@ type Config struct {
 	Store         StoreConfig                 `json:"store,omitempty" yaml:"store,omitempty"`
 	Identity      IdentityConfig              `json:"identity" yaml:"identity"`
 	Gate          GateConfig                  `json:"gate" yaml:"gate"`
+	OpsPolicy     OpsPolicyConfig             `json:"ops_policy,omitempty" yaml:"ops_policy,omitempty"`
 	Roles         RolesConfig                 `json:"roles" yaml:"roles"`
 	Router        RouterConfig                `json:"router,omitempty" yaml:"router,omitempty"`
 	Agents        map[string]AgentConfig      `json:"agents" yaml:"agents"`
@@ -842,6 +888,54 @@ func (c *Config) EffectiveVision() VisionConfig {
 		return *c.Admission.Vision
 	}
 	return c.Vision
+}
+
+// EffectiveProdEnvKeywords returns the merged list of ASCII default production keywords
+// and configured OpsPolicy.ProdEnvKeywords.
+func (c *Config) EffectiveProdEnvKeywords() []string {
+	if c == nil || len(c.OpsPolicy.ProdEnvKeywords) == 0 {
+		return DefaultProdEnvKeywords()
+	}
+	seen := make(map[string]struct{}, len(defaultProdEnvKeywords)+len(c.OpsPolicy.ProdEnvKeywords))
+	out := make([]string, 0, len(defaultProdEnvKeywords)+len(c.OpsPolicy.ProdEnvKeywords))
+	for _, kw := range append(DefaultProdEnvKeywords(), c.OpsPolicy.ProdEnvKeywords...) {
+		norm := strings.ToLower(strings.TrimSpace(kw))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+// IsRDPolicyEnabled reports whether R&D dispatch/approval policy extensions should be mounted.
+func (c *Config) IsRDPolicyEnabled() bool {
+	if c == nil {
+		return false
+	}
+	if c.OpsPolicy.Enabled {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Preset), "rd-team") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Preset), PresetSolo) {
+		return false
+	}
+	if len(c.OpsPolicy.ProdEnvKeywords) > 0 || len(c.OpsPolicy.DecisionOptions) > 0 ||
+		len(c.Repos) > 0 || len(c.Gate.AllowedOpsEnvs) > 0 {
+		return true
+	}
+	for _, ag := range c.Agents {
+		if len(ag.CodeFixAllowlist) > 0 || len(ag.AllowedOpsEnvs) > 0 || len(ag.GroupEnvMap) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Load resolves workspaceRoot/configPath, loads .env without overwriting existing process env vars,

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/rdpolicy"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -328,6 +329,7 @@ func TestRevalidateMandateRejectsEndedTaskOnAllowlistRemovalAndModeDowngrade(t *
 	eng := NewEngine(cfg, st, &mandatePluginResolver{
 		executors: map[string]sdk.Executor{"task-exec": capExec},
 	})
+	eng.SetDispatchPolicies(rdpolicy.NewPolicy(cfg))
 
 	// 1. Alice (in CodeFixAllowlist) initiates a code_fix task in group thread oc_reval_1.
 	res1, err := eng.HandleEvent(ctx, sdk.Event{

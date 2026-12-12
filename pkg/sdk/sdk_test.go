@@ -450,3 +450,62 @@ func TestChannelCapabilitiesContractAndLegacyInference(t *testing.T) {
 		t.Fatalf("ChannelCapabilities JSON round-trip mismatch: got %#v want %#v", roundTrip, wantAll)
 	}
 }
+
+type stubApprovalHandler struct{ name string }
+
+func (s stubApprovalHandler) Name() string { return s.name }
+func (stubApprovalHandler) PlanAction(context.Context, ApprovalRecord, ActionEvent) (ApprovalPlan, bool, error) {
+	return ApprovalPlan{Handled: true, TargetStatus: "approved"}, true, nil
+}
+func (stubApprovalHandler) ExecuteAction(context.Context, ApprovalExecutionHost, ApprovalRecord, ActionEvent) (ActionOutcome, bool, error) {
+	return ActionOutcome{Status: "approved"}, true, nil
+}
+
+type stubDispatchPolicy struct{ name string }
+
+func (s stubDispatchPolicy) Name() string { return s.name }
+func (stubDispatchPolicy) EvaluatePolicy(context.Context, DispatchPolicyRequest) (DispatchPolicyDecision, error) {
+	return DispatchPolicyDecision{Handled: true, EffectiveIntent: "triage"}, nil
+}
+
+func TestRegistryApprovalHandlersAndDispatchPoliciesAndNarrowRoles(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.RegisterApprovalHandler(nil); err == nil {
+		t.Fatal("expected nil ApprovalHandler registration to fail")
+	}
+	if err := reg.RegisterDispatchPolicy(nil); err == nil {
+		t.Fatal("expected nil DispatchPolicy registration to fail")
+	}
+	if err := reg.RegisterApprovalHandler(stubApprovalHandler{name: "b-handler"}); err != nil {
+		t.Fatalf("register b-handler: %v", err)
+	}
+	if err := reg.RegisterApprovalHandler(stubApprovalHandler{name: "a-handler"}); err != nil {
+		t.Fatalf("register a-handler: %v", err)
+	}
+	if err := reg.RegisterApprovalHandler(stubApprovalHandler{name: "a-handler"}); err == nil {
+		t.Fatal("expected duplicate ApprovalHandler registration to fail")
+	}
+	if err := reg.RegisterDispatchPolicy(stubDispatchPolicy{name: "z-policy"}); err != nil {
+		t.Fatalf("register z-policy: %v", err)
+	}
+	if err := reg.RegisterDispatchPolicy(stubDispatchPolicy{name: "a-policy"}); err != nil {
+		t.Fatalf("register a-policy: %v", err)
+	}
+	if err := reg.RegisterDispatchPolicy(stubDispatchPolicy{name: "a-policy"}); err == nil {
+		t.Fatal("expected duplicate DispatchPolicy registration to fail")
+	}
+
+	handlers := reg.ApprovalHandlers()
+	if len(handlers) != 2 || handlers[0].Name() != "a-handler" || handlers[1].Name() != "b-handler" {
+		t.Fatalf("unexpected sorted ApprovalHandlers: %+v", handlers)
+	}
+	policies := reg.DispatchPolicies()
+	if len(policies) != 2 || policies[0].Name() != "a-policy" || policies[1].Name() != "z-policy" {
+		t.Fatalf("unexpected sorted DispatchPolicies: %+v", policies)
+	}
+
+	// Verify narrow role interfaces are satisfied by existing Channel & ToolProvider contracts.
+	var ch Channel = stubMinimalChannel{name: "narrow"}
+	var _ ChannelSender = ch
+	var _ ExecutorResolver = (*Registry)(nil)
+}

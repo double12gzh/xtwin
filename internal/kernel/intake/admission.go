@@ -214,14 +214,32 @@ func NewAdmissionFilter(cfg config.AdmissionConfig, router *Router) (*AdmissionF
 	}, nil
 }
 
-// EvaluateOpsEnv enforces the generic ops environment guard (allowed_ops_envs, hard-rejecting prod/production).
+// EvaluateOpsEnv evaluates mounted DispatchPolicy ops_guard extensions (if any) for ev.
 func (f *AdmissionFilter) EvaluateOpsEnv(ev sdk.Event, requestedEnv string) guard.OpsGuardDecision {
-	var route RouteResult
-	if f != nil && f.router != nil {
-		route = f.router.routeEvent(ev, false)
-		return f.router.CheckOpsEnv(ev, route.AgentName, requestedEnv)
+	if f == nil || f.router == nil {
+		return guard.OpsGuardDecision{Allowed: true}
 	}
-	return guard.EvaluateOpsEnvGuard(nil, "", ev, requestedEnv)
+	route := f.router.routeEvent(ev, false)
+	dec, handled := f.router.EvaluateSyncDispatchPolicies(sdk.DispatchPolicyRequest{
+		Stage:        sdk.DispatchPolicyStageOpsGuard,
+		Event:        ev,
+		Text:         ev.Text,
+		AgentName:    route.AgentName,
+		RequestedEnv: requestedEnv,
+		Metadata:     ev.Metadata,
+	})
+	if !handled || !dec.Block {
+		return guard.OpsGuardDecision{Allowed: true}
+	}
+	return guard.OpsGuardDecision{
+		Allowed:     false,
+		Rejected:    true,
+		IsOpsAction: true,
+		IsProd:      dec.BlockCode == guard.ReasonOpsProdForbidden,
+		ReasonCode:  dec.BlockCode,
+		Reason:      dec.BlockReason,
+		Err:         errcode.ErrGateBlocked.WithMsg(dec.BlockReason),
+	}
 }
 
 // Evaluate applies Stage-1 deterministic filtering purely in-memory with zero side effects.
@@ -797,23 +815,23 @@ func EvaluateRouteDryRun(
 			preview.MatchedRule = "stage2_ignore"
 			preview.Reason = fmt.Sprintf("intent=ignore confidence=%.2f", verdict.Confidence)
 			preview.TargetAgent = ""
-		} else if !verdict.FellOpen && verdict.Intent == guard.IntentCodeFix && router != nil {
-			router.ApplyCodeFixPolicy(ev, &preview.Route, nil, guard.IntentCodeFix)
+		} else if !verdict.FellOpen && router != nil {
+			router.ApplyDispatchPolicies(ctx, ev, &preview.Route, nil, sdk.DispatchPolicyStagePostClassify, utteranceOnly, verdict.Intent)
 		}
 	}
 
-	if allowed {
-		var opsDec guard.OpsGuardDecision
-		if router != nil {
-			opsDec = router.CheckOpsEnv(ev, preview.TargetAgent, "")
-		} else {
-			opsDec = guard.EvaluateOpsEnvGuard(&cfg, preview.TargetAgent, ev, "")
-		}
-		if opsDec.Rejected {
+	if allowed && router != nil {
+		if dec, handled := router.EvaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+			Stage:     sdk.DispatchPolicyStageOpsGuard,
+			Event:     ev,
+			Text:      ev.Text,
+			AgentName: preview.TargetAgent,
+			Metadata:  ev.Metadata,
+		}); handled && dec.Block {
 			allowed = false
 			preview.Decision = AdmissionDecisionIgnored
-			preview.MatchedRule = opsDec.ReasonCode
-			preview.Reason = opsDec.Reason
+			preview.MatchedRule = dec.BlockCode
+			preview.Reason = dec.BlockReason
 		}
 	}
 

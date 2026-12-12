@@ -17,6 +17,24 @@ gate:
   mode: ALL_MANUAL
   paused: false
   owner_ids: [] # With no owners configured, channel actors never auto-pass ALL_MANUAL and only web/CLI may approve
+  allowed_ops_envs:
+    - dev
+    - test
+    - uat
+
+ops_policy:
+  enabled: true
+  prod_env_keywords:
+    - prod
+    - production
+    - prd
+    - 生产
+    - 生产环境
+    - 线上
+    - 线上环境
+  decision_options:
+    - "[放行建单排障]"
+    - "[忽略]"
 
 roles:
   default: triage
