@@ -3,12 +3,14 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/double12gzh/xtwin/internal/adapters/feishu"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
@@ -47,10 +49,11 @@ func (r *fakeChannelLockRegistry) holderOf(channelName string) string {
 
 type fakeHAStore struct {
 	store.Repository
-	replicaID string
-	reg       *fakeChannelLockRegistry
-	leaseMu   sync.Mutex
-	leases    map[string]store.CoordinationLeaseRequest
+	replicaID    string
+	reg          *fakeChannelLockRegistry
+	leaseMu      sync.Mutex
+	leases       map[string]store.CoordinationLeaseRequest
+	acquireCalls atomic.Int32
 }
 
 var (
@@ -95,6 +98,7 @@ func (s *fakeHAStore) VerifyChannelLock(_ context.Context, channelName string) e
 }
 
 func (s *fakeHAStore) TryAcquireCoordinationLease(_ context.Context, req store.CoordinationLeaseRequest) (bool, error) {
+	s.acquireCalls.Add(1)
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	if s.leases == nil {
@@ -347,5 +351,109 @@ func TestContainerNewSubprocessBudgetLocalVsDistributed(t *testing.T) {
 	}
 	if _, ok := dist.Coordinator().(*execrt.StoreBudgetCoordinator); !ok {
 		t.Fatalf("expected StoreBudgetCoordinator, got %T", dist.Coordinator())
+	}
+	if ha.SubprocessBudget() != dist {
+		t.Fatal("expected SubprocessBudget() to return cached container budget instance")
+	}
+}
+
+func TestContainerSubprocessBudgetSharedWithMountedAdapters(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	fakeCLI := filepath.Join(ws, "fake-lark.sh")
+	if err := os.WriteFile(fakeCLI, []byte("#!/bin/sh\necho '{\"ok\":true}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := writeTestWorkspaceConfig(t, ws, `channels:
+  feishu:
+    enabled: true
+    cli_bin: `+fakeCLI+`
+    default_chat_id: oc_test_chat
+trackers:
+  feishu_base:
+    enabled: true
+    cli_bin: `+fakeCLI+`
+    base_token: app_tok
+    table_id: tbl_1
+`)
+	cfg, err := config.Load(ws, cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	sqlSt, err := store.Open(ctx, filepath.Join(ws, "data"), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlSt.Close() }()
+
+	haSt := &fakeHAStore{Repository: sqlSt, replicaID: "node-1", reg: newFakeChannelLockRegistry()}
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterExecutor(testEchoExecutor{})
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatalf("pluginhost.Load: %v", err)
+	}
+
+	c := &Container{
+		Config:   cfg,
+		Store:    haSt,
+		Host:     host,
+		registry: reg,
+	}
+	mountConfiguredAdaptersWithPreserved(cfg, haSt, host, nil, c.SubprocessBudget())
+
+	// Exhaust the process-wide in-memory singleton completely. If any mounted adapter
+	// mistakenly uses DefaultSubprocessBudget() instead of the container's shared
+	// StoreBudgetCoordinator, the adapter call below will time out.
+	var releases []func()
+	interactiveCtx := execrt.WithInteractiveExecution(ctx, true)
+	for i := 0; i < execrt.DefaultSubprocessTotal; i++ {
+		rel, acqErr := execrt.DefaultSubprocessBudget().Acquire(interactiveCtx, true)
+		if acqErr != nil {
+			t.Fatalf("failed exhausting DefaultSubprocessBudget slot %d: %v", i, acqErr)
+		}
+		releases = append(releases, rel)
+	}
+	t.Cleanup(func() {
+		for _, rel := range releases {
+			rel()
+		}
+	})
+
+	var feishuCh *feishu.Channel
+	for _, ch := range host.Channels() {
+		if fc, ok := ch.(*feishu.Channel); ok {
+			feishuCh = fc
+			break
+		}
+	}
+	if feishuCh == nil {
+		t.Fatal("expected feishu.Channel to be mounted")
+	}
+
+	var baseTracker *feishu.BaseTracker
+	for _, tr := range host.Trackers() {
+		if bt, ok := tr.(*feishu.BaseTracker); ok {
+			baseTracker = bt
+			break
+		}
+	}
+	if baseTracker == nil {
+		t.Fatal("expected feishu.BaseTracker to be mounted")
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if sendErr := feishuCh.Send(callCtx, "oc_test_chat", "hello distributed", nil); sendErr != nil {
+		t.Fatalf("feishuCh.Send failed (likely blocked on in-memory singleton): %v", sendErr)
+	}
+	if syncErr := baseTracker.SyncTask(callCtx, "T-1", "done", map[string]any{"record_id": "rec_1", "Status": "done"}); syncErr != nil {
+		t.Fatalf("baseTracker.SyncTask failed (likely blocked on in-memory singleton): %v", syncErr)
+	}
+	if got := haSt.acquireCalls.Load(); got < 2 {
+		t.Fatalf("expected both adapters to acquire leases from shared BudgetLeaseStore, got %d calls", got)
 	}
 }

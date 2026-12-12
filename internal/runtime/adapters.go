@@ -25,21 +25,24 @@ const adapterPluginSource = "adapter"
 
 // MountConfiguredAdapters mounts enabled executor, channel, tracker, and forge adapters onto host.
 func MountConfiguredAdapters(cfg *config.Config, st store.Repository, host *pluginhost.Host) {
-	_ = mountConfiguredAdaptersWithClosers(cfg, st, host)
+	_ = mountConfiguredAdaptersWithClosers(cfg, st, host, execrt.DefaultSubprocessBudget())
 }
 
-func mountConfiguredAdaptersWithClosers(cfg *config.Config, st store.Repository, host *pluginhost.Host) []io.Closer {
-	return mountConfiguredAdaptersWithPreserved(cfg, st, host, nil)
+func mountConfiguredAdaptersWithClosers(cfg *config.Config, st store.Repository, host *pluginhost.Host, budget *execrt.SubprocessBudget) []io.Closer {
+	return mountConfiguredAdaptersWithPreserved(cfg, st, host, nil, budget)
 }
 
-func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repository, host *pluginhost.Host, preserved map[string]sdk.ServeableChannel) []io.Closer {
+func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repository, host *pluginhost.Host, preserved map[string]sdk.ServeableChannel, budget *execrt.SubprocessBudget) []io.Closer {
 	if cfg == nil || host == nil {
 		return nil
+	}
+	if budget == nil {
+		budget = execrt.DefaultSubprocessBudget()
 	}
 	var closers []io.Closer
 	if cfg.Executors.Multica != nil && (cfg.Executors.Multica.Enabled || cfg.Executor.Type == "multica" || cfg.HasAgentUsingExecutor("multica")) {
 		mc := multica.New(*cfg.Executors.Multica)
-		mc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
+		mc.SetSubprocessLimiter(budget.Acquire)
 		host.MountExecutor(mc, adapterPluginSource)
 		host.MountTracker(mc, adapterPluginSource)
 	}
@@ -67,7 +70,7 @@ func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repositor
 			fc := feishu.NewChannel(*cfg.Channels.Feishu)
 			fc.SetReplyPrefix(cfg.Identity.ReplyPrefix)
 			fc.SetOwnerIDs(cfg.Gate.OwnerIDs)
-			fc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
+			fc.SetSubprocessLimiter(budget.Acquire)
 			host.MountChannel(fc, adapterPluginSource)
 		}
 	}
@@ -98,7 +101,7 @@ func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repositor
 			if ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID); ownerDM != "" {
 				dc.SetOwnerDMConversationID(ownerDM)
 			}
-			dc.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
+			dc.SetSubprocessLimiter(budget.Acquire)
 			if st != nil {
 				dc.SetAuditStore(st)
 			}
@@ -111,7 +114,7 @@ func mountConfiguredAdaptersWithPreserved(cfg *config.Config, st store.Repositor
 	}
 	if cfg.Trackers.FeishuBase != nil && cfg.Trackers.FeishuBase.Enabled {
 		bt := feishu.NewBaseTracker(*cfg.Trackers.FeishuBase)
-		bt.SetSubprocessLimiter(execrt.DefaultSubprocessBudget().Acquire)
+		bt.SetSubprocessLimiter(budget.Acquire)
 		host.MountTracker(bt, adapterPluginSource)
 	}
 	seenForges := make(map[string]struct{})

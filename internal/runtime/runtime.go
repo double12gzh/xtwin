@@ -63,6 +63,8 @@ type Container struct {
 	registry      *sdk.Registry
 	workspaceDir  string
 	configPath    string
+	budgetMu      sync.Mutex
+	budget        *execrt.SubprocessBudget
 	reloadMu      sync.Mutex
 	snapMu        sync.RWMutex
 	enginesMu     sync.Mutex
@@ -207,7 +209,7 @@ func Bootstrap(ctx context.Context, opts Options) (*Container, error) {
 		return nil, err
 	}
 	c.Host = host
-	c.closers = append(c.closers, mountConfiguredAdaptersWithClosers(cfg, st, host)...)
+	c.closers = append(c.closers, mountConfiguredAdaptersWithClosers(cfg, st, host, c.SubprocessBudget())...)
 
 	success = true
 	return c, nil
@@ -236,20 +238,36 @@ func (c *Container) ResolveKBVaults() ([]knowledge.VaultProvider, error) {
 	return vaults, err
 }
 
-// NewSubprocessBudget returns a distributed SubprocessBudget when c.Store implements
-// store.BudgetLeaseStore (e.g. PostgreSQL), or the process-wide default singleton for SQLite.
-func (c *Container) NewSubprocessBudget() *execrt.SubprocessBudget {
-	if c != nil && !store.IsNil(c.Store) {
+// SubprocessBudget lazily constructs and caches a single SubprocessBudget per Container.
+// When c.Store implements store.BudgetLeaseStore (e.g. PostgreSQL), it uses a distributed
+// StoreBudgetCoordinator; otherwise it returns the process-wide default singleton for SQLite.
+func (c *Container) SubprocessBudget() *execrt.SubprocessBudget {
+	if c == nil {
+		return execrt.DefaultSubprocessBudget()
+	}
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	if c.budget != nil {
+		return c.budget
+	}
+	if !store.IsNil(c.Store) {
 		if leaseSt, ok := c.Store.(store.BudgetLeaseStore); ok {
-			return execrt.NewSubprocessBudgetWithCoordinator(
+			c.budget = execrt.NewSubprocessBudgetWithCoordinator(
 				execrt.NewStoreBudgetCoordinator(leaseSt, execrt.StoreBudgetCoordinatorOptions{
 					Total:               execrt.DefaultSubprocessTotal,
 					ReservedInteractive: execrt.DefaultSubprocessReservedInteractive,
 				}),
 			)
+			return c.budget
 		}
 	}
-	return execrt.DefaultSubprocessBudget()
+	c.budget = execrt.DefaultSubprocessBudget()
+	return c.budget
+}
+
+// NewSubprocessBudget returns the Container's SubprocessBudget (delegating to SubprocessBudget).
+func (c *Container) NewSubprocessBudget() *execrt.SubprocessBudget {
+	return c.SubprocessBudget()
 }
 
 // NewEngine constructs a microkernel Engine wired with knowledge hooks, handoff wakeups,

@@ -71,7 +71,7 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 
 	drainTimeout := ResolveServeDrainTimeout(c.Config, opts.DrainTimeout)
 	eng := c.NewEngine() //nolint:contextcheck // NewEngine constructs kernel wiring independent of daemon lifetime context.
-	budget := c.NewSubprocessBudget()
+	budget := c.SubprocessBudget()
 	eng.SetSubprocessBudget(budget)
 	dispatcher := c.NewServeDispatcher(eng) //nolint:contextcheck // NewServeDispatcher spawns lane workers bound to per-event contexts on Submit.
 	runner := c.BuildScheduler(eng)
