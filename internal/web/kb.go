@@ -1,8 +1,10 @@
 package web
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -279,7 +281,136 @@ func (s *Server) handleKBDrafts(w http.ResponseWriter, r *http.Request) {
 		items = []store.KBDraft{}
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"count": len(items),
-		"items": items,
+		"count":     len(items),
+		"limit":     limit,
+		"truncated": len(items) == limit,
+		"items":     items,
+	})
+}
+
+type kbNoteView struct {
+	ID           string   `json:"id"`
+	VaultID      string   `json:"vault_id"`
+	RelPath      string   `json:"rel_path"`
+	Title        string   `json:"title"`
+	Folder       string   `json:"folder"`
+	Status       string   `json:"status"`
+	CurationTier string   `json:"curation_tier"`
+	Tags         []string `json:"tags"`
+	Summary      string   `json:"summary"`
+	ValidUntil   string   `json:"valid_until,omitempty"`
+	UpdatedAt    string   `json:"updated_at"`
+	DeepLink     string   `json:"deep_link,omitempty"`
+}
+
+func (s *Server) handleKBNotes(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := s.requireKnowledgeEnabled(); err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+
+	q := r.URL.Query()
+	rawVaultID := strings.TrimSpace(q.Get(jsonKeyVaultID))
+	if rawVaultID == "" {
+		rawVaultID = strings.TrimSpace(q.Get(queryParamVault))
+	}
+	queryText := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	statusFilter := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	limit := parseLimit(q.Get("limit"), 25, 200)
+	offset := parseOffset(q.Get("offset"))
+
+	allVaults, _, vaultID, err := s.buildKnowledgeVaults(rawVaultID)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+
+	vaultMap := make(map[string]knowledge.VaultProvider, len(allVaults))
+	vaultIDs := make([]string, 0, len(allVaults))
+	for _, v := range allVaults {
+		if v == nil {
+			continue
+		}
+		vaultMap[v.ID()] = v
+		vaultIDs = append(vaultIDs, v.ID())
+	}
+
+	notes, err := s.opts.Store.ListKBNotes(ctx, vaultID)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+
+	filtered := make([]store.KBNote, 0, len(notes))
+	for _, n := range notes {
+		if statusFilter != "" && strings.ToLower(strings.TrimSpace(n.Status)) != statusFilter {
+			continue
+		}
+		if queryText != "" {
+			if !strings.Contains(strings.ToLower(n.Title), queryText) &&
+				!strings.Contains(strings.ToLower(n.RelPath), queryText) &&
+				!strings.Contains(strings.ToLower(n.Folder), queryText) &&
+				!strings.Contains(strings.ToLower(n.Summary), queryText) &&
+				!strings.Contains(strings.ToLower(n.BodyPreview), queryText) &&
+				!strings.Contains(strings.ToLower(n.TagsJSON), queryText) {
+				continue
+			}
+		}
+		filtered = append(filtered, n)
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].UpdatedAt != filtered[j].UpdatedAt {
+			return filtered[i].UpdatedAt > filtered[j].UpdatedAt
+		}
+		if filtered[i].VaultID != filtered[j].VaultID {
+			return filtered[i].VaultID < filtered[j].VaultID
+		}
+		return filtered[i].RelPath < filtered[j].RelPath
+	})
+
+	total := len(filtered)
+	start := min(offset, total)
+	end := min(start+limit, total)
+
+	page := filtered[start:end]
+	items := make([]kbNoteView, 0, len(page))
+	for _, n := range page {
+		tags := make([]string, 0)
+		if strings.TrimSpace(n.TagsJSON) != "" {
+			_ = json.Unmarshal([]byte(n.TagsJSON), &tags)
+			if tags == nil {
+				tags = make([]string, 0)
+			}
+		}
+		deepLink := n.RelPath
+		if v, ok := vaultMap[n.VaultID]; ok && v != nil {
+			deepLink = v.DeepLink(n.RelPath)
+		}
+		items = append(items, kbNoteView{
+			ID:           n.ID,
+			VaultID:      n.VaultID,
+			RelPath:      n.RelPath,
+			Title:        n.Title,
+			Folder:       n.Folder,
+			Status:       n.Status,
+			CurationTier: n.CurationTier,
+			Tags:         tags,
+			Summary:      n.Summary,
+			ValidUntil:   n.ValidUntil,
+			UpdatedAt:    n.UpdatedAt,
+			DeepLink:     deepLink,
+		})
+	}
+
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"count":    len(items),
+		"total":    total,
+		"limit":    limit,
+		"offset":   start,
+		"has_more": start+len(items) < total,
+		"vaults":   vaultIDs,
+		"items":    items,
 	})
 }

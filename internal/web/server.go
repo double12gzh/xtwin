@@ -63,6 +63,7 @@ const (
 	routeV1KBSync           = "/api/v1/kb/sync"
 	routeV1KBLint           = "/api/v1/kb/lint"
 	routeV1KBDrafts         = "/api/v1/kb/drafts"
+	routeV1KBNotes          = "/api/v1/kb/notes"
 	routeV1RuntimeDrain     = "/api/v1/runtime/drain"
 	routeV1RuntimeReload    = "/api/v1/runtime/reload"
 	routeV1HostWorkspaces   = "/api/v1/host/workspaces"
@@ -391,6 +392,7 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("POST "+routeV1KBSync, s.handleKBSync)
 	apiMux.HandleFunc("GET "+routeV1KBLint, s.handleKBLint)
 	apiMux.HandleFunc("GET "+routeV1KBDrafts, s.handleKBDrafts)
+	apiMux.HandleFunc("GET "+routeV1KBNotes, s.handleKBNotes)
 	apiMux.HandleFunc("GET /api/v1/why/{ref}", s.handleWhyTrace)
 	apiMux.HandleFunc("POST /api/v1/route/dry-run", s.handleRouteDryRun)
 	apiMux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
@@ -487,6 +489,13 @@ func parseLimit(raw string, defVal, maxVal int) int {
 		return n
 	}
 	return defVal
+}
+
+func parseOffset(raw string) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+		return n
+	}
+	return 0
 }
 
 func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {

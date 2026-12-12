@@ -57,14 +57,19 @@ func (s *Server) handleEffectsList(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
+	if items == nil {
+		items = []store.Effect{}
+	}
 	outStatus := strings.ToLower(status)
 	if outStatus == "" {
 		outStatus = store.EffectFilterAll
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"status": outStatus,
-		"count":  len(items),
-		"items":  items,
+		"status":    outStatus,
+		"count":     len(items),
+		"limit":     limit,
+		"truncated": len(items) == limit,
+		"items":     items,
 	})
 }
 
@@ -132,10 +137,15 @@ func (s *Server) handleDeferredList(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
+	if items == nil {
+		items = []store.DeferredEvent{}
+	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"status": status,
-		"count":  len(items),
-		"items":  items,
+		"status":    status,
+		"count":     len(items),
+		"limit":     limit,
+		"truncated": len(items) == limit,
+		"items":     items,
 	})
 }
 
@@ -194,14 +204,19 @@ func (s *Server) handleScheduledActionsList(w http.ResponseWriter, r *http.Reque
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
+	if items == nil {
+		items = []store.ScheduledAction{}
+	}
 	outStatus := status
 	if outStatus == "" {
 		outStatus = store.EffectFilterAll
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"status": outStatus,
-		"count":  len(items),
-		"items":  items,
+		"status":    outStatus,
+		"count":     len(items),
+		"limit":     limit,
+		"truncated": len(items) == limit,
+		"items":     items,
 	})
 }
 

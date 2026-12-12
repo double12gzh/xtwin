@@ -11,17 +11,23 @@
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark">X</div>
-        <div>
+        <div class="brand-meta">
           <div class="brand-title">XTwin</div>
           <div class="brand-sub" id="ws-name">loading...</div>
         </div>
       </div>
 
       <nav class="nav" id="nav">
+        <div class="nav-group-label" data-i18n="nav_group_core">核心工作流</div>
         <button class="nav-item active" data-tab="inbox">
           <span class="nav-dot"></span>
           <span data-i18n="nav_inbox">待办收件箱</span>
           <span class="badge badge-warn hidden" id="nav-inbox-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="approvals">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_approvals">审批队列</span>
+          <span class="badge badge-warn hidden" id="nav-pending-badge">0</span>
         </button>
         <button class="nav-item" data-tab="chat">
           <span class="nav-dot"></span>
@@ -31,38 +37,37 @@
           <span class="nav-dot"></span>
           <span data-i18n="nav_tasks">任务与定时</span>
         </button>
-        <button class="nav-item" data-tab="approvals">
+
+        <div class="nav-group-label" data-i18n="nav_group_knowledge">知识与策略</div>
+        <button class="nav-item" data-tab="knowledge">
           <span class="nav-dot"></span>
-          <span data-i18n="nav_approvals">审批队列</span>
-          <span class="badge badge-warn hidden" id="nav-pending-badge">0</span>
-        </button>
-        <button class="nav-item" data-tab="why">
-          <span class="nav-dot"></span>
-          <span data-i18n="nav_why">因果链 (Why)</span>
+          <span data-i18n="nav_knowledge">知识库 / KB</span>
         </button>
         <button class="nav-item" data-tab="route">
           <span class="nav-dot"></span>
           <span data-i18n="nav_route">路由沙盒</span>
         </button>
-        <button class="nav-item" data-tab="reliability">
-          <span class="nav-dot"></span>
-          <span data-i18n="nav_reliability">可靠性 / Outbox</span>
-        </button>
-        <button class="nav-item" data-tab="knowledge">
-          <span class="nav-dot"></span>
-          <span data-i18n="nav_knowledge">知识库 / KB</span>
-        </button>
         <button class="nav-item" data-tab="usage">
           <span class="nav-dot"></span>
           <span data-i18n="nav_usage">Token 预算</span>
         </button>
-        <button class="nav-item" data-tab="security">
+
+        <div class="nav-group-label" data-i18n="nav_group_ops">运维与诊断</div>
+        <button class="nav-item" data-tab="reliability">
           <span class="nav-dot"></span>
-          <span data-i18n="nav_security">安全审计</span>
+          <span data-i18n="nav_reliability">可靠性 / Outbox</span>
+        </button>
+        <button class="nav-item" data-tab="why">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_why">因果链 (Why)</span>
         </button>
         <button class="nav-item" data-tab="doctor">
           <span class="nav-dot"></span>
           <span data-i18n="nav_doctor">健康与巡检</span>
+        </button>
+        <button class="nav-item" data-tab="security">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_security">安全审计</span>
         </button>
         <button class="nav-item" data-tab="audit">
           <span class="nav-dot"></span>
@@ -87,7 +92,7 @@
         <div class="topbar-left">
           <h1 id="page-title" data-i18n="nav_inbox">待办收件箱</h1>
           <label class="gate-control hidden" id="peer-switcher">
-            <span class="muted" data-i18n="label_workspace_switcher">切换工作区</span>
+            <span class="muted" data-i18n="label_workspace_switcher">工作区</span>
             <select id="peer-select" class="select select-sm"></select>
           </label>
           <label class="gate-control">
@@ -114,11 +119,12 @@
         </div>
       </header>
 
+      <div class="main-body">
       <div id="banner-error" class="banner banner-danger hidden"></div>
 
-      <!-- Tab: Attention / Action Inbox (Front-and-center low-attention workspace) -->
-      <section class="panel active" id="tab-inbox">
-        <div class="card">
+      <!-- Tab: Attention / Action Inbox (Master-Detail Split) -->
+      <section class="panel panel-fill active" id="tab-inbox">
+        <div class="card split-card">
           <div class="card-header">
             <div class="row-gap">
               <span class="card-title" data-i18n="inbox_title">待人决策收件箱 (Attention Inbox)</span>
@@ -129,8 +135,30 @@
               <button type="button" class="btn btn-ghost btn-sm" id="inbox-goto-route" data-i18n="nav_route">路由沙盒</button>
             </div>
           </div>
-          <div id="inbox-counts" class="chip-row inbox-counts"></div>
-          <div id="inbox-list" class="stack"></div>
+
+          <div class="filter-bar">
+            <input type="search" id="inbox-search" class="input input-sm search-input" data-i18n-placeholder="ph_search_items" placeholder="搜索 ID / 工单号 / 标题 / Agent..." />
+            <div id="inbox-counts" class="chip-row"></div>
+          </div>
+
+          <div id="inbox-bulk-bar" class="bulk-bar hidden">
+            <label class="checkbox-label">
+              <input type="checkbox" id="inbox-select-page" />
+              <span data-i18n="select_page">全选本页</span>
+            </label>
+            <div class="row-gap">
+              <span class="muted small" id="inbox-selected-count"></span>
+              <button type="button" class="btn btn-danger btn-xs" id="inbox-bulk-ignore" disabled data-i18n="bulk_ignore">批量忽略</button>
+            </div>
+          </div>
+
+          <div class="split-layout">
+            <div class="split-list">
+              <div id="inbox-list" class="stack split-list-scroll"></div>
+              <div id="inbox-pager"></div>
+            </div>
+            <div class="split-detail" id="inbox-detail"></div>
+          </div>
         </div>
 
         <details class="card healthy-fold" id="inbox-healthy-fold">
@@ -172,18 +200,73 @@
         </details>
       </section>
 
+      <!-- Tab: Approvals (Master-Detail Split) -->
+      <section class="panel panel-fill" id="tab-approvals">
+        <div class="card split-card">
+          <div class="card-header">
+            <div class="row-gap">
+              <span class="card-title" data-i18n="nav_approvals">审批队列</span>
+              <span class="pill" id="approvals-count-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <select id="approval-filter" class="select select-sm">
+                <option value="">ALL</option>
+                <option value="pending" selected>pending</option>
+                <option value="approved">approved</option>
+                <option value="resolved_by_owner">resolved_by_owner</option>
+                <option value="deferred">deferred</option>
+                <option value="rejected">rejected</option>
+                <option value="uncertain">uncertain</option>
+              </select>
+              <select id="approval-kind-filter" class="select select-sm">
+                <option value="" selected>ALL kinds</option>
+                <option value="draft_reply">draft_reply</option>
+                <option value="action">action</option>
+                <option value="kb_draft">kb_draft</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <input type="search" id="approvals-search" class="input input-sm search-input" data-i18n-placeholder="ph_search_items" placeholder="搜索 ID / 工单号 / 主题 / Agent..." />
+          </div>
+
+          <div id="approvals-bulk-bar" class="bulk-bar hidden">
+            <label class="checkbox-label">
+              <input type="checkbox" id="approvals-select-page" />
+              <span data-i18n="select_page">全选本页</span>
+            </label>
+            <div class="row-gap">
+              <span class="muted small" id="approvals-selected-count"></span>
+              <button type="button" class="btn btn-danger btn-xs" id="approvals-bulk-ignore" disabled data-i18n="bulk_ignore">批量忽略</button>
+            </div>
+          </div>
+
+          <div class="split-layout">
+            <div class="split-list">
+              <div id="approvals-list" class="stack split-list-scroll"></div>
+              <div id="approvals-pager"></div>
+            </div>
+            <div class="split-detail" id="approvals-detail"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- Tab: Chat & Overview -->
-      <section class="panel" id="tab-chat">
+      <section class="panel panel-fill" id="tab-chat">
         <div class="card chat-card">
           <div class="card-header">
-            <span class="card-title" data-i18n="chat_title">实时微内核对话</span>
-            <div class="chip-row" id="route-chips"></div>
+            <div class="row-gap">
+              <span class="card-title" data-i18n="chat_title">实时微内核对话</span>
+              <div class="chip-row" id="route-chips"></div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="chat-clear" data-i18n="chat_clear">清空对话</button>
           </div>
           <div class="chat-feed" id="chat-feed">
             <div class="chat-empty muted" data-i18n="chat_empty">输入消息或点击上方斜杠命令（如 /status、/help）测试完整微内核链路。</div>
           </div>
           <form class="chat-form" id="chat-form">
-            <input type="text" id="chat-input" class="input" autocomplete="off" placeholder="/status 或输入问题..." />
+            <div id="chat-editor-host" class="chat-editor-host"></div>
             <button type="submit" class="btn btn-primary" id="chat-send" data-i18n="btn_send">发送</button>
           </form>
         </div>
@@ -193,8 +276,12 @@
       <section class="panel" id="tab-tasks">
         <div class="card">
           <div class="card-header">
-            <span class="card-title" data-i18n="tasks_title">任务看板 (Tasks)</span>
             <div class="row-gap">
+              <span class="card-title" data-i18n="tasks_title">任务看板 (Tasks)</span>
+              <span class="pill" id="tasks-count-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <input type="search" id="tasks-search" class="input input-sm" data-i18n-placeholder="ph_search_tasks" placeholder="过滤 ID / 标题 / 仓库..." />
               <select id="tasks-filter" class="select select-sm">
                 <option value="" selected>ALL</option>
                 <option value="open">open</option>
@@ -210,23 +297,27 @@
             <table class="table">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Agent</th>
-                  <th>Status</th>
-                  <th>Title</th>
-                  <th>Repo / PR</th>
-                  <th>Updated</th>
-                  <th>Trace</th>
+                  <th data-i18n="col_id">ID</th>
+                  <th data-i18n="col_agent">智能体</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_title">标题</th>
+                  <th data-i18n="col_repo_pr">仓库 / PR</th>
+                  <th data-i18n="col_updated">更新时间</th>
+                  <th data-i18n="col_trace">追踪</th>
                 </tr>
               </thead>
               <tbody id="tasks-body"></tbody>
             </table>
           </div>
+          <div id="tasks-pager"></div>
         </div>
 
         <div class="card">
           <div class="card-header">
-            <span class="card-title" data-i18n="scheduled_title">定时调度动作 (Scheduled Actions)</span>
+            <div class="row-gap">
+              <span class="card-title" data-i18n="scheduled_title">定时调度动作 (Scheduled Actions)</span>
+              <span class="pill" id="scheduled-count-pill">0</span>
+            </div>
             <div class="row-gap">
               <select id="scheduled-filter" class="select select-sm">
                 <option value="pending" selected>pending</option>
@@ -242,55 +333,124 @@
             <table class="table">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Agent</th>
-                  <th>Status</th>
-                  <th>Run At</th>
-                  <th>Post-Check</th>
-                  <th>Prompt</th>
-                  <th>Action</th>
+                  <th data-i18n="col_id">ID</th>
+                  <th data-i18n="col_agent">智能体</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_run_at">计划时间</th>
+                  <th data-i18n="col_post_check">Post-Check</th>
+                  <th data-i18n="col_prompt">提示词</th>
+                  <th data-i18n="col_action">操作</th>
                 </tr>
               </thead>
               <tbody id="scheduled-body"></tbody>
             </table>
           </div>
+          <div id="scheduled-pager"></div>
         </div>
       </section>
 
-      <!-- Tab: Approvals -->
-      <section class="panel" id="tab-approvals">
+      <!-- Tab: Knowledge Base (Search, Indexed Notes Browser, Lint & Drafts) -->
+      <section class="panel" id="tab-knowledge">
         <div class="card">
           <div class="card-header">
-            <span class="card-title" data-i18n="nav_approvals">审批队列</span>
+            <span class="card-title" data-i18n="kb_search_title">知识库检索与巡检</span>
             <div class="row-gap">
-              <select id="approval-filter" class="select">
-                <option value="">ALL</option>
-                <option value="pending" selected>pending</option>
-                <option value="approved">approved</option>
-                <option value="resolved_by_owner">resolved_by_owner</option>
-                <option value="deferred">deferred</option>
-                <option value="rejected">rejected</option>
-                <option value="uncertain">uncertain</option>
+              <button class="btn btn-secondary btn-sm" id="kb-sync-btn" data-i18n="kb_sync">同步索引</button>
+              <button class="btn btn-secondary btn-sm" id="kb-lint-btn" data-i18n="kb_lint">健康体检 (Lint)</button>
+            </div>
+          </div>
+          <div id="kb-disabled-notice" class="muted hidden" data-i18n="kb_disabled_notice">当前工作区未启用知识库（可在 config.yaml 设置 knowledge.enabled: true）。</div>
+          <form class="sec-form" id="kb-search-form">
+            <input type="text" id="kb-query" class="input" data-i18n-placeholder="ph_kb_query" placeholder="输入关键词搜索知识库（BM25 / 路径 / 语义混合检索）..." />
+            <label class="checkbox-label">
+              <input type="checkbox" id="kb-include-drafts" />
+              <span>include_drafts</span>
+            </label>
+            <button type="submit" class="btn btn-primary" id="kb-search-btn" data-i18n="kb_search_btn">检索</button>
+          </form>
+          <div id="kb-op-summary" class="sec-summary hidden"></div>
+          <div id="kb-lint-wrap" class="table-wrap hidden">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_severity">严重性</th>
+                  <th data-i18n="col_kind">类型</th>
+                  <th data-i18n="col_path">路径</th>
+                  <th data-i18n="col_message">说明</th>
+                </tr>
+              </thead>
+              <tbody id="kb-lint-body"></tbody>
+            </table>
+          </div>
+          <div id="kb-results" class="stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="row-gap">
+              <span class="card-title" data-i18n="kb_notes_title">已索引知识笔记 (Indexed Notes)</span>
+              <span class="pill" id="kb-notes-count-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <input type="search" id="kb-notes-search" class="input input-sm" data-i18n-placeholder="ph_kb_notes_filter" placeholder="过滤标题 / 路径 / 标签..." />
+              <select id="kb-notes-status" class="select select-sm">
+                <option value="" selected>ALL</option>
+                <option value="published">published</option>
+                <option value="active">active</option>
+                <option value="draft">draft</option>
+                <option value="stale">stale</option>
               </select>
             </div>
           </div>
-          <div id="approvals-list" class="stack"></div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_title">标题</th>
+                  <th data-i18n="col_vault">知识库</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_path">路径</th>
+                  <th data-i18n="col_updated">更新时间</th>
+                </tr>
+              </thead>
+              <tbody id="kb-notes-body"></tbody>
+            </table>
+          </div>
+          <div id="kb-notes-pager"></div>
         </div>
-      </section>
 
-      <!-- Tab: Why Causal Timeline -->
-      <section class="panel" id="tab-why">
         <div class="card">
           <div class="card-header">
-            <span class="card-title" data-i18n="why_title">因果链追踪时间线 (Why Trace)</span>
+            <div class="row-gap">
+              <span class="card-title" data-i18n="kb_drafts_title">知识草稿队列 (Drafts)</span>
+              <span class="pill" id="kb-drafts-count-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <select id="kb-draft-filter" class="select select-sm">
+                <option value="pending_review" selected>pending_review</option>
+                <option value="">ALL</option>
+                <option value="promoted">promoted</option>
+                <option value="rejected">rejected</option>
+                <option value="superseded">superseded</option>
+              </select>
+            </div>
           </div>
-          <form class="sec-form" id="why-form">
-            <input type="text" id="why-ref-input" class="input" placeholder="输入 request_id / task_id / approval_id / effect_id..." />
-            <button type="submit" class="btn btn-primary" id="why-run-btn" data-i18n="why_trace_btn">追踪</button>
-          </form>
-          <div id="why-quick-chips" class="chip-row sec-chips"></div>
-          <div id="why-summary" class="sec-summary hidden"></div>
-          <div id="why-timeline" class="stack"></div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_id">ID</th>
+                  <th data-i18n="col_vault">知识库</th>
+                  <th data-i18n="col_draft_target">草稿 -&gt; 目标路径</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_approval">关联审批</th>
+                  <th data-i18n="col_actor">创建者</th>
+                </tr>
+              </thead>
+              <tbody id="kb-drafts-body"></tbody>
+            </table>
+          </div>
+          <div id="kb-drafts-pager"></div>
         </div>
       </section>
 
@@ -317,141 +477,13 @@
                 <span>live_classifier</span>
               </label>
             </div>
-            <input type="text" id="route-text" class="input" placeholder="输入测试消息文本（如 /ask 总结服务状态、收到谢谢...）" />
+            <input type="text" id="route-text" class="input" data-i18n-placeholder="ph_route_text" placeholder="输入测试消息文本（如 /ask 总结服务状态、收到谢谢...）" />
             <div class="row-gap">
               <input type="text" id="route-quoted" class="input input-sm route-quoted-input" placeholder="quoted_text (optional)" />
               <button type="submit" class="btn btn-primary" id="route-dryrun-btn" data-i18n="dry_run">演练 (Dry-Run)</button>
             </div>
           </form>
           <div id="route-dryrun-result" class="subcard hidden"></div>
-        </div>
-      </section>
-
-      <!-- Tab: Reliability (Outbox & Deferred) -->
-      <section class="panel" id="tab-reliability">
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title" data-i18n="rel_effects_title">Outbox 外部副作用账本</span>
-            <div class="row-gap">
-              <select id="effect-filter" class="select select-sm">
-                <option value="uncertain" selected>uncertain (unknown/running)</option>
-                <option value="all">all</option>
-                <option value="unknown">unknown</option>
-                <option value="running">running</option>
-                <option value="pending">pending</option>
-                <option value="succeeded">succeeded</option>
-                <option value="dropped">dropped</option>
-              </select>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Kind</th>
-                  <th>Status</th>
-                  <th>Attempts</th>
-                  <th>Updated</th>
-                  <th>Action / Evidence</th>
-                </tr>
-              </thead>
-              <tbody id="effects-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title" data-i18n="rel_deferred_title">降级延迟重放队列 (Deferred)</span>
-            <div class="row-gap">
-              <button class="btn btn-secondary btn-sm" id="deferred-dryrun" data-i18n="dry_run">演练 (Dry-Run)</button>
-              <button class="btn btn-primary btn-sm" id="deferred-replay" data-i18n="rel_replay_now">立即重放</button>
-            </div>
-          </div>
-          <div id="deferred-replay-summary" class="sec-summary hidden"></div>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Source</th>
-                  <th>Event ID</th>
-                  <th>Reason</th>
-                  <th>Attempts</th>
-                  <th>Expires</th>
-                </tr>
-              </thead>
-              <tbody id="deferred-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- Tab: Knowledge Base (Lightweight Read / Sync / Lint / Drafts) -->
-      <section class="panel" id="tab-knowledge">
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title" data-i18n="kb_search_title">知识库检索与巡检</span>
-            <div class="row-gap">
-              <button class="btn btn-secondary btn-sm" id="kb-sync-btn" data-i18n="kb_sync">同步索引</button>
-              <button class="btn btn-secondary btn-sm" id="kb-lint-btn" data-i18n="kb_lint">健康体检 (Lint)</button>
-            </div>
-          </div>
-          <div id="kb-disabled-notice" class="muted hidden" data-i18n="kb_disabled_notice">当前工作区未启用知识库（可在 config.yaml 设置 knowledge.enabled: true）。</div>
-          <form class="sec-form" id="kb-search-form">
-            <input type="text" id="kb-query" class="input" placeholder="输入关键词搜索知识库（BM25 / 路径 / 语义混合检索）..." />
-            <label class="checkbox-label">
-              <input type="checkbox" id="kb-include-drafts" />
-              <span>include_drafts</span>
-            </label>
-            <button type="submit" class="btn btn-primary" id="kb-search-btn" data-i18n="kb_search_btn">检索</button>
-          </form>
-          <div id="kb-op-summary" class="sec-summary hidden"></div>
-          <div id="kb-lint-wrap" class="table-wrap hidden">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Severity</th>
-                  <th>Kind</th>
-                  <th>Path</th>
-                  <th>Message</th>
-                </tr>
-              </thead>
-              <tbody id="kb-lint-body"></tbody>
-            </table>
-          </div>
-          <div id="kb-results" class="stack"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title" data-i18n="kb_drafts_title">知识草稿队列 (Drafts)</span>
-            <div class="row-gap">
-              <select id="kb-draft-filter" class="select select-sm">
-                <option value="pending_review" selected>pending_review</option>
-                <option value="">ALL</option>
-                <option value="promoted">promoted</option>
-                <option value="rejected">rejected</option>
-                <option value="superseded">superseded</option>
-              </select>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Vault</th>
-                  <th>Draft -&gt; Target</th>
-                  <th>Status</th>
-                  <th>Approval</th>
-                  <th>Created By</th>
-                </tr>
-              </thead>
-              <tbody id="kb-drafts-body"></tbody>
-            </table>
-          </div>
         </div>
       </section>
 
@@ -496,17 +528,123 @@
             <table class="table">
               <thead>
                 <tr>
-                  <th>Agent</th>
-                  <th>Calls</th>
+                  <th data-i18n="col_agent">智能体</th>
+                  <th data-i18n="col_calls">调用次数</th>
                   <th>Prompt</th>
                   <th>Cache Read</th>
                   <th>Completion</th>
-                  <th>Cost (USD)</th>
+                  <th data-i18n="col_cost">费用 (USD)</th>
                 </tr>
               </thead>
               <tbody id="usage-agent-body"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- Tab: Reliability (Outbox & Deferred) -->
+      <section class="panel" id="tab-reliability">
+        <div class="card">
+          <div class="card-header">
+            <div class="row-gap">
+              <span class="card-title" data-i18n="rel_effects_title">Outbox 外部副作用账本</span>
+              <span class="pill" id="effects-count-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <input type="search" id="effects-search" class="input input-sm" data-i18n-placeholder="ph_search_effects" placeholder="过滤 ID / 类型 / 凭证..." />
+              <select id="effect-filter" class="select select-sm">
+                <option value="uncertain" selected>uncertain (unknown/running)</option>
+                <option value="all">all</option>
+                <option value="unknown">unknown</option>
+                <option value="running">running</option>
+                <option value="pending">pending</option>
+                <option value="succeeded">succeeded</option>
+                <option value="dropped">dropped</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_id">ID</th>
+                  <th data-i18n="col_kind">类型</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_attempts">尝试</th>
+                  <th data-i18n="col_updated">更新时间</th>
+                  <th data-i18n="col_evidence">操作 / 核验依据</th>
+                </tr>
+              </thead>
+              <tbody id="effects-body"></tbody>
+            </table>
+          </div>
+          <div id="effects-pager"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="row-gap">
+              <span class="card-title" data-i18n="rel_deferred_title">降级延迟重放队列 (Deferred)</span>
+              <span class="pill" id="deferred-count-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-secondary btn-sm" id="deferred-dryrun" data-i18n="dry_run">演练 (Dry-Run)</button>
+              <button class="btn btn-primary btn-sm" id="deferred-replay" data-i18n="rel_replay_now">立即重放</button>
+            </div>
+          </div>
+          <div id="deferred-replay-summary" class="sec-summary hidden"></div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_id">ID</th>
+                  <th data-i18n="col_source">来源</th>
+                  <th data-i18n="col_event_id">事件 ID</th>
+                  <th data-i18n="col_reason">原因</th>
+                  <th data-i18n="col_attempts">尝试</th>
+                  <th data-i18n="col_expires">过期时间</th>
+                </tr>
+              </thead>
+              <tbody id="deferred-body"></tbody>
+            </table>
+          </div>
+          <div id="deferred-pager"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Why Causal Timeline -->
+      <section class="panel" id="tab-why">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="why_title">因果链追踪时间线 (Why Trace)</span>
+          </div>
+          <form class="sec-form" id="why-form">
+            <input type="text" id="why-ref-input" class="input" data-i18n-placeholder="ph_why_ref" placeholder="输入 request_id / task_id / approval_id / effect_id..." />
+            <button type="submit" class="btn btn-primary" id="why-run-btn" data-i18n="why_trace_btn">追踪</button>
+          </form>
+          <div id="why-quick-chips" class="chip-row sec-chips"></div>
+          <div id="why-summary" class="sec-summary hidden"></div>
+          <div id="why-timeline" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Doctor & Jobs -->
+      <section class="panel" id="tab-doctor">
+        <div class="card">
+          <div class="card-header">
+            <div class="row-gap">
+              <span class="card-title" data-i18n="doctor_title">系统健康体检 (Doctor)</span>
+              <span class="pill" id="doctor-overall">-</span>
+            </div>
+            <div class="row-gap" id="doctor-counts"></div>
+          </div>
+          <div class="health-grid" id="doctor-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="jobs_title">0-Token 后台巡检任务</span>
+          </div>
+          <div id="jobs-list" class="stack"></div>
         </div>
       </section>
 
@@ -532,10 +670,10 @@
                 <thead>
                   <tr>
                     <th>Rule</th>
-                    <th>Severity</th>
-                    <th>File</th>
+                    <th data-i18n="col_severity">严重性</th>
+                    <th data-i18n="col_path">文件</th>
                     <th>Role</th>
-                    <th>Message</th>
+                    <th data-i18n="col_message">说明</th>
                   </tr>
                 </thead>
                 <tbody id="sec-findings-body"></tbody>
@@ -545,47 +683,49 @@
         </div>
       </section>
 
-      <!-- Tab: Doctor & Jobs -->
-      <section class="panel" id="tab-doctor">
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title" data-i18n="doctor_title">系统健康体检 (Doctor)</span>
-            <span class="pill" id="doctor-overall">-</span>
-          </div>
-          <div class="health-grid" id="doctor-grid"></div>
-        </div>
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title" data-i18n="jobs_title">0-Token 后台巡检任务</span>
-          </div>
-          <div id="jobs-list" class="stack"></div>
-        </div>
-      </section>
-
-      <!-- Tab: Audit Trail -->
+      <!-- Tab: Audit Trail (Server-side Pagination & Filter) -->
       <section class="panel" id="tab-audit">
         <div class="card">
           <div class="card-header">
-            <span class="card-title" data-i18n="nav_audit">审计日志</span>
+            <div class="row-gap">
+              <span class="card-title" data-i18n="nav_audit">审计日志</span>
+              <span class="pill" id="audit-total-pill">0</span>
+            </div>
           </div>
+          <form class="filter-bar" id="audit-filter-form">
+            <input type="search" id="audit-q" class="input input-sm search-input" data-i18n-placeholder="ph_audit_q" placeholder="搜索摘要 / 目标 / 动作 / request_id..." />
+            <input type="text" id="audit-actor" class="input input-sm" data-i18n-placeholder="ph_audit_actor" placeholder="actor" />
+            <input type="text" id="audit-action" class="input input-sm" data-i18n-placeholder="ph_audit_action" placeholder="action" />
+            <select id="audit-status" class="select select-sm">
+              <option value="" selected>ALL status</option>
+              <option value="ok">ok</option>
+              <option value="error">error</option>
+              <option value="denied">denied</option>
+              <option value="blocked">blocked</option>
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm" id="audit-search-btn" data-i18n="btn_filter">筛选</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="audit-reset-btn" data-i18n="btn_reset">重置</button>
+          </form>
           <div class="table-wrap">
             <table class="table">
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Actor</th>
-                  <th>Action</th>
-                  <th>Target</th>
-                  <th>Status</th>
-                  <th>Summary</th>
+                  <th data-i18n="col_time">时间</th>
+                  <th data-i18n="col_actor">操作者</th>
+                  <th data-i18n="col_action_name">动作</th>
+                  <th data-i18n="col_target">目标</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_summary">摘要</th>
                   <th>ms</th>
                 </tr>
               </thead>
               <tbody id="audit-body"></tbody>
             </table>
           </div>
+          <div id="audit-pager"></div>
         </div>
       </section>
+      </div>
     </main>
   </div>
 
@@ -601,10 +741,22 @@
           <option value="dropped">dropped (确认放弃 / 允许重新执行)</option>
         </select>
       </label>
-      <input type="text" id="reconcile-evidence" class="input" placeholder="必填：核验依据（例如外部 PR 链接 / 日志 ID / 人工确认原因）..." />
+      <input type="text" id="reconcile-evidence" class="input" data-i18n-placeholder="ph_reconcile_evidence" placeholder="必填：核验依据（例如外部 PR 链接 / 日志 ID / 人工确认原因）..." />
       <div class="modal-actions">
         <button class="btn btn-ghost" id="reconcile-cancel" data-i18n="btn_cancel">取消</button>
         <button class="btn btn-primary" id="reconcile-save" data-i18n="reconcile_confirm">确认核销</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- High-Risk Confirm Modal -->
+  <div class="modal-backdrop hidden" id="confirm-modal">
+    <div class="modal card">
+      <h3 id="confirm-title" data-i18n="confirm_default_title">确认操作</h3>
+      <p class="muted" id="confirm-message"></p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="confirm-cancel" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-danger" id="confirm-ok" data-i18n="btn_confirm">确认继续</button>
       </div>
     </div>
   </div>
@@ -621,6 +773,8 @@
       </div>
     </div>
   </div>
+
+  <div id="toast-container" class="toast-container"></div>
 
   <script src="/app.js"></script>
 </body>

@@ -284,13 +284,26 @@
     $("token-modal").classList.remove("hidden");
   };
   $("token-cancel").onclick = () => $("token-modal").classList.add("hidden");
-  $("token-save").onclick = () => {
+  $("token-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("token-modal")) $("token-modal").classList.add("hidden");
+  });
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") $("token-modal").classList.add("hidden");
+  });
+  const saveHubToken = () => {
     const val = $("token-input").value.trim();
     if (val) sessionStorage.setItem("xtwin_hub_token", val);
     else sessionStorage.removeItem("xtwin_hub_token");
     $("token-modal").classList.add("hidden");
     refresh();
   };
+  $("token-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      saveHubToken();
+    }
+  });
+  $("token-save").onclick = saveHubToken;
 
   applyI18n();
   refresh();

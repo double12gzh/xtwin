@@ -525,9 +525,14 @@ func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, http.StatusInternalServerError, err)
 		return
 	}
+	if items == nil {
+		items = []store.Approval{}
+	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"count": len(items),
-		"items": items,
+		"count":     len(items),
+		"limit":     limit,
+		"truncated": len(items) == limit,
+		"items":     items,
 	})
 }
 
@@ -589,15 +594,43 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	limit := parseLimit(r.URL.Query().Get("limit"), 40, 200)
-	items, err := s.opts.Store.ListAudits(ctx, limit)
+	q := r.URL.Query()
+	limit := parseLimit(q.Get("limit"), 50, 200)
+	offset := parseOffset(q.Get("offset"))
+	filter := store.AuditFilter{
+		RequestID: strings.TrimSpace(q.Get("request_id")),
+		Target:    strings.TrimSpace(q.Get("target")),
+		Actor:     strings.TrimSpace(q.Get("actor")),
+		Action:    strings.TrimSpace(q.Get("action")),
+		Status:    strings.TrimSpace(q.Get("status")),
+		Query:     strings.TrimSpace(q.Get("q")),
+		Limit:     limit,
+		Offset:    offset,
+	}
+	items, err := s.opts.Store.QueryAudits(ctx, filter)
 	if err != nil {
 		writeFail(ctx, w, http.StatusInternalServerError, err)
 		return
 	}
+	if items == nil {
+		items = []store.AuditEntry{}
+	}
+	total := offset + len(items)
+	if counter, ok := s.opts.Store.(store.AuditCounter); ok {
+		cnt, cntErr := counter.CountAudits(ctx, filter)
+		if cntErr != nil {
+			writeFail(ctx, w, http.StatusInternalServerError, cntErr)
+			return
+		}
+		total = cnt
+	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"count": len(items),
-		"items": items,
+		"count":    len(items),
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+		"has_more": offset+len(items) < total,
+		"items":    items,
 	})
 }
 
@@ -618,14 +651,19 @@ func (s *Server) handleTasksList(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
+	if items == nil {
+		items = []store.Task{}
+	}
 	outStatus := status
 	if outStatus == "" {
 		outStatus = store.EffectFilterAll
 	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
-		"status": outStatus,
-		"count":  len(items),
-		"items":  items,
+		"status":    outStatus,
+		"count":     len(items),
+		"limit":     limit,
+		"truncated": len(items) == limit,
+		"items":     items,
 	})
 }
 
@@ -824,6 +862,7 @@ func (s *Server) handleAttentionList(w http.ResponseWriter, r *http.Request) {
 	deferredCount := len(deadDeferred) + len(pendingDeferred)
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
 		"count": len(items),
+		"limit": limit,
 		"counts": map[string]int{
 			"total":             len(items),
 			"approvals":         approvalCount,
