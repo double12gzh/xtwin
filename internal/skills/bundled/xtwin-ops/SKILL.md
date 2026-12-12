@@ -49,3 +49,11 @@ xtwin service ps
 ```
 
 Any workspace alias discovered by `xtwin workspace list` (e.g. `@<alias>`) can be passed directly with `-w @<alias>` on any subcommand (`xtwin -w @<alias> doctor`, `xtwin -w @<alias> web login-url`, etc.).
+
+---
+
+## CLI Output Modes
+
+Every subcommand supports unified output control via global persistent flags (`--format` / `-o auto|pretty|json`, `--detail`, `--no-color`, env `XTWIN_FORMAT` / `NO_COLOR`):
+- **Interactive TTY (`auto` default)**: Renders human-readable colored tables, progress bars, and causal timelines (`--detail` expands full paths, payloads, and `request_id`).
+- **Piped / Non-TTY / Automation**: Automatically emits canonical indented JSON (`{"ok": ..., "code": ..., "request_id": ...}`). When scripting or parsing output from an agent inside a PTY, pass `-o json` (`--format json`) explicitly for strict JSON guarantees.

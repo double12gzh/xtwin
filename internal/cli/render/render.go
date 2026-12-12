@@ -114,6 +114,8 @@ func (r *PrettyRenderer) RenderFail(w io.Writer, payload map[string]any) error {
 func (r *PrettyRenderer) renderObject(w io.Writer, obj map[string]any) error {
 	var out string
 	switch r.opts.CommandPath {
+	case "xtwin version":
+		out = renderVersion(obj, r.opts.Detail, r.style)
 	case "xtwin doctor":
 		out = renderDoctor(obj, r.opts.Detail, r.style)
 	case "xtwin service ps":
@@ -138,6 +140,26 @@ func (r *PrettyRenderer) renderObject(w io.Writer, obj map[string]any) error {
 		out = renderKBSearch(obj, r.opts.Detail, r.style)
 	case "xtwin kb lint":
 		out = renderKBLint(obj, r.opts.Detail, r.style)
+	case "xtwin effect list":
+		out = renderEffectList(obj, r.opts.Detail, r.style)
+	case "xtwin deferred list":
+		out = renderDeferredList(obj, r.opts.Detail, r.style)
+	case "xtwin job list":
+		out = renderJobList(obj, r.opts.Detail, r.style)
+	case "xtwin job scheduled":
+		out = renderJobScheduled(obj, r.opts.Detail, r.style)
+	case "xtwin skill list":
+		out = renderSkillList(obj, r.opts.Detail, r.style)
+	case "xtwin skill status":
+		out = renderSkillStatus(obj, r.opts.Detail, r.style)
+	case "xtwin channel list":
+		out = renderChannelList(obj, r.opts.Detail, r.style)
+	case "xtwin plugin list":
+		out = renderPluginList(obj, r.opts.Detail, r.style)
+	case "xtwin mcp list":
+		out = renderMCPList(obj, r.opts.Detail, r.style)
+	case "xtwin route eval":
+		out = renderRouteEval(obj, r.opts.Detail, r.style)
 	default:
 		if hasExplicitFailError(obj) {
 			out = renderFailObject(obj, r.opts.Detail, r.style)

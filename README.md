@@ -104,6 +104,8 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for budget guardrails, Feishu/Forge
 
 ## CLI Command Reference
 
+All subcommands default to TTY-aware output via global persistent flags (`--format` / `-o auto|pretty|json`, `--detail`, `--no-color`, env `XTWIN_FORMAT` / `NO_COLOR`): interactive terminals display clean Pretty tables and summaries (with `--detail` expanding full paths and metadata), while non-TTY pipes and automation automatically emit structured JSON (`-o json` always forces JSON).
+
 | Command | Purpose |
 | :--- | :--- |
 | `xtwin init` | Scaffold a `solo`, `team`, or `rd-team` workspace (`config.yaml`, `.env.example`, `SOUL.md`) |
