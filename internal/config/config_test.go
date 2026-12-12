@@ -926,3 +926,57 @@ executor:
 		}
 	}
 }
+
+func TestAdmissionThreadBatchConfigDefaultsAndValidation(t *testing.T) {
+	if got := (AdmissionConfig{}).ThreadBatchWindowDuration(); got != 0 {
+		t.Fatalf("expected zero default thread_batch_window, got %s", got)
+	}
+	if got := (AdmissionConfig{}).ThreadBatchMaxMessagesValue(); got != defaultThreadBatchMaxMessages {
+		t.Fatalf("expected default thread_batch_max_messages=%d, got %d", defaultThreadBatchMaxMessages, got)
+	}
+
+	for _, disabled := range []string{"0", "0s", "off", "false", "disabled", "none"} {
+		cfg := AdmissionConfig{ThreadBatchWindow: disabled}
+		if got := cfg.ThreadBatchWindowDuration(); got != 0 {
+			t.Fatalf("expected disabled token %q to resolve to 0, got %s", disabled, got)
+		}
+	}
+
+	cfg := &Config{
+		Gate:     GateConfig{Mode: GateAuto},
+		Roles:    RolesConfig{Default: "assistant"},
+		Agents:   map[string]AgentConfig{"assistant": {}},
+		Executor: ExecutorConfig{RenderMode: "markdown"},
+		Admission: AdmissionConfig{
+			ThreadBatchWindow:      "1500ms",
+			ThreadBatchMaxMessages: 5,
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid thread batch config, got %v", err)
+	}
+	if got := cfg.Admission.ThreadBatchWindowDuration(); got != 1500*time.Millisecond {
+		t.Fatalf("expected 1500ms, got %s", got)
+	}
+	if got := cfg.Admission.ThreadBatchMaxMessagesValue(); got != 5 {
+		t.Fatalf("expected 5, got %d", got)
+	}
+
+	badDur := *cfg
+	badDur.Admission.ThreadBatchWindow = "not-a-duration"
+	if err := badDur.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for invalid thread_batch_window, got %v", err)
+	}
+
+	negDur := *cfg
+	negDur.Admission.ThreadBatchWindow = "-1s"
+	if err := negDur.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative thread_batch_window, got %v", err)
+	}
+
+	negMax := *cfg
+	negMax.Admission.ThreadBatchMaxMessages = -2
+	if err := negMax.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for negative thread_batch_max_messages, got %v", err)
+	}
+}

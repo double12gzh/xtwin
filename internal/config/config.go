@@ -502,6 +502,7 @@ func (r RepoConfig) ShouldBlockQuickActions() bool {
 const (
 	defaultAdmissionMinLength            = 2
 	defaultAdmissionStormWindow          = 300 * time.Second
+	defaultThreadBatchMaxMessages        = 8
 	defaultClassifierTimeout             = 5 * time.Second
 	maxClassifierTimeout                 = 10 * time.Second
 	defaultClassifierConfidenceThreshold = 0.75
@@ -661,17 +662,19 @@ func (c IntentClassifierConfig) EffectiveConfidenceThreshold() float64 {
 
 // AdmissionConfig configures the Stage-1 deterministic inbound noise filter and optional Stage-2 intent gate.
 type AdmissionConfig struct {
-	Enabled               bool                   `json:"enabled" yaml:"enabled"`
-	FilterPureAck         *bool                  `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
-	FilterPureCC          bool                   `json:"filter_pure_cc,omitempty" yaml:"filter_pure_cc,omitempty"`
-	FilterDeferredProvide bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
-	MinLength             *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
-	MaxInlineChars        int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
-	MaxOtherMentions      int                    `json:"max_other_mentions,omitempty" yaml:"max_other_mentions,omitempty"`
-	StormWindow           string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
-	IgnorePatterns        []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
-	Classifier            IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
-	Vision                *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
+	Enabled                bool                   `json:"enabled" yaml:"enabled"`
+	FilterPureAck          *bool                  `json:"filter_pure_ack,omitempty" yaml:"filter_pure_ack,omitempty"`
+	FilterPureCC           bool                   `json:"filter_pure_cc,omitempty" yaml:"filter_pure_cc,omitempty"`
+	FilterDeferredProvide  bool                   `json:"filter_deferred_provide,omitempty" yaml:"filter_deferred_provide,omitempty"`
+	MinLength              *int                   `json:"min_length,omitempty" yaml:"min_length,omitempty"`
+	MaxInlineChars         int                    `json:"max_inline_chars,omitempty" yaml:"max_inline_chars,omitempty"`
+	MaxOtherMentions       int                    `json:"max_other_mentions,omitempty" yaml:"max_other_mentions,omitempty"`
+	StormWindow            string                 `json:"storm_window,omitempty" yaml:"storm_window,omitempty"`
+	ThreadBatchWindow      string                 `json:"thread_batch_window,omitempty" yaml:"thread_batch_window,omitempty"`
+	ThreadBatchMaxMessages int                    `json:"thread_batch_max_messages,omitempty" yaml:"thread_batch_max_messages,omitempty"`
+	IgnorePatterns         []string               `json:"ignore_patterns,omitempty" yaml:"ignore_patterns,omitempty"`
+	Classifier             IntentClassifierConfig `json:"classifier,omitempty" yaml:"classifier,omitempty"`
+	Vision                 *VisionConfig          `json:"vision,omitempty" yaml:"vision,omitempty"`
 }
 
 // StormWindowDuration parses AdmissionConfig.StormWindow (default 300s; disabled <= 0 when set to 0/off/negative).
@@ -691,6 +694,29 @@ func (a AdmissionConfig) StormWindowDuration() time.Duration {
 		return 0
 	}
 	return d
+}
+
+// ThreadBatchWindowDuration parses AdmissionConfig.ThreadBatchWindow.
+// It defaults to 0 (disabled) so zero-config workspaces retain immediate dispatch,
+// and returns 0 when set to 0/off/false/disabled/none or a non-positive duration.
+func (a AdmissionConfig) ThreadBatchWindowDuration() time.Duration {
+	raw := strings.ToLower(strings.TrimSpace(a.ThreadBatchWindow))
+	if raw == "" || isDisabledDurationToken(raw) {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// ThreadBatchMaxMessagesValue returns the per-thread debounce batch cap (defaults to 8 when <= 0).
+func (a AdmissionConfig) ThreadBatchMaxMessagesValue() int {
+	if a.ThreadBatchMaxMessages <= 0 {
+		return defaultThreadBatchMaxMessages
+	}
+	return a.ThreadBatchMaxMessages
 }
 
 // PureAckEnabled reports whether pure acknowledgment short-reply filtering is enabled (defaults to true).

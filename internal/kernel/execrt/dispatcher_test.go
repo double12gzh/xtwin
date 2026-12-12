@@ -704,3 +704,370 @@ func TestSubprocessBudgetReservesInteractiveSlotsUnderRace(t *testing.T) {
 		t.Fatalf("expected zero in-use slots after all released, got total=%d bg=%d", inTot, inBg)
 	}
 }
+
+func TestIngressDispatcherThreadBatchMergesRapidTextAndAttachments(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		dispatched []sdk.Event
+	)
+	doneCh := make(chan struct{}, 2)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            1, // single worker must not deadlock while debouncing
+		WorkQueueSize:          8,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      60 * time.Millisecond,
+		ThreadBatchMaxMessages: 8,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			doneCh <- struct{}{}
+			return nil
+		},
+	})
+	defer func() { _ = disp.Drain(context.Background()) }()
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// 3 rapid text + attachment messages in the same thread within the window must merge into 1 dispatch,
+	// retaining the strongest authorization/metadata (bot_addressed=true, mentioned_names) across the batch.
+	burst := []sdk.Event{
+		{
+			ID:       "b-1",
+			Channel:  "feishu",
+			ActorID:  "ou_alice",
+			ThreadID: "chat-burst-1",
+			Kind:     "message",
+			Text:     "Checkout service is throwing 502",
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:       sdk.ChatTypeGroup,
+				sdk.MetaKeyBotAddressed:   guard.MetaFlagTrue,
+				sdk.MetaKeyMentionedNames: "@XTwin",
+				sdk.MetaKeyMessageID:      "om_b1",
+			},
+		},
+		{
+			ID:       "b-2",
+			Channel:  "feishu",
+			ActorID:  "ou_alice",
+			ThreadID: "chat-burst-1",
+			Kind:     "message",
+			Text:     sdk.PlaceholderImageAttachment,
+			Attachments: []sdk.AttachmentRef{
+				{Kind: sdk.AttachmentKindImage, FileID: "img-stacktrace-1", MimeType: "image/png"},
+			},
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:     sdk.ChatTypeGroup,
+				sdk.MetaKeyBotAddressed: guard.MetaFlagFalse,
+				sdk.MetaKeyMessageID:    "om_b2",
+			},
+		},
+		{
+			ID:       "b-3",
+			Channel:  "feishu",
+			ActorID:  "ou_alice",
+			ThreadID: "chat-burst-1",
+			Kind:     "message",
+			Text:     "started right after deploy",
+			Attachments: []sdk.AttachmentRef{
+				{Kind: sdk.AttachmentKindFile, FileID: "log-1", Name: "err.log"},
+			},
+			Metadata: map[string]string{
+				sdk.MetaKeyChatType:       sdk.ChatTypeGroup,
+				sdk.MetaKeyMentionedNames: "@sre",
+				sdk.MetaKeyMessageID:      "om_b3",
+			},
+		},
+	}
+
+	for _, ev := range burst {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s failed: %v", ev.ID, err)
+		}
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for merged batch dispatch")
+	}
+
+	// Ensure no extra split dispatch arrives.
+	select {
+	case <-doneCh:
+		t.Fatal("expected 3 rapid same-thread messages to merge into 1 dispatch, got >1")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dispatched) != 1 {
+		t.Fatalf("expected 1 merged dispatch, got %d", len(dispatched))
+	}
+	got := dispatched[0]
+	if got.Text != "Checkout service is throwing 502\nstarted right after deploy" {
+		t.Fatalf("unexpected merged text: %q", got.Text)
+	}
+	if len(got.Attachments) != 2 || got.Attachments[0].FileID != "img-stacktrace-1" || got.Attachments[1].FileID != "log-1" {
+		t.Fatalf("unexpected merged attachments: %+v", got.Attachments)
+	}
+	if got.Metadata[sdk.MetaKeyBotAddressed] != guard.MetaFlagTrue {
+		t.Fatalf("expected strongest bot_addressed=true retained, got %q", got.Metadata[sdk.MetaKeyBotAddressed])
+	}
+	if got.Metadata[sdk.MetaKeyMentionedNames] != "@XTwin @sre" {
+		t.Fatalf("expected merged mentioned_names '@XTwin @sre', got %q", got.Metadata[sdk.MetaKeyMentionedNames])
+	}
+	if got.Metadata[intake.MetaKeyBatchCount] != "3" {
+		t.Fatalf("expected batch_count=3, got %q", got.Metadata[intake.MetaKeyBatchCount])
+	}
+}
+
+func TestIngressDispatcherThreadBatchCrossThreadParallelAndControlBypass(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		workDispatched = make(map[string]sdk.Event)
+		controlAt      = make(map[string]time.Time)
+	)
+	bothThreadsEntered := make(chan struct{})
+	releaseThreadA := make(chan struct{})
+	threadARunning := make(chan struct{})
+	var inFlight atomic.Int32
+	var maxParallel atomic.Int32
+	var bothOnce sync.Once
+	controlCh := make(chan string, 4)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		ControlWorkers:         2,
+		ControlQueueSize:       8,
+		InteractiveWorkers:     2,
+		InteractiveQueue:       8,
+		WorkWorkers:            4,
+		WorkQueueSize:          16,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      250 * time.Millisecond,
+		ThreadBatchMaxMessages: 8,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			if ev.Text == "/status" || ev.Text == "/help" || ev.Kind == "action" {
+				mu.Lock()
+				controlAt[ev.ID] = time.Now()
+				mu.Unlock()
+				controlCh <- ev.ID
+				return nil
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxParallel.Load()
+				if cur <= prev || maxParallel.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 2 {
+				bothOnce.Do(func() { close(bothThreadsEntered) })
+			}
+			defer inFlight.Add(-1)
+
+			if ev.ThreadID == "thread-A" {
+				close(threadARunning)
+				<-releaseThreadA
+			} else {
+				select {
+				case <-bothThreadsEntered:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			mu.Lock()
+			workDispatched[ev.ThreadID] = ev
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "telegram"}
+	ctx := context.Background()
+	start := time.Now()
+
+	// Submit burst on thread-A and thread-B concurrently.
+	for _, ev := range []sdk.Event{
+		{ID: "a1", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "A part 1"},
+		{ID: "a2", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "A part 2"},
+		{ID: "b1", Channel: "telegram", ActorID: "u2", ThreadID: "thread-B", Kind: "message", Text: "B part 1"},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s: %v", ev.ID, err)
+		}
+	}
+
+	// Control RO (/status, /help) and Interactive card action on thread-A MUST bypass the 250ms debounce window immediately!
+	for _, ev := range []sdk.Event{
+		{ID: "ctrl-status", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "/status"},
+		{ID: "ctrl-help", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "message", Text: "/help"},
+		{ID: "act-apr", Channel: "telegram", ActorID: "u1", ThreadID: "thread-A", Kind: "action", Text: "approve", Metadata: map[string]string{sdk.MetaKeyApprovalID: "APR-9"}},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit control/action %s: %v", ev.ID, err)
+		}
+	}
+
+	for i := 0; i < 3; i++ {
+		select {
+		case id := <-controlCh:
+			mu.Lock()
+			elapsed := controlAt[id].Sub(start)
+			mu.Unlock()
+			if elapsed >= 150*time.Millisecond {
+				t.Fatalf("control/interactive event %s delayed by debounce window (%s)", id, elapsed)
+			}
+		case <-time.After(150 * time.Millisecond):
+			t.Fatalf("timed out waiting for immediate control/interactive bypass #%d", i)
+		}
+	}
+
+	select {
+	case <-threadARunning:
+	case <-time.After(2 * time.Second):
+		t.Fatal("thread-A batch never started")
+	}
+	select {
+	case <-bothThreadsEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("thread-B did not execute in parallel with thread-A")
+	}
+	close(releaseThreadA)
+
+	if err := disp.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+
+	if maxParallel.Load() < 2 {
+		t.Fatalf("expected different threads to execute in parallel (>=2), got %d", maxParallel.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if workDispatched["thread-A"].Text != "A part 1\nA part 2" {
+		t.Fatalf("unexpected thread-A merged text: %q", workDispatched["thread-A"].Text)
+	}
+	if workDispatched["thread-B"].Text != "B part 1" {
+		t.Fatalf("unexpected thread-B text: %q", workDispatched["thread-B"].Text)
+	}
+}
+
+func TestIngressDispatcherThreadBatchDrainFlushesPendingWithoutDropping(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		dispatched []sdk.Event
+	)
+
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            2,
+		WorkQueueSize:          8,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      5 * time.Second, // deliberately long window; Drain() must flush immediately
+		ThreadBatchMaxMessages: 8,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "dingtalk"}
+	ctx := context.Background()
+	for i, txt := range []string{"line one", "line two", "line three"} {
+		if err := disp.Submit(ctx, ch, sdk.Event{
+			ID:       "dr-" + string(rune('1'+i)),
+			Channel:  "dingtalk",
+			ActorID:  "u_drain",
+			ThreadID: "conv-drain-1",
+			Kind:     "message",
+			Text:     txt,
+		}); err != nil {
+			t.Fatalf("submit %d failed: %v", i, err)
+		}
+	}
+
+	drainCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := disp.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+		t.Fatalf("Drain waited too long for debounce window (%s)", elapsed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dispatched) != 1 {
+		t.Fatalf("expected 1 flushed batch on Drain, got %d", len(dispatched))
+	}
+	if dispatched[0].Text != "line one\nline two\nline three" {
+		t.Fatalf("expected all 3 pending messages flushed together, got %q", dispatched[0].Text)
+	}
+	if dispatched[0].Metadata[intake.MetaKeyBatchCount] != "3" {
+		t.Fatalf("expected batch_count=3, got %+v", dispatched[0].Metadata)
+	}
+}
+
+func TestIngressDispatcherThreadBatchMaxMessagesAndPerActorIsolation(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		dispatched []sdk.Event
+	)
+	disp := NewIngressDispatcher(IngressDispatcherOptions{
+		Router:                 newTestDispatcherRouter(),
+		WorkWorkers:            2,
+		WorkQueueSize:          16,
+		EventTimeout:           5 * time.Second,
+		ThreadBatchWindow:      5 * time.Second,
+		ThreadBatchMaxMessages: 2,
+		Handler: func(_ context.Context, _ sdk.ServeableChannel, ev sdk.Event) error {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	ch := &fakeServeChannel{name: "feishu"}
+	ctx := context.Background()
+
+	// 2 messages from alice hit ThreadBatchMaxMessages=2 -> flush batch 1 immediately,
+	// 3rd from alice + 4th from bob split by actor boundary -> batch 2 (alice) & batch 3 (bob).
+	for _, ev := range []sdk.Event{
+		{ID: "m1", Channel: "feishu", ActorID: "u_alice", ThreadID: "th-cap", Kind: "message", Text: "a1"},
+		{ID: "m2", Channel: "feishu", ActorID: "u_alice", ThreadID: "th-cap", Kind: "message", Text: "a2"},
+		{ID: "m3", Channel: "feishu", ActorID: "u_alice", ThreadID: "th-cap", Kind: "message", Text: "a3"},
+		{ID: "m4", Channel: "feishu", ActorID: "u_bob", ThreadID: "th-cap", Kind: "message", Text: "b1"},
+	} {
+		if err := disp.Submit(ctx, ch, ev); err != nil {
+			t.Fatalf("submit %s: %v", ev.ID, err)
+		}
+	}
+
+	drainCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := disp.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dispatched) != 3 {
+		t.Fatalf("expected 3 FIFO batches ([a1+a2], [a3], [b1]), got %d: %+v", len(dispatched), dispatched)
+	}
+	if dispatched[0].Text != "a1\na2" || dispatched[0].ActorID != "u_alice" {
+		t.Fatalf("unexpected batch 0: %+v", dispatched[0])
+	}
+	if dispatched[1].Text != "a3" || dispatched[1].ActorID != "u_alice" {
+		t.Fatalf("unexpected batch 1: %+v", dispatched[1])
+	}
+	if dispatched[2].Text != "b1" || dispatched[2].ActorID != "u_bob" {
+		t.Fatalf("unexpected batch 2: %+v", dispatched[2])
+	}
+}

@@ -161,6 +161,18 @@ func (c *Config) validateAdmission() error {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.storm_window invalid duration %q: %v", c.Admission.StormWindow, err)).Wrap(err)
 		}
 	}
+	if tw := strings.ToLower(strings.TrimSpace(c.Admission.ThreadBatchWindow)); tw != "" && !isDisabledDurationToken(tw) {
+		d, err := time.ParseDuration(tw)
+		if err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.thread_batch_window invalid duration %q: %v", c.Admission.ThreadBatchWindow, err)).Wrap(err)
+		}
+		if d < 0 {
+			return errcode.ErrConfigInvalid.WithMsg("admission.thread_batch_window must be >= 0")
+		}
+	}
+	if c.Admission.ThreadBatchMaxMessages < 0 {
+		return errcode.ErrConfigInvalid.WithMsg("admission.thread_batch_max_messages must be >= 0")
+	}
 	for i, pat := range c.Admission.IgnorePatterns {
 		if _, err := regexp.Compile(pat); err != nil {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("admission.ignore_patterns[%d] invalid RE2 regex %q: %v", i, pat, err)).Wrap(err)

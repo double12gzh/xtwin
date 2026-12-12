@@ -49,6 +49,8 @@ const (
 	DefaultDispatcherSubmitTimeout = 2 * time.Second
 	// DefaultDispatcherEventTimeout is the per-event execution timeout when EventTimeout <= 0.
 	DefaultDispatcherEventTimeout = 5 * time.Minute
+	// DefaultThreadBatchMaxMessages is the default cap on messages coalesced per thread debounce batch.
+	DefaultThreadBatchMaxMessages = 8
 
 	defaultDeferredOverflowTTL      = 24 * time.Hour
 	defaultDeferredOverflowMaxItems = 200
@@ -121,21 +123,23 @@ type IngressHandlerFunc func(ctx context.Context, channel sdk.ServeableChannel, 
 
 // IngressDispatcherOptions configures a bounded 3-lane IngressDispatcher.
 type IngressDispatcherOptions struct {
-	Router             *intake.Router
-	VisionEnricher     *intake.VisionEnricher
-	SubprocessLimiter  sdk.SubprocessAcquireFunc
-	DeferredStore      store.DeferredEventStore
-	DeferredTTL        time.Duration
-	DeferredMaxItems   int
-	ControlWorkers     int
-	ControlQueueSize   int
-	InteractiveWorkers int
-	InteractiveQueue   int
-	WorkWorkers        int
-	WorkQueueSize      int
-	SubmitTimeout      time.Duration
-	EventTimeout       time.Duration
-	Handler            IngressHandlerFunc
+	Router                 *intake.Router
+	VisionEnricher         *intake.VisionEnricher
+	SubprocessLimiter      sdk.SubprocessAcquireFunc
+	DeferredStore          store.DeferredEventStore
+	DeferredTTL            time.Duration
+	DeferredMaxItems       int
+	ControlWorkers         int
+	ControlQueueSize       int
+	InteractiveWorkers     int
+	InteractiveQueue       int
+	WorkWorkers            int
+	WorkQueueSize          int
+	SubmitTimeout          time.Duration
+	EventTimeout           time.Duration
+	ThreadBatchWindow      time.Duration
+	ThreadBatchMaxMessages int
+	Handler                IngressHandlerFunc
 }
 
 type ingressLanePool struct {
@@ -158,11 +162,24 @@ type ingressTask struct {
 }
 
 type threadMailbox struct {
-	allocSeq uint64
-	nextSeq  uint64
-	active   bool
-	pending  int
-	ready    map[uint64]*ingressTask
+	key           string
+	allocSeq      uint64
+	nextSeq       uint64
+	active        bool
+	pending       int
+	ready         map[uint64]*ingressTask
+	batch         []*ingressTask
+	queuedBatches [][]*ingressTask
+	executing     bool
+	timer         *time.Timer
+	timerGen      uint64
+}
+
+func (mb *threadMailbox) stopTimerLocked() {
+	if mb.timer != nil {
+		mb.timer.Stop()
+		mb.timer = nil
+	}
 }
 
 // IngressDispatcher schedules inbound channel events across bounded control_ro, interactive, and work lanes
@@ -176,11 +193,14 @@ type IngressDispatcher struct {
 	deferredMaxItems  int
 	submitTimeout     time.Duration
 	eventTimeout      time.Duration
+	threadBatchWindow time.Duration
+	threadBatchMax    int
 	handler           IngressHandlerFunc
 
 	controlLane     *ingressLanePool
 	interactiveLane *ingressLanePool
 	workLane        *ingressLanePool
+	workExecSem     chan struct{}
 
 	submitMu sync.Mutex
 	draining bool
@@ -226,6 +246,11 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 	if store.IsNil(defStore) {
 		defStore = nil
 	}
+	batchWindow := opts.ThreadBatchWindow
+	if batchWindow < 0 {
+		batchWindow = 0
+	}
+	batchMax := positiveOr(opts.ThreadBatchMaxMessages, DefaultThreadBatchMaxMessages)
 
 	abortCtx, abortCancel := context.WithCancel(context.Background())
 
@@ -238,10 +263,13 @@ func NewIngressDispatcher(opts IngressDispatcherOptions) *IngressDispatcher {
 		deferredMaxItems:  defMax,
 		submitTimeout:     submitWait,
 		eventTimeout:      evTimeout,
+		threadBatchWindow: batchWindow,
+		threadBatchMax:    batchMax,
 		handler:           opts.Handler,
 		controlLane:       newIngressLanePool(LaneControlRO, ctrlWorkers, ctrlQueue),
 		interactiveLane:   newIngressLanePool(LaneInteractive, intWorkers, intQueue),
 		workLane:          newIngressLanePool(LaneWork, workWorkers, workQueue),
+		workExecSem:       make(chan struct{}, workWorkers),
 		drainCh:           make(chan struct{}),
 		threads:           make(map[string]*threadMailbox),
 		abortCtx:          abortCtx,
@@ -326,7 +354,7 @@ func (d *IngressDispatcher) Submit(ctx context.Context, channel sdk.ServeableCha
 		lane:    laneKind,
 	}
 	if (laneKind == LaneInteractive || laneKind == LaneWork) && strings.TrimSpace(ev.ThreadID) != "" {
-		tKey := makeEventMailboxKey(laneKind, chName, ev)
+		tKey := makeEventMailboxKey(laneKind, chName, ev, d.threadBatchWindow > 0)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)
 		task.hasSeq = true
@@ -355,11 +383,7 @@ func (d *IngressDispatcher) Drain(ctx context.Context) error {
 	d.submitMu.Unlock()
 
 	done := make(chan struct{})
-	go func() {
-		d.workerWG.Wait()
-		d.inFlight.Wait()
-		close(done)
-	}()
+	go d.waitAndFlush(done) //nolint:contextcheck // Flushed inbound tasks run under their own inbound contexts rather than Drain's wait ctx.
 
 	select {
 	case <-done:
@@ -369,6 +393,13 @@ func (d *IngressDispatcher) Drain(ctx context.Context) error {
 		d.abortCancel()
 		return ctx.Err()
 	}
+}
+
+func (d *IngressDispatcher) waitAndFlush(done chan struct{}) {
+	d.workerWG.Wait()
+	d.flushPendingBatches()
+	d.inFlight.Wait()
+	close(done)
 }
 
 // IsDraining reports whether Drain has been initiated on the dispatcher.
@@ -454,7 +485,10 @@ func (d *IngressDispatcher) reserveThreadSeq(tKey string) uint64 {
 	defer d.threadMu.Unlock()
 	mb, ok := d.threads[tKey]
 	if !ok {
-		mb = &threadMailbox{ready: make(map[uint64]*ingressTask)}
+		mb = &threadMailbox{
+			key:   tKey,
+			ready: make(map[uint64]*ingressTask),
+		}
 		d.threads[tKey] = mb
 	}
 	seq := mb.allocSeq
@@ -468,7 +502,7 @@ func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) 
 	d.enrichTask(task)
 
 	if !task.hasSeq && (lp.kind == LaneInteractive || lp.kind == LaneWork) && strings.TrimSpace(task.ev.ThreadID) != "" {
-		tKey := makeEventMailboxKey(lp.kind, task.ev.Channel, task.ev)
+		tKey := makeEventMailboxKey(lp.kind, task.ev.Channel, task.ev, d.threadBatchWindow > 0)
 		task.threadKey = tKey
 		task.seq = d.reserveThreadSeq(tKey)
 		task.hasSeq = true
@@ -480,6 +514,11 @@ func (d *IngressDispatcher) processTask(lp *ingressLanePool, task *ingressTask) 
 			d.invokeHandler(lp.kind, task)
 		}
 		d.inFlight.Done()
+		return
+	}
+
+	if lp.kind == LaneWork && d.threadBatchWindow > 0 {
+		d.completeEnrichAndBatchThread(lp, task)
 		return
 	}
 
@@ -596,6 +635,202 @@ func (d *IngressDispatcher) completeEnrichAndDrainThread(lp *ingressLanePool, ta
 	}
 }
 
+func (d *IngressDispatcher) completeEnrichAndBatchThread(lp *ingressLanePool, task *ingressTask) {
+	var startLoop bool
+
+	d.threadMu.Lock()
+	mb := d.threads[task.threadKey]
+	mb.ready[task.seq] = task
+
+	for {
+		next, ok := mb.ready[mb.nextSeq]
+		if !ok {
+			break
+		}
+		delete(mb.ready, mb.nextSeq)
+		mb.nextSeq++
+		mb.pending--
+
+		// Release the queue capacity slot now that the enriched task is buffered
+		// inside the thread's debounce/execution queue.
+		<-lp.sem
+
+		if next.dropped {
+			d.inFlight.Done()
+			continue
+		}
+
+		if curActor := batchActorID(mb.batch); curActor != "" {
+			if nextActor := strings.TrimSpace(next.ev.ActorID); nextActor != "" && nextActor != curActor {
+				mb.stopTimerLocked()
+				mb.timerGen++
+				mb.queuedBatches = append(mb.queuedBatches, mb.batch)
+				mb.batch = nil
+			}
+		}
+
+		mb.batch = append(mb.batch, next)
+		if len(mb.batch) >= d.threadBatchMax {
+			mb.stopTimerLocked()
+			mb.timerGen++
+			mb.queuedBatches = append(mb.queuedBatches, mb.batch)
+			mb.batch = nil
+		}
+	}
+
+	if len(mb.batch) > 0 && !d.isDraining() {
+		mb.stopTimerLocked()
+		mb.timerGen++
+		gen := mb.timerGen
+		mb.timer = time.AfterFunc(d.threadBatchWindow, func() {
+			d.onBatchTimer(mb, gen)
+		})
+	}
+
+	if !mb.executing && len(mb.queuedBatches) > 0 {
+		mb.executing = true
+		startLoop = true
+	} else if !mb.executing && mb.pending == 0 && len(mb.batch) == 0 && len(mb.queuedBatches) == 0 && mb.timer == nil {
+		delete(d.threads, mb.key)
+	}
+	d.threadMu.Unlock()
+
+	if startLoop {
+		go d.runThreadBatchLoop(mb)
+	}
+}
+
+func (d *IngressDispatcher) onBatchTimer(mb *threadMailbox, gen uint64) {
+	d.threadMu.Lock()
+	if mb.timerGen != gen {
+		d.threadMu.Unlock()
+		return
+	}
+	mb.timer = nil
+	if len(mb.batch) > 0 {
+		mb.queuedBatches = append(mb.queuedBatches, mb.batch)
+		mb.batch = nil
+	}
+	if mb.executing || len(mb.queuedBatches) == 0 {
+		if !mb.executing && mb.pending == 0 && len(mb.batch) == 0 && len(mb.queuedBatches) == 0 {
+			delete(d.threads, mb.key)
+		}
+		d.threadMu.Unlock()
+		return
+	}
+	mb.executing = true
+	d.threadMu.Unlock()
+
+	d.runThreadBatchLoop(mb)
+}
+
+func (d *IngressDispatcher) flushPendingBatches() {
+	var toStart []*threadMailbox
+	d.threadMu.Lock()
+	for _, mb := range d.threads {
+		mb.stopTimerLocked()
+		mb.timerGen++
+		if len(mb.batch) > 0 {
+			mb.queuedBatches = append(mb.queuedBatches, mb.batch)
+			mb.batch = nil
+		}
+		if !mb.executing && len(mb.queuedBatches) > 0 {
+			mb.executing = true
+			toStart = append(toStart, mb)
+		}
+	}
+	d.threadMu.Unlock()
+
+	for _, mb := range toStart {
+		go d.runThreadBatchLoop(mb)
+	}
+}
+
+func (d *IngressDispatcher) runThreadBatchLoop(mb *threadMailbox) {
+	for {
+		d.threadMu.Lock()
+		if len(mb.queuedBatches) == 0 {
+			mb.executing = false
+			if mb.pending == 0 && len(mb.batch) == 0 && mb.timer == nil {
+				delete(d.threads, mb.key)
+			}
+			d.threadMu.Unlock()
+			return
+		}
+		batch := mb.queuedBatches[0]
+		mb.queuedBatches = mb.queuedBatches[1:]
+		d.threadMu.Unlock()
+
+		d.executeBatch(batch)
+	}
+}
+
+func (d *IngressDispatcher) executeBatch(batch []*ingressTask) {
+	if len(batch) == 0 {
+		return
+	}
+	defer func() {
+		for range batch {
+			d.inFlight.Done()
+		}
+	}()
+
+	select {
+	case d.workExecSem <- struct{}{}:
+	case <-d.abortCtx.Done():
+		return
+	}
+	defer func() { <-d.workExecSem }()
+
+	mergedTask := mergeIngressTaskBatch(batch)
+	d.invokeHandler(LaneWork, mergedTask)
+}
+
+func mergeIngressTaskBatch(batch []*ingressTask) *ingressTask {
+	if len(batch) == 1 {
+		return batch[0]
+	}
+	events := make([]sdk.Event, len(batch))
+	var (
+		ch         sdk.ServeableChannel
+		bestIdx    = -1
+		visionDone bool
+	)
+	for i, t := range batch {
+		events[i] = t.ev
+		if ch == nil && t.channel != nil {
+			ch = t.channel
+		}
+		if t.ctx != nil && (bestIdx == -1 || (logger.RequestIDFromContext(batch[bestIdx].ctx) == "" && logger.RequestIDFromContext(t.ctx) != "")) {
+			bestIdx = i
+		}
+		if t.visionDone {
+			visionDone = true
+		}
+	}
+	var baseCtx context.Context
+	if bestIdx >= 0 {
+		baseCtx = batch[bestIdx].ctx
+	}
+	return &ingressTask{
+		ctx:        baseCtx,
+		channel:    ch,
+		ev:         intake.MergeThreadBatch(events),
+		lane:       LaneWork,
+		threadKey:  batch[0].threadKey,
+		visionDone: visionDone,
+	}
+}
+
+func batchActorID(batch []*ingressTask) string {
+	for _, t := range batch {
+		if actor := strings.TrimSpace(t.ev.ActorID); actor != "" {
+			return actor
+		}
+	}
+	return ""
+}
+
 func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 	if d.handler == nil {
 		return
@@ -627,6 +862,9 @@ func (d *IngressDispatcher) invokeHandler(lane IngressLane, task *ingressTask) {
 }
 
 func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressLane, ev sdk.Event) (context.Context, func()) {
+	if parent == nil {
+		parent = d.abortCtx
+	}
 	base := context.WithoutCancel(parent)
 	interactive := (lane != LaneWork || IsInteractiveEvent(ev)) && !guard.IsDeferredReplayContext(parent)
 	base = WithInteractiveExecution(base, interactive)
@@ -641,12 +879,23 @@ func (d *IngressDispatcher) newTaskContext(parent context.Context, lane IngressL
 	}
 }
 
-func makeEventMailboxKey(lane IngressLane, channel string, ev sdk.Event) string {
+func makeEventMailboxKey(lane IngressLane, channel string, ev sdk.Event, groupActorBatching bool) string {
 	base := string(lane) + "\x00" + strings.TrimSpace(channel) + "\x00" + strings.TrimSpace(ev.ThreadID)
 	if lane == LaneWork && ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
 		for _, cand := range []string{
 			ev.Metadata[sdk.MetaKeyRootMessageID],
 			ev.Metadata[sdk.MetaKeyReplyTo],
+		} {
+			if topicRoot := strings.TrimSpace(cand); topicRoot != "" {
+				return base + "\x00topic\x00" + topicRoot
+			}
+		}
+		if groupActorBatching {
+			if actor := strings.TrimSpace(ev.ActorID); actor != "" {
+				return base + "\x00actor\x00" + actor
+			}
+		}
+		for _, cand := range []string{
 			ev.Metadata["message_id"],
 			ev.ID,
 			ev.RequestID,

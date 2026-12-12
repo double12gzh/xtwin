@@ -60,13 +60,15 @@ func (a *app) newServeCmd() *cobra.Command {
 			eng.SetSubprocessBudget(budget)
 			evTimeout := deps.cfg.EventTimeoutDuration()
 			dispatcher := execrt.NewIngressDispatcher(execrt.IngressDispatcherOptions{
-				Router:            eng.Router(),
-				VisionEnricher:    eng.VisionEnricher(),
-				SubprocessLimiter: budget.Acquire,
-				DeferredStore:     deps.store,
-				DeferredTTL:       deps.cfg.Outbox.DeferredTTLDuration(),
-				DeferredMaxItems:  deps.cfg.Outbox.DeferredMaxItems,
-				EventTimeout:      evTimeout,
+				Router:                 eng.Router(),
+				VisionEnricher:         eng.VisionEnricher(),
+				SubprocessLimiter:      budget.Acquire,
+				DeferredStore:          deps.store,
+				DeferredTTL:            deps.cfg.Outbox.DeferredTTLDuration(),
+				DeferredMaxItems:       deps.cfg.Outbox.DeferredMaxItems,
+				EventTimeout:           evTimeout,
+				ThreadBatchWindow:      deps.cfg.Admission.ThreadBatchWindowDuration(),
+				ThreadBatchMaxMessages: deps.cfg.Admission.ThreadBatchMaxMessagesValue(),
 				Handler: func(hCtx context.Context, channel sdk.ServeableChannel, ev sdk.Event) error {
 					handleServeChannelEvent(hCtx, evTimeout, eng, channel, ev)
 					return nil

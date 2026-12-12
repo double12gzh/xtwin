@@ -97,6 +97,8 @@ repos:
 #   filter_pure_ack: true
 #   min_length: 2
 #   max_inline_chars: 16384
+#   thread_batch_window: "2s"
+#   thread_batch_max_messages: 8
 #   ignore_patterns:
 #     - "(?i)^\\[通知\\]"
 #     - "(?i)^FYI:"
