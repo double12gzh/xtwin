@@ -557,6 +557,9 @@ type hostedTask struct {
 	droppedBytes   int64
 	nextSeq        int64
 	earliestSeq    int64
+	// earliestHeadTrimmed reports whether the earliest retained chunk lost its leading
+	// bytes to ring-buffer eviction, so readers that have not yet consumed it observe truncation.
+	earliestHeadTrimmed bool
 }
 
 func (t *hostedTask) broadcastLocked() {
@@ -613,12 +616,14 @@ func (t *hostedTask) appendOutput(stream, data string) {
 			t.bufferedBytes = 0
 			t.chunks = nil
 			part = part[len(part)-t.maxBufferBytes:]
+			t.earliestHeadTrimmed = true
 		} else {
 			for t.bufferedBytes+int64(len(part)) > int64(t.maxBufferBytes) && len(t.chunks) > 0 {
 				dropped := int64(len(t.chunks[0].Data))
 				t.droppedBytes += dropped
 				t.bufferedBytes -= dropped
 				t.chunks = t.chunks[1:]
+				t.earliestHeadTrimmed = false
 			}
 		}
 
@@ -757,7 +762,7 @@ func (t *hostedTask) statusSnapshotLocked() TaskStatusResult {
 }
 
 func (t *hostedTask) collectAttachLocked(afterSeq int64, maxChunks int) (TaskAttachResult, bool) {
-	truncated := afterSeq < t.earliestSeq-1
+	truncated := afterSeq < t.earliestSeq-1 || (t.earliestHeadTrimmed && afterSeq < t.earliestSeq)
 	collected := make([]TaskOutputChunk, 0, min(len(t.chunks), maxChunks))
 	for _, c := range t.chunks {
 		if c.Seq <= afterSeq {
