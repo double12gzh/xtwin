@@ -331,6 +331,41 @@ func Start(ctx context.Context, spec Spec) (map[string]any, error) {
 	}, nil
 }
 
+// Restart stops an installed workspace daemon cleanly and starts it again.
+func Restart(ctx context.Context, spec Spec) (map[string]any, error) {
+	if _, err := os.Stat(spec.ServiceFile); err != nil {
+		if os.IsNotExist(err) {
+			return nil, errcode.ErrConfigNotFound.
+				WithMsg(fmt.Sprintf("service file not found: %s", spec.ServiceFile)).
+				WithHint("run 'xtwin service install' before restarting the daemon")
+		}
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	if _, err := Stop(ctx, spec); err != nil {
+		return nil, err
+	}
+	startRes, err := Start(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	st := Status(ctx, spec)
+	out := map[string]any{
+		"goos":                 spec.GOOS,
+		"label":                spec.Label,
+		"service_file":         spec.ServiceFile,
+		"restarted":            true,
+		"started":              startRes["started"],
+		"manually_stopped":     false,
+		"was_manually_stopped": startRes["was_manually_stopped"],
+		"running":              st["running"],
+		"detail":               st["detail"],
+	}
+	if pid, ok := st["pid"]; ok {
+		out["pid"] = pid
+	}
+	return out, nil
+}
+
 func writeSentinelFile(sentinelPath, label string) error {
 	dir := filepath.Dir(sentinelPath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -413,6 +448,7 @@ func Status(ctx context.Context, spec Spec) map[string]any {
 		manuallyStopped = sErr == nil
 	}
 	running := false
+	pid := 0
 	detail := "not installed"
 
 	if installed {
@@ -423,9 +459,11 @@ func Status(ctx context.Context, spec Spec) map[string]any {
 			switch {
 			case err == nil:
 				running = strings.Contains(string(out), "state = running")
-				detail = "launchd agent loaded"
 				if running {
+					pid = parseLaunchctlPID(string(out))
 					detail = "launchd agent running"
+				} else {
+					detail = "launchd agent loaded"
 				}
 			case manuallyStopped:
 				detail = "manually stopped (maintenance sentinel present)"
@@ -436,6 +474,13 @@ func Status(ctx context.Context, spec Spec) map[string]any {
 			out, err := execCombinedOutput(ctx, "systemctl", "--user", "is-active", spec.Label+".service")
 			detail = strings.TrimSpace(string(out))
 			running = err == nil && detail == "active"
+			if running {
+				if pidOut, pidErr := execCombinedOutput(ctx, "systemctl", "--user", "show", "-p", "MainPID", "--value", spec.Label+".service"); pidErr == nil {
+					if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(pidOut))); convErr == nil && parsed > 0 {
+						pid = parsed
+					}
+				}
+			}
 			if !running && manuallyStopped {
 				detail = "manually stopped (maintenance sentinel present)"
 			}
@@ -443,7 +488,7 @@ func Status(ctx context.Context, spec Spec) map[string]any {
 	} else if manuallyStopped {
 		detail = "not installed (maintenance sentinel present)"
 	}
-	return map[string]any{
+	res := map[string]any{
 		"goos":             spec.GOOS,
 		"label":            spec.Label,
 		"service_file":     spec.ServiceFile,
@@ -453,6 +498,24 @@ func Status(ctx context.Context, spec Spec) map[string]any {
 		"sentinel_file":    sentinelPath,
 		"detail":           detail,
 	}
+	if pid > 0 {
+		res["pid"] = pid
+	}
+	return res
+}
+
+func parseLaunchctlPID(output string) int {
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "pid =") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(line, "pid ="))
+		if pid, err := strconv.Atoi(val); err == nil && pid > 0 {
+			return pid
+		}
+	}
+	return 0
 }
 
 func loadService(ctx context.Context, spec Spec) error {
