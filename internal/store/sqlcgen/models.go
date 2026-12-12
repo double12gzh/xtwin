@@ -262,6 +262,17 @@ type TasksFt struct {
 	MetaTok  string
 }
 
+type ThreadSubscription struct {
+	Channel        string
+	ThreadID       string
+	TaskID         string
+	Role           string
+	AgentName      string
+	StoppedByHuman int64
+	CreatedAt      string
+	UpdatedAt      string
+}
+
 type UsageLog struct {
 	ID                  int64
 	RequestID           string

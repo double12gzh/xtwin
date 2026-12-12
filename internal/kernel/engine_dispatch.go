@@ -279,7 +279,34 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 		meta[sdk.MetaKeyQuotedText] = extractedQuote
 	}
 
-	p = &dispatchPipeline{start: start, ev: ev, text: text, meta: meta}
+	p = &dispatchPipeline{
+		start:    start,
+		ev:       ev,
+		text:     text,
+		meta:     meta,
+		rawEvent: ev,
+		rawText:  text,
+		rawMeta:  cloneMap(meta),
+	}
+	return e.runPostInitPipeline(ctx, p)
+}
+
+func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (HandleResult, error) {
+	ev, meta, start := p.ev, p.meta, p.start
+
+	subRes := e.resolveThreadSubscription(ctx, ev, meta)
+	switch subRes.Kind {
+	case intake.SubscriptionMatchOwner:
+		p.subscription = &subRes
+		p.skipAdmissionNoise = true
+		meta[intake.MetaKeySubscribedFollowup] = guard.MetaFlagTrue
+		meta[intake.MetaKeySubscribedTaskID] = subRes.Subscription.TaskID
+		meta[intake.MetaKeySubscriptionRole] = store.ThreadSubscriptionRoleOwner
+	case intake.SubscriptionMatchContextOnly:
+		p.subscription = &subRes
+	}
+	p.meta = meta
+
 	if ex := e.stageAdmission(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
@@ -288,14 +315,26 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if ex := e.stageBeforeRoute(ctx, p); ex != nil {
 		return ex.result, ex.err
 	}
-	ev, text, meta = p.ev, p.text, p.meta
+	ev, text, meta := p.ev, p.text, p.meta
 
 	// Stage 2: deterministic zero-token event-aware routing.
 	evForRoute := ev
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
 	route := e.router.RouteEvent(evForRoute)
-	if route.Mode != intake.RouteModeControl && !route.BlockedExclusive {
+	if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchOwner && route.Mode != intake.RouteModeControl {
+		route = e.applySubscribedRouteAndClamp(ctx, p, route)
+		meta = p.meta
+	} else if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchContextOnly && route.Mode != intake.RouteModeControl {
+		explicitOther := route.Mode == intake.RouteModeDirect &&
+			(route.Prefix != "" || route.MatchedLayer == intake.MatchedLayerMentionAlias) &&
+			!strings.EqualFold(strings.TrimSpace(route.AgentName), strings.TrimSpace(guard.NonEmpty(p.subscription.Subscription.AgentName, p.subscription.Task.AgentName)))
+		if !explicitOther {
+			e.handleContextOnlySubscription(ctx, p, *p.subscription)
+			meta = p.meta
+		}
+	}
+	if route.Mode != intake.RouteModeControl && !route.BlockedExclusive && (p.subscription == nil || p.subscription.Kind != intake.SubscriptionMatchOwner) {
 		if resumedRoute, resumed := e.tryResumeAwaitingClue(ctx, p, route); resumed {
 			route = resumedRoute
 			ev, meta = p.ev, p.meta
@@ -316,7 +355,11 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	}
 
 	// Suppress unwanted bot replies when a configured owner replies to colleagues in a group without addressing XTwin.
-	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) && e.Radar().IsConfiguredOwner(ev.ActorID) && !e.Radar().IsBotAddressedInGroup(ev, route) && meta["awaiting_clue_resumed"] != guard.MetaFlagTrue {
+	if strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) &&
+		e.Radar().IsConfiguredOwner(ev.ActorID) &&
+		!e.Radar().IsBotAddressedInGroup(ev, route) &&
+		meta["awaiting_clue_resumed"] != guard.MetaFlagTrue &&
+		meta[intake.MetaKeySubscribedFollowup] != guard.MetaFlagTrue {
 		return HandleResult{
 			RequestID:           ev.RequestID,
 			Status:              "ignored",
@@ -411,9 +454,24 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 
 	autoAttachedFollowup := false
 	isDirectDM := strings.EqualFold(strings.TrimSpace(meta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect)
+	if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchOwner &&
+		strings.TrimSpace(meta["followup_task_id"]) == "" &&
+		strings.TrimSpace(meta["followup_external_id"]) == "" {
+		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch && p.subscription.HasTask && strings.TrimSpace(p.subscription.Task.ExternalID) != "" {
+			meta["followup_task_id"] = p.subscription.Task.ID
+			meta["followup_external_id"] = p.subscription.Task.ExternalID
+			autoAttachedFollowup = true
+		} else if strings.TrimSpace(meta["task_id"]) == "" && strings.TrimSpace(p.subscription.Subscription.TaskID) != "" {
+			meta["task_id"] = p.subscription.Subscription.TaskID
+			if p.subscription.HasTask {
+				e.reopenEndedTaskForOwnerSubscription(ctx, p.subscription.Task)
+			}
+		}
+	}
 	if !isDirectDM &&
 		strings.TrimSpace(meta["followup_task_id"]) == "" &&
 		strings.TrimSpace(meta["followup_external_id"]) == "" &&
+		strings.TrimSpace(meta[intake.MetaKeyContextOnlyTaskID]) == "" &&
 		!strings.EqualFold(strings.TrimSpace(meta["force_new_task"]), guard.MetaFlagTrue) {
 		if _, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
 			if activeTask, _, found := e.findActiveThreadExternalTask(ctx, ev.Channel, ev.ThreadID, route.AgentName); found {
@@ -431,6 +489,11 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 				return exit.result, exit.err
 			}
 			if !splitHandled {
+				if meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue && strings.TrimSpace(meta[guard.MetaKeyMandateFingerprint]) != "" {
+					if exit := e.verifyPreSendMandateStage(ctx, ev, route, gate, meta, false, start); exit != nil {
+						return exit.result, exit.err
+					}
+				}
 				e.startDeferredProgress(ctx, p)
 				followupCtx := ctx
 				if !guard.IsDeferredReplayContext(ctx) && !execrt.IsAutomatedBackgroundEvent(ev) {
@@ -449,7 +512,8 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 					Wake:       wake,
 					Metadata:   meta,
 				})
-				if fErr != nil {
+				switch {
+				case fErr != nil:
 					if autoAttachedFollowup && isExternalTaskNotFoundErr(fErr) {
 						logger.Warn(ctx, "stale external task not found during auto-attached followup; closing local task and dispatching fresh task",
 							zap.String("task_id", followupTaskID),
@@ -464,7 +528,11 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 					} else {
 						return HandleResult{}, fErr
 					}
-				} else {
+				case isHandbackSignal(fRes.Status, fRes.Metadata) && meta[intake.MetaKeyHandbackReleased] != guard.MetaFlagTrue:
+					releaseSub := !strings.EqualFold(strings.TrimSpace(fRes.Metadata[sdk.MetaKeyHandbackReleaseSubscription]), "false")
+					e.releaseSubscriptionOnHandback(ctx, p, followupTaskID, fRes.Metadata[sdk.MetaKeyHandbackReason], releaseSub)
+					return e.runPostInitPipeline(ctx, p)
+				default:
 					p.executed = true
 					durationMS := time.Since(start).Milliseconds()
 					disp := sdk.DispatchResult{
@@ -491,23 +559,36 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}
 	}
 
-	stormFlight, isLeader, ex := e.stormStage(ctx, p, untrusted)
-	if ex != nil {
-		if ex.keepClaim {
-			p.executed = true
+	var (
+		stormFlight *intake.StormFlight
+		isLeader    bool
+	)
+	if meta[intake.MetaKeySubscribedFollowup] != guard.MetaFlagTrue {
+		var ex *stageExit
+		stormFlight, isLeader, ex = e.stormStage(ctx, p, untrusted)
+		if ex != nil {
+			if ex.keepClaim {
+				p.executed = true
+			}
+			return ex.result, ex.err
 		}
-		return ex.result, ex.err
-	}
-	if isLeader && stormFlight != nil {
-		defer func() {
-			e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
-		}()
+		if isLeader && stormFlight != nil {
+			defer func() {
+				e.stormCoalescer.CompleteFlight(stormFlight, sdk.DispatchResult{}, "", retErr)
+			}()
+		}
 	}
 
 	e.startDeferredProgress(ctx, p)
 	dispRes, exit := e.runExecutor(ctx, p, execImpl, agentCfg, rendered, instruction, systemPrompt)
 	if exit != nil {
 		return exit.result, exit.err
+	}
+
+	if isHandbackSignal("", dispRes.Metadata) && meta[intake.MetaKeyHandbackReleased] != guard.MetaFlagTrue && p.subscription != nil {
+		releaseSub := !strings.EqualFold(strings.TrimSpace(dispRes.Metadata[sdk.MetaKeyHandbackReleaseSubscription]), "false")
+		e.releaseSubscriptionOnHandback(ctx, p, p.subscription.Subscription.TaskID, dispRes.Metadata[sdk.MetaKeyHandbackReason], releaseSub)
+		return e.runPostInitPipeline(ctx, p)
 	}
 
 	dispRes, exit = e.applyAfterResultHooks(ctx, p, dispRes, meta)
@@ -518,6 +599,9 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 
 	if dispRes.AsyncPending {
 		return e.completeAsyncDispatch(ctx, ev, route, gate, dispRes, meta, start)
+	}
+	if boundTaskID := strings.TrimSpace(guard.NonEmpty(meta["task_id"], dispRes.Metadata["task_id"])); boundTaskID != "" {
+		e.ensureOwnerThreadSubscription(ctx, ev, boundTaskID, route.AgentName, meta)
 	}
 
 	output := dispRes.Output
@@ -694,6 +778,9 @@ func (e *Engine) ShouldSkipProgressContext(ctx context.Context, ev sdk.Event) bo
 		return true
 	}
 	ctx = e.AttachSubprocessContext(ctx, ev)
+	if e.hasResumableOwnerSubscription(ctx, ev) {
+		return false
+	}
 	preview, err := e.PreviewAdmission(ev)
 	if err == nil && (preview.Decision == intake.AdmissionDecisionIgnored || preview.ObserveShadow) {
 		return true
@@ -716,16 +803,22 @@ func (e *Engine) ShouldSkipProgress(ev sdk.Event) bool {
 
 // dispatchPipeline carries the mutable state threaded through the dispatch stages.
 type dispatchPipeline struct {
-	executed        bool
-	progressStarted bool
-	ev              sdk.Event
-	text            string
-	meta            map[string]string
-	route           intake.RouteResult
-	gate            store.GateState
-	untrusted       string
-	overrideAgent   string
-	start           time.Time
+	executed           bool
+	progressStarted    bool
+	skipAdmissionNoise bool
+	ev                 sdk.Event
+	text               string
+	meta               map[string]string
+	rawEvent           sdk.Event
+	rawText            string
+	rawMeta            map[string]string
+	route              intake.RouteResult
+	gate               store.GateState
+	untrusted          string
+	overrideAgent      string
+	subscription       *intake.ThreadSubscriptionResolution
+	origTaskMeta       map[string]string
+	start              time.Time
 }
 
 // ProgressStarter starts an optional channel progress card only after Stage-1 and Stage-2
@@ -786,7 +879,7 @@ func (e *Engine) stageAdmission(ctx context.Context, p *dispatchPipeline) *stage
 	ev, text, meta := p.ev, p.text, p.meta
 
 	if e.admission != nil {
-		adm := e.admission.EvaluateEvent(ev)
+		adm := e.admission.EvaluateEventForSubscription(ev, p.skipAdmissionNoise)
 		if adm.Decision == intake.AdmissionDecisionIgnore {
 			durationMS := time.Since(p.start).Milliseconds()
 			e.recordAdmissionDropMetric(adm.Reason)
@@ -920,6 +1013,7 @@ func (e *Engine) stageGate(ctx context.Context, p *dispatchPipeline) *stageExit 
 		return ex
 	}
 	e.applyCodeFixPolicyStage(ctx, p)
+	e.clampSubscribedPrivileges(p)
 	if ex := e.checkOpsEnvStage(ctx, p, false, ""); ex != nil {
 		return ex
 	}

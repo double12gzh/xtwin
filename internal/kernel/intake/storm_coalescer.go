@@ -992,6 +992,7 @@ func participantMentionHandle(p StormParticipant) string {
 // splitting a mis-grouped follow-up out of a parent task into a fresh independent store.Task.
 type TaskHandbackToolProvider struct {
 	tasks        store.TaskStore
+	subs         store.ThreadSubscriptionStore
 	audits       store.AuditStore
 	defaultAgent string
 
@@ -1004,8 +1005,13 @@ func NewTaskHandbackToolProvider(tasks store.TaskStore, defaultAgent string, aud
 	if store.IsNil(tasks) {
 		return nil
 	}
+	var subs store.ThreadSubscriptionStore
+	if ss, ok := tasks.(store.ThreadSubscriptionStore); ok && !store.IsNil(ss) {
+		subs = ss
+	}
 	return &TaskHandbackToolProvider{
 		tasks:        tasks,
+		subs:         subs,
 		audits:       audits,
 		defaultAgent: strings.TrimSpace(defaultAgent),
 		seen:         make(map[string]string),
@@ -1038,6 +1044,18 @@ func (p *TaskHandbackToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefin
 						"type":        "string",
 						"description": "Reason why this follow-up is distinct from parent_task_id.",
 					},
+					"channel": map[string]any{
+						"type":        "string",
+						"description": "Optional channel of the thread subscription to release.",
+					},
+					"thread_id": map[string]any{
+						"type":        "string",
+						"description": "Optional thread ID of the thread subscription to release.",
+					},
+					"release_subscription": map[string]any{
+						"type":        "boolean",
+						"description": "Whether to release owner thread subscription(s) bound to parent_task_id back to normal evaluation (default true).",
+					},
 				},
 				"required": []string{"parent_task_id", "followup_text"},
 			},
@@ -1046,19 +1064,23 @@ func (p *TaskHandbackToolProvider) ListTools(_ context.Context) ([]sdk.ToolDefin
 }
 
 type handbackFollowupArgs struct {
-	ParentTaskID string `json:"parent_task_id"`
-	FollowupText string `json:"followup_text"`
-	Reason       string `json:"reason"`
+	ParentTaskID        string `json:"parent_task_id"`
+	FollowupText        string `json:"followup_text"`
+	Reason              string `json:"reason"`
+	Channel             string `json:"channel"`
+	ThreadID            string `json:"thread_id"`
+	ReleaseSubscription *bool  `json:"release_subscription,omitempty"`
 }
 
 type handbackFollowupOutput struct {
-	TaskID       string `json:"task_id"`
-	ParentTaskID string `json:"parent_task_id"`
-	SourceRef    string `json:"source_ref"`
-	Title        string `json:"title"`
-	AgentName    string `json:"agent_name"`
-	Reason       string `json:"reason,omitempty"`
-	Deduplicated bool   `json:"deduplicated"`
+	TaskID                string `json:"task_id"`
+	ParentTaskID          string `json:"parent_task_id"`
+	SourceRef             string `json:"source_ref"`
+	Title                 string `json:"title"`
+	AgentName             string `json:"agent_name"`
+	Reason                string `json:"reason,omitempty"`
+	Deduplicated          bool   `json:"deduplicated"`
+	ReleasedSubscriptions int    `json:"released_subscriptions,omitempty"`
 }
 
 // CallTool executes `task__handback_followup` idempotently.
@@ -1091,7 +1113,12 @@ func (p *TaskHandbackToolProvider) CallTool(ctx context.Context, qualifiedName, 
 	if err != nil {
 		return sdk.ToolCallResult{}, err
 	}
-	return marshalHandbackOutput(updated, parentID, reason, deduplicated)
+	releaseSub := args.ReleaseSubscription == nil || *args.ReleaseSubscription
+	var released int
+	if releaseSub && !store.IsNil(p.subs) {
+		released = releaseOwnerSubscriptionsForHandback(ctx, p.subs, p.audits, parentID, args.Channel, args.ThreadID, reason)
+	}
+	return marshalHandbackOutput(updated, parentID, reason, deduplicated, released)
 }
 
 func splitHandbackFollowupTask(
@@ -1172,15 +1199,55 @@ func splitHandbackFollowupTask(
 	return updated, false, nil
 }
 
-func marshalHandbackOutput(task store.Task, parentID, reason string, deduplicated bool) (sdk.ToolCallResult, error) {
+func releaseOwnerSubscriptionsForHandback(
+	ctx context.Context,
+	subs store.ThreadSubscriptionStore,
+	audits store.AuditStore,
+	parentID, channel, threadID, reason string,
+) int {
+	if store.IsNil(subs) {
+		return 0
+	}
+	ch := strings.TrimSpace(channel)
+	th := strings.TrimSpace(threadID)
+	var released int
+	if ch != "" && th != "" {
+		if n, err := subs.DeleteThreadSubscription(ctx, ch, th, parentID); err == nil {
+			released += int(n)
+		}
+	} else if list, err := subs.ListThreadSubscriptionsByTask(ctx, parentID); err == nil {
+		for _, sub := range list {
+			if sub.Role != store.ThreadSubscriptionRoleOwner || sub.StoppedByHuman {
+				continue
+			}
+			if n, delErr := subs.DeleteThreadSubscription(ctx, sub.Channel, sub.ThreadID, parentID); delErr == nil {
+				released += int(n)
+			}
+		}
+	}
+	if released > 0 && !store.IsNil(audits) {
+		_ = audits.RecordAudit(ctx, store.AuditEntry{
+			RequestID: logger.RequestIDFromContext(ctx),
+			Actor:     "executor",
+			Action:    "subscription.handback",
+			Target:    parentID,
+			Status:    "ok",
+			Summary:   fmt.Sprintf("released=%d reason=%s", released, guard.NonEmpty(reason, "handback")),
+		})
+	}
+	return released
+}
+
+func marshalHandbackOutput(task store.Task, parentID, reason string, deduplicated bool, released int) (sdk.ToolCallResult, error) {
 	raw, err := json.Marshal(handbackFollowupOutput{
-		TaskID:       task.ID,
-		ParentTaskID: parentID,
-		SourceRef:    task.SourceRef,
-		Title:        task.Title,
-		AgentName:    task.AgentName,
-		Reason:       reason,
-		Deduplicated: deduplicated,
+		TaskID:                task.ID,
+		ParentTaskID:          parentID,
+		SourceRef:             task.SourceRef,
+		Title:                 task.Title,
+		AgentName:             task.AgentName,
+		Reason:                reason,
+		Deduplicated:          deduplicated,
+		ReleasedSubscriptions: released,
 	})
 	if err != nil {
 		return sdk.ToolCallResult{}, errcode.ErrInternal.Wrap(err)

@@ -55,6 +55,8 @@ const (
 	ActionApprove      = "approve_cmd"
 	ActionReject       = "reject_cmd"
 	ActionReply        = "reply_cmd"
+	ActionUnsubscribe  = "unsubscribe"
+	ActionStop         = "stop"
 	ActionInvalid      = "invalid"
 	ActionNoRouteMatch = "no_route_match"
 )
@@ -161,21 +163,23 @@ type Router struct {
 }
 
 var (
-	reStatus    = regexp.MustCompile(`(?i)^/status$`)
-	reHelp      = regexp.MustCompile(`(?i)^/help$`)
-	reDigest    = regexp.MustCompile(`(?i)^/digest$`)
-	reMenu      = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
-	reGate      = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine    = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
-	reRadar     = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	rePause     = regexp.MustCompile(`(?i)^/pause$`)
-	reResume    = regexp.MustCompile(`(?i)^/resume$`)
-	reReset     = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	reRemember  = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
-	reEditDraft = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reApprove   = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReject    = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReply     = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reStatus      = regexp.MustCompile(`(?i)^/status$`)
+	reHelp        = regexp.MustCompile(`(?i)^/help$`)
+	reDigest      = regexp.MustCompile(`(?i)^/digest$`)
+	reMenu        = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
+	reGate        = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine      = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
+	reRadar       = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	rePause       = regexp.MustCompile(`(?i)^/pause$`)
+	reResume      = regexp.MustCompile(`(?i)^/resume$`)
+	reReset       = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember    = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	reEditDraft   = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reApprove     = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReject      = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReply       = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reUnsubscribe = regexp.MustCompile(`(?i)^/unsubscribe(?:\s+(\S+))?$`)
+	reStop        = regexp.MustCompile(`(?i)^/stop(?:\s+(\S+))?$`)
 	// ReApprovalID matches approval IDs such as APR-123 or WS-APR-123 in control and quote commands.
 	ReApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
 	reDMQuoteReply = regexp.MustCompile(`(?is)^(?:回复|reply)\s*[:：]\s*(.+)$`)
@@ -1093,6 +1097,22 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 			Cleaned: cleaned,
 		}, true
 	}
+	if m := reUnsubscribe.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionUnsubscribe,
+			Arg:     strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
+	if m := reStop.FindStringSubmatch(cleaned); len(m) > 0 {
+		return RouteResult{
+			Mode:    RouteModeControl,
+			Action:  ActionStop,
+			Arg:     strings.TrimSpace(m[1]),
+			Cleaned: cleaned,
+		}, true
+	}
 	if m := reGate.FindStringSubmatch(cleaned); len(m) > 0 {
 		sub := strings.ToLower(strings.TrimSpace(m[1]))
 		if isStatusSubcommand(sub) {
@@ -1125,6 +1145,11 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 
 func isStatusSubcommand(sub string) bool {
 	return sub == "" || sub == ActionStatus || sub == "get"
+}
+
+// IsDirectMessageEvent reports whether ev originates from a 1:1 direct message surface.
+func IsDirectMessageEvent(ev sdk.Event) bool {
+	return isDirectMessageEvent(ev)
 }
 
 func isDirectMessageEvent(ev sdk.Event) bool {

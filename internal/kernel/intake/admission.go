@@ -232,6 +232,17 @@ func (f *AdmissionFilter) Evaluate(rawText string) AdmissionResult {
 // EvaluateEvent applies Stage-1 deterministic filtering and event-aware routing purely in-memory,
 // isolating the user's new utterance from any quoted reply history.
 func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
+	return f.evaluateEvent(ev, false)
+}
+
+// EvaluateEventForSubscription applies Stage-1 admission while optionally bypassing group noise
+// heuristics for an active/resumable owner-subscribed thread, preserving empty-message drops
+// and max_inline_chars truncation bounds.
+func (f *AdmissionFilter) EvaluateEventForSubscription(ev sdk.Event, bypassNoiseFilters bool) AdmissionResult {
+	return f.evaluateEvent(ev, bypassNoiseFilters)
+}
+
+func (f *AdmissionFilter) evaluateEvent(ev sdk.Event, bypassNoiseFilters bool) AdmissionResult {
 	rawText := ev.Text
 	utteranceRaw, _ := guard.SplitQuotedUtterance(ev)
 
@@ -243,7 +254,7 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 	}
 
 	origRunes := utf8.RuneCountInString(rawText)
-	if route.BlockedExclusive {
+	if route.BlockedExclusive && !bypassNoiseFilters {
 		return AdmissionResult{
 			Decision:      AdmissionDecisionIgnore,
 			Reason:        "exclusive_thread",
@@ -304,102 +315,104 @@ func (f *AdmissionFilter) EvaluateEvent(ev sdk.Event) AdmissionResult {
 		explicitAddressed = f.HasExplicitAgentMention(ev.Metadata[sdk.MetaKeyMentionedNames])
 	}
 
-	if !hasAttachments && f.filterPureAck && !isPrefixCommand {
-		if _, isAck := PureAckSet[NormalizeAckText(trimmed)]; isAck {
-			return AdmissionResult{
-				Decision:          AdmissionDecisionIgnore,
-				Reason:            "pure_ack",
-				MatchedRule:       "pure_ack",
-				Text:              rawText,
-				OriginalChars:     origRunes,
-				InlineChars:       origRunes,
-				ExplicitAddressed: explicitAddressed,
-				Route:             route,
-			}
-		}
-	}
-
-	if !hasAttachments && f.filterPureCC && !isPrefixCommand && isPureCCNoise(ev, trimmed) {
-		return AdmissionResult{
-			Decision:          AdmissionDecisionIgnore,
-			Reason:            "pure_cc",
-			MatchedRule:       "filter_pure_cc",
-			Text:              rawText,
-			OriginalChars:     origRunes,
-			InlineChars:       origRunes,
-			ExplicitAddressed: explicitAddressed,
-			Route:             route,
-		}
-	}
-
-	if !hasAttachments && f.filterDeferredProvide && !isPrefixCommand && IsDeferredProvideAck(trimmed) {
-		return AdmissionResult{
-			Decision:          AdmissionDecisionIgnore,
-			Reason:            "deferred_provide",
-			MatchedRule:       "filter_deferred_provide",
-			Text:              rawText,
-			OriginalChars:     origRunes,
-			InlineChars:       origRunes,
-			ExplicitAddressed: explicitAddressed,
-			Route:             route,
-		}
-	}
-
-	if !hasAttachments && !explicitAddressed && isBroadcastNonTechNotice(ev, trimmed) {
-		return AdmissionResult{
-			Decision:          AdmissionDecisionIgnore,
-			Reason:            "broadcast_notice",
-			MatchedRule:       "broadcast_notice",
-			Text:              rawText,
-			OriginalChars:     origRunes,
-			InlineChars:       origRunes,
-			ExplicitAddressed: explicitAddressed,
-			Route:             route,
-		}
-	}
-
-	if guard.IsGroupEvent(ev) && !hasAttachments && f.maxOtherMentions > 0 && !isPrefixCommand && !explicitAddressed {
-		if countOtherMentions(ev, trimmed) > f.maxOtherMentions {
-			return AdmissionResult{
-				Decision:          AdmissionDecisionIgnore,
-				Reason:            "too_many_mentions",
-				MatchedRule:       "max_other_mentions",
-				Text:              rawText,
-				OriginalChars:     origRunes,
-				InlineChars:       origRunes,
-				ExplicitAddressed: explicitAddressed,
-				Route:             route,
-			}
-		}
-	}
-
-	if !hasAttachments && f.minLength > 0 && !explicitAddressed {
-		if utf8.RuneCountInString(trimmed) < f.minLength {
-			return AdmissionResult{
-				Decision:          AdmissionDecisionIgnore,
-				Reason:            "min_length",
-				MatchedRule:       "min_length",
-				Text:              rawText,
-				OriginalChars:     origRunes,
-				InlineChars:       origRunes,
-				ExplicitAddressed: explicitAddressed,
-				Route:             route,
-			}
-		}
-	}
-
-	if !explicitAddressed {
-		for i, re := range f.ignorePatterns {
-			if re.MatchString(trimmed) {
+	if !bypassNoiseFilters {
+		if !hasAttachments && f.filterPureAck && !isPrefixCommand {
+			if _, isAck := PureAckSet[NormalizeAckText(trimmed)]; isAck {
 				return AdmissionResult{
 					Decision:          AdmissionDecisionIgnore,
-					Reason:            "ignore_pattern",
-					MatchedRule:       fmt.Sprintf("ignore_patterns[%d]", i),
+					Reason:            "pure_ack",
+					MatchedRule:       "pure_ack",
 					Text:              rawText,
 					OriginalChars:     origRunes,
 					InlineChars:       origRunes,
 					ExplicitAddressed: explicitAddressed,
 					Route:             route,
+				}
+			}
+		}
+
+		if !hasAttachments && f.filterPureCC && !isPrefixCommand && isPureCCNoise(ev, trimmed) {
+			return AdmissionResult{
+				Decision:          AdmissionDecisionIgnore,
+				Reason:            "pure_cc",
+				MatchedRule:       "filter_pure_cc",
+				Text:              rawText,
+				OriginalChars:     origRunes,
+				InlineChars:       origRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+
+		if !hasAttachments && f.filterDeferredProvide && !isPrefixCommand && IsDeferredProvideAck(trimmed) {
+			return AdmissionResult{
+				Decision:          AdmissionDecisionIgnore,
+				Reason:            "deferred_provide",
+				MatchedRule:       "filter_deferred_provide",
+				Text:              rawText,
+				OriginalChars:     origRunes,
+				InlineChars:       origRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+
+		if !hasAttachments && !explicitAddressed && isBroadcastNonTechNotice(ev, trimmed) {
+			return AdmissionResult{
+				Decision:          AdmissionDecisionIgnore,
+				Reason:            "broadcast_notice",
+				MatchedRule:       "broadcast_notice",
+				Text:              rawText,
+				OriginalChars:     origRunes,
+				InlineChars:       origRunes,
+				ExplicitAddressed: explicitAddressed,
+				Route:             route,
+			}
+		}
+
+		if guard.IsGroupEvent(ev) && !hasAttachments && f.maxOtherMentions > 0 && !isPrefixCommand && !explicitAddressed {
+			if countOtherMentions(ev, trimmed) > f.maxOtherMentions {
+				return AdmissionResult{
+					Decision:          AdmissionDecisionIgnore,
+					Reason:            "too_many_mentions",
+					MatchedRule:       "max_other_mentions",
+					Text:              rawText,
+					OriginalChars:     origRunes,
+					InlineChars:       origRunes,
+					ExplicitAddressed: explicitAddressed,
+					Route:             route,
+				}
+			}
+		}
+
+		if !hasAttachments && f.minLength > 0 && !explicitAddressed {
+			if utf8.RuneCountInString(trimmed) < f.minLength {
+				return AdmissionResult{
+					Decision:          AdmissionDecisionIgnore,
+					Reason:            "min_length",
+					MatchedRule:       "min_length",
+					Text:              rawText,
+					OriginalChars:     origRunes,
+					InlineChars:       origRunes,
+					ExplicitAddressed: explicitAddressed,
+					Route:             route,
+				}
+			}
+		}
+
+		if !explicitAddressed {
+			for i, re := range f.ignorePatterns {
+				if re.MatchString(trimmed) {
+					return AdmissionResult{
+						Decision:          AdmissionDecisionIgnore,
+						Reason:            "ignore_pattern",
+						MatchedRule:       fmt.Sprintf("ignore_patterns[%d]", i),
+						Text:              rawText,
+						OriginalChars:     origRunes,
+						InlineChars:       origRunes,
+						ExplicitAddressed: explicitAddressed,
+						Route:             route,
+					}
 				}
 			}
 		}

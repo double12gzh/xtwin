@@ -279,6 +279,17 @@ type AwaitingClueStore interface {
 	PruneExpiredAwaitingClues(ctx context.Context, now time.Time) (int64, error)
 }
 
+// ThreadSubscriptionStore manages persistent thread-to-task subscription bindings
+// (`owner` vs `context_only`) and permanent human `/stop` revocations.
+type ThreadSubscriptionStore interface {
+	UpsertThreadSubscription(ctx context.Context, sub ThreadSubscription) (ThreadSubscription, error)
+	GetThreadSubscription(ctx context.Context, channel, threadID, taskID string) (ThreadSubscription, bool, error)
+	ListThreadSubscriptions(ctx context.Context, channel, threadID string) ([]ThreadSubscription, error)
+	ListThreadSubscriptionsByTask(ctx context.Context, taskID string) ([]ThreadSubscription, error)
+	StopThreadSubscriptions(ctx context.Context, channel, threadID, taskID string) (int64, error)
+	DeleteThreadSubscription(ctx context.Context, channel, threadID, taskID string) (int64, error)
+}
+
 // TaskReviewStore manages persisted three-state task review verdict records.
 type TaskReviewStore interface {
 	ListTaskReviews(ctx context.Context, taskID string, limit int) ([]TaskReview, error)
@@ -340,6 +351,7 @@ type Repository interface {
 	CausalTraceStore
 	ScheduledActionStore
 	AwaitingClueStore
+	ThreadSubscriptionStore
 }
 
 // IsNil reports whether a store interface value is nil or holds a typed nil pointer.

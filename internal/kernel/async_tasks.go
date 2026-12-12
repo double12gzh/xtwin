@@ -61,21 +61,22 @@ type ExternalHandoffInput struct {
 }
 
 type asyncDispatchContext struct {
-	TaskID          string            `json:"task_id,omitempty"`
-	ExternalID      string            `json:"external_id,omitempty"`
-	Executor        string            `json:"executor,omitempty"`
-	AgentName       string            `json:"agent_name,omitempty"`
-	Channel         string            `json:"channel,omitempty"`
-	ThreadID        string            `json:"thread_id,omitempty"`
-	ActorID         string            `json:"actor_id,omitempty"`
-	SourceKind      string            `json:"source_kind,omitempty"`
-	SourceChatID    string            `json:"source_chat_id,omitempty"`
-	SourceMessageID string            `json:"source_message_id,omitempty"`
-	SourceURL       string            `json:"source_url,omitempty"`
-	OriginalText    string            `json:"original_text,omitempty"`
-	HandoffTarget   string            `json:"handoff_target,omitempty"`
-	RequestID       string            `json:"request_id,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
+	TaskID               string            `json:"task_id,omitempty"`
+	ExternalID           string            `json:"external_id,omitempty"`
+	Executor             string            `json:"executor,omitempty"`
+	AgentName            string            `json:"agent_name,omitempty"`
+	Channel              string            `json:"channel,omitempty"`
+	ThreadID             string            `json:"thread_id,omitempty"`
+	ActorID              string            `json:"actor_id,omitempty"`
+	SourceKind           string            `json:"source_kind,omitempty"`
+	SourceChatID         string            `json:"source_chat_id,omitempty"`
+	SourceMessageID      string            `json:"source_message_id,omitempty"`
+	SourceURL            string            `json:"source_url,omitempty"`
+	OriginalText         string            `json:"original_text,omitempty"`
+	HandoffTarget        string            `json:"handoff_target,omitempty"`
+	RequestID            string            `json:"request_id,omitempty"`
+	SubscriptionDetached bool              `json:"subscription_detached,omitempty"`
+	Metadata             map[string]string `json:"metadata,omitempty"`
 }
 
 func asyncSessionKey(taskID string) string {
@@ -178,6 +179,7 @@ func (e *Engine) persistAsyncDispatchTask(
 		Metadata:        mergedMeta,
 	}
 	e.saveAsyncDispatchContext(ctx, asyncCtx)
+	e.ensureOwnerThreadSubscription(ctx, ev, task.ID, effAgent, mergedMeta)
 	return task, nil
 }
 
@@ -292,6 +294,7 @@ func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, thre
 		return store.Task{}, asyncDispatchContext{}, false
 	}
 	wantAgent := strings.TrimSpace(agentName)
+	subStore := e.threadSubscriptionStore()
 	for _, t := range tasks {
 		if isTerminalTaskStatus(t.Status) || strings.TrimSpace(t.ExternalID) == "" {
 			continue
@@ -300,24 +303,49 @@ func (e *Engine) findActiveThreadExternalTask(ctx context.Context, channel, thre
 			continue
 		}
 		ac, ok := e.loadAsyncDispatchContext(ctx, t.ID)
-		if !ok {
+		if !ok || ac.SubscriptionDetached {
 			continue
 		}
 		taskCh := strings.TrimSpace(guard.NonEmpty(ac.Channel, t.Channel))
 		taskThread := strings.TrimSpace(guard.NonEmpty(ac.ThreadID, ac.SourceChatID))
 		if strings.EqualFold(taskCh, ch) && taskThread == tid {
+			if subStore != nil {
+				if sub, found, err := subStore.GetThreadSubscription(ctx, ch, tid, t.ID); err == nil && found {
+					if sub.StoppedByHuman || sub.Role == store.ThreadSubscriptionRoleContextOnly {
+						continue
+					}
+				}
+			}
 			return t, ac, true
 		}
 	}
 	return store.Task{}, asyncDispatchContext{}, false
 }
 
-// HasActiveThreadTask reports whether a non-terminal async task is currently bound to (channel, threadID).
+// HasActiveThreadTask reports whether a non-terminal task or unstopped active owner subscription
+// is currently bound to (channel, threadID).
 func (e *Engine) HasActiveThreadTask(ctx context.Context, channel, threadID string) bool {
 	if e == nil || e.store == nil {
 		return false
 	}
-	_, _, found := e.findActiveThreadExternalTask(ctx, channel, threadID, "")
+	ch := strings.TrimSpace(channel)
+	tid := strings.TrimSpace(threadID)
+	if ch == "" || tid == "" {
+		return false
+	}
+	if subStore := e.threadSubscriptionStore(); subStore != nil {
+		if subs, err := subStore.ListThreadSubscriptions(ctx, ch, tid); err == nil && len(subs) > 0 {
+			for _, sub := range subs {
+				if sub.StoppedByHuman || sub.Role != store.ThreadSubscriptionRoleOwner {
+					continue
+				}
+				if t, tErr := e.store.GetTask(ctx, sub.TaskID); tErr == nil && !isTerminalTaskStatus(t.Status) {
+					return true
+				}
+			}
+		}
+	}
+	_, _, found := e.findActiveThreadExternalTask(ctx, ch, tid, "")
 	return found
 }
 

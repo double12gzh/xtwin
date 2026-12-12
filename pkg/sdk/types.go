@@ -38,12 +38,15 @@ const (
 	MetaKeyConfirmURL          = "confirm_url"
 
 	// Async orchestration metadata and tracker sync contract keys.
-	MetaKeyOrchestratorTarget       = "orchestrator_target"
-	MetaKeyOrchestratorTargetPrefix = "orchestrator_target_"
-	EventKindTrackerReport          = "tracker_report"
-	TrackerSyncFieldNoWake          = "no_wake"
-	ApprovalOptionSendReply         = "📤 发送"
-	ApprovalOptionHandoffFix        = "🛠️ 转交修复"
+	MetaKeyOrchestratorTarget          = "orchestrator_target"
+	MetaKeyOrchestratorTargetPrefix    = "orchestrator_target_"
+	EventKindTrackerReport             = "tracker_report"
+	TrackerSyncFieldNoWake             = "no_wake"
+	ApprovalOptionSendReply            = "📤 发送"
+	ApprovalOptionHandoffFix           = "🛠️ 转交修复"
+	MetaKeyHandback                    = "handback"
+	MetaKeyHandbackReason              = "handback_reason"
+	MetaKeyHandbackReleaseSubscription = "handback_release_subscription"
 
 	ChatTypeGroup  = "group"
 	ChatTypeDirect = "direct"

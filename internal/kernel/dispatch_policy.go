@@ -233,6 +233,9 @@ func (e *Engine) evaluateFollowupGateStage(
 	dec := intake.EvaluateFollowupGate(evForGate, cand)
 	switch dec.Verdict {
 	case intake.FollowupVerdictResolvedOrIgnore:
+		if p.meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue && isAffirmativeSubscribedAck(evForGate.Text) {
+			return false, nil
+		}
 		if _, err := intake.ApplyFollowupGate(ctx, e.store, e.store, p.route.AgentName, evForGate, cand); err != nil {
 			return false, &stageExit{err: err}
 		}

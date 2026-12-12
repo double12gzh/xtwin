@@ -67,6 +67,9 @@ func (e *Engine) formattedAgentRoutes() string {
 func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time) (HandleResult, error) {
 	authorized := e.Radar().IsConfiguredOwner(ev.ActorID) ||
 		(IsTrustedControlPlane(ctx) && strings.TrimSpace(ev.ActorID) != "" && (ev.Channel == guard.ControlChannelWeb || ev.Channel == guard.ControlChannelCLI))
+	if !authorized && (route.Action == intake.ActionUnsubscribe || route.Action == intake.ActionStop) {
+		authorized = e.canThreadParticipantRevokeSubscription(ctx, ev)
+	}
 	if route.Action != intake.ActionStatus && route.Action != intake.ActionHelp && !authorized {
 		e.recordAudit(ctx, ev.ActorID, "control."+route.Action, "gate", "denied", "unauthorized operator", time.Since(start).Milliseconds())
 		return HandleResult{}, errcode.ErrUnauthorized
@@ -96,7 +99,7 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		reply = fmt.Sprintf(
 			"%s commands:\n"+
 				"- `/menu` / `/help` — interactive control menu\n"+
-				"- `/status` | `/digest` | `/pause` | `/resume` | `/reset`\n"+
+				"- `/status` | `/digest` | `/pause` | `/resume` | `/reset` | `/unsubscribe` | `/stop`\n"+
 				"- `/approve <APR-ID>` | `/reject <APR-ID>` | `/reply <APR-ID> <text>` | `/edit <APR-ID> <reply>`\n"+
 				"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/engine <name>`\n"+
 				"- `/remember <note>`%s",
@@ -317,6 +320,34 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
 		gate, _ = e.store.GetGateState(ctx)
 		reply = fmt.Sprintf("%s %s (%s)", e.cfg.Identity.ReplyPrefix, outcome.Title, outcome.Status)
+	case intake.ActionUnsubscribe:
+		removed, unsubErr := e.unsubscribeThreadControl(ctx, ev, route.Arg)
+		if unsubErr != nil {
+			return HandleResult{}, unsubErr
+		}
+		if e.store != nil {
+			gate, _ = e.store.GetGateState(ctx)
+		}
+		if removed > 0 {
+			reply = fmt.Sprintf("%s unsubscribed thread %s (%d subscription(s) removed); future messages will use normal gating", e.cfg.Identity.ReplyPrefix, guard.NonEmpty(ev.ThreadID, "-"), removed)
+		} else {
+			reply = fmt.Sprintf("%s no active subscription found for thread %s", e.cfg.Identity.ReplyPrefix, guard.NonEmpty(ev.ThreadID, "-"))
+		}
+		e.recordAudit(ctx, ev.ActorID, "subscription.unsubscribe", guard.NonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
+	case intake.ActionStop:
+		stopped, stopErr := e.stopThreadSubscriptionsControl(ctx, ev, route.Arg)
+		if stopErr != nil {
+			return HandleResult{}, stopErr
+		}
+		if e.store != nil {
+			gate, _ = e.store.GetGateState(ctx)
+		}
+		if stopped > 0 {
+			reply = fmt.Sprintf("%s permanently stopped auto-continuation for thread %s (%d subscription(s) revoked)", e.cfg.Identity.ReplyPrefix, guard.NonEmpty(ev.ThreadID, "-"), stopped)
+		} else {
+			reply = fmt.Sprintf("%s no active subscription found to stop for thread %s", e.cfg.Identity.ReplyPrefix, guard.NonEmpty(ev.ThreadID, "-"))
+		}
+		e.recordAudit(ctx, ev.ActorID, "subscription.stop", guard.NonEmpty(ev.ThreadID, "thread"), "ok", reply, time.Since(start).Milliseconds())
 	default:
 		return HandleResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown control argument %q", route.Arg))
 	}

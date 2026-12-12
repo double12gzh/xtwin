@@ -62,6 +62,9 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	t.Run("awaiting_clues_short_window_and_atomic_claim", func(t *testing.T) {
 		testAwaitingCluesConformance(ctx, t, repo)
 	})
+	t.Run("thread_subscriptions_lifecycle_and_stop", func(t *testing.T) {
+		testThreadSubscriptionsConformance(ctx, t, repo)
+	})
 	if ftsRepo, ok := repo.(store.TaskAuditSearchStore); ok {
 		t.Run("tasks_and_audit_fts_search", func(t *testing.T) {
 			testTasksAndAuditFTSConformance(ctx, t, repo, ftsRepo)
@@ -1406,4 +1409,100 @@ func testTasksAndAuditFTSConformance(ctx context.Context, t *testing.T, repo sto
 	if err != nil || len(punctAudits) != 0 {
 		t.Fatalf("expected empty result on punctuation-only audit search, got %+v err=%v", punctAudits, err)
 	}
+}
+
+func testThreadSubscriptionsConformance(ctx context.Context, t *testing.T, repo store.Repository) {
+	t.Helper()
+
+	// Invalid role must fail with ErrParamInvalid.
+	if _, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:  "feishu",
+		ThreadID: "oc_sub_1",
+		TaskID:   "T-SUB-1",
+		Role:     "admin",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid for invalid role, got %v", err)
+	}
+
+	// Empty role defaults to owner; upsert is idempotent.
+	ownerSub, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:   "feishu",
+		ThreadID:  "oc_sub_1",
+		TaskID:    "T-SUB-1",
+		AgentName: "triage",
+	})
+	if err != nil || ownerSub.Role != store.ThreadSubscriptionRoleOwner || ownerSub.StoppedByHuman {
+		t.Fatalf("unexpected UpsertThreadSubscription owner result: %+v err=%v", ownerSub, err)
+	}
+
+	ctxSub, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:   "feishu",
+		ThreadID:  "oc_sub_ctx",
+		TaskID:    "T-SUB-1",
+		Role:      store.ThreadSubscriptionRoleContextOnly,
+		AgentName: "triage",
+	})
+	if err != nil || ctxSub.Role != store.ThreadSubscriptionRoleContextOnly {
+		t.Fatalf("unexpected UpsertThreadSubscription context_only result: %+v err=%v", ctxSub, err)
+	}
+
+	got, found, err := repo.GetThreadSubscription(ctx, "feishu", "oc_sub_1", "T-SUB-1")
+	if err != nil || !found || got.AgentName != "triage" {
+		t.Fatalf("GetThreadSubscription failed: got=%+v found=%v err=%v", got, found, err)
+	}
+
+	byTask, err := repo.ListThreadSubscriptionsByTask(ctx, "T-SUB-1")
+	if err != nil || len(byTask) != 2 {
+		t.Fatalf("expected 2 subscriptions for T-SUB-1, got %+v err=%v", byTask, err)
+	}
+
+	// Permanent /stop revocation sets stopped_by_human=true and survives subsequent upserts and deletes.
+	stoppedCount, err := repo.StopThreadSubscriptions(ctx, "feishu", "oc_sub_1", "")
+	if err != nil || stoppedCount != 1 {
+		t.Fatalf("StopThreadSubscriptions failed: count=%d err=%v", stoppedCount, err)
+	}
+	reupserted, err := repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:        "feishu",
+		ThreadID:       "oc_sub_1",
+		TaskID:         "T-SUB-1",
+		Role:           store.ThreadSubscriptionRoleOwner,
+		AgentName:      "triage",
+		StoppedByHuman: false,
+	})
+	if err != nil || !reupserted.StoppedByHuman {
+		t.Fatalf("expected stopped_by_human=true to remain permanent across upserts, got %+v err=%v", reupserted, err)
+	}
+
+	// DeleteThreadSubscription must preserve stopped_by_human=true rows while deleting active ones.
+	delStopped, err := repo.DeleteThreadSubscription(ctx, "feishu", "oc_sub_1", "T-SUB-1")
+	if err != nil || delStopped != 0 {
+		t.Fatalf("expected DeleteThreadSubscription not to erase stopped row, got del=%d err=%v", delStopped, err)
+	}
+	delCtx, err := repo.DeleteThreadSubscription(ctx, "feishu", "oc_sub_ctx", "")
+	if err != nil || delCtx != 1 {
+		t.Fatalf("expected DeleteThreadSubscription to remove active context_only row, got del=%d err=%v", delCtx, err)
+	}
+	remainingCtx, err := repo.ListThreadSubscriptions(ctx, "feishu", "oc_sub_ctx")
+	if err != nil || len(remainingCtx) != 0 {
+		t.Fatalf("expected 0 remaining subs in oc_sub_ctx, got %+v err=%v", remainingCtx, err)
+	}
+
+	// Concurrent upserts & reads under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tid := fmt.Sprintf("T-RACE-%d", idx%2)
+			_, _ = repo.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+				Channel:   "dingtalk",
+				ThreadID:  "cid_sub_race",
+				TaskID:    tid,
+				Role:      store.ThreadSubscriptionRoleOwner,
+				AgentName: "ops",
+			})
+			_, _ = repo.ListThreadSubscriptions(ctx, "dingtalk", "cid_sub_race")
+		}(i)
+	}
+	wg.Wait()
 }

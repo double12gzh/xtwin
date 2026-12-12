@@ -271,6 +271,17 @@ type TasksFt struct {
 	SearchTsv interface{}
 }
 
+type ThreadSubscription struct {
+	Channel        string
+	ThreadID       string
+	TaskID         string
+	Role           string
+	AgentName      string
+	StoppedByHuman int32
+	CreatedAt      string
+	UpdatedAt      string
+}
+
 type UsageLog struct {
 	ID                  int64
 	RequestID           string

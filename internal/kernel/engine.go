@@ -104,6 +104,7 @@ type Engine struct {
 	radar          *RadarService
 	tools          toolDeps
 	metrics        metricsState
+	contextNotes   contextOnlyNotesState
 }
 
 // NewEngine creates an Engine wired with workspace config, persistence store, and plugin host.

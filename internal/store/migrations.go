@@ -26,6 +26,7 @@ const (
 	migrationScheduledActionExpiry    = "009_scheduled_action_expiry.sql"
 	migrationTasksAuditFTS5           = "010_tasks_audit_fts5.sql"
 	migrationSessionsInstructionsHash = "011_sessions_instructions_hash.sql"
+	migrationThreadSubscriptions      = "012_thread_subscriptions.sql"
 )
 
 const schemaMigrationsDDL = `

@@ -25,7 +25,7 @@ import (
 func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipeline) *stageExit {
 	ev, text, meta, route, start := p.ev, p.text, p.meta, p.route, p.start
 
-	if meta["awaiting_clue_resumed"] == guard.MetaFlagTrue {
+	if meta["awaiting_clue_resumed"] == guard.MetaFlagTrue || meta[intake.MetaKeySubscribedFollowup] == guard.MetaFlagTrue {
 		return nil
 	}
 
