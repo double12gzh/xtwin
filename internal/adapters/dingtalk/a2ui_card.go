@@ -25,10 +25,11 @@ import (
 type Adapter = Channel
 
 var (
-	_ sdk.ServeableChannel   = (*Channel)(nil)
-	_ sdk.InteractiveChannel = (*Channel)(nil)
-	_ sdk.ProgressChannel    = (*Channel)(nil)
-	_ sdk.EventEnricher      = (*Channel)(nil)
+	_ sdk.ServeableChannel      = (*Channel)(nil)
+	_ sdk.InteractiveChannel    = (*Channel)(nil)
+	_ sdk.ProgressChannel       = (*Channel)(nil)
+	_ sdk.ProgressUpdateChannel = (*Channel)(nil)
+	_ sdk.EventEnricher         = (*Channel)(nil)
 )
 
 const (
@@ -1082,6 +1083,31 @@ func (c *Channel) StartProgress(ctx context.Context, ev sdk.Event, agentName, su
 	title := fmt.Sprintf("Working | %s", nonEmpty(agentName, "agent"))
 	body := fmt.Sprintf("⏳ Processing request: %s", nonEmpty(summary, "running..."))
 	return c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, "", title, body, nil, nil, false, true)
+}
+
+// UpdateProgress implements sdk.ProgressUpdateChannel via `dws chat message update-a2ui-card` in INPUTTING state.
+func (c *Channel) UpdateProgress(ctx context.Context, _ sdk.Event, cardRef, agentName, status string) error {
+	bizID := strings.TrimSpace(cardRef)
+	body := strings.TrimSpace(status)
+	if bizID == "" || body == "" {
+		return nil
+	}
+	title := fmt.Sprintf("Working | %s", nonEmpty(agentName, "agent"))
+	c.recordSentCardTitle(title)
+	surfaceID := c.ensureCardPool().lookupSurfaceID(bizID, "xtwin-prog-"+sanitizeSurfaceID(bizID))
+	if !strings.HasPrefix(body, "⏳") {
+		body = "⏳ " + body
+	}
+	contentJSON, err := EncodeA2UIMessages(buildDeltaA2UICardMessagesWithField(surfaceID, title, body, nil, nil, true))
+	if err != nil {
+		return err
+	}
+	args, err := BuildUpdateA2UICardArgs(c.cfg, bizID, contentJSON, flowStatusInputting)
+	if err != nil {
+		return err
+	}
+	_, err = c.runJSON(ctx, args)
+	return err
 }
 
 // FinishProgress implements sdk.ProgressChannel via `dws chat message update-a2ui-card` with FINISH or ERROR.

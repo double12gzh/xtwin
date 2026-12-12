@@ -24,6 +24,8 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsubscribe := s.eventsHub.subscribe(r.Context())
 	defer unsubscribe()
+	progCh, unsubProg := s.eventsHub.subscribeProgress(r.Context())
+	defer unsubProg()
 
 	for {
 		select {
@@ -38,6 +40,17 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			_, _ = fmt.Fprintf(w, "event: xtwin_change\ndata: %s\n\n", raw)
+			_ = rc.Flush()
+		case p, ok := <-progCh:
+			if !ok {
+				progCh = nil
+				continue
+			}
+			raw, err := json.Marshal(p)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "event: chat_progress\ndata: %s\n\n", raw)
 			_ = rc.Flush()
 		}
 	}

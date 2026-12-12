@@ -211,6 +211,13 @@ type ProgressChannel interface {
 	FinishProgress(ctx context.Context, ev Event, cardRef, agentName string, res DispatchResult, dispatchErr error) error
 }
 
+// ProgressUpdateChannel is an optional extension of ProgressChannel for updating an
+// active in-place progress card while a streaming executor reports live status.
+type ProgressUpdateChannel interface {
+	ProgressChannel
+	UpdateProgress(ctx context.Context, ev Event, cardRef, agentName, status string) error
+}
+
 // ProgressFunc receives live status lines emitted by streaming executors (such as Pi / OMP).
 type ProgressFunc func(status string)
 

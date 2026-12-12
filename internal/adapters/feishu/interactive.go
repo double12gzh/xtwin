@@ -463,6 +463,7 @@ var (
 	_ sdk.MediaEnrichmentChannel = (*Channel)(nil)
 	_ sdk.ThreadContextChannel   = (*Channel)(nil)
 	_ sdk.ProgressChannel        = (*Channel)(nil)
+	_ sdk.ProgressUpdateChannel  = (*Channel)(nil)
 	_ sdk.MenuCardContextChannel = (*Channel)(nil)
 	_ sdk.OwnerDMChannel         = (*Channel)(nil)
 	_ sdk.CardRefChannel         = (*Channel)(nil)

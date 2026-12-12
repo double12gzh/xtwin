@@ -289,6 +289,20 @@ func (c *Channel) StartProgress(ctx context.Context, ev sdk.Event, agentName, su
 	return c.sendCardReply(ctx, replyTo, card)
 }
 
+// UpdateProgress implements sdk.ProgressUpdateChannel by patching the active Card 2.0 progress card in-place.
+func (c *Channel) UpdateProgress(ctx context.Context, _ sdk.Event, cardRef, agentName, status string) error {
+	if strings.TrimSpace(cardRef) == "" || strings.TrimSpace(status) == "" {
+		return nil
+	}
+	return c.PatchCardMessage(ctx, cardRef, BuildProgressCard(ProgressCardOpts{
+		Title:       fmt.Sprintf("Working | %s", agentName),
+		Agent:       agentName,
+		StatusLabel: "In Progress",
+		Template:    "blue",
+		Body:        status,
+	}))
+}
+
 // FinishProgress implements sdk.ProgressChannel by patching the Card 2.0 progress card in-place.
 func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agentName string, res sdk.DispatchResult, dispatchErr error) error {
 	if strings.TrimSpace(cardRef) == "" {

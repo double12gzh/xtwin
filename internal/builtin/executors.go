@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -98,19 +97,21 @@ func (e *EchoExecutor) Health(_ context.Context) sdk.HealthReport {
 const (
 	maxToolCallRounds = 8
 	maxToolOutputLen  = 16384
+	roleAssistant     = "assistant"
 )
 
 // OpenAIExecutor calls any OpenAI-compatible /chat/completions endpoint
 // (OpenAI, DeepSeek, Ollama, vLLM, or LiteLLM) with optional multi-turn MCP Tool Calling
 // and per-thread multi-turn session memory with rolling compaction.
 type OpenAIExecutor struct {
-	cfg        config.ExecutorConfig
-	client     *http.Client
-	tools      sdk.ToolProvider
-	sessionsMu sync.RWMutex
-	sessions   SessionStore
-	keyLocksMu sync.Mutex
-	keyLocks   map[string]*sessionKeyLock
+	cfg            config.ExecutorConfig
+	client         *http.Client
+	tools          sdk.ToolProvider
+	sessionsMu     sync.RWMutex
+	sessions       SessionStore
+	keyLocksMu     sync.Mutex
+	keyLocks       map[string]*sessionKeyLock
+	streamThrottle time.Duration
 }
 
 // NewOpenAIExecutor constructs an OpenAIExecutor from workspace configuration.
@@ -161,6 +162,7 @@ func (o *OpenAIExecutor) Name() string { return "openai" }
 func (o *OpenAIExecutor) Capabilities() sdk.ExecutorCapabilities {
 	return sdk.ExecutorCapabilities{
 		SupportsSessions:       true,
+		SupportsStreaming:      o.cfg.ShouldStream(),
 		SupportsToolsAllowlist: true,
 		SupportsSystemPrompt:   true,
 		SupportsUsageMetrics:   true,
@@ -198,9 +200,11 @@ type chatMessage struct {
 }
 
 type chatCompletionReq struct {
-	Model    string           `json:"model"`
-	Messages []chatMessage    `json:"messages"`
-	Tools    []openAIToolSpec `json:"tools,omitempty"`
+	Model         string           `json:"model"`
+	Messages      []chatMessage    `json:"messages"`
+	Tools         []openAIToolSpec `json:"tools,omitempty"`
+	Stream        bool             `json:"stream,omitempty"`
+	StreamOptions *streamOptions   `json:"stream_options,omitempty"`
 }
 
 type chatCompletionResp struct {
@@ -208,16 +212,7 @@ type chatCompletionResp struct {
 	Choices []struct {
 		Message chatMessage `json:"message"`
 	} `json:"choices"`
-	Usage struct {
-		PromptTokens             int `json:"prompt_tokens"`
-		CompletionTokens         int `json:"completion_tokens"`
-		TotalTokens              int `json:"total_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		PromptTokensDetails      struct {
-			CachedTokens int `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage chatCompletionUsage `json:"usage"`
 }
 
 // Execute invokes the configured OpenAI-compatible Chat Completions endpoint,
@@ -272,11 +267,22 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 	)
 
 	for round := 0; round < maxToolCallRounds; round++ {
-		parsed, err := o.callCompletion(ctx, baseURL, apiKey, chatCompletionReq{
+		reqBody := chatCompletionReq{
 			Model:    model,
 			Messages: msgs,
 			Tools:    toolSpecs,
-		})
+		}
+		var (
+			parsed chatCompletionResp
+			err    error
+		)
+		if o.cfg.ShouldStream() {
+			parsed, err = o.callCompletionWithStream(ctx, baseURL, apiKey, reqBody, func(status string) {
+				sdk.ReportProgress(ctx, status)
+			})
+		} else {
+			parsed, err = o.callCompletion(ctx, baseURL, apiKey, reqBody)
+		}
 		if err != nil {
 			return sdk.DispatchResult{}, err
 		}
@@ -341,12 +347,13 @@ func (o *OpenAIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (
 			}, nil
 		}
 
-		assistantMsg.Role = "assistant"
+		assistantMsg.Role = roleAssistant
 		msgs = append(msgs, assistantMsg)
 
 		for _, tc := range assistantMsg.ToolCalls {
 			toolCount++
 			toolsUsed = append(toolsUsed, tc.Function.Name)
+			sdk.ReportProgress(ctx, fmt.Sprintf("Round %d: running tool %s", round+1, tc.Function.Name))
 			callRes, callErr := scopedTools.CallTool(ctx, tc.Function.Name, tc.Function.Arguments)
 			toolOut := callRes.Content
 			if callErr != nil {
@@ -402,36 +409,16 @@ func discoverToolSpecs(ctx context.Context, tools sdk.ToolProvider, preloaded []
 }
 
 func (o *OpenAIExecutor) callCompletion(ctx context.Context, baseURL, apiKey string, reqBody chatCompletionReq) (chatCompletionResp, error) {
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return chatCompletionResp{}, errcode.ErrInternal.Wrap(err)
-	}
 	reqCtx, cancel := context.WithTimeout(ctx, o.cfg.TimeoutDuration())
 	defer cancel()
 
-	endpoint := baseURL + "/chat/completions"
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	resp, err := o.sendCompletionRequest(reqCtx, baseURL, apiKey, reqBody, false)
 	if err != nil {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
-		httpReq.Header.Set(logger.RequestIDHeader, reqID)
-	}
-
-	resp, err := o.client.Do(httpReq)
-	if err != nil {
-		return chatCompletionResp{}, errcode.ErrExecutorFailed.
-			WithMsg(fmt.Sprintf("upstream request to %s failed: %s", baseURL, logger.RedactSecrets(err.Error()))).
-			WithHint("verify executor.base_url and network reachability").
-			Wrap(err)
+		return chatCompletionResp{}, err
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := readLimitedBody(resp.Body, 4<<20)
 	if err != nil {
 		return chatCompletionResp{}, errcode.ErrExecutorFailed.Wrap(err)
 	}

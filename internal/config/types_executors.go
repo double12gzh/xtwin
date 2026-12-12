@@ -14,6 +14,7 @@ type ExecutorConfig struct {
 	Command                   []string          `json:"command,omitempty" yaml:"command,omitempty"`
 	Timeout                   string            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	RenderMode                string            `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
+	Stream                    *bool             `json:"stream,omitempty" yaml:"stream,omitempty"`
 	StripThinkTags            *bool             `json:"strip_think_tags,omitempty" yaml:"strip_think_tags,omitempty"`
 	MaxSystemPromptChars      int               `json:"max_system_prompt_chars,omitempty" yaml:"max_system_prompt_chars,omitempty"`
 	SessionTTL                string            `json:"session_ttl,omitempty" yaml:"session_ttl,omitempty"`
@@ -95,6 +96,11 @@ func (e ExecutorConfig) EffectiveMaxSystemPromptChars() int {
 		return 24000
 	}
 	return e.MaxSystemPromptChars
+}
+
+// ShouldStream reports whether OpenAIExecutor should request SSE streaming (defaults to true).
+func (e ExecutorConfig) ShouldStream() bool {
+	return e.Stream == nil || *e.Stream
 }
 
 // ShouldStripThinkTags reports whether reasoning <think> blocks should be stripped (defaults to true).

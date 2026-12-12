@@ -1,12 +1,16 @@
 package web
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
@@ -228,7 +232,8 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		Text string `json:"text"`
+		Text   string `json:"text"`
+		Stream bool   `json:"stream,omitempty"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
@@ -255,23 +260,118 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		ctx = kernel.WithTrustedControlPlane(ctx)
 	}
 
-	res, err := s.opts.Engine.HandleEvent(ctx, sdk.Event{
+	reqID := logger.RequestIDFromContext(ctx)
+	ev := sdk.Event{
 		ID:        logger.NewRequestID("webmsg"),
-		RequestID: logger.RequestIDFromContext(ctx),
+		RequestID: reqID,
 		Channel:   "web",
 		ActorID:   actor,
 		Kind:      "message",
 		Text:      req.Text,
 		Timestamp: time.Now().UTC(),
+	}
+
+	wantsSSE := req.Stream || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	if !wantsSSE {
+		if s.eventsHub != nil {
+			ctx = sdk.WithProgressFunc(ctx, func(status string) {
+				s.eventsHub.broadcastProgress(reqID, actor, status)
+			})
+		}
+		res, err := s.opts.Engine.HandleEvent(ctx, ev)
+		if err != nil {
+			writeFail(ctx, w, httpStatusForError(err), err)
+			return
+		}
+		if res.Attention == nil && res.Dispatch != nil && res.Dispatch.Attention != nil {
+			res.Attention = res.Dispatch.Attention.Normalize()
+		}
+		writeJSON(ctx, w, http.StatusOK, map[string]any{"result": res})
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, ": connected\n\n")
+	_ = rc.Flush()
+
+	var sseMu sync.Mutex
+	writeSSEFrame := func(eventName string, payload any) {
+		raw, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return
+		}
+		sseMu.Lock()
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, raw)
+		_ = rc.Flush()
+		sseMu.Unlock()
+	}
+
+	ctx = sdk.WithProgressFunc(ctx, func(status string) {
+		trimmed := strings.TrimSpace(status)
+		if trimmed == "" {
+			return
+		}
+		if s.eventsHub != nil {
+			s.eventsHub.broadcastProgress(reqID, actor, trimmed)
+		}
+		writeSSEFrame("progress", ChatProgressEvent{
+			RequestID: reqID,
+			Actor:     actor,
+			Status:    trimmed,
+			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		})
 	})
+
+	res, err := s.opts.Engine.HandleEvent(ctx, ev)
 	if err != nil {
-		writeFail(ctx, w, httpStatusForError(err), err)
+		writeSSEFrame("error", buildChatErrorPayload(reqID, err))
 		return
 	}
 	if res.Attention == nil && res.Dispatch != nil && res.Dispatch.Attention != nil {
 		res.Attention = res.Dispatch.Attention.Normalize()
 	}
-	writeJSON(ctx, w, http.StatusOK, map[string]any{"result": res})
+	writeSSEFrame("result", map[string]any{
+		"ok":         true,
+		"code":       errcode.OK.Code,
+		"request_id": reqID,
+		"result":     res,
+	})
+}
+
+func buildChatErrorPayload(requestID string, err error) map[string]any {
+	code := errcode.ErrInternal.Code
+	category := errcode.ErrInternal.Category
+	msg := errcode.ErrInternal.Msg
+	hint := ""
+	if err != nil {
+		msg = logger.RedactSecrets(err.Error())
+		var ec *errcode.ErrCode
+		if errors.As(err, &ec) && ec != nil {
+			code = ec.Code
+			if ec.Category != "" {
+				category = ec.Category
+			}
+			if ec.Msg != "" {
+				msg = logger.RedactSecrets(ec.Msg)
+			}
+			hint = ec.ActionHint
+		}
+	}
+	out := map[string]any{
+		"ok":         false,
+		"code":       code,
+		"category":   category,
+		"error":      msg,
+		"request_id": requestID,
+	}
+	if hint != "" {
+		out["action_hint"] = hint
+	}
+	return out
 }
 
 func (s *Server) handleGateGet(w http.ResponseWriter, r *http.Request) {

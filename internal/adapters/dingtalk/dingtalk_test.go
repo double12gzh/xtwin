@@ -1150,6 +1150,25 @@ func TestDingTalkA2UIInteractiveProgress20CardPoolAndAdaptiveLayout(t *testing.T
 		t.Fatalf("expected oldest PROCESSING card %s finalized with --flow-status FINISH upon 21st card creation", refs[0])
 	}
 
+	// UpdateProgress emits an INPUTTING A2UI update without finalizing the active card.
+	if err := ch.UpdateProgress(ctx, sdk.Event{ThreadID: "cid_grp_pool"}, ref21, "ops-bot", "Round 1: running tool kb__search"); err != nil {
+		t.Fatalf("UpdateProgress failed: %v", err)
+	}
+	mu.Lock()
+	sawUpdateInputting := false
+	for _, call := range calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "chat message update-a2ui-card") &&
+			strings.Contains(joined, "--biz-id "+ref21) &&
+			strings.Contains(joined, "--flow-status INPUTTING") {
+			sawUpdateInputting = true
+		}
+	}
+	mu.Unlock()
+	if !sawUpdateInputting {
+		t.Fatalf("expected UpdateProgress to send --flow-status INPUTTING for %s", ref21)
+	}
+
 	// FinishProgress with error sends --flow-status ERROR.
 	if err := pc.FinishProgress(ctx, sdk.Event{ThreadID: "cid_grp_pool"}, ref21, "ops-bot", sdk.DispatchResult{}, errors.New("upstream timeout")); err != nil {
 		t.Fatalf("FinishProgress error path failed: %v", err)

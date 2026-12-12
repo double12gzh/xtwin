@@ -441,6 +441,20 @@ func drainDispatcherWithProgress(
 	}
 }
 
+func shouldSuppressLiveGroupProgress(eng *kernel.Engine, ev sdk.Event) bool {
+	if eng == nil || ev.Metadata == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeGroup) {
+		return false
+	}
+	radar := eng.Radar()
+	if radar == nil || !radar.HasOwnerDMTarget() {
+		return false
+	}
+	return !radar.IsConfiguredOwner(ev.ActorID)
+}
+
 func safeServeChannelName(ch sdk.ServeableChannel, ev sdk.Event) string {
 	if s := strings.TrimSpace(ev.Channel); s != "" {
 		return s
@@ -453,7 +467,20 @@ func safeServeChannelName(ch sdk.ServeableChannel, ev sdk.Event) string {
 	return "default"
 }
 
+const defaultServeProgressUpdateInterval = 1500 * time.Millisecond
+
 func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, eng *kernel.Engine, channel sdk.ServeableChannel, ev sdk.Event) {
+	handleServeChannelEventWithProgressInterval(evCtx, eventTimeout, eng, channel, ev, defaultServeProgressUpdateInterval)
+}
+
+func handleServeChannelEventWithProgressInterval(
+	evCtx context.Context,
+	eventTimeout time.Duration,
+	eng *kernel.Engine,
+	channel sdk.ServeableChannel,
+	ev sdk.Event,
+	progressInterval time.Duration,
+) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error(evCtx, "panic recovered in channel event handler",
@@ -490,9 +517,13 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 
 	route := eng.RouteEvent(ev)
 	var (
-		progressMu sync.Mutex
-		progressCh sdk.ProgressChannel
-		cardRef    string
+		progressMu    sync.Mutex
+		updateCardMu  sync.Mutex
+		progressCh    sdk.ProgressChannel
+		cardRef       string
+		progressAgent string
+		lastUpdate    time.Time
+		lastStatus    string
 	)
 	if channel != nil && !eng.HasSeenEventFor(hCtx, chName, ev.ID) && !eng.ShouldSkipProgressContext(hCtx, ev) {
 		if pc, ok := channel.(sdk.ProgressChannel); ok {
@@ -507,9 +538,43 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 				}
 				progressMu.Lock()
 				cardRef = ref
+				progressAgent = startRoute.AgentName
 				progressMu.Unlock()
 				return ref
 			})
+			if updater, canUpdate := pc.(sdk.ProgressUpdateChannel); canUpdate && !shouldSuppressLiveGroupProgress(eng, ev) {
+				hCtx = sdk.WithProgressFunc(hCtx, func(status string) {
+					trimmed := strings.TrimSpace(status)
+					if trimmed == "" {
+						return
+					}
+					progressMu.Lock()
+					ref := cardRef
+					agent := progressAgent
+					if ref == "" || trimmed == lastStatus {
+						progressMu.Unlock()
+						return
+					}
+					now := time.Now()
+					if progressInterval > 0 && !lastUpdate.IsZero() && now.Sub(lastUpdate) < progressInterval {
+						progressMu.Unlock()
+						return
+					}
+					lastUpdate = now
+					lastStatus = trimmed
+					progressMu.Unlock()
+
+					updateCardMu.Lock()
+					updErr := updater.UpdateProgress(hCtx, ev, ref, agent, trimmed)
+					updateCardMu.Unlock()
+					if updErr != nil {
+						logger.Warn(hCtx, "failed updating progress card",
+							zap.String("channel", chName),
+							zap.Error(updErr),
+						)
+					}
+				})
+			}
 		}
 	}
 	res, handleErr := eng.HandleEvent(hCtx, ev)
@@ -549,7 +614,10 @@ func handleServeChannelEvent(evCtx context.Context, eventTimeout time.Duration, 
 		default:
 			disp.Output = res.Reply
 		}
-		if finishErr := progressCh.FinishProgress(hCtx, ev, startedCardRef, agentName, disp, handleErr); finishErr == nil {
+		updateCardMu.Lock()
+		finishErr := progressCh.FinishProgress(hCtx, ev, startedCardRef, agentName, disp, handleErr)
+		updateCardMu.Unlock()
+		if finishErr == nil {
 			return
 		}
 	}
