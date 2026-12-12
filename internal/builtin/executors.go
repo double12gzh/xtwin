@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -716,14 +717,38 @@ func isASCIIWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
+// NodeTaskExecutionRequest describes a lockdown-validated CLI invocation delegated to a node host.
+type NodeTaskExecutionRequest struct {
+	NodeName   string
+	TaskID     string
+	RequestID  string
+	Actor      string
+	AgentName  string
+	Executor   string
+	Channel    string
+	ThreadID   string
+	Title      string
+	Command    []string
+	CWD        string
+	Env        []string
+	Stdin      string
+	TimeoutSec int
+}
+
+// NodeTaskRunner executes a detached CLI task on a configured remote or local-socket node host.
+type NodeTaskRunner interface {
+	RunDetached(ctx context.Context, req NodeTaskExecutionRequest) (sdk.DispatchResult, error)
+}
+
 // CLIExecutor wraps any local CLI agent (e.g. claude, codex, gemini, or a custom shell script)
 // by piping the fenced RenderedPrompt to stdin and capturing stdout.
 type CLIExecutor struct {
 	cfg           config.ExecutorConfig
 	workspaceRoot string
 
-	mu       sync.RWMutex
-	lockdown guard.SubprocessLockdownPolicy
+	mu         sync.RWMutex
+	lockdown   guard.SubprocessLockdownPolicy
+	nodeRunner NodeTaskRunner
 }
 
 // NewCLIExecutor constructs a CLIExecutor.
@@ -763,6 +788,22 @@ func (c *CLIExecutor) getLockdownPolicy() guard.SubprocessLockdownPolicy {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.lockdown.Clone()
+}
+
+// SetNodeTaskRunner configures an optional detached node host runner for executor.node_host.
+func (c *CLIExecutor) SetNodeTaskRunner(runner NodeTaskRunner) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.nodeRunner = runner
+	c.mu.Unlock()
+}
+
+func (c *CLIExecutor) getNodeTaskRunner() NodeTaskRunner {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.nodeRunner
 }
 
 func (c *CLIExecutor) resolveCWD(reqCWD string) string {
@@ -843,6 +884,41 @@ func (c *CLIExecutor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk
 		shimCandidate := filepath.Join(workerBinDir, binPath)
 		if info, statErr := os.Stat(shimCandidate); statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			binPath = shimCandidate
+		}
+	}
+
+	if nodeHost := strings.TrimSpace(c.cfg.NodeHost); nodeHost != "" {
+		if runner := c.getNodeTaskRunner(); runner != nil {
+			cmdArgs := make([]string, 0, len(c.cfg.Command))
+			cmdArgs = append(cmdArgs, binPath)
+			cmdArgs = append(cmdArgs, c.cfg.Command[1:]...)
+			timeoutSec := 0
+			if d := c.cfg.TimeoutDuration(); d > 0 {
+				timeoutSec = int(math.Ceil(d.Seconds()))
+			}
+			title := strings.TrimSpace(req.Metadata["title"])
+			if title == "" {
+				title = strings.TrimSpace(req.UntrustedContent)
+			}
+			if title == "" {
+				title = strings.TrimSpace(req.Instruction)
+			}
+			return runner.RunDetached(runCtx, NodeTaskExecutionRequest{
+				NodeName:   nodeHost,
+				TaskID:     strings.TrimSpace(req.Metadata["task_id"]),
+				RequestID:  strings.TrimSpace(req.RequestID),
+				Actor:      strings.TrimSpace(req.Metadata["actor_id"]),
+				AgentName:  strings.TrimSpace(req.AgentName),
+				Executor:   c.Name(),
+				Channel:    strings.TrimSpace(req.Channel),
+				ThreadID:   strings.TrimSpace(req.ThreadID),
+				Title:      title,
+				Command:    cmdArgs,
+				CWD:        lockdownRes.CWD,
+				Env:        append([]string(nil), lockdownRes.Env...),
+				Stdin:      req.RenderedPrompt,
+				TimeoutSec: timeoutSec,
+			})
 		}
 	}
 

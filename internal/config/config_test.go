@@ -1379,3 +1379,42 @@ func TestOpsPolicyConfigurableVocabularyAndPresetEnablement(t *testing.T) {
 		t.Fatalf("expected rd-team ops_policy vocabularies configured, got %+v", rdCfg.OpsPolicy)
 	}
 }
+
+func TestExecutorNodeHostValidation(t *testing.T) {
+	baseCfg := func(nodeHost string, nodes map[string]RemoteNodeConfig) *Config {
+		return &Config{
+			Gate: GateConfig{Mode: GateAuto},
+			Roles: RolesConfig{
+				Default: "coder",
+			},
+			Agents: map[string]AgentConfig{
+				"coder": {Description: "Coder"},
+			},
+			Executor: ExecutorConfig{
+				Type:     "cli",
+				Command:  []string{"echo", "hi"},
+				NodeHost: nodeHost,
+			},
+			RemoteNodes: nodes,
+		}
+	}
+
+	valid := baseCfg("local", map[string]RemoteNodeConfig{
+		"local": {UnixSocket: "/tmp/xtwin-node.sock"},
+	})
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid executor.node_host to pass Validate(), got %v", err)
+	}
+
+	missingNodes := baseCfg("local", nil)
+	if err := missingNodes.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid when executor.node_host missing from remote_nodes, got %v", err)
+	}
+
+	unknownNode := baseCfg("other-node", map[string]RemoteNodeConfig{
+		"local": {UnixSocket: "/tmp/xtwin-node.sock"},
+	})
+	if err := unknownNode.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for unknown executor.node_host, got %v", err)
+	}
+}

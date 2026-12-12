@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/kernel/intake"
+	"github.com/double12gzh/xtwin/internal/node"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/web"
@@ -175,6 +177,21 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 		go func() {
 			defer wg.Done()
 			c.runReloadSignalLoop(serveCtx, opts.ReloadSigCh)
+		}()
+	}
+
+	if c.NodeTasks != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, reattachErr := c.NodeTasks.ReattachPending(serveCtx, nil, func(out execrt.NodeTaskOutcome) {
+				deliverReattachedNodeTaskOutcome(serveCtx, c, eng, out)
+			})
+			if reattachErr != nil && serveCtx.Err() == nil {
+				logger.Warn(serveCtx, "failed reattaching pending node tasks",
+					zap.String("error", logger.RedactSecrets(reattachErr.Error())),
+				)
+			}
 		}()
 	}
 
@@ -783,4 +800,72 @@ func replyMeta(ev sdk.Event) map[string]string {
 		}
 	}
 	return m
+}
+
+func deliverReattachedNodeTaskOutcome(serveCtx context.Context, c *Container, eng *kernel.Engine, out execrt.NodeTaskOutcome) {
+	if serveCtx.Err() != nil || c == nil || eng == nil {
+		return
+	}
+	chName := strings.TrimSpace(out.Channel)
+	threadID := strings.TrimSpace(out.ThreadID)
+	if chName == "" || threadID == "" {
+		return
+	}
+	host := c.CurrentHost()
+	if host == nil {
+		return
+	}
+	var targetCh sdk.Channel
+	for _, ch := range host.Channels() {
+		if ch != nil && strings.EqualFold(strings.TrimSpace(ch.Name()), chName) {
+			targetCh = ch
+			break
+		}
+	}
+	if targetCh == nil {
+		return
+	}
+	reply := strings.TrimSpace(out.Stdout)
+	if reply == "" {
+		reply = strings.TrimSpace(out.Output)
+	}
+	if out.Status != node.TaskStateSucceeded {
+		errDetail := logger.RedactSecrets(strings.TrimSpace(out.Error))
+		if errDetail == "" {
+			errDetail = logger.RedactSecrets(strings.TrimSpace(out.Stderr))
+		}
+		if errDetail == "" {
+			errDetail = fmt.Sprintf("exit code %d (status=%s)", out.ExitCode, out.Status)
+		}
+		if reply != "" {
+			reply += "\n\nerror: " + errDetail
+		} else {
+			reply = fmt.Sprintf("node task %s failed: %s", out.Handle, errDetail)
+		}
+	}
+	if reply == "" {
+		reply = fmt.Sprintf("node task %s completed.", out.Handle)
+	}
+	replyTimeout := 30 * time.Second
+	if cfg := c.CurrentConfig(); cfg != nil {
+		if d := cfg.EventTimeoutDuration(); d > 0 && d < replyTimeout {
+			replyTimeout = d
+		}
+	}
+	sendCtx, cancel := context.WithTimeout(serveCtx, replyTimeout)
+	defer cancel()
+	ev := sdk.Event{
+		ID:        "node_task:" + out.Handle,
+		RequestID: out.RequestID,
+		Channel:   chName,
+		ActorID:   out.Actor,
+		ThreadID:  threadID,
+	}
+	if sendErr := eng.SendChannelReply(sendCtx, targetCh, ev, reply, nil); sendErr != nil {
+		logger.Warn(sendCtx, "failed delivering reattached node task reply",
+			zap.String("handle", out.Handle),
+			zap.String("channel", chName),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
+	}
 }

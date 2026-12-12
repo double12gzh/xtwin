@@ -834,3 +834,131 @@ func TestCLIExecutorLockdownEnvAllowlistAndBoundaries(t *testing.T) {
 		t.Fatalf("expected ErrSecurityHighRisk for dangerous .git/config inside AllowedRoots, got %v", err)
 	}
 }
+
+type stubNodeTaskRunner struct {
+	mu       sync.Mutex
+	requests []NodeTaskExecutionRequest
+	res      sdk.DispatchResult
+	err      error
+}
+
+func (s *stubNodeTaskRunner) RunDetached(_ context.Context, req NodeTaskExecutionRequest) (sdk.DispatchResult, error) {
+	s.mu.Lock()
+	s.requests = append(s.requests, req)
+	s.mu.Unlock()
+	return s.res, s.err
+}
+
+func TestCLIExecutorNodeTaskRunnerDelegation(t *testing.T) {
+	wsDir := t.TempDir()
+	workerBin := filepath.Join(t.TempDir(), "worker-bin")
+	if err := os.MkdirAll(workerBin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	shimPath := filepath.Join(workerBin, "agent-cli")
+	if err := os.WriteFile(shimPath, []byte("#!/bin/sh\necho shim\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ex := NewCLIExecutor(&config.Config{
+		WorkspaceRoot: wsDir,
+		Executor: config.ExecutorConfig{
+			Type:     "cli",
+			Command:  []string{"agent-cli", "--flag"},
+			NodeHost: "local-node",
+			Timeout:  "12s",
+			Env: map[string]string{
+				"SAFE_VAR": "ok",
+			},
+		},
+	})
+
+	runner := &stubNodeTaskRunner{
+		res: sdk.DispatchResult{
+			Executor:   "cli",
+			AgentName:  "coder",
+			Output:     "delegated output",
+			ExternalID: "ntask_abc",
+		},
+	}
+	ex.SetNodeTaskRunner(runner)
+
+	res, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		RequestID:        "req-node-1",
+		AgentName:        "coder",
+		Channel:          "feishu",
+		ThreadID:         "oc_thread_1",
+		CWD:              wsDir,
+		UntrustedContent: "run remote job",
+		RenderedPrompt:   "fenced-prompt",
+		Metadata: map[string]string{
+			"task_id":                  "T-100",
+			"actor_id":                 "user-42",
+			config.MetaKeyWorkerBinDir: workerBin,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute with NodeTaskRunner failed: %v", err)
+	}
+	if res.Output != "delegated output" || res.ExternalID != "ntask_abc" {
+		t.Fatalf("unexpected DispatchResult: %+v", res)
+	}
+	if len(runner.requests) != 1 {
+		t.Fatalf("expected 1 RunDetached call, got %d", len(runner.requests))
+	}
+	got := runner.requests[0]
+	wantCWD, _ := filepath.EvalSymlinks(wsDir)
+	gotCWD, _ := filepath.EvalSymlinks(got.CWD)
+	if got.NodeName != "local-node" ||
+		got.TaskID != "T-100" ||
+		got.RequestID != "req-node-1" ||
+		got.Actor != "user-42" ||
+		got.AgentName != "coder" ||
+		got.Executor != "cli" ||
+		got.Channel != "feishu" ||
+		got.ThreadID != "oc_thread_1" ||
+		got.Title != "run remote job" ||
+		got.Stdin != "fenced-prompt" ||
+		got.TimeoutSec != 12 ||
+		gotCWD != wantCWD {
+		t.Fatalf("unexpected NodeTaskExecutionRequest: %+v (want CWD=%s)", got, wantCWD)
+	}
+	if !reflect.DeepEqual(got.Command, []string{shimPath, "--flag"}) {
+		t.Fatalf("expected worker-bin resolved command %v, got %v", []string{shimPath, "--flag"}, got.Command)
+	}
+	var hasSafe, hasAgent bool
+	for _, e := range got.Env {
+		if e == "SAFE_VAR=ok" {
+			hasSafe = true
+		}
+		if e == "XTWIN_AGENT=coder" {
+			hasAgent = true
+		}
+	}
+	if !hasSafe || !hasAgent {
+		t.Fatalf("expected lockdown env to include SAFE_VAR and XTWIN_AGENT, got %v", got.Env)
+	}
+
+	// Lockdown failures must reject BEFORE calling NodeTaskRunner.
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "coder",
+		CWD:            filepath.Join(wsDir, "missing-dir"),
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid before RunDetached, got %v", err)
+	}
+	if len(runner.requests) != 1 {
+		t.Fatalf("expected RunDetached not called on lockdown failure, got %d calls", len(runner.requests))
+	}
+
+	// Detached error from NodeTaskRunner must propagate cleanly.
+	detachedErr := errors.New("node task detached")
+	ex.SetNodeTaskRunner(&stubNodeTaskRunner{err: detachedErr})
+	if _, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "coder",
+		CWD:            wsDir,
+		RenderedPrompt: "ping",
+	}); !errors.Is(err, detachedErr) {
+		t.Fatalf("expected detached error propagated, got %v", err)
+	}
+}

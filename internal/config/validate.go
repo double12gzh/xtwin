@@ -168,6 +168,11 @@ func (c *Config) validatePrimaryAndFallbackExecutors() error {
 	if envName := strings.TrimSpace(c.Executor.APIKeyEnv); envName != "" && strings.ContainsAny(envName, " \t\r\n=") {
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.api_key_env %q must be a valid environment variable name", c.Executor.APIKeyEnv))
 	}
+	if nodeHost := strings.TrimSpace(c.Executor.NodeHost); nodeHost != "" {
+		if _, ok := c.RemoteNodes[nodeHost]; !ok {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("executor.node_host %q does not exist in remote_nodes", nodeHost))
+		}
+	}
 	if base := strings.TrimSpace(c.Executor.BaseURL); base != "" && !strings.HasPrefix(base, "${") {
 		if err := validateHTTPBaseURL("executor.base_url", c.Executor.BaseURL); err != nil {
 			return err

@@ -54,6 +54,7 @@ type Container struct {
 	MCP             *mcp.Manager
 	Tools           sdk.ToolProvider
 	Handoffs        *execrt.TaskHandoffToolProvider
+	NodeTasks       *execrt.NodeTaskManager
 	KBVaults        []knowledge.VaultProvider
 	KBRetriever     kernel.KnowledgeRetriever
 	KBPromoter      kernel.KBPromoter
@@ -210,6 +211,18 @@ func Bootstrap(ctx context.Context, opts Options) (*Container, error) {
 	}
 	c.Host = host
 	c.closers = append(c.closers, mountConfiguredAdaptersWithClosers(cfg, st, host, c.SubprocessBudget())...)
+	if len(cfg.RemoteNodes) > 0 {
+		c.NodeTasks = execrt.NewNodeTaskManager(execrt.NodeTaskManagerOptions{
+			Nodes:    cfg.RemoteNodes,
+			Sessions: st,
+			Tasks:    st,
+			Usage:    st,
+			Audit:    st,
+			Budget:   cfg.Budget,
+		})
+		c.closers = append(c.closers, c.NodeTasks)
+		c.wireNodeTaskRunner(cfg, host)
+	}
 
 	success = true
 	return c, nil
@@ -268,6 +281,83 @@ func (c *Container) SubprocessBudget() *execrt.SubprocessBudget {
 // NewSubprocessBudget returns the Container's SubprocessBudget (delegating to SubprocessBudget).
 func (c *Container) NewSubprocessBudget() *execrt.SubprocessBudget {
 	return c.SubprocessBudget()
+}
+
+func (c *Container) wireNodeTaskRunner(cfg *config.Config, host *pluginhost.Host) {
+	if c == nil || c.NodeTasks == nil || cfg == nil || host == nil {
+		return
+	}
+	if strings.TrimSpace(cfg.Executor.NodeHost) == "" {
+		return
+	}
+	if ex, ok := host.ResolveExecutor("cli"); ok {
+		if cliExec, isCLI := ex.(*builtin.CLIExecutor); isCLI {
+			cliExec.SetNodeTaskRunner(&runtimeNodeTaskRunner{mgr: c.NodeTasks})
+		}
+	}
+}
+
+type runtimeNodeTaskRunner struct {
+	mgr *execrt.NodeTaskManager
+}
+
+func (r *runtimeNodeTaskRunner) RunDetached(ctx context.Context, req builtin.NodeTaskExecutionRequest) (sdk.DispatchResult, error) {
+	if r == nil || r.mgr == nil {
+		return sdk.DispatchResult{}, errcode.ErrConfigInvalid.WithMsg("node task manager is not configured")
+	}
+	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
+		return sdk.DispatchResult{}, errcode.ErrConfigInvalid.WithMsg("node task command is required")
+	}
+	envMap := make(map[string]string, len(req.Env))
+	for _, entry := range req.Env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
+			envMap[k] = v
+		}
+	}
+	out, err := r.mgr.StartAndAttach(ctx, execrt.NodeTaskStartRequest{
+		NodeName:  req.NodeName,
+		TaskID:    req.TaskID,
+		RequestID: req.RequestID,
+		Actor:     req.Actor,
+		AgentName: req.AgentName,
+		Executor:  req.Executor,
+		Channel:   req.Channel,
+		ThreadID:  req.ThreadID,
+		Title:     req.Title,
+		Params: node.TaskStartParams{
+			Command:    req.Command[0],
+			Args:       req.Command[1:],
+			CWD:        req.CWD,
+			Stdin:      req.Stdin,
+			Env:        envMap,
+			TimeoutSec: req.TimeoutSec,
+		},
+	})
+	if err != nil {
+		return sdk.DispatchResult{}, err
+	}
+	if out.Status != node.TaskStateSucceeded {
+		detail := logger.RedactSecrets(strings.TrimSpace(out.Error))
+		if detail == "" {
+			detail = logger.RedactSecrets(strings.TrimSpace(out.Stderr))
+		}
+		if detail == "" {
+			detail = fmt.Sprintf("exit code %d (status=%s)", out.ExitCode, out.Status)
+		}
+		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("node task %q on %q failed: %s", out.Handle, out.NodeName, detail))
+	}
+	output := strings.TrimSpace(out.Stdout)
+	if output == "" {
+		output = strings.TrimSpace(out.Output)
+	}
+	return sdk.DispatchResult{
+		Executor:   req.Executor,
+		AgentName:  req.AgentName,
+		Output:     output,
+		ExternalID: out.Handle,
+		Usage:      out.Usage,
+		DurationMS: out.DurationMS,
+	}, nil
 }
 
 // NewEngine constructs a microkernel Engine wired with knowledge hooks, handoff wakeups,

@@ -62,6 +62,7 @@ type ExecutorConfig struct {
 	BaseURL                   string                   `json:"base_url,omitempty" yaml:"base_url,omitempty"`
 	APIKeyEnv                 string                   `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
 	Command                   []string                 `json:"command,omitempty" yaml:"command,omitempty"`
+	NodeHost                  string                   `json:"node_host,omitempty" yaml:"node_host,omitempty"`
 	Timeout                   string                   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	RenderMode                string                   `json:"render_mode,omitempty" yaml:"render_mode,omitempty"`
 	Stream                    *bool                    `json:"stream,omitempty" yaml:"stream,omitempty"`

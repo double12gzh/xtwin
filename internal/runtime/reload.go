@@ -224,6 +224,7 @@ func (c *Container) Reload(ctx context.Context) (ReloadResult, error) {
 
 	preserved := collectPreservedServeableChannels(oldHost)
 	newClosers := mountConfiguredAdaptersWithPreserved(newCfg, c.Store, newHost, preserved, c.SubprocessBudget())
+	c.wireNodeTaskRunner(newCfg, newHost)
 	preservedCount := preserveCustomServeableChannels(oldHost, newHost, preserved)
 
 	if err := intake.ValidateRouterConfig(newCfg, newHost); err != nil {
