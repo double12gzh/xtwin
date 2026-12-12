@@ -750,6 +750,12 @@ func (o OutboxConfig) DeferredTTLDuration() time.Duration {
 	return ParseDurationOr(o.DeferredTTL, 24*time.Hour)
 }
 
+// SecurityConfig configures load-time plugin/skill verification and security gating.
+type SecurityConfig struct {
+	EnforceOnLoad bool   `json:"enforce_on_load,omitempty" yaml:"enforce_on_load,omitempty"`
+	LockfilePath  string `json:"lockfile_path,omitempty" yaml:"lockfile_path,omitempty"`
+}
+
 // Config is the resolved runtime configuration for an XTwin workspace.
 type Config struct {
 	Version       string                      `json:"version" yaml:"version"`
@@ -770,6 +776,7 @@ type Config struct {
 	Vision        VisionConfig                `json:"vision,omitempty" yaml:"vision,omitempty"`
 	Outbox        OutboxConfig                `json:"outbox,omitempty" yaml:"outbox,omitempty"`
 	Knowledge     KnowledgeConfig             `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
+	Security      SecurityConfig              `json:"security,omitempty" yaml:"security,omitempty"`
 	Web           WebConfig                   `json:"web,omitempty" yaml:"web,omitempty"`
 	Budget        BudgetConfig                `json:"budget,omitempty" yaml:"budget,omitempty"`
 	Repos         map[string]RepoConfig       `json:"repos,omitempty" yaml:"repos,omitempty"`

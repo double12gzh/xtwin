@@ -370,7 +370,7 @@ func (j *ScheduledActionsJob) resolvePostCheckHook(ctx context.Context) (HookEva
 
 	if !loaded {
 		if j.cfg != nil && (len(j.cfg.Plugins) > 0 || strings.TrimSpace(j.cfg.Workspace.PluginsDir) != "") {
-			host, err := pluginhost.Load(j.cfg, sdk.DefaultRegistry())
+			host, err := pluginhost.LoadWithContext(ctx, j.cfg, sdk.DefaultRegistry())
 			if err != nil {
 				logger.Warn(ctx, "failed loading workspace plugins for post_check hooks",
 					zap.String("error", logger.RedactSecrets(err.Error())),

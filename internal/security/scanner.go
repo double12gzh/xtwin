@@ -110,6 +110,14 @@ type ScanOptions struct {
 	LLM     LLMReviewOptions
 }
 
+// LoadGateResult summarizes a fast Stage 1+2 static security gate check executed during plugin loading.
+type LoadGateResult struct {
+	Allowed     bool      `json:"allowed"`
+	Report      Report    `json:"report"`
+	Redlines    []Finding `json:"redlines,omitempty"`
+	BlockReason string    `json:"block_reason,omitempty"`
+}
+
 const (
 	maxScanFileBytes  = 512 * 1024
 	binaryProbeBytes  = 8 * 1024
@@ -409,6 +417,61 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 	return report, nil
 }
 
+// EvaluateLoadGate executes a lightweight 0-LLM static security check (Stage 1 + Stage 2)
+// against targetPath and rejects redline or high-risk payloads with actionable remediation hints.
+func EvaluateLoadGate(ctx context.Context, targetPath string) (LoadGateResult, error) {
+	report, err := Scan(ctx, targetPath, ScanOptions{WithLLM: false})
+	if err != nil {
+		return LoadGateResult{}, err
+	}
+	var redlines []Finding
+	for _, f := range report.Findings {
+		if f.Redline {
+			redlines = append(redlines, f)
+		}
+	}
+	if report.Verdict == VerdictHighRisk || len(redlines) > 0 {
+		reason := formatLoadGateBlockReason(targetPath, report, redlines)
+		gateErr := errcode.ErrSecurityHighRisk.
+			WithMsg(reason).
+			WithHint(fmt.Sprintf("inspect with 'xtwin security scan %s', remediate redline findings, and re-lock via 'xtwin plugin lock'", targetPath))
+		return LoadGateResult{
+			Allowed:     false,
+			Report:      report,
+			Redlines:    redlines,
+			BlockReason: reason,
+		}, gateErr
+	}
+	return LoadGateResult{
+		Allowed: true,
+		Report:  report,
+	}, nil
+}
+
+func formatLoadGateBlockReason(targetPath string, report Report, redlines []Finding) string {
+	if len(redlines) == 0 {
+		return fmt.Sprintf("load-time security gate blocked %s (verdict=%s, risk_score=%d)", targetPath, report.Verdict, report.RiskScore)
+	}
+	limit := len(redlines)
+	if limit > 3 {
+		limit = 3
+	}
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		f := redlines[i]
+		loc := f.File
+		if f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+		}
+		parts = append(parts, fmt.Sprintf("%s@%s", f.RuleID, loc))
+	}
+	extra := ""
+	if len(redlines) > limit {
+		extra = fmt.Sprintf(" (+%d more)", len(redlines)-limit)
+	}
+	return fmt.Sprintf("load-time security gate detected redline violation(s) in %s: %s%s", targetPath, strings.Join(parts, ", "), extra)
+}
+
 func scanContent(relPath string, role FileRole, content string) []Finding {
 	var hits []Finding
 	lines := strings.Split(content, "\n")
@@ -631,7 +694,7 @@ func shouldSkipDir(name string) bool {
 
 func isVCSOrCacheDir(name string) bool {
 	switch name {
-	case ".git", ".worktrees", "__pycache__":
+	case ".git", ".worktrees", "__pycache__", ".plugin-snapshots":
 		return true
 	default:
 		return false

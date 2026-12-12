@@ -93,7 +93,7 @@ func (a *app) newRouteCmd() *cobra.Command {
 			// Zero-side-effect router setup: do NOT open workspace store or write DirectoryCache files.
 			cfgCopy := *cfg
 			cfgCopy.Workspace.DataDir = ""
-			host, err := pluginhost.Load(&cfgCopy, nil)
+			host, err := pluginhost.LoadWithContext(ctx, &cfgCopy, nil)
 			if err != nil {
 				return err
 			}

@@ -95,6 +95,12 @@ func (a *app) newPluginCmd() *cobra.Command {
 		},
 	})
 
+	pluginCmd.AddCommand(
+		a.newPluginLockCmd(),
+		a.newPluginVerifyCmd(),
+		a.newPluginRollbackCmd(),
+	)
+
 	return pluginCmd
 }
 

@@ -8,10 +8,12 @@ import (
 	"sort"
 	"strings"
 
+	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -24,6 +26,8 @@ type PluginInfo struct {
 	Description string              `json:"description,omitempty"`
 	Source      string              `json:"source"`
 	Hooks       []sdk.HookStage     `json:"hooks,omitempty"`
+	SHA256      string              `json:"sha256,omitempty"`
+	AuditStatus string              `json:"audit_status,omitempty"`
 }
 
 // Host manages unified discovery, invocation, and health probing across L1, L2, and L3 plugins.
@@ -39,6 +43,15 @@ type Host struct {
 
 // Load discovers workspace manifests (L1/L2), mounts config inline plugins, and merges L3 SDK registrations.
 func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Host, error) {
+	return LoadWithContext(context.Background(), cfg, reg, builtins...)
+}
+
+// LoadWithContext discovers workspace manifests (L1/L2), enforces optional lockfile/load gates using ctx,
+// mounts config inline plugins, and merges L3 SDK registrations.
+func LoadWithContext(ctx context.Context, cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Host, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
 	h := &Host{
 		executors: make(map[string]sdk.Executor),
 		channels:  make(map[string]sdk.Channel),
@@ -79,23 +92,44 @@ func Load(cfg *config.Config, reg *sdk.Registry, builtins ...sdk.Executor) (*Hos
 	}
 
 	// 3. Discover L1/L2 manifests in workspace plugins directory + inline config.yaml entries.
-	manifests, err := discoverManifests(cfg.Workspace.PluginsDir)
+	manifests, err := DiscoverManifests(cfg)
 	if err != nil {
 		return nil, err
 	}
-	for _, inline := range cfg.Plugins {
-		if inline.SourcePath == "" {
-			inline.SourcePath = cfg.ConfigPath
+
+	// 4. Read optional plugins.lock.json and enforce load-time security gate when enabled.
+	lockPath := ResolveLockfilePathForRead(cfg)
+	lf, lockExists, lockErr := ReadLockfile(lockPath)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	if cfg.Security.EnforceOnLoad {
+		if gateErr := enforceLoadSecurityGate(ctx, cfg, manifests, lf, lockExists); gateErr != nil {
+			return nil, gateErr
 		}
-		manifests = append(manifests, inline)
+	} else if lockExists {
+		violations, _, inspectErr := inspectPluginsAgainstLockfile(ctx, cfg, manifests, lf, true)
+		if inspectErr == nil && len(violations) > 0 {
+			logger.Warn(ctx, "plugin lockfile drift detected while security.enforce_on_load is disabled",
+				zap.String("lockfile", lockPath),
+				zap.Int("violation_count", len(violations)),
+				zap.String("first_plugin", violations[0].Plugin),
+				zap.String("first_reason", violations[0].Reason),
+			)
+		}
 	}
 
-	wsRoot := ""
-	if cfg != nil {
-		wsRoot = cfg.WorkspaceRoot
-	}
+	wsRoot := cfg.WorkspaceRoot
 	for _, m := range manifests {
-		if err := h.mountManifest(m, wsRoot); err != nil {
+		name := strings.ToLower(strings.TrimSpace(m.Name))
+		var lockedMeta *LockedPlugin
+		if lockExists {
+			if lp, ok := lf.Plugins[name]; ok {
+				cp := lp
+				lockedMeta = &cp
+			}
+		}
+		if err := h.mountManifest(m, wsRoot, lockedMeta); err != nil {
 			return nil, err
 		}
 	}
@@ -144,7 +178,7 @@ func discoverManifests(pluginsDir string) ([]sdk.PluginManifest, error) {
 	return manifests, nil
 }
 
-func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
+func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string, locked *LockedPlugin) error {
 	name := strings.ToLower(strings.TrimSpace(m.Name))
 	if name == "" {
 		return errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("plugin manifest %s missing name", m.SourcePath))
@@ -154,12 +188,20 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 		m.Version = "0.0.0"
 	}
 
+	var lockedSHA, lockedAudit string
+	if locked != nil {
+		lockedSHA = locked.SHA256
+		lockedAudit = locked.AuditStatus
+	}
+
 	switch m.Transport {
 	case sdk.TransportDeclarative, "":
 		pack, err := loadDeclarativePack(m, wsRoot)
 		if err != nil {
 			return err
 		}
+		pack.SHA256 = lockedSHA
+		pack.AuditStatus = lockedAudit
 		h.packs = append(h.packs, pack)
 		kind := m.Kind
 		if kind == "" {
@@ -172,6 +214,8 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 			Transport:   sdk.TransportDeclarative,
 			Description: m.Description,
 			Source:      m.SourcePath,
+			SHA256:      lockedSHA,
+			AuditStatus: lockedAudit,
 		})
 		return nil
 
@@ -193,6 +237,8 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 			Description: m.Description,
 			Source:      m.SourcePath,
 			Hooks:       m.Hooks,
+			SHA256:      lockedSHA,
+			AuditStatus: lockedAudit,
 		})
 		return nil
 
@@ -214,6 +260,8 @@ func (h *Host) mountManifest(m sdk.PluginManifest, wsRoot string) error {
 			Description: m.Description,
 			Source:      m.SourcePath,
 			Hooks:       m.Hooks,
+			SHA256:      lockedSHA,
+			AuditStatus: lockedAudit,
 		})
 		return nil
 

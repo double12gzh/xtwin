@@ -154,6 +154,10 @@ func applyDefaults(cfg *Config) {
 		cfg.Web.ExpectedHosts = cleaned
 	}
 
+	if strings.TrimSpace(cfg.Security.LockfilePath) != "" {
+		cfg.Security.LockfilePath = resolveRelPath(cfg.WorkspaceRoot, cfg.Security.LockfilePath, "")
+	}
+
 	applyReliabilityAndKnowledgeDefaults(cfg)
 }
 

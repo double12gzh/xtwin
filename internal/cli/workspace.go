@@ -113,7 +113,7 @@ func (a *app) newWorkspaceCmd() *cobra.Command {
 			}
 			_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
 
-			report := verifyWorkspace(cfg, verifyMaxChars)
+			report := verifyWorkspaceWithContext(ctx, cfg, verifyMaxChars)
 			if !report.OK {
 				return emitWorkspaceVerifyFailure(ctx, report)
 			}

@@ -354,7 +354,7 @@ func (a *app) loadRuntimeWithConsole(ctx context.Context, consoleLogs bool) (*ru
 		toolProvider = mcp.NewCompositeToolProvider(toolProviders...)
 	}
 
-	host, err := pluginhost.Load(cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, toolProvider)...)
+	host, err := pluginhost.LoadWithContext(ctx, cfg, sdk.DefaultRegistry(), builtin.DefaultExecutorsWithTools(cfg, toolProvider)...)
 	if err != nil {
 		_ = toolProvider.Close()
 		_ = st.Close()

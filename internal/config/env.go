@@ -68,6 +68,11 @@ func applyEnvOverrides(cfg *Config) {
 	if storeDriver := strings.TrimSpace(os.Getenv("XTWIN_STORE_DRIVER")); storeDriver != "" {
 		cfg.Store.Driver = strings.ToLower(storeDriver)
 	}
+	if rawEnforce := strings.TrimSpace(os.Getenv("XTWIN_SECURITY_ENFORCE_ON_LOAD")); rawEnforce != "" {
+		if b, err := strconv.ParseBool(rawEnforce); err == nil {
+			cfg.Security.EnforceOnLoad = b
+		}
+	}
 	if cfg.Channels.Feishu != nil {
 		if v := strings.TrimSpace(os.Getenv("FEISHU_APP_ID")); v != "" {
 			cfg.Channels.Feishu.AppID = v

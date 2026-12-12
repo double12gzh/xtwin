@@ -980,3 +980,54 @@ func TestAdmissionThreadBatchConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrConfigInvalid for negative thread_batch_max_messages, got %v", err)
 	}
 }
+
+func TestSecurityConfigDefaultsAndEnvOverride(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+security:
+  enforce_on_load: true
+  lockfile_path: ./custom.lock.json
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !cfg.Security.EnforceOnLoad {
+		t.Fatal("expected security.enforce_on_load=true")
+	}
+	wantLock := filepath.Join(ws, "custom.lock.json")
+	if cfg.Security.LockfilePath != wantLock {
+		t.Fatalf("expected lockfile_path %q, got %q", wantLock, cfg.Security.LockfilePath)
+	}
+
+	// Default solo config leaves enforce_on_load=false unless env overrides it.
+	ws2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws2, "config.yaml"), []byte("version: \"1\"\npreset: solo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load(ws2, "")
+	if err != nil {
+		t.Fatalf("Load default failed: %v", err)
+	}
+	if cfg2.Security.EnforceOnLoad {
+		t.Fatal("expected default security.enforce_on_load=false")
+	}
+
+	t.Setenv("XTWIN_SECURITY_ENFORCE_ON_LOAD", "true")
+	cfg3, err := Load(ws2, "")
+	if err != nil {
+		t.Fatalf("Load with env override failed: %v", err)
+	}
+	if !cfg3.Security.EnforceOnLoad {
+		t.Fatal("expected XTWIN_SECURITY_ENFORCE_ON_LOAD=true to enable enforce_on_load")
+	}
+}
