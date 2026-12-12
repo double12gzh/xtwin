@@ -268,6 +268,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeFail(ctx, w, httpStatusForError(err), err)
 		return
 	}
+	if res.Attention == nil && res.Dispatch != nil && res.Dispatch.Attention != nil {
+		res.Attention = res.Dispatch.Attention.Normalize()
+	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{"result": res})
 }
 
@@ -470,5 +473,212 @@ func (s *Server) handleTasksList(w http.ResponseWriter, r *http.Request) {
 		"status": outStatus,
 		"count":  len(items),
 		"items":  items,
+	})
+}
+
+type attentionItem struct {
+	ID        string               `json:"id"`
+	Category  string               `json:"category"`
+	Priority  int                  `json:"priority"`
+	Status    string               `json:"status"`
+	Title     string               `json:"title"`
+	AgentName string               `json:"agent_name,omitempty"`
+	Channel   string               `json:"channel,omitempty"`
+	WhyRef    string               `json:"why_ref,omitempty"`
+	CreatedAt string               `json:"created_at,omitempty"`
+	Attention *sdk.Attention       `json:"attention,omitempty"`
+	Approval  *store.Approval      `json:"approval,omitempty"`
+	Effect    *store.Effect        `json:"effect,omitempty"`
+	Deferred  *store.DeferredEvent `json:"deferred,omitempty"`
+	Task      *store.Task          `json:"task,omitempty"`
+}
+
+func (s *Server) handleAttentionList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
+
+	uncertainAprs, err := s.opts.Store.ListApprovals(ctx, store.ApprovalUncertain, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	pendingAprs, err := s.opts.Store.ListApprovals(ctx, store.ApprovalPending, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	effects, err := s.opts.Store.ListEffects(ctx, store.EffectFilterUncertain, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	deadDeferred, err := s.opts.Store.ListDeadLetterDeferredEvents(ctx, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	pendingDeferred, err := s.opts.Store.ListPendingDeferredEvents(ctx, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	tasks, err := s.opts.Store.ListTasks(ctx, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+	failedActions, err := s.opts.Store.ListScheduledActions(ctx, store.ScheduledActionStatusFailed, limit)
+	if err != nil {
+		writeFail(ctx, w, httpStatusForError(err), err)
+		return
+	}
+
+	items := make([]attentionItem, 0, len(uncertainAprs)+len(pendingAprs)+len(effects)+len(deadDeferred)+len(pendingDeferred))
+	appendApproval := func(apr store.Approval) {
+		confirmURL := ""
+		if s.opts.Engine != nil {
+			confirmURL = s.opts.Engine.MintActionConfirmURL(apr)
+		}
+		aprCopy := apr
+		items = append(items, attentionItem{
+			ID:        apr.ID,
+			Category:  "approval",
+			Priority:  1,
+			Status:    apr.Status,
+			Title:     apr.Subject,
+			AgentName: apr.TargetAgent,
+			Channel:   apr.Channel,
+			WhyRef:    apr.ID,
+			CreatedAt: apr.CreatedAt,
+			Attention: kernel.AttentionFromApproval(apr, confirmURL),
+			Approval:  &aprCopy,
+		})
+	}
+	for _, apr := range uncertainAprs {
+		appendApproval(apr)
+	}
+	for _, apr := range pendingAprs {
+		appendApproval(apr)
+	}
+
+	for _, eff := range effects {
+		effCopy := eff
+		items = append(items, attentionItem{
+			ID:        eff.ID,
+			Category:  "effect",
+			Priority:  2,
+			Status:    eff.Status,
+			Title:     eff.EffectKind,
+			WhyRef:    eff.ID,
+			CreatedAt: eff.UpdatedAt,
+			Attention: &sdk.Attention{
+				Kind:     sdk.AttentionKindBlocker,
+				Question: fmt.Sprintf("Reconcile uncertain outbox effect %s?", eff.ID),
+				Detail:   fmt.Sprintf("kind=%s status=%s attempts=%d/%d", eff.EffectKind, eff.Status, eff.AttemptCount, eff.MaxAttempts),
+				Options:  []string{"succeeded", "dropped"},
+				Urgency:  "high",
+				RefID:    eff.ID,
+			},
+			Effect: &effCopy,
+		})
+	}
+
+	appendDeferred := func(df store.DeferredEvent, priority int, urgency string) {
+		dfCopy := df
+		whyRef := df.ExternalEventID
+		if strings.TrimSpace(whyRef) == "" {
+			whyRef = df.ID
+		}
+		items = append(items, attentionItem{
+			ID:        df.ID,
+			Category:  "deferred",
+			Priority:  priority,
+			Status:    df.Status,
+			Title:     fmt.Sprintf("%s · %s", df.Source, df.ExternalEventID),
+			Channel:   df.Source,
+			WhyRef:    whyRef,
+			CreatedAt: df.CreatedAt,
+			Attention: &sdk.Attention{
+				Kind:     sdk.AttentionKindConfirm,
+				Question: fmt.Sprintf("Replay deferred event %s?", df.ID),
+				Detail:   df.DeferReason,
+				Urgency:  urgency,
+				RefID:    df.ID,
+			},
+			Deferred: &dfCopy,
+		})
+	}
+	for _, df := range deadDeferred {
+		appendDeferred(df, 2, "high")
+	}
+	for _, df := range pendingDeferred {
+		appendDeferred(df, 3, "normal")
+	}
+
+	taskAttentionCount := 0
+	for _, t := range tasks {
+		st := strings.ToLower(strings.TrimSpace(t.Status))
+		switch st {
+		case "blocked", "pending_approval", "awaiting_answer", "failed", "needs_attention":
+		default:
+			continue
+		}
+		taskAttentionCount++
+		tCopy := t
+		items = append(items, attentionItem{
+			ID:        t.ID,
+			Category:  "task",
+			Priority:  3,
+			Status:    t.Status,
+			Title:     t.Title,
+			AgentName: t.AgentName,
+			Channel:   t.Channel,
+			WhyRef:    t.ID,
+			CreatedAt: t.UpdatedAt,
+			Attention: &sdk.Attention{
+				Kind:     sdk.AttentionKindQuestion,
+				Question: fmt.Sprintf("Task %s requires attention (%s)", t.ID, t.Status),
+				Detail:   t.Title,
+				Urgency:  "normal",
+				RefID:    t.ID,
+			},
+			Task: &tCopy,
+		})
+	}
+
+	for _, sa := range failedActions {
+		items = append(items, attentionItem{
+			ID:        sa.ID,
+			Category:  "scheduled_action",
+			Priority:  4,
+			Status:    sa.Status,
+			Title:     guard.TruncateRunes(sa.Prompt, 120),
+			AgentName: sa.TargetAgent,
+			Channel:   sa.Channel,
+			WhyRef:    sa.ID,
+			CreatedAt: sa.UpdatedAt,
+			Attention: &sdk.Attention{
+				Kind:     sdk.AttentionKindBlocker,
+				Question: fmt.Sprintf("Scheduled action %s failed", sa.ID),
+				Detail:   guard.TruncateRunes(sa.Prompt, 240),
+				Urgency:  "normal",
+				RefID:    sa.ID,
+			},
+		})
+	}
+
+	approvalCount := len(uncertainAprs) + len(pendingAprs)
+	deferredCount := len(deadDeferred) + len(pendingDeferred)
+	writeJSON(ctx, w, http.StatusOK, map[string]any{
+		"count": len(items),
+		"counts": map[string]int{
+			"total":             len(items),
+			"approvals":         approvalCount,
+			"uncertain_effects": len(effects),
+			"deferred":          deferredCount,
+			"tasks":             taskAttentionCount,
+			"scheduled_failed":  len(failedActions),
+		},
+		"items": items,
 	})
 }

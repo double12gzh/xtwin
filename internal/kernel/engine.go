@@ -61,6 +61,7 @@ type HandleResult struct {
 	Reply               string              `json:"reply"`
 	SuppressSourceReply bool                `json:"suppress_source_reply,omitempty"`
 	Dispatch            *sdk.DispatchResult `json:"dispatch,omitempty"`
+	Attention           *sdk.Attention      `json:"attention,omitempty"`
 	GateState           *store.GateState    `json:"gate_state,omitempty"`
 	Approval            *store.Approval     `json:"approval,omitempty"`
 	MenuCard            *MenuCardView       `json:"menu_card,omitempty"`

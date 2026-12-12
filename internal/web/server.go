@@ -55,6 +55,7 @@ const (
 	routeV1Deferred         = "/api/v1/deferred"
 	routeV1ScheduledActions = "/api/v1/scheduled-actions"
 	routeV1Tasks            = "/api/v1/tasks"
+	routeV1Attention        = "/api/v1/attention"
 	routeV1KBSearch         = "/api/v1/kb/search"
 	routeV1KBSync           = "/api/v1/kb/sync"
 	routeV1KBLint           = "/api/v1/kb/lint"
@@ -322,6 +323,7 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET "+routeV1ScheduledActions, s.handleScheduledActionsList)
 	apiMux.HandleFunc("POST /api/v1/scheduled-actions/{id}/cancel", s.handleScheduledActionCancel)
 	apiMux.HandleFunc("GET "+routeV1Tasks, s.handleTasksList)
+	apiMux.HandleFunc("GET "+routeV1Attention, s.handleAttentionList)
 	apiMux.HandleFunc("POST "+routeV1KBSearch, s.handleKBSearch)
 	apiMux.HandleFunc("POST "+routeV1KBSync, s.handleKBSync)
 	apiMux.HandleFunc("GET "+routeV1KBLint, s.handleKBLint)

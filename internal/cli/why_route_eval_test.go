@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -186,5 +187,170 @@ executor:
 		if !strings.Contains(whyOut, task.ID) || !strings.Contains(whyOut, apr.ID) || !strings.Contains(whyOut, eff.ID) || !strings.Contains(whyOut, `"timeline"`) {
 			t.Fatalf("xtwin why %s missing correlated causal entities:\n%s", ref, whyOut)
 		}
+	}
+}
+
+func TestCLIRouteEvalCaptureRoundTripAndRedaction(t *testing.T) {
+	ctx := context.Background()
+	ws := filepath.Join(t.TempDir(), "capture-eval-ws")
+	if _, err := runCLIForTest(t, "init", "--preset", "solo", "--dir", ws); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+
+	cfgYAML := `version: "1"
+preset: solo
+workspace:
+  name: capture-eval-ws
+  task_id_prefix: T
+  data_dir: data
+  log_dir: logs
+  plugins_dir: plugins
+identity:
+  display_name: XTwin
+  reply_prefix: "[XTwin]"
+gate:
+  mode: AUTO
+  owner_ids:
+    - ops-owner
+roles:
+  default: assistant
+agents:
+  assistant:
+    route_prefix: /ask
+    soul_file: agents/assistant/SOUL.md
+  ops-bot:
+    route_prefix: /ops
+    admission_mode: observe
+admission:
+  enabled: true
+  filter_pure_ack: true
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &app{workspaceDir: ws}
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed: (1) observe_shadow audit + deferred event carrying secrets & PII,
+	//       (2) rejected approval (human override -> ignore),
+	//       (3) approved approval + route_override audit.
+	shadowReqCtx := logger.WithRequestID(ctx, "req-shadow-cap-1")
+	if _, _, err := deps.store.EnqueueDeferredEvent(
+		shadowReqCtx,
+		"feishu",
+		"ev-shadow-1",
+		`{"id":"ev-shadow-1","request_id":"req-shadow-cap-1","channel":"feishu","thread_id":"oc_secret_thread_1","actor_id":"ou_alice_99","text":"/ops check https://svc.local/cb?token=secret123 user=alice@example.com sk-1234567890abcdefghij","metadata":{"chat_type":"group"}}`,
+		"transient",
+		time.Hour,
+		50,
+	); err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	if err := deps.store.RecordAudit(shadowReqCtx, store.AuditEntry{
+		Actor:   "ou_alice_99",
+		Action:  "event.observe_shadow",
+		Target:  "ops-bot",
+		Status:  "observe_shadow",
+		Summary: "agent=ops-bot channel=feishu reason=admission_mode_observe matched_rule=agent.admission_mode=observe",
+	}); err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+
+	rejReqCtx := logger.WithRequestID(ctx, "req-rej-cap-2")
+	rejApr, err := deps.store.CreateApproval(rejReqCtx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "assistant",
+		Subject:     "Ignore chatter",
+		Channel:     "feishu",
+		ThreadID:    "oc_group_2",
+		PayloadJSON: `{"original_text":"收到谢谢","metadata":{"chat_type":"group","actor_id":"ou_bob_2"}}`,
+		RequestID:   "req-rej-cap-2",
+	})
+	if err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	if _, _, err := deps.store.TransitionApproval(rejReqCtx, rejApr.ID, store.ApprovalRejected, "ops-owner"); err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+
+	appReqCtx := logger.WithRequestID(ctx, "req-app-cap-3")
+	appApr, err := deps.store.CreateApproval(appReqCtx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "assistant",
+		Subject:     "Summarize status",
+		Channel:     "feishu",
+		ThreadID:    "oc_group_3",
+		PayloadJSON: `{"original_text":"/ask summarize health","metadata":{"chat_type":"group","actor_id":"ou_carol_3"}}`,
+		RequestID:   "req-app-cap-3",
+	})
+	if err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	if _, _, err := deps.store.TransitionApproval(appReqCtx, appApr.ID, store.ApprovalApproved, "ops-owner"); err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	if err := deps.store.RecordAudit(appReqCtx, store.AuditEntry{
+		Actor:   "ou_carol_3",
+		Action:  "event.route_override",
+		Target:  "assistant",
+		Status:  "ok",
+		Summary: `before_route hook overrode agent from "ops-bot" to "assistant"`,
+	}); err != nil {
+		deps.close()
+		t.Fatal(err)
+	}
+	deps.close()
+
+	// 1. Capture golden JSON fixture via `xtwin route eval capture --out ...`.
+	goldenPath := filepath.Join(ws, "golden.json")
+	capOut, err := runCLIForTest(t, "route", "eval", "capture", "--workspace", ws, "--out", goldenPath)
+	if err != nil {
+		t.Fatalf("route eval capture failed: %v\nout=%s", err, capOut)
+	}
+	rawGolden, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("read golden fixture failed: %v", err)
+	}
+	goldenStr := string(rawGolden)
+	for _, forbidden := range []string{"sk-1234567890abcdefghij", "alice@example.com", "token=secret123", "ou_alice_99", "oc_secret_thread_1"} {
+		if strings.Contains(goldenStr, forbidden) {
+			t.Fatalf("captured golden fixture leaked unredacted secret/PII %q:\n%s", forbidden, goldenStr)
+		}
+	}
+	if !strings.Contains(goldenStr, "[redacted-email]") || !strings.Contains(goldenStr, "?[redacted]") {
+		t.Fatalf("expected email and URL query redaction markers in golden fixture:\n%s", goldenStr)
+	}
+
+	// 2. Round-trip: run `xtwin route eval` directly against the captured golden fixture!
+	evalOut, err := runCLIForTest(t, "route", "eval", "--workspace", ws, "--cases", goldenPath)
+	if err != nil {
+		t.Fatalf("round-trip route eval failed: %v\nout=%s", err, evalOut)
+	}
+	var evalRes struct {
+		OK       bool    `json:"ok"`
+		Total    int     `json:"total"`
+		Passed   int     `json:"passed"`
+		PassRate float64 `json:"pass_rate"`
+	}
+	if err := json.Unmarshal([]byte(evalOut), &evalRes); err != nil || !evalRes.OK || evalRes.Total < 3 || evalRes.PassRate != 1.0 {
+		t.Fatalf("expected round-trip route eval pass_rate=1.0 with >=3 cases, got %+v err=%v\nout=%s", evalRes, err, evalOut)
+	}
+
+	// 3. Causal-trace capture (`--ref <approval_id>`) exports correlated sample.
+	traceOut, err := runCLIForTest(t, "route", "eval", "capture", "--workspace", ws, "--source", "trace", "--ref", appApr.ID)
+	if err != nil || !strings.Contains(traceOut, `"count": 1`) {
+		t.Fatalf("expected causal trace capture for %s to return 1 case, got err=%v\n%s", appApr.ID, err, traceOut)
 	}
 }

@@ -2,7 +2,10 @@
 // compile-time extension registry for XTwin.
 package sdk
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // HealthState classifies the operational state of a component or plugin.
 type HealthState string
@@ -223,6 +226,56 @@ func (c ExecutorCapabilities) EnabledNames() []string {
 	return names
 }
 
+// AttentionPromptKind constants classify structured human-attention prompts.
+const (
+	AttentionKindQuestion = "question"
+	AttentionKindApproval = "approval"
+	AttentionKindConfirm  = "confirm"
+	AttentionKindInput    = "input"
+	AttentionKindBlocker  = "blocker"
+)
+
+// Attention describes an optional structured human-in-the-loop prompt emitted
+// by an Executor or task when one concrete decision or clarification is needed.
+type Attention struct {
+	Kind      string   `json:"kind,omitempty"`       // question | approval | confirm | input | blocker
+	Question  string   `json:"question"`             // single concrete question for the operator
+	Detail    string   `json:"detail,omitempty"`     // concise context or rationale
+	Options   []string `json:"options,omitempty"`    // optional discrete choices
+	Default   string   `json:"default,omitempty"`    // optional recommended/default choice
+	Urgency   string   `json:"urgency,omitempty"`    // low | normal | high
+	ActionURL string   `json:"action_url,omitempty"` // optional deep link / confirm URL
+	RefID     string   `json:"ref_id,omitempty"`     // optional correlated task/approval/effect ID
+}
+
+// Normalize returns a trimmed copy of a, or nil when no meaningful prompt fields are set.
+func (a *Attention) Normalize() *Attention {
+	if a == nil {
+		return nil
+	}
+	out := Attention{
+		Kind:      strings.TrimSpace(a.Kind),
+		Question:  strings.TrimSpace(a.Question),
+		Detail:    strings.TrimSpace(a.Detail),
+		Default:   strings.TrimSpace(a.Default),
+		Urgency:   strings.TrimSpace(a.Urgency),
+		ActionURL: strings.TrimSpace(a.ActionURL),
+		RefID:     strings.TrimSpace(a.RefID),
+	}
+	for _, raw := range a.Options {
+		if opt := strings.TrimSpace(raw); opt != "" {
+			out.Options = append(out.Options, opt)
+		}
+	}
+	if out.Question == "" && out.Detail == "" && len(out.Options) == 0 {
+		return nil
+	}
+	if out.Kind == "" {
+		out.Kind = AttentionKindQuestion
+	}
+	return &out
+}
+
 // DispatchResult is returned by an Executor after handling a DispatchRequest.
 type DispatchResult struct {
 	Executor     string            `json:"executor"`
@@ -230,6 +283,7 @@ type DispatchResult struct {
 	Output       string            `json:"output"`
 	ExternalID   string            `json:"external_id,omitempty"`
 	AsyncPending bool              `json:"async_pending,omitempty"`
+	Attention    *Attention        `json:"attention,omitempty"`
 	Metadata     map[string]string `json:"metadata,omitempty"`
 	Usage        *UsageMetrics     `json:"usage,omitempty"`
 	DurationMS   int64             `json:"duration_ms"`
@@ -356,6 +410,7 @@ type ApprovalCard struct {
 	Summary    string            `json:"summary,omitempty"`
 	Question   string            `json:"question,omitempty"`
 	Options    []string          `json:"options,omitempty"`
+	Attention  *Attention        `json:"attention,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 }
 

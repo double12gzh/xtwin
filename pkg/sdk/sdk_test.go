@@ -181,6 +181,12 @@ func TestSessionOrchestratorAndAsyncDispatchContract(t *testing.T) {
 		Output:       "dispatched",
 		ExternalID:   "EXT-1",
 		AsyncPending: true,
+		Attention: &Attention{
+			Kind:     AttentionKindQuestion,
+			Question: "Which namespace should be inspected?",
+			Options:  []string{"prod-a", "prod-b"},
+			Default:  "prod-a",
+		},
 	}
 	rawAsync, err := json.Marshal(wantDisp)
 	if err != nil {

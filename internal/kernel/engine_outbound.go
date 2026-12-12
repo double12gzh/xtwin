@@ -121,6 +121,7 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			Summary:    guard.TruncateRunes(summary, 400),
 			Question:   payload.Question,
 			Options:    payload.Options,
+			Attention:  AttentionFromApproval(apr, confirmURL),
 			Metadata:   metaArg,
 		})
 		if err != nil {

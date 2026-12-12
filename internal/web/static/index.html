@@ -18,14 +18,31 @@
       </div>
 
       <nav class="nav" id="nav">
-        <button class="nav-item active" data-tab="chat">
+        <button class="nav-item active" data-tab="inbox">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_inbox">待办收件箱</span>
+          <span class="badge badge-warn hidden" id="nav-inbox-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="chat">
           <span class="nav-dot"></span>
           <span data-i18n="nav_chat">对话与总览</span>
+        </button>
+        <button class="nav-item" data-tab="tasks">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_tasks">任务与定时</span>
         </button>
         <button class="nav-item" data-tab="approvals">
           <span class="nav-dot"></span>
           <span data-i18n="nav_approvals">审批队列</span>
           <span class="badge badge-warn hidden" id="nav-pending-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="why">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_why">因果链 (Why)</span>
+        </button>
+        <button class="nav-item" data-tab="route">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_route">路由沙盒</span>
         </button>
         <button class="nav-item" data-tab="reliability">
           <span class="nav-dot"></span>
@@ -68,7 +85,7 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <h1 id="page-title" data-i18n="nav_chat">对话与总览</h1>
+          <h1 id="page-title" data-i18n="nav_inbox">待办收件箱</h1>
           <label class="gate-control">
             <span class="muted" data-i18n="label_executor">执行器</span>
             <select id="executor-select" class="select select-sm"></select>
@@ -77,6 +94,7 @@
             <span class="live-dot"></span>
             <span id="top-channels-text">-</span>
           </button>
+          <span class="pill" id="sse-status-pill">SSE: off</span>
         </div>
         <div class="topbar-right">
           <label class="gate-control">
@@ -94,27 +112,64 @@
 
       <div id="banner-error" class="banner banner-danger hidden"></div>
 
-      <!-- Tab: Chat & Overview -->
-      <section class="panel active" id="tab-chat">
-        <div class="kpi-grid">
-          <div class="card kpi">
-            <div class="kpi-label" data-i18n="kpi_agents">智能体角色</div>
-            <div class="kpi-value" id="kpi-agents">0</div>
+      <!-- Tab: Attention / Action Inbox (Front-and-center low-attention workspace) -->
+      <section class="panel active" id="tab-inbox">
+        <div class="card">
+          <div class="card-header">
+            <div class="row-gap">
+              <span class="card-title" data-i18n="inbox_title">待人决策收件箱 (Attention Inbox)</span>
+              <span class="pill" id="inbox-total-pill">0</span>
+            </div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-secondary btn-sm" id="inbox-goto-chat" data-i18n="inbox_open_chat">打开对话</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="inbox-goto-route" data-i18n="nav_route">路由沙盒</button>
+            </div>
           </div>
-          <div class="card kpi">
-            <div class="kpi-label" data-i18n="kpi_pending">待处理审批</div>
-            <div class="kpi-value" id="kpi-pending">0</div>
-          </div>
-          <div class="card kpi">
-            <div class="kpi-label" data-i18n="kpi_plugins">插件 / MCP</div>
-            <div class="kpi-value" id="kpi-plugins">0 / 0</div>
-          </div>
-          <div class="card kpi">
-            <div class="kpi-label" data-i18n="kpi_budget">本月已用 / 上限</div>
-            <div class="kpi-value" id="kpi-budget">$0.00</div>
-          </div>
+          <div id="inbox-counts" class="chip-row inbox-counts"></div>
+          <div id="inbox-list" class="stack"></div>
         </div>
 
+        <details class="card healthy-fold" id="inbox-healthy-fold">
+          <summary class="healthy-summary">
+            <span class="pill pill-ok" id="healthy-state-pill">healthy</span>
+            <span id="healthy-summary-text">Loading workspace status...</span>
+          </summary>
+          <div class="healthy-body">
+            <div class="kpi-grid">
+              <div class="subcard kpi">
+                <div class="kpi-label" data-i18n="kpi_agents">智能体角色</div>
+                <div class="kpi-value" id="kpi-agents">0</div>
+              </div>
+              <div class="subcard kpi">
+                <div class="kpi-label" data-i18n="kpi_pending">待处理审批</div>
+                <div class="kpi-value" id="kpi-pending">0</div>
+              </div>
+              <div class="subcard kpi">
+                <div class="kpi-label" data-i18n="kpi_plugins">插件 / MCP</div>
+                <div class="kpi-value" id="kpi-plugins">0 / 0</div>
+              </div>
+              <div class="subcard kpi">
+                <div class="kpi-label" data-i18n="kpi_budget">本月已用 / 上限</div>
+                <div class="kpi-value" id="kpi-budget">$0.00</div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="card healthy-fold" id="inbox-sse-fold">
+          <summary class="healthy-summary">
+            <span class="pill" id="sse-fold-badge">SSE</span>
+            <span data-i18n="sse_feed_title">实时事件流 (SSE /api/v1/events/stream)</span>
+            <span class="muted mono" id="sse-last-event">-</span>
+          </summary>
+          <div class="healthy-body">
+            <div id="sse-events-log" class="stack"></div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Tab: Chat & Overview -->
+      <section class="panel" id="tab-chat">
         <div class="card chat-card">
           <div class="card-header">
             <span class="card-title" data-i18n="chat_title">实时微内核对话</span>
@@ -127,6 +182,74 @@
             <input type="text" id="chat-input" class="input" autocomplete="off" placeholder="/status 或输入问题..." />
             <button type="submit" class="btn btn-primary" id="chat-send" data-i18n="btn_send">发送</button>
           </form>
+        </div>
+      </section>
+
+      <!-- Tab: Tasks & Scheduled Actions -->
+      <section class="panel" id="tab-tasks">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="tasks_title">任务看板 (Tasks)</span>
+            <div class="row-gap">
+              <select id="tasks-filter" class="select select-sm">
+                <option value="" selected>ALL</option>
+                <option value="open">open</option>
+                <option value="in_progress">in_progress</option>
+                <option value="pending_approval">pending_approval</option>
+                <option value="blocked">blocked</option>
+                <option value="done">done</option>
+                <option value="closed">closed</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Agent</th>
+                  <th>Status</th>
+                  <th>Title</th>
+                  <th>Repo / PR</th>
+                  <th>Updated</th>
+                  <th>Trace</th>
+                </tr>
+              </thead>
+              <tbody id="tasks-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="scheduled_title">定时调度动作 (Scheduled Actions)</span>
+            <div class="row-gap">
+              <select id="scheduled-filter" class="select select-sm">
+                <option value="pending" selected>pending</option>
+                <option value="">ALL</option>
+                <option value="consumed">consumed</option>
+                <option value="cancelled">cancelled</option>
+                <option value="failed">failed</option>
+                <option value="expired">expired</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Agent</th>
+                  <th>Status</th>
+                  <th>Run At</th>
+                  <th>Post-Check</th>
+                  <th>Prompt</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="scheduled-body"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
@@ -148,6 +271,55 @@
             </div>
           </div>
           <div id="approvals-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Why Causal Timeline -->
+      <section class="panel" id="tab-why">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="why_title">因果链追踪时间线 (Why Trace)</span>
+          </div>
+          <form class="sec-form" id="why-form">
+            <input type="text" id="why-ref-input" class="input" placeholder="输入 request_id / task_id / approval_id / effect_id..." />
+            <button type="submit" class="btn btn-primary" id="why-run-btn" data-i18n="why_trace_btn">追踪</button>
+          </form>
+          <div id="why-quick-chips" class="chip-row sec-chips"></div>
+          <div id="why-summary" class="sec-summary hidden"></div>
+          <div id="why-timeline" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Route Dry-Run Sandbox -->
+      <section class="panel" id="tab-route">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title" data-i18n="route_title">路由与准入零副作用沙盒 (Route Dry-Run)</span>
+            <span class="pill pill-ok">zero-side-effect</span>
+          </div>
+          <div class="chip-row sec-chips" id="route-sample-chips"></div>
+          <form class="route-form" id="route-dryrun-form">
+            <div class="route-grid">
+              <input type="text" id="route-channel" class="input input-sm" value="feishu" placeholder="channel (feishu/telegram/dingtalk/web)" />
+              <select id="route-chat-type" class="select select-sm">
+                <option value="group" selected>group</option>
+                <option value="direct">direct</option>
+              </select>
+              <input type="text" id="route-actor" class="input input-sm" value="u-sandbox" placeholder="actor_id" />
+              <input type="text" id="route-thread" class="input input-sm" placeholder="thread_id (optional)" />
+              <input type="text" id="route-thread-name" class="input input-sm" placeholder="thread_name (optional)" />
+              <label class="checkbox-label">
+                <input type="checkbox" id="route-live-cls" />
+                <span>live_classifier</span>
+              </label>
+            </div>
+            <input type="text" id="route-text" class="input" placeholder="输入测试消息文本（如 /ask 总结服务状态、收到谢谢...）" />
+            <div class="row-gap">
+              <input type="text" id="route-quoted" class="input input-sm route-quoted-input" placeholder="quoted_text (optional)" />
+              <button type="submit" class="btn btn-primary" id="route-dryrun-btn" data-i18n="dry_run">演练 (Dry-Run)</button>
+            </div>
+          </form>
+          <div id="route-dryrun-result" class="subcard hidden"></div>
         </div>
       </section>
 
