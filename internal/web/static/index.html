@@ -4,13 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>XTwin Console</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark">X</div>
+        <div class="brand-mark">
+          <svg width="20" height="20" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="xtwin-brand-l" x1="20" y1="22" x2="60" y2="106" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38BDF8"/>
+                <stop offset="100%" stop-color="#4F8CFF"/>
+              </linearGradient>
+              <linearGradient id="xtwin-brand-r" x1="68" y1="22" x2="108" y2="106" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#6366F1"/>
+                <stop offset="100%" stop-color="#8B5CF6"/>
+              </linearGradient>
+            </defs>
+            <path d="M 27 27 L 53.5 64 L 27 101" stroke="url(#xtwin-brand-l)" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M 101 27 L 74.5 64 L 101 101" stroke="url(#xtwin-brand-r)" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
         <div class="brand-meta">
           <div class="brand-title">XTwin</div>
           <div class="brand-sub" id="ws-name">loading...</div>

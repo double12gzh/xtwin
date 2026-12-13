@@ -102,7 +102,12 @@ export async function api(path, opts = {}) {
     }
   }
 
-  const resp = await fetch(path, Object.assign({}, opts, { headers, credentials: "same-origin" }));
+  let resp;
+  try {
+    resp = await fetch(path, Object.assign({}, opts, { headers, credentials: "same-origin" }));
+  } catch (_) {
+    throw new Error(t("err_network"));
+  }
   const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
   if (resp.status === 401) {
     openTokenModal();

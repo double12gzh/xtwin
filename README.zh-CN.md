@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-wordmark-light.svg">
+    <img alt="XTwin Logo" src="docs/assets/logo-wordmark-light.svg" height="64">
+  </picture>
+</p>
+
 # XTwin (`xtwin`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)

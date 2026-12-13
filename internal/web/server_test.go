@@ -1571,6 +1571,14 @@ func TestWebStaticAuthModalGuidesLoginCommands(t *testing.T) {
 	if recComp.Code != http.StatusOK || !strings.Contains(recComp.Body.String(), "white-space: nowrap;") {
 		t.Fatalf("expected /css/components.css to keep pills single-line, status=%d", recComp.Code)
 	}
+
+	reqI18n := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/js/i18n.js", http.NoBody)
+	reqI18n.Host = "127.0.0.1:8080"
+	recI18n := httptest.NewRecorder()
+	h.ServeHTTP(recI18n, reqI18n)
+	if recI18n.Code != http.StatusOK || !strings.Contains(recI18n.Body.String(), "err_network") {
+		t.Fatalf("expected /js/i18n.js to define friendly err_network message, status=%d", recI18n.Code)
+	}
 }
 
 func TestConsoleLoginTabRedirectAllowlist(t *testing.T) {

@@ -39,6 +39,7 @@
       empty_ws: "未发现 XTwin 工作区。",
       empty_filter: "当前筛选条件下无匹配工作区（点击「发现工作区」显示全部）。",
       tile_jump_hint: "点击免密跳转控制台",
+      err_network: "无法连接到本地 Hub 服务，请确认 xtwin hub serve 或 xtwin hub service 正在运行。",
     },
     en: {
       hub_title: "XTwin Multi-Workspace Hub",
@@ -79,6 +80,7 @@
       empty_ws: "No XTwin workspaces discovered.",
       empty_filter: "No workspaces match the active filter (click Workspaces to show all).",
       tile_jump_hint: "Click to open in Web Console",
+      err_network: "Cannot reach the local Hub service. Verify 'xtwin hub serve' or 'xtwin hub service' is running.",
     },
   };
 
@@ -127,7 +129,12 @@
     if (csrf && opts.method && opts.method !== "GET") {
       headers["X-XTwin-CSRF"] = csrf;
     }
-    const resp = await fetch(path, Object.assign({}, opts, { headers }));
+    let resp;
+    try {
+      resp = await fetch(path, Object.assign({}, opts, { headers }));
+    } catch (_) {
+      throw new Error(t("err_network"));
+    }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data.ok === false) {
       if (resp.status === 401) $("token-modal").classList.remove("hidden");

@@ -27,6 +27,8 @@ const (
 
 	// SentinelFilename marks a workspace daemon as intentionally stopped for maintenance.
 	SentinelFilename = ".manually-stopped"
+	// HubServiceLabel is the OS service supervisor label used for `xtwin hub service`.
+	HubServiceLabel = "io.xtwin.hub"
 )
 
 var (
@@ -58,6 +60,39 @@ func BuildSpec(goos, label, binPath, workspaceDir, logDir string) (Spec, error) 
 
 // BuildSpecWithHome constructs a cross-platform Spec using an explicit home directory for paths and tool probing.
 func BuildSpecWithHome(goos, label, binPath, workspaceDir, logDir, homeDir string) (Spec, error) {
+	return buildSpecArgsWithHome(goos, label, "XTwin Digital Twin Daemon ("+strings.TrimSpace(label)+")", binPath, workspaceDir, logDir, homeDir, []string{"serve", "--workspace", workspaceDir})
+}
+
+// BuildHubSpec constructs a cross-platform Spec for the host-local Hub Console daemon (`xtwin hub service`).
+func BuildHubSpec(goos, binPath, addr string, allowNonLoopback bool) (Spec, error) {
+	home, _ := os.UserHomeDir()
+	return BuildHubSpecWithHome(goos, binPath, addr, allowNonLoopback, home)
+}
+
+// BuildHubSpecWithHome constructs a Hub Console daemon Spec using an explicit home directory.
+func BuildHubSpecWithHome(goos, binPath, addr string, allowNonLoopback bool, homeDir string) (Spec, error) {
+	home := strings.TrimSpace(homeDir)
+	if home == "" {
+		return Spec{}, errcode.ErrParamMissing.WithMsg("home directory must not be empty for hub service")
+	}
+	absHome, err := filepath.Abs(home)
+	if err != nil {
+		return Spec{}, errcode.ErrParamInvalid.Wrap(err)
+	}
+	resolvedAddr := strings.TrimSpace(addr)
+	if resolvedAddr == "" {
+		resolvedAddr = "127.0.0.1:8070"
+	}
+	workDir := filepath.Join(absHome, ".xtwin", ".hub")
+	logDir := filepath.Join(workDir, "logs")
+	args := []string{"hub", "serve", "--addr", resolvedAddr}
+	if allowNonLoopback {
+		args = append(args, "--allow-non-loopback")
+	}
+	return buildSpecArgsWithHome(goos, HubServiceLabel, "XTwin Multi-Workspace Hub Daemon ("+HubServiceLabel+")", binPath, workDir, logDir, absHome, args)
+}
+
+func buildSpecArgsWithHome(goos, label, description, binPath, workspaceDir, logDir, homeDir string, args []string) (Spec, error) {
 	if strings.TrimSpace(goos) == "" {
 		goos = runtime.GOOS
 	}
@@ -79,6 +114,14 @@ func BuildSpecWithHome(goos, label, binPath, workspaceDir, logDir, homeDir strin
 	}
 	home := strings.TrimSpace(homeDir)
 
+	resolvedArgs := make([]string, len(args))
+	copy(resolvedArgs, args)
+	for i := 0; i < len(resolvedArgs)-1; i++ {
+		if resolvedArgs[i] == "--workspace" && resolvedArgs[i+1] == workspaceDir {
+			resolvedArgs[i+1] = absWS
+		}
+	}
+
 	switch goos {
 	case osDarwin:
 		plistPath := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
@@ -89,7 +132,7 @@ func BuildSpecWithHome(goos, label, binPath, workspaceDir, logDir, homeDir strin
 			WorkspaceDir: absWS,
 			LogDir:       absLog,
 			ServiceFile:  plistPath,
-			Content:      renderLaunchdPlistWithHome(label, absBin, absWS, absLog, home),
+			Content:      renderLaunchdPlistArgsWithHome(label, absBin, absWS, absLog, home, resolvedArgs),
 		}, nil
 	case osLinux:
 		unitPath := filepath.Join(home, ".config", "systemd", "user", label+".service")
@@ -100,7 +143,7 @@ func BuildSpecWithHome(goos, label, binPath, workspaceDir, logDir, homeDir strin
 			WorkspaceDir: absWS,
 			LogDir:       absLog,
 			ServiceFile:  unitPath,
-			Content:      renderSystemdUnitWithHome(label, absBin, absWS, absLog, home),
+			Content:      renderSystemdUnitArgsWithHome(label, description, absBin, absWS, absLog, home, resolvedArgs),
 		}, nil
 	default:
 		return Spec{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported OS %q for service installer (supported: darwin, linux)", goos))
@@ -140,6 +183,11 @@ func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir 
 			"service_file": spec.ServiceFile,
 			"content":      spec.Content,
 		}), nil
+	}
+	if strings.TrimSpace(spec.WorkspaceDir) != "" {
+		if err := os.MkdirAll(spec.WorkspaceDir, 0o750); err != nil {
+			return nil, errcode.ErrInternal.Wrap(err)
+		}
 	}
 	if err := os.MkdirAll(spec.LogDir, 0o750); err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
@@ -607,9 +655,14 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func renderLaunchdPlistWithHome(label, binPath, wsDir, logDir, home string) string {
+func renderLaunchdPlistArgsWithHome(label, binPath, wsDir, logDir, home string, args []string) string {
 	logPath := filepath.Join(logDir, "daemon.log")
 	pathEnv := buildServicePathForHome(home, os.Getenv("PATH"), os.Getenv("NVM_DIR"), os.Getenv("NVM_BIN"))
+	progArgs := make([]string, 0, 1+len(args))
+	progArgs = append(progArgs, "    <string>"+xmlEscape(binPath)+"</string>")
+	for _, a := range args {
+		progArgs = append(progArgs, "    <string>"+xmlEscape(a)+"</string>")
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -618,10 +671,7 @@ func renderLaunchdPlistWithHome(label, binPath, wsDir, logDir, home string) stri
   <string>%s</string>
   <key>ProgramArguments</key>
   <array>
-    <string>%s</string>
-    <string>serve</string>
-    <string>--workspace</string>
-    <string>%s</string>
+%s
   </array>
   <key>WorkingDirectory</key>
   <string>%s</string>
@@ -652,7 +702,7 @@ func renderLaunchdPlistWithHome(label, binPath, wsDir, logDir, home string) stri
   <string>%s</string>
 </dict>
 </plist>
-`, xmlEscape(label), xmlEscape(binPath), xmlEscape(wsDir), xmlEscape(wsDir), xmlEscape(home), xmlEscape(pathEnv), xmlEscape(logPath), xmlEscape(logPath))
+`, xmlEscape(label), strings.Join(progArgs, "\n"), xmlEscape(wsDir), xmlEscape(home), xmlEscape(pathEnv), xmlEscape(logPath), xmlEscape(logPath))
 }
 
 func buildServicePathForHome(homeDir, pathEnv, nvmDirEnv, nvmBinEnv string) string {
@@ -731,11 +781,17 @@ func probeNVMNodeBins(nvmDir string) []string {
 	return bins
 }
 
-func renderSystemdUnitWithHome(label, binPath, wsDir, logDir, home string) string {
+func renderSystemdUnitArgsWithHome(label, description, binPath, wsDir, logDir, home string, args []string) string {
 	logPath := filepath.Join(logDir, "daemon.log")
 	pathEnv := buildServicePathForHome(home, os.Getenv("PATH"), os.Getenv("NVM_DIR"), os.Getenv("NVM_BIN"))
+	if strings.TrimSpace(description) == "" {
+		description = fmt.Sprintf("XTwin Digital Twin Daemon (%s)", label)
+	}
+	cmdParts := make([]string, 0, 1+len(args))
+	cmdParts = append(cmdParts, binPath)
+	cmdParts = append(cmdParts, args...)
 	return fmt.Sprintf(`[Unit]
-Description=XTwin Digital Twin Daemon (%s)
+Description=%s
 After=network-online.target
 
 [Service]
@@ -747,7 +803,7 @@ Environment=LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
 Environment=LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
 Environment="PATH=%s"
 WorkingDirectory=%s
-ExecStart=%s serve --workspace %s
+ExecStart=%s
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:%s
@@ -755,7 +811,7 @@ StandardError=append:%s
 
 [Install]
 WantedBy=default.target
-`, label, pathEnv, wsDir, binPath, wsDir, logPath, logPath)
+`, description, pathEnv, wsDir, strings.Join(cmdParts, " "), logPath, logPath)
 }
 
 func xmlEscape(s string) string {

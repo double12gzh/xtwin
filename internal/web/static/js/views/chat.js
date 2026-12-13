@@ -164,12 +164,17 @@ export function initChatView(hooks) {
         if (csrf) headers["X-XTwin-CSRF"] = csrf;
       }
 
-      const resp = await fetch("/api/chat", {
-        method: "POST",
-        headers,
-        credentials: "same-origin",
-        body: JSON.stringify({ text, stream: true }),
-      });
+      let resp;
+      try {
+        resp = await fetch("/api/chat", {
+          method: "POST",
+          headers,
+          credentials: "same-origin",
+          body: JSON.stringify({ text, stream: true }),
+        });
+      } catch (_) {
+        throw new Error(t("err_network"));
+      }
 
       if (resp.status === 401) {
         openTokenModal();

@@ -178,6 +178,7 @@ export const I18N = {
     editor_plain_mode: "大文档极速模式",
     editor_ln_col: "行 {ln}, 列 {col}",
     editor_lines: "{n} 行",
+    err_network: "无法连接到本地 XTwin 服务，请确认对应工作区服务仍在运行后刷新重试。",
   },
   en: {
     nav_group_core: "Core Workflow",
@@ -358,6 +359,7 @@ export const I18N = {
     editor_plain_mode: "Plain mode (large doc)",
     editor_ln_col: "Ln {ln}, Col {col}",
     editor_lines: "{n} lines",
+    err_network: "Cannot reach the local XTwin server. Verify the workspace daemon is running and retry.",
   },
 };
 

@@ -52,7 +52,8 @@ body {
 .hub-brand { display: flex; align-items: center; gap: 12px; }
 .hub-mark {
   width: 36px; height: 36px; border-radius: 9px;
-  background: linear-gradient(135deg, #4f8cff, #7c5cff);
+  background: linear-gradient(145deg, #131b2e 0%, #0d1322 100%);
+  border: 1px solid #2b3954;
   color: #fff; font-weight: 700; font-size: 17px;
   display: grid; place-items: center;
 }

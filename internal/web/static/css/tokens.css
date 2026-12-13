@@ -76,7 +76,8 @@ html, body {
   height: 34px;
   flex-shrink: 0;
   border-radius: 9px;
-  background: linear-gradient(135deg, #4f8cff, #7c5cff);
+  background: linear-gradient(145deg, #131b2e 0%, #0d1322 100%);
+  border: 1px solid #2b3954;
   color: #fff;
   font-weight: 700;
   font-size: 16px;

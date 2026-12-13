@@ -3,7 +3,9 @@ package cli
 import (
 	"fmt"
 	"net/url"
+	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/hub"
+	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
 )
@@ -118,6 +121,137 @@ func (a *app) newHubCmd() *cobra.Command {
 	}
 	tokenCmd.Flags().BoolVar(&revealToken, "reveal", false, "Include the raw Hub Bearer token in JSON output")
 
-	hubCmd.AddCommand(serveCmd, loginURLCmd, tokenCmd)
+	hubCmd.AddCommand(serveCmd, loginURLCmd, tokenCmd, a.newHubServiceCmd())
 	return hubCmd
+}
+
+func buildHubServiceSpec(targetOS, addr string, allowNonLoopback bool) (service.Spec, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return service.Spec{}, errcode.ErrInternal.Wrap(err)
+	}
+	return service.BuildHubSpec(targetOS, exe, addr, allowNonLoopback)
+}
+
+func (a *app) newHubServiceCmd() *cobra.Command {
+	svcCmd := &cobra.Command{
+		Use:   "service",
+		Short: "Install, inspect, or remove the background OS daemon for Hub Console (io.xtwin.hub)",
+	}
+
+	var (
+		svcAddr          string
+		allowNonLoopback bool
+		dryRun           bool
+		loadNow          bool
+		targetOS         string
+	)
+	installCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Generate (and optionally load) a launchd plist or systemd user unit for Hub Console",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			resolvedAddr := strings.TrimSpace(svcAddr)
+			if resolvedAddr == "" {
+				resolvedAddr = hub.DefaultAddr
+			}
+			spec, err := buildHubServiceSpec(targetOS, resolvedAddr, allowNonLoopback)
+			if err != nil {
+				return err
+			}
+			res, err := service.Install(ctx, spec, dryRun, loadNow)
+			if err != nil {
+				return err
+			}
+			if !dryRun {
+				res["addr"] = resolvedAddr
+				res["login_hint"] = "xtwin hub login-url"
+			}
+			return response.OK(ctx, res)
+		},
+	}
+	installCmd.Flags().StringVar(&svcAddr, "addr", hub.DefaultAddr, "Listen address for the Hub Console daemon")
+	installCmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "Allow binding the Hub daemon listener on a non-loopback address")
+	installCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview generated service file without writing to OS directories")
+	installCmd.Flags().BoolVar(&loadNow, "load", false, "Register and start the Hub daemon immediately via launchctl/systemctl")
+	installCmd.Flags().StringVar(&targetOS, "os", runtime.GOOS, "Target OS format: darwin | linux")
+
+	startCmd := &cobra.Command{
+		Use:   "start",
+		Short: "Clear maintenance sentinel and start the installed Hub OS daemon",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := buildHubServiceSpec(runtime.GOOS, hub.DefaultAddr, false)
+			if err != nil {
+				return err
+			}
+			res, err := service.Start(cmd.Context(), spec)
+			if err != nil {
+				return err
+			}
+			return response.OK(cmd.Context(), res)
+		},
+	}
+
+	stopCmd := &cobra.Command{
+		Use:   "stop",
+		Short: "Stop the Hub OS daemon without uninstalling it",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := buildHubServiceSpec(runtime.GOOS, hub.DefaultAddr, false)
+			if err != nil {
+				return err
+			}
+			res, err := service.Stop(cmd.Context(), spec)
+			if err != nil {
+				return err
+			}
+			return response.OK(cmd.Context(), res)
+		},
+	}
+
+	restartCmd := &cobra.Command{
+		Use:   "restart",
+		Short: "Restart the installed Hub OS daemon (stop cleanly then start)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := buildHubServiceSpec(runtime.GOOS, hub.DefaultAddr, false)
+			if err != nil {
+				return err
+			}
+			res, err := service.Restart(cmd.Context(), spec)
+			if err != nil {
+				return err
+			}
+			return response.OK(cmd.Context(), res)
+		},
+	}
+
+	statusCmd := &cobra.Command{
+		Use:   "status",
+		Short: "Check whether the Hub OS daemon (io.xtwin.hub) is installed and running",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := buildHubServiceSpec(runtime.GOOS, hub.DefaultAddr, false)
+			if err != nil {
+				return err
+			}
+			return response.OK(cmd.Context(), service.Status(cmd.Context(), spec))
+		},
+	}
+
+	uninstallCmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Unload and delete the Hub OS daemon service file",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := buildHubServiceSpec(runtime.GOOS, hub.DefaultAddr, false)
+			if err != nil {
+				return err
+			}
+			res, err := service.Uninstall(cmd.Context(), spec)
+			if err != nil {
+				return err
+			}
+			return response.OK(cmd.Context(), res)
+		},
+	}
+
+	svcCmd.AddCommand(installCmd, startCmd, stopCmd, restartCmd, statusCmd, uninstallCmd)
+	return svcCmd
 }

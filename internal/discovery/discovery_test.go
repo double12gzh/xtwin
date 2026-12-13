@@ -192,3 +192,28 @@ func TestParseSystemdUnitSeed(t *testing.T) {
 		t.Fatalf("unexpected parsed systemd seed: %+v", seed)
 	}
 }
+
+func TestDiscoverIgnoresHubServiceDaemon(t *testing.T) {
+	home := t.TempDir()
+	hubSpec, err := service.BuildHubSpecWithHome("darwin", "/usr/local/bin/xtwin", "127.0.0.1:8070", false, home)
+	if err != nil {
+		t.Fatalf("BuildHubSpecWithHome failed: %v", err)
+	}
+	if _, err := service.InstallWithHome(context.Background(), hubSpec, false, false, home); err != nil {
+		t.Fatalf("InstallWithHome hub failed: %v", err)
+	}
+
+	rep, err := Discover(context.Background(), Options{
+		HomeDir: home,
+		GOOS:    "darwin",
+		StatusFunc: func(_ context.Context, _ service.Spec) map[string]any {
+			return map[string]any{}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if rep.Count != 0 || len(rep.Workspaces) != 0 {
+		t.Fatalf("expected Hub daemon to be ignored by workspace discovery, got count=%d workspaces=%+v", rep.Count, rep.Workspaces)
+	}
+}

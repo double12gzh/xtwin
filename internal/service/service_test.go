@@ -317,3 +317,38 @@ func TestServiceStopAndStartManuallyStoppedSentinel(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildHubSpecDarwinAndLinux(t *testing.T) {
+	home := t.TempDir()
+
+	macSpec, err := BuildHubSpecWithHome("darwin", "/usr/local/bin/xtwin", "127.0.0.1:8070", false, home)
+	if err != nil {
+		t.Fatalf("BuildHubSpecWithHome darwin failed: %v", err)
+	}
+	if macSpec.Label != HubServiceLabel ||
+		!strings.HasSuffix(macSpec.ServiceFile, filepath.Join("Library", "LaunchAgents", HubServiceLabel+".plist")) ||
+		macSpec.WorkspaceDir != filepath.Join(home, ".xtwin", ".hub") ||
+		macSpec.LogDir != filepath.Join(home, ".xtwin", ".hub", "logs") ||
+		!strings.Contains(macSpec.Content, "<string>hub</string>") ||
+		!strings.Contains(macSpec.Content, "<string>serve</string>") ||
+		!strings.Contains(macSpec.Content, "<string>127.0.0.1:8070</string>") ||
+		strings.Contains(macSpec.Content, "--allow-non-loopback") {
+		t.Fatalf("unexpected darwin hub spec: %#v", macSpec)
+	}
+
+	linSpec, err := BuildHubSpecWithHome("linux", "/usr/local/bin/xtwin", "0.0.0.0:18070", true, home)
+	if err != nil {
+		t.Fatalf("BuildHubSpecWithHome linux failed: %v", err)
+	}
+	if linSpec.Label != HubServiceLabel ||
+		!strings.HasSuffix(linSpec.ServiceFile, filepath.Join(".config", "systemd", "user", HubServiceLabel+".service")) ||
+		!strings.Contains(linSpec.Content, "Description=XTwin Multi-Workspace Hub Daemon (io.xtwin.hub)") ||
+		!strings.Contains(linSpec.Content, "ExecStart=/usr/local/bin/xtwin hub serve --addr 0.0.0.0:18070 --allow-non-loopback") {
+		t.Fatalf("unexpected linux hub spec: %#v", linSpec)
+	}
+
+	dryRes, err := InstallWithHome(context.Background(), macSpec, true, false, home)
+	if err != nil || dryRes["dry_run"] != true {
+		t.Fatalf("unexpected dry-run hub install result: %#v err=%v", dryRes, err)
+	}
+}

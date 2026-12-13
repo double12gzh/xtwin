@@ -156,9 +156,22 @@ xtwin hub token [flags]
 | :--- | :--- | :--- | :--- |
 | `--reveal` | `bool` | `false` | Include the raw Hub Bearer token in output |
 
+### `xtwin hub service`
+
+Manage background OS daemon supervision for the Hub Console (`launchd` on macOS, `systemd --user` on Linux) under label `io.xtwin.hub`.
+
+- `xtwin hub service install`: Generate (and optionally load) `io.xtwin.hub` service files (`--addr`, `--allow-non-loopback`, `--dry-run`, `--load`, `--os`).
+- `xtwin hub service start`: Clear maintenance sentinel and start `io.xtwin.hub`.
+- `xtwin hub service stop`: Stop `io.xtwin.hub` without uninstalling it.
+- `xtwin hub service restart`: Cleanly stop and start `io.xtwin.hub`.
+- `xtwin hub service status`: Inspect `io.xtwin.hub` daemon state and PID.
+- `xtwin hub service uninstall`: Unload and remove `io.xtwin.hub` service files.
+
 ```bash
 xtwin hub serve
 xtwin hub login-url
+xtwin hub service install --load
+xtwin hub service status
 ```
 
 ---

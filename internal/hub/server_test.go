@@ -241,6 +241,14 @@ func TestHubStaticAuthModalGuidesLoginCommands(t *testing.T) {
 			t.Fatalf("expected hub index.html to contain %q", needle)
 		}
 	}
+
+	reqJS := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8070/hub.js", http.NoBody)
+	reqJS.Host = "127.0.0.1:8070"
+	recJS := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recJS, reqJS)
+	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), "err_network") {
+		t.Fatalf("expected hub.js to define friendly err_network message, status=%d", recJS.Code)
+	}
 }
 
 func TestHubServeInvokesOnListenWithBoundAddress(t *testing.T) {

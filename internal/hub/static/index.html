@@ -4,13 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>XTwin Multi-Workspace Hub</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/hub.css" />
 </head>
 <body>
   <div class="hub-shell">
     <header class="hub-topbar">
       <div class="hub-brand">
-        <div class="hub-mark">X</div>
+        <div class="hub-mark">
+          <svg width="22" height="22" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="xtwin-hub-l" x1="20" y1="22" x2="60" y2="106" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38BDF8"/>
+                <stop offset="100%" stop-color="#4F8CFF"/>
+              </linearGradient>
+              <linearGradient id="xtwin-hub-r" x1="68" y1="22" x2="108" y2="106" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#6366F1"/>
+                <stop offset="100%" stop-color="#8B5CF6"/>
+              </linearGradient>
+            </defs>
+            <path d="M 27 27 L 53.5 64 L 27 101" stroke="url(#xtwin-hub-l)" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M 101 27 L 74.5 64 L 101 101" stroke="url(#xtwin-hub-r)" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
         <div>
           <div class="hub-title" data-i18n="hub_title">XTwin 多工作区总控视图</div>
           <div class="hub-sub" data-i18n="hub_sub">只读聚合 · 物理强隔离 · 30s 一次性票据直达单区控制台</div>
