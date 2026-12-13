@@ -110,11 +110,15 @@ make build
 ./bin/xtwin skill install
 ```
 
-也可直接构建多阶段精简容器镜像：
+也可直接通过 Docker / Compose 运行（固定非 root `1000:1000`，默认 `XTWIN_WORKSPACE=/workspace`，暴露 `8080` 端口）：
 
 ```bash
 docker build -t xtwin:local .
 docker run --rm xtwin:local version
+
+# 使用 Compose 快速启动（支持 Solo SQLite 与 `--profile postgres` HA 模式，详见 docs/zh/QUICKSTART.md）
+docker compose run --rm xtwin init --preset solo
+XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_KEY="sk-..." docker compose up -d
 ```
 
 #### 2. 初始化工作区

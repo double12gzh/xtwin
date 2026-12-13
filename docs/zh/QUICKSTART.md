@@ -32,13 +32,50 @@ make build
 ./bin/xtwin version
 ```
 
-#### 或通过 Docker 容器运行
+#### 或通过 Docker / Compose 容器运行
+
+官方多架构镜像（`ghcr.io/double12gzh/xtwin:latest`）固定以非 root 用户 `1000:1000` 运行，内置 `tini`、`git`、`openssh-client`，默认设置 `XTWIN_WORKSPACE=/workspace` 并声明 `EXPOSE 8080`：
 
 ```bash
+# 使用命名卷初始化与体检（Linux 推荐命名卷以避免宿主机目录 UID 权限冲突；
+# 若使用 bind mount，请确保宿主机目录对 UID/GID 1000:1000 可写）
 docker build -t xtwin:local .
-docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local init --preset solo --dir /workspace
-docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local doctor
+docker run --rm -v xtwin-ws:/workspace xtwin:local init --preset solo
+docker run --rm -v xtwin-ws:/workspace xtwin:local doctor
+
+# 启动守护进程与内嵌 Web 控制台（非回环地址监听必须显式设置 XTWIN_WEB_TOKEN）
+docker run -d --name xtwin \
+  -p 127.0.0.1:8080:8080 \
+  -v xtwin-ws:/workspace \
+  -e XTWIN_EXECUTOR_TYPE=openai \
+  -e OPENAI_API_KEY="sk-..." \
+  -e XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
+  xtwin:local serve --web-addr 0.0.0.0:8080
+
+docker exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
 ```
+
+也可以直接使用仓库根目录的 [`docker-compose.yml`](../../docker-compose.yml)：
+
+```bash
+# Solo SQLite 模式（默认）
+docker compose run --rm xtwin init --preset solo
+XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_KEY="sk-..." docker compose up -d
+docker compose exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
+
+# Team / 多副本 PostgreSQL HA 模式（通过共享会话密钥支持跨副本登录与审批确认链接）
+docker compose --profile postgres run --rm xtwin init --preset team
+XTWIN_STORE_DRIVER=postgres \
+XTWIN_POSTGRES_DSN="postgres://xtwin:xtwin@postgres:5432/xtwin?sslmode=disable" \
+XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
+XTWIN_WEB_SESSION_KEY="$(openssl rand -hex 32)" \
+  docker compose --profile postgres up -d
+```
+
+> **容器与 Kubernetes 部署说明**：
+> - **反向代理与探针**：可通过 `XTWIN_WEB_PUBLIC_URL`（如 `https://xtwin.example.com`）和可选的 `XTWIN_WEB_EXPECTED_HOSTS`（逗号分隔）配置公网域名。非回环监听（`0.0.0.0:8080`）下，`GET`/`HEAD /healthz` 会自动放行 loopback、RFC1918 私网及链路本地 IP 的 `Host` 请求头，确保 K8s kubelet 探针正常通过，同时继续拦截未配置的公网域名。
+> - **多副本共享会话**：多副本部署时请设置 `XTWIN_WEB_SESSION_KEY`（至少 16 个字符，建议用 `openssl rand -hex 32` 生成 64 位十六进制密钥），以保证浏览器 Session Cookie 与 `/act/{token}` 确认链接在多 Pod 间无需 RWX 共享卷即可验签通过。
+> - **能力边界**：纯 Go 执行器（`echo`、`openai`）、Telegram 长轮询、HTTP Webhook、HTTP/SSE MCP、SQLite/PostgreSQL 存储、本地/Git 知识库以及 `git`/`ssh` 开箱即用；依赖外部二进制的适配器（飞书 `lark-cli`、钉钉 `dws`、`omp`/`pi`、`multica`、`orca`）未内置在基础镜像中，需基于 `FROM ghcr.io/double12gzh/xtwin:latest` 构建衍生镜像。
 
 ---
 

@@ -33,13 +33,50 @@ make build
 ./bin/xtwin version
 ```
 
-#### Or Run via Docker Container
+#### Or Run via Docker / Compose
+
+The official multi-arch image (`ghcr.io/double12gzh/xtwin:latest`) runs as fixed non-root UID/GID `1000:1000` with `tini`, `git`, `openssh-client`, `XTWIN_WORKSPACE=/workspace`, and `EXPOSE 8080`:
 
 ```bash
+# Quick test with a named volume (recommended on Linux to avoid bind-mount UID mismatches;
+# if using a host bind mount, ensure the directory is writable by UID/GID 1000:1000)
 docker build -t xtwin:local .
-docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local init --preset solo --dir /workspace
-docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local doctor
+docker run --rm -v xtwin-ws:/workspace xtwin:local init --preset solo
+docker run --rm -v xtwin-ws:/workspace xtwin:local doctor
+
+# Start daemon + embedded Web Console (non-loopback binding requires XTWIN_WEB_TOKEN)
+docker run -d --name xtwin \
+  -p 127.0.0.1:8080:8080 \
+  -v xtwin-ws:/workspace \
+  -e XTWIN_EXECUTOR_TYPE=openai \
+  -e OPENAI_API_KEY="sk-..." \
+  -e XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
+  xtwin:local serve --web-addr 0.0.0.0:8080
+
+docker exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
 ```
+
+Or use the bundled [`docker-compose.yml`](../docker-compose.yml):
+
+```bash
+# Solo SQLite mode (default)
+docker compose run --rm xtwin init --preset solo
+XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_KEY="sk-..." docker compose up -d
+docker compose exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
+
+# Team / Multi-Replica PostgreSQL HA mode (shared session/action-confirm key across pods)
+docker compose --profile postgres run --rm xtwin init --preset team
+XTWIN_STORE_DRIVER=postgres \
+XTWIN_POSTGRES_DSN="postgres://xtwin:xtwin@postgres:5432/xtwin?sslmode=disable" \
+XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
+XTWIN_WEB_SESSION_KEY="$(openssl rand -hex 32)" \
+  docker compose --profile postgres up -d
+```
+
+> **Container & Kubernetes Notes:**
+> - **Reverse Proxy & Probes**: Set `XTWIN_WEB_PUBLIC_URL` (e.g. `https://xtwin.example.com`) and optional `XTWIN_WEB_EXPECTED_HOSTS` (CSV). On non-loopback listeners (`0.0.0.0:8080`), `GET`/`HEAD /healthz` automatically permits loopback, RFC1918 private, and link-local IP `Host` headers so Kubernetes kubelet probes succeed while rejecting unconfigured public hostnames.
+> - **Multi-Replica Sessions**: Set `XTWIN_WEB_SESSION_KEY` (at least 16 chars, or 64-char hex from `openssl rand -hex 32`) so Web Console cookies and `/act/{token}` links validate across replicas without a shared RWX volume.
+> - **Capability Boundary**: Pure-Go executors (`echo`, `openai`), `Telegram` bot polling, HTTP webhooks, HTTP/SSE MCP, SQLite/PostgreSQL stores, local/Git knowledge vaults, and `git`/`ssh` work out of the box. External CLI adapters (`lark-cli` for Feishu, `dws` for DingTalk, `omp`/`pi`, `multica`, `orca`) are not bundled and require a derived image (`FROM ghcr.io/double12gzh/xtwin:latest`).
 
 ---
 

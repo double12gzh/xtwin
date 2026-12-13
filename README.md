@@ -113,11 +113,15 @@ make build
 ./bin/xtwin skill install
 ```
 
-Or build the multi-stage container image:
+Or run via Docker / Compose (non-root `1000:1000`, `XTWIN_WORKSPACE=/workspace`, `EXPOSE 8080`):
 
 ```bash
 docker build -t xtwin:local .
 docker run --rm xtwin:local version
+
+# Quickstart with Compose (Solo SQLite or `--profile postgres` HA mode; see docs/QUICKSTART.md)
+docker compose run --rm xtwin init --preset solo
+XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_KEY="sk-..." docker compose up -d
 ```
 
 #### 2. Initialize a Workspace
