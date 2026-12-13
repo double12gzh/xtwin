@@ -625,10 +625,10 @@
           { num: "01", title: "Ingress & Filter", items: ["Persistent inbound_dedup", "Stage-1 Noise Filter", "observe Shadow Mode"] },
           { num: "02", title: "Route & Policy Gate", items: ["Dynamic Slash Router", "Human Approval Gate", "Fingerprint Auth Guard"] },
           { num: "03", title: "Fence & Budget", items: ["PromptPayload Fencing", "Cache-Aware Cost Ledger", "Hard-Stop Circuit Breaker"] },
-          { num: "04", title: "Execute & Outbox", items: ["3-Phase SQLite Outbox", "Deferred Replay Queue", "Repo Concurrency Slots"] }
+          { num: "04", title: "Execute & Outbox", items: ["3-Phase SQLite Outbox", "Deferred Replay Queue", "Slots & Remote Node"] }
         ],
         engines: [
-          { icon: "db", title: "SQLite Embedded Store", desc: "Tasks · Approvals · Audit · Usage Ledger" },
+          { icon: "db", title: "SQLite / Optional Postgres", desc: "Tasks · Approvals · Sessions · HA Leases" },
           { icon: "book", title: "FTS5 Knowledge Flywheel", desc: "CJK/ASCII 3-Way RRF · Obsidian / Git Worktree" },
           { icon: "clock", title: "0-Token Scheduler & Daemon", desc: "Reconcilers · Watchdog · launchd / systemd" }
         ],
@@ -637,9 +637,9 @@
         secLabel: "Security & Diagnostics",
         secHint: "Built-in Guardrails",
         secItems: [
-          { icon: "shield", title: "3-Stage Security Audit", desc: "<code>xtwin security scan</code> · Static · Denoiser · --with-llm" },
-          { icon: "globe", title: "Embedded Web Control Plane", desc: "<code>xtwin serve --web</code> · CSP / CSRF · 30s Login Tickets" },
-          { icon: "activity", title: "Diagnostics & Cost Forecast", desc: "<code>xtwin doctor</code> · Spend Projection · Zero-PII /metrics" }
+          { icon: "shield", title: "3-Stage Security Audit", desc: "<code>security scan</code> · <code>plugin lock</code> · Denoiser · --with-llm" },
+          { icon: "globe", title: "Web Console & Fleet Hub", desc: "<code>serve --web</code> · <code>hub serve</code> · @alias · 30s Tickets" },
+          { icon: "activity", title: "Diagnostics, Why & Metrics", desc: "<code>xtwin doctor</code> · <code>xtwin why</code> · Zero-PII /metrics" }
         ],
         plugLabel: "3-Tier Non-Invasive Plugins",
         plugHint: "Power Users · No Upstream Forking",
@@ -676,10 +676,10 @@
           { num: "01", title: "接入与快筛", items: ["持久化去重 (Dedup)", "Stage-1 零成本快筛", "observe 影子模式"] },
           { num: "02", title: "路由与审批门禁", items: ["动态斜杠路由", "风险分级审批门禁", "指纹防漂移鉴权"] },
           { num: "03", title: "围栏与预算熔断", items: ["PromptPayload 围栏", "缓存感知成本账本", "超预算硬熔断保护"] },
-          { num: "04", title: "执行与可靠出站", items: ["三阶段 Outbox 账本", "延迟事件重放队列", "仓库并发槽位锁"] }
+          { num: "04", title: "执行与可靠出站", items: ["三阶段 Outbox 账本", "延迟事件重放队列", "并发槽位锁与受限远端节点"] }
         ],
         engines: [
-          { icon: "db", title: "SQLite 内置状态存储", desc: "任务 · 审批 · 审计日志 · 成本账本" },
+          { icon: "db", title: "SQLite / 可选 Postgres 存储", desc: "任务 · 审批 · 会话记忆 · HA 选主租约" },
           { icon: "book", title: "FTS5 知识与记忆飞轮", desc: "中英三路 RRF 检索 · Obsidian / Git Worktree" },
           { icon: "clock", title: "零 Token 调度与守护进程", desc: "状态对账 · 健康看门狗 · launchd / systemd" }
         ],
@@ -688,9 +688,9 @@
         secLabel: "安全审计与观测诊断",
         secHint: "内置护栏",
         secItems: [
-          { icon: "shield", title: "三阶段安全审计", desc: "<code>xtwin security scan</code> · 静态规则 · 降噪 · --with-llm" },
-          { icon: "globe", title: "内置 Web 控制面", desc: "<code>xtwin serve --web</code> · CSP / CSRF · 30s 登录票据" },
-          { icon: "activity", title: "健康自检与成本观测", desc: "<code>xtwin doctor</code> · 月底花费预测 · 零 PII /metrics" }
+          { icon: "shield", title: "三阶段安全审计", desc: "<code>security scan</code> · <code>plugin lock</code> · 降噪 · --with-llm" },
+          { icon: "globe", title: "Web 控制台与多工作区 Hub", desc: "<code>serve --web</code> · <code>hub serve</code> · @alias · 30s 票据" },
+          { icon: "activity", title: "自检诊断、因果链与指标", desc: "<code>xtwin doctor</code> · <code>xtwin why</code> · 零 PII /metrics" }
         ],
         plugLabel: "三层非侵入式插件体系",
         plugHint: "深度用户 · 无需魔改上游源码",
