@@ -16,7 +16,7 @@ LDFLAGS = -s -w \
 	-X github.com/double12gzh/xtwin/pkg/version.BuildTime=$(BUILD_TIME) \
 	-X github.com/double12gzh/xtwin/pkg/version.BuildUser=$(BUILD_USER)
 
-.PHONY: all help build build-darwin-arm64 build-darwin-amd64 build-linux-amd64 build-all test vet fmt lint lint-fix sqlc pre-commit-install check clean
+.PHONY: all help build build-darwin-arm64 build-darwin-amd64 build-linux-amd64 build-all test vet fmt lint lint-fix sqlc pre-commit-install check docs-dev docs-build clean
 
 .DEFAULT_GOAL := help
 
@@ -78,6 +78,12 @@ pre-commit-install: ## Install local Git pre-commit hooks
 
 check: lint test build ## Run full quality gate: lint + test + build + version smoke check
 	./$(BINARY) version
+
+docs-dev: ## Run VitePress documentation site locally
+	npm --prefix docs run dev
+
+docs-build: ## Build static VitePress documentation site
+	npm --prefix docs run build
 
 clean: ## Clean build artifacts
 	rm -rf bin/
