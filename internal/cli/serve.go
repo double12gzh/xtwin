@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/cli/render"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
@@ -16,6 +18,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/sdk"
+	"github.com/double12gzh/xtwin/pkg/version"
 )
 
 const defaultServeDrainTimeout = runtime.DefaultServeDrainTimeout
@@ -57,6 +60,36 @@ func (a *app) newServeCmd() *cobra.Command {
 				DrainTimeout:     drainTimeoutFlag,
 				MaintenanceSigCh: maintSigCh,
 				ReloadSigCh:      reloadSigCh,
+				OnStart: func(info runtime.ServeStartInfo) {
+					errOut := cmd.ErrOrStderr()
+					if !runtime.DaemonConsoleLogs() || !a.shouldShowBanner(cmd, errOut) {
+						return
+					}
+					webURL := ""
+					if info.WebEnabled && info.WebAddr != "" {
+						resolvedURL, urlErr := resolveWebLoginBaseURL("", info.WebAddr, web.DefaultAddr)
+						if urlErr != nil {
+							webURL = "http://" + info.WebAddr
+						} else {
+							webURL = resolvedURL
+						}
+					}
+					isTTY := isWriterTTY(errOut)
+					banner := render.ServeBanner(render.ServeBannerOptions{
+						Version:          version.Get(),
+						WorkspaceName:    info.WorkspaceName,
+						Preset:           info.Preset,
+						Executor:         info.Executor,
+						Channels:         info.Channels,
+						SchedulerEnabled: info.SchedulerEnabled,
+						SchedulerJobs:    info.SchedulerJobs,
+						WebEnabled:       info.WebEnabled,
+						WebURL:           webURL,
+						Color:            render.ShouldUseColor(a.noColor, isTTY),
+						TrueColor:        render.ShouldUseTrueColor(a.noColor, isTTY),
+					})
+					_, _ = io.WriteString(errOut, banner)
+				},
 			})
 		},
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,20 @@ const (
 	defaultServeProgressUpdateInterval = 1500 * time.Millisecond
 )
 
+// ServeStartInfo summarizes resolved daemon components when Serve starts.
+type ServeStartInfo struct {
+	WorkspaceName    string
+	WorkspaceRoot    string
+	Preset           string
+	Executor         string
+	Channels         []string
+	SchedulerEnabled bool
+	SchedulerJobs    int
+	WebEnabled       bool
+	WebAddr          string
+	DrainTimeout     time.Duration
+}
+
 // ServeOptions configures the long-lived daemon runtime loop.
 type ServeOptions struct {
 	Web              bool
@@ -42,6 +57,7 @@ type ServeOptions struct {
 	MaintenanceSigCh <-chan os.Signal
 	ReloadSigCh      <-chan os.Signal
 	HA               HAOptions
+	OnStart          func(ServeStartInfo)
 }
 
 // Serve runs the long-lived XTwin daemon (ServeableChannels, 0-Token Scheduler, Menu Health Refresher,
@@ -113,6 +129,36 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 		})
 		defer unregWebReload()
 		eng.SetActionConfirmURLMinter(webSrv.MintActionConfirmURL)
+	}
+
+	if opts.OnStart != nil {
+		channelNames := make([]string, 0, len(serveables))
+		for _, sc := range serveables {
+			if name := strings.TrimSpace(sc.Name()); name != "" {
+				channelNames = append(channelNames, name)
+			}
+		}
+		sort.Strings(channelNames)
+		schedulerJobs := 0
+		if c.Config.Scheduler.Enabled && runner != nil {
+			schedulerJobs = len(runner.List())
+		}
+		webAddr := ""
+		if webSrv != nil {
+			webAddr = webSrv.Addr()
+		}
+		opts.OnStart(ServeStartInfo{
+			WorkspaceName:    c.Config.Workspace.Name,
+			WorkspaceRoot:    c.Config.WorkspaceRoot,
+			Preset:           c.Config.Preset,
+			Executor:         c.Config.Executor.Type,
+			Channels:         channelNames,
+			SchedulerEnabled: c.Config.Scheduler.Enabled,
+			SchedulerJobs:    schedulerJobs,
+			WebEnabled:       webEnabled,
+			WebAddr:          webAddr,
+			DrainTimeout:     drainTimeout,
+		})
 	}
 
 	logger.Info(serveCtx, "starting xtwin daemon",

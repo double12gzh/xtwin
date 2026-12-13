@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -12,10 +13,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/cli/render"
 	"github.com/double12gzh/xtwin/internal/hub"
 	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
+	"github.com/double12gzh/xtwin/pkg/version"
 )
 
 func (a *app) newHubCmd() *cobra.Command {
@@ -45,10 +48,27 @@ func (a *app) newHubCmd() *cobra.Command {
 					if baseErr != nil {
 						baseURL = "http://" + boundAddr
 					}
-					errOut := cmd.ErrOrStderr()
-					_, _ = fmt.Fprintf(errOut, "XTwin Hub Console listening on %s (press Ctrl+C to stop)\n", baseURL)
+					loginURL := ""
 					if ticket, _, tErr := hub.MintLoginTicket(srv.AuthToken(), defaultWebLoginTicketTTL); tErr == nil {
-						_, _ = fmt.Fprintf(errOut, "One-time login URL (valid 30s): %s/hub/login?ticket=%s\n", strings.TrimRight(baseURL, "/"), url.QueryEscape(ticket))
+						loginURL = fmt.Sprintf("%s/hub/login?ticket=%s", strings.TrimRight(baseURL, "/"), url.QueryEscape(ticket))
+					}
+					errOut := cmd.ErrOrStderr()
+					if a.shouldShowBanner(cmd, errOut) {
+						isTTY := isWriterTTY(errOut)
+						banner := render.HubBanner(render.HubBannerOptions{
+							Version:         version.Get(),
+							ListenURL:       baseURL,
+							LoginURL:        loginURL,
+							LoginTTLSeconds: int(defaultWebLoginTicketTTL.Seconds()),
+							Color:           render.ShouldUseColor(a.noColor, isTTY),
+							TrueColor:       render.ShouldUseTrueColor(a.noColor, isTTY),
+						})
+						_, _ = io.WriteString(errOut, banner)
+						return
+					}
+					_, _ = fmt.Fprintf(errOut, "XTwin Hub Console listening on %s (press Ctrl+C to stop)\n", baseURL)
+					if loginURL != "" {
+						_, _ = fmt.Fprintf(errOut, "One-time login URL (valid 30s): %s\n", loginURL)
 					}
 					_, _ = fmt.Fprintln(errOut, "Run 'xtwin hub login-url' in another terminal whenever you need a fresh link.")
 				},

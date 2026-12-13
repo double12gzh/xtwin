@@ -86,3 +86,64 @@ func TestGlobalOutputFormatFlagsAndNonTTYDefault(t *testing.T) {
 		t.Fatalf("expected error for invalid --format bogus")
 	}
 }
+
+func TestRootBannerAndCommandGroups(t *testing.T) {
+	expectedGroups := []string{
+		"Core Commands:",
+		"Workflow & Knowledge:",
+		"Channels, Plugins & Tools:",
+		"Governance & Diagnostics:",
+		"Storage & Recovery:",
+	}
+	const wordmarkSig = "▀▄▄▀ ▀█▀"
+
+	// Non-TTY bare `xtwin` suppresses the pixel banner and keeps clean grouped help.
+	nonTTYOut, err := runRootCaptureStdout(t)
+	if err != nil {
+		t.Fatalf("bare xtwin failed: %v", err)
+	}
+	if strings.Contains(nonTTYOut, wordmarkSig) || strings.Contains(nonTTYOut, "\x1b[") {
+		t.Fatalf("expected no pixel banner or ANSI escapes on non-TTY stdout:\n%s", nonTTYOut)
+	}
+	for _, group := range expectedGroups {
+		if !strings.Contains(nonTTYOut, group) {
+			t.Fatalf("expected grouped help heading %q in non-TTY root output:\n%s", group, nonTTYOut)
+		}
+	}
+
+	// Explicit -o pretty --no-color renders the welcome banner, tip, and groups without ANSI escapes.
+	prettyOut, err := runRootCaptureStdout(t, "-o", "pretty", "--no-color")
+	if err != nil {
+		t.Fatalf("xtwin -o pretty --no-color failed: %v", err)
+	}
+	if !strings.Contains(prettyOut, wordmarkSig) || !strings.Contains(prettyOut, "Tip:") {
+		t.Fatalf("expected welcome banner and Tip in pretty root output:\n%s", prettyOut)
+	}
+	if strings.Contains(prettyOut, "\x1b[") {
+		t.Fatalf("expected no ANSI escapes with --no-color:\n%s", prettyOut)
+	}
+	for _, group := range expectedGroups {
+		if !strings.Contains(prettyOut, group) {
+			t.Fatalf("expected grouped help heading %q in pretty root output:\n%s", group, prettyOut)
+		}
+	}
+
+	// Explicit -o json suppresses the banner even on `--help`.
+	t.Setenv("XTWIN_FORMAT", "pretty")
+	helpJSONOut, err := runRootCaptureStdout(t, "--help", "-o", "json")
+	if err != nil {
+		t.Fatalf("xtwin --help -o json failed: %v", err)
+	}
+	if strings.Contains(helpJSONOut, wordmarkSig) {
+		t.Fatalf("expected -o json to suppress root welcome banner:\n%s", helpJSONOut)
+	}
+
+	// Subcommand `--help` never emits the root welcome banner even in pretty mode.
+	subHelpOut, err := runRootCaptureStdout(t, "doctor", "--help", "-o", "pretty", "--no-color")
+	if err != nil {
+		t.Fatalf("xtwin doctor --help failed: %v", err)
+	}
+	if strings.Contains(subHelpOut, wordmarkSig) {
+		t.Fatalf("did not expect root welcome banner on subcommand --help:\n%s", subHelpOut)
+	}
+}

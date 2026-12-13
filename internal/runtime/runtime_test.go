@@ -449,3 +449,68 @@ func TestNilSafetyAndMountHelpers(t *testing.T) {
 		t.Fatal("expected DaemonConsoleLogs false when XTWIN_LOG_CONSOLE=false")
 	}
 }
+
+func TestContainerServeOnStartCallback(t *testing.T) {
+	ws := t.TempDir()
+	writeTestWorkspaceConfig(t, ws, "")
+
+	rt, err := Bootstrap(context.Background(), Options{
+		WorkspaceDir: ws,
+		SkipLogger:   true,
+	})
+	if err != nil {
+		t.Fatalf("Bootstrap failed: %v", err)
+	}
+	defer func() {
+		if closeErr := rt.Close(); closeErr != nil {
+			t.Fatalf("Close failed: %v", closeErr)
+		}
+	}()
+
+	serveCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	startCh := make(chan ServeStartInfo, 1)
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- rt.Serve(serveCtx, ServeOptions{
+			Web:          true,
+			WebAddr:      "127.0.0.1:0",
+			DrainTimeout: time.Second,
+			OnStart: func(info ServeStartInfo) {
+				startCh <- info
+				cancel()
+			},
+		})
+	}()
+
+	var got ServeStartInfo
+	select {
+	case got = <-startCh:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for ServeOptions.OnStart")
+	}
+
+	if got.WorkspaceName != "runtime-test-ws" {
+		t.Fatalf("WorkspaceName = %q, want runtime-test-ws", got.WorkspaceName)
+	}
+	if got.Preset != "solo" {
+		t.Fatalf("Preset = %q, want solo", got.Preset)
+	}
+	if got.Executor != "echo" {
+		t.Fatalf("Executor = %q, want echo", got.Executor)
+	}
+	if !got.WebEnabled || got.WebAddr == "" {
+		t.Fatalf("expected WebEnabled=true with non-empty WebAddr, got enabled=%v addr=%q", got.WebEnabled, got.WebAddr)
+	}
+
+	select {
+	case srvErr := <-serveErrCh:
+		if srvErr != nil {
+			t.Fatalf("Serve returned error: %v", srvErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Serve to exit")
+	}
+}

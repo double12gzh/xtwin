@@ -166,7 +166,7 @@ func NewRootCmd() *cobra.Command {
 			cmd.SetContext(ctx)
 			cmd.Root().SetContext(ctx)
 
-			isTTY := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
+			isTTY := isWriterTTY(os.Stdout)
 			formatExplicit := cmd.Flags().Changed("format")
 			resolvedFormat, fmtErr := render.ResolveFormat(a.format, formatExplicit, os.Getenv("XTWIN_FORMAT"), isTTY)
 			if fmtErr != nil {
@@ -207,39 +207,105 @@ func NewRootCmd() *cobra.Command {
 	root.PersistentFlags().BoolVar(&a.detail, "detail", false, "Show expanded fields, paths, and metadata in pretty output")
 	root.PersistentFlags().BoolVar(&a.noColor, "no-color", false, "Disable ANSI colors in pretty output (also honors NO_COLOR)")
 
-	root.AddCommand(
-		a.newVersionCmd(),
+	const (
+		groupCore        = "core"
+		groupWorkflow    = "workflow"
+		groupExtensions  = "extensions"
+		groupGovernance  = "governance"
+		groupMaintenance = "maintenance"
+	)
+	root.AddGroup(
+		&cobra.Group{ID: groupCore, Title: "Core Commands:"},
+		&cobra.Group{ID: groupWorkflow, Title: "Workflow & Knowledge:"},
+		&cobra.Group{ID: groupExtensions, Title: "Channels, Plugins & Tools:"},
+		&cobra.Group{ID: groupGovernance, Title: "Governance & Diagnostics:"},
+		&cobra.Group{ID: groupMaintenance, Title: "Storage & Recovery:"},
+	)
+
+	addGroupedCommands(root, groupCore,
 		a.newInitCmd(),
 		a.newDoctorCmd(),
 		a.newChatCmd(),
 		a.newServeCmd(),
-		a.newAdmissionCmd(),
+		a.newWebCmd(),
+		a.newHubCmd(),
+		a.newServiceCmd(),
+		a.newWorkspaceCmd(),
+	)
+	addGroupedCommands(root, groupWorkflow,
+		a.newTaskCmd(),
+		a.newApprovalCmd(),
+		a.newJobCmd(),
+		a.newKBCmd(),
+		a.newForgeCmd(),
+		a.newNodeCmd(),
+	)
+	addGroupedCommands(root, groupExtensions,
 		a.newChannelCmd(),
 		a.newPluginCmd(),
 		a.newMCPCmd(),
-		a.newGateCmd(),
-		a.newApprovalCmd(),
-		a.newEffectCmd(),
-		a.newDeferredCmd(),
-		a.newJobCmd(),
-		a.newServiceCmd(),
 		a.newSkillCmd(),
-		a.newWorkspaceCmd(),
-		a.newWebCmd(),
-		a.newHubCmd(),
+	)
+	addGroupedCommands(root, groupGovernance,
+		a.newGateCmd(),
+		a.newAdmissionCmd(),
+		a.newRouteCmd(),
+		a.newSecurityCmd(),
 		a.newAuditCmd(),
 		a.newUsageCmd(),
-		a.newSecurityCmd(),
-		a.newTaskCmd(),
-		a.newForgeCmd(),
-		a.newKBCmd(),
-		a.newNodeCmd(),
 		a.newWhyCmd(),
-		a.newRouteCmd(),
-		a.newStoreCmd(),
 	)
+	addGroupedCommands(root, groupMaintenance,
+		a.newEffectCmd(),
+		a.newDeferredCmd(),
+		a.newStoreCmd(),
+		a.newVersionCmd(),
+	)
+
+	defaultHelp := root.HelpFunc()
+	root.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+		if cmd == root {
+			out := cmd.OutOrStdout()
+			if a.shouldShowBanner(cmd, out) {
+				isTTY := isWriterTTY(out)
+				banner := render.WelcomeBanner(render.BannerOptions{
+					Version:   version.Get(),
+					Color:     render.ShouldUseColor(a.noColor, isTTY),
+					TrueColor: render.ShouldUseTrueColor(a.noColor, isTTY),
+					TipIndex:  -1,
+				})
+				_, _ = io.WriteString(out, banner)
+			}
+		}
+		defaultHelp(cmd, args)
+	})
+	root.InitDefaultHelpFlag()
 	a.installServerURLForwarder(root)
 	return root
+}
+
+func addGroupedCommands(parent *cobra.Command, groupID string, cmds ...*cobra.Command) {
+	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
+		cmd.GroupID = groupID
+		parent.AddCommand(cmd)
+	}
+}
+
+func isWriterTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	return isatty.IsTerminal(f.Fd()) || isatty.IsCygwinTerminal(f.Fd())
+}
+
+func (a *app) shouldShowBanner(cmd *cobra.Command, w io.Writer) bool {
+	isTTY := isWriterTTY(w)
+	formatExplicit := cmd != nil && cmd.Flags().Changed("format")
+	return render.ShouldShowBanner(a.format, formatExplicit, os.Getenv("XTWIN_FORMAT"), isTTY)
 }
 
 func (a *app) loadRuntime(ctx context.Context) (*runtimeDeps, error) {
