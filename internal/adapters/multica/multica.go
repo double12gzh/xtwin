@@ -147,7 +147,7 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		title = fmt.Sprintf("[%s] %s", req.AgentName, TruncateTitle(req.UntrustedContent, 72))
 	}
 	status := strings.TrimSpace(req.Metadata["status"])
-	if status == "" {
+	if !isValidMulticaStatus(status) {
 		status = e.cfg.DefaultStatus
 	}
 
@@ -616,4 +616,17 @@ func TruncateTitle(s string, maxRunes int) string {
 
 func isASCIIIdent(r rune) bool {
 	return r < unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-')
+}
+
+func isValidMulticaStatus(s string) bool {
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }

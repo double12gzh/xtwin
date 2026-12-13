@@ -719,3 +719,46 @@ func TestMulticaExecutorCapabilitiesContract(t *testing.T) {
 		t.Fatalf("expected async MulticaExecutor SupportsTaskBinding=false")
 	}
 }
+
+func TestExecuteNormalizesNonMulticaTrackerStatus(t *testing.T) {
+	var seenStatuses []string
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica"})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 2 && args[0] == "agent" && args[1] == "list" {
+			return `[{"id":"uuid-triage","name":"triage-agent"}]`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "create" {
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--status" {
+					seenStatuses = append(seenStatuses, args[i+1])
+				}
+			}
+			return `{"id":"iss-1","identifier":"AC-100","status":"todo"}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+
+	// Non-Multica tracker status (e.g. Feishu Bitable "待分析") must fall back to DefaultStatus ("todo").
+	_, err := ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "triage-agent",
+		RenderedPrompt: "triage tracker row",
+		Metadata:       map[string]string{"status": "待分析"},
+	})
+	if err != nil {
+		t.Fatalf("Execute with tracker status failed: %v", err)
+	}
+
+	// Valid Multica status (e.g. "backlog") must be preserved.
+	_, err = ex.Execute(context.Background(), sdk.DispatchRequest{
+		AgentName:      "triage-agent",
+		RenderedPrompt: "backlog task",
+		Metadata:       map[string]string{"status": "backlog"},
+	})
+	if err != nil {
+		t.Fatalf("Execute with valid status failed: %v", err)
+	}
+
+	if len(seenStatuses) != 2 || seenStatuses[0] != "todo" || seenStatuses[1] != "backlog" {
+		t.Fatalf("unexpected statuses passed to multica issue create: %v", seenStatuses)
+	}
+}
