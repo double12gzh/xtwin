@@ -3,6 +3,7 @@
 ## Core Invariants (Mandatory)
 
 1. **Zero Tenant Hardcoding**: Never hardcode company names, personal directories, private IDs, repo names, or proprietary SaaS URLs into `cmd/`, `pkg/`, or `internal/`. All workspace-specific data lives in user-supplied `config.yaml`, `.env`, `agents/`, and `plugins/`.
+   - Domain-specific fault/entity ID patterns must extend `AdmissionConfig.ExtraFaultIDKeys` via `internal/kernel/intake/fault_signals.go` rather than scattering hardcoded regexes across intake modules.
 2. **Platform Store Is Source of Truth**: Tasks, gate policies, resource slots, audit logs, and composite sync cursors are written to the local XTwin store first; external channels/trackers are downstream projections. Never silently hide sync drift or dirty data.
 3. **Untrusted Input Isolation**: All external event payloads must be carried in `PromptPayload.UntrustedContent` and rendered inside dynamically escaped fences, strictly separated from trusted system instructions.
 4. **Non-Invasive Extensibility**:

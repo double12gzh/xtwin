@@ -17,3 +17,12 @@
    - Strictly follow `<type>(<scope>): <subject>` with a **single** module scope (no bare `feat:`, no comma-joined scopes).
    - Allowed types: `feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `perf` (use `chore(ci):` for CI changes).
    - Write concise imperative **English** `subject`, no trailing period, <= 72 characters; prefer single-line commits unless complex context/breaking changes require multi-`-m` body bullets.
+6. **Shared Contracts & Anti-MagicCode**:
+   - Use `sdk.MetaKey*` (`pkg/sdk`) and `guard.MetaKey*` (`internal/kernel/guard`) for cross-layer metadata keys; never introduce raw metadata key literals when a constant exists or belongs in the shared contract.
+   - Use `store.IsCancelledStatus` / `store.IsTerminalTaskStatus` instead of ad-hoc `"canceled"`/`"cancelled"` or terminal-state string switches.
+   - Reuse `guard.CompactFenceOpen` / `guard.CompactFenceClose` for untrusted-fence escaping, and route all secret redaction through `logger.RedactSecrets` rather than duplicating local regexes.
+   - Extract scoring weights, TTL sentinels, and truncation thresholds into named constants with units/intent; when indexing regexp match spans, check slice length (`len(loc) >= 2`) rather than `loc != nil` (`gocritic` `weakCond`).
+7. **Modularity & Anti-GodFile Hygiene**:
+   - Keep non-test Go files focused by subdomain (prefer splitting before ~800–1,000 lines when multiple orthogonal responsibilities accumulate).
+   - Decompose large Cobra command builders into small per-subcommand constructors rather than nested closures.
+   - Reuse `internal/adapters/executil` for shared stdlib adapter utilities (`KeyLocker`, `CleanNonEmpty`, `UniqueStrings`, `FirstNonEmpty`) instead of duplicating across executors.
