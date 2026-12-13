@@ -548,13 +548,19 @@ func TestPresetsLoadAndUncommentedRFC004(t *testing.T) {
 	uncommentRFC004 := func(raw string) string {
 		lines := strings.Split(raw, "\n")
 		out := make([]string, 0, len(lines))
+		inRFC004Block := false
 		for _, line := range lines {
 			switch {
 			case strings.HasPrefix(line, "    # admission_mode:"):
+				inRFC004Block = false
 				out = append(out, "    "+strings.TrimPrefix(line, "    # "))
 			case strings.HasPrefix(line, "    # block_quick_actions:"):
+				inRFC004Block = false
 				out = append(out, "    "+strings.TrimPrefix(line, "    # "))
-			case strings.HasPrefix(line, "#   ") || line == "# admission:" || line == "# outbox:" || line == "# knowledge:":
+			case line == "# admission:" || line == "# outbox:" || line == "# knowledge:":
+				inRFC004Block = true
+				out = append(out, strings.TrimPrefix(line, "# "))
+			case inRFC004Block && strings.HasPrefix(line, "#   "):
 				trimmed := strings.TrimPrefix(line, "# ")
 				// Keep nested Mode B git comments commented so mode: local stays valid.
 				if strings.HasPrefix(trimmed, "      # ") {
@@ -563,6 +569,7 @@ func TestPresetsLoadAndUncommentedRFC004(t *testing.T) {
 					out = append(out, trimmed)
 				}
 			default:
+				inRFC004Block = false
 				out = append(out, line)
 			}
 		}

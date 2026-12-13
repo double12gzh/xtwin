@@ -44,7 +44,7 @@ agents:
     route_label: Specialist Execution
 
 executor:
-  type: echo # echo | openai | cli | webhook | stdio
+  type: echo # echo | openai | cli | pi | acp | webhook | stdio
   model: gpt-4o-mini
   base_url: https://api.openai.com/v1
   api_key_env: OPENAI_API_KEY
@@ -91,6 +91,35 @@ executor:
 #     api_key_env: OPENAI_API_KEY
 #     model: text-embedding-3-small
 #     timeout: 5s
+
+# Optional PostgreSQL HA store (defaults to embedded SQLite when omitted)
+# store:
+#   driver: postgres # sqlite | postgres
+#   dsn_env: XTWIN_POSTGRES_DSN
+
+# Optional embedded Web Console & multi-replica session config (`xtwin serve --web`)
+# web:
+#   enabled: true
+#   addr: 127.0.0.1:8080
+#   public_url: https://xtwin.example.com
+#   auth_token_env: XTWIN_WEB_TOKEN
+#   session_key_env: XTWIN_WEB_SESSION_KEY
+#   expected_hosts:
+#     - xtwin.example.com
+
+# Optional IM channels
+# channels:
+#   telegram:
+#     enabled: false
+#     token_env: TELEGRAM_BOT_TOKEN
+#   feishu:
+#     enabled: false
+#     events:
+#       - im.message.receive_v1
+#       - card.action.trigger
+#   dingtalk:
+#     enabled: false
+#     listen_kind: at-me
 
 plugins: []
 mcp_servers: []

@@ -28,15 +28,29 @@ agents:
     route_prefix: /ask
     route_label: Personal Q&A
 
-# Switch type to "openai" (OpenAI/DeepSeek/Ollama/vLLM/LiteLLM)
-# or "cli" (local claude / codex / custom CLI agent) when ready.
+# Switch type to "openai" (OpenAI/DeepSeek/Ollama/vLLM/LiteLLM),
+# "cli" (local claude / codex / custom CLI agent), "pi", or "acp" when ready.
 executor:
-  type: echo # echo | openai | cli | webhook | stdio
+  type: echo # echo | openai | cli | pi | acp | webhook | stdio
   model: gpt-4o-mini
   base_url: https://api.openai.com/v1
   api_key_env: OPENAI_API_KEY
   timeout: 60s
   render_mode: markdown # markdown | compact
+
+# Optional embedded Web Console (`xtwin serve --web`)
+# web:
+#   enabled: true
+#   addr: 127.0.0.1:8080
+#   auth_token_env: XTWIN_WEB_TOKEN
+#   # public_url: https://xtwin.example.com
+#   # expected_hosts: [xtwin.example.com]
+
+# Optional IM channel (pure-Go Telegram bot polling)
+# channels:
+#   telegram:
+#     enabled: false
+#     token_env: TELEGRAM_BOT_TOKEN
 
 plugins: []
 mcp_servers: []

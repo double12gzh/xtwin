@@ -61,7 +61,7 @@ agents:
     route_label: QA Verification
 
 executor:
-  type: echo # Switch to pi | multica | orca | openai | cli
+  type: echo # Switch to pi | acp | openai | cli | multica | orca
   render_mode: markdown
 
 executors:
@@ -73,6 +73,13 @@ executors:
     session_ttl: 24h
     timeout: 10m
     approval_mode: yolo # omp headless mode (guarded upstream by XTwin gate)
+  acp:
+    enabled: false
+    cli_bin: claude
+    dialect: auto # auto | generic | claude | codex | gemini
+    session_ttl: 24h
+    timeout: 10m
+    approval_mode: auto
   multica:
     enabled: false
     cli_bin: multica
@@ -88,6 +95,12 @@ channels:
     events:
       - im.message.receive_v1
       - card.action.trigger
+  # telegram:
+  #   enabled: false
+  #   token_env: TELEGRAM_BOT_TOKEN
+  # dingtalk:
+  #   enabled: false
+  #   listen_kind: at-me
 
 trackers:
   feishu_base:
@@ -153,3 +166,18 @@ repos:
 #     api_key_env: OPENAI_API_KEY
 #     model: text-embedding-3-small
 #     timeout: 5s
+
+# Optional PostgreSQL HA store (defaults to embedded SQLite when omitted)
+# store:
+#   driver: postgres # sqlite | postgres
+#   dsn_env: XTWIN_POSTGRES_DSN
+
+# Optional embedded Web Console & multi-replica session config (`xtwin serve --web`)
+# web:
+#   enabled: true
+#   addr: 127.0.0.1:8080
+#   public_url: https://xtwin.example.com
+#   auth_token_env: XTWIN_WEB_TOKEN
+#   session_key_env: XTWIN_WEB_SESSION_KEY
+#   expected_hosts:
+#     - xtwin.example.com
