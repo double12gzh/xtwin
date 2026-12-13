@@ -1,22 +1,30 @@
 # XTwin Quickstart Guide
 
-This guide walks you from a fresh binary to a working **personal AI twin (`solo`)**, an **enterprise AI workforce (`team` / `rd-team`)**, budget guardrails, security scanning, and OS daemon supervision.
+This guide walks you from a fresh binary to a working **personal AI twin (`solo`)**, an **enterprise AI workforce (`team` / `rd-team`)**, budget guardrails, security scanning, and OS daemon supervision. See [CLI Command Reference](CLI_REFERENCE.md) for all 29 commands and flags.
 
 ---
 
-## 0. Automated Setup via Your AI Coding Agent
+## Option A: Automated Setup via Your AI Coding Agent (Recommended)
 
-Prefer guided setup? Clone the repo and paste this prompt into your AI coding agent so it probes installed CLIs (`ollama`, `claude`, `codex`, `gemini`, `omp`, `dws`, `lark-cli`, etc.), avoids multi-workspace port/label conflicts, configures `.env` + `config.yaml`, and verifies `xtwin doctor` + `xtwin chat`:
+Prefer guided end-to-end setup? Clone the repo and paste this prompt into your AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.). It probes installed CLIs (`ollama`, `claude`, `codex`, `gemini`, `omp`, `dws`, `lark-cli`, etc.), avoids multi-workspace port/label conflicts, configures `.env` + `config.yaml`, and verifies `xtwin doctor` + `xtwin chat` — skip Option B if you use this path:
 
 ```text
-Read .agents/skills/xtwin-setup/SKILL.md in this repository. Probe my local environment and existing XTwin workspaces first, guide me to choose between solo and team/rd-team (plus executor and channels without requiring missing optional CLIs like multica/dws/lark-cli), build xtwin, initialize or incrementally update my workspace, and verify readiness with xtwin doctor and a live chat smoke check.
+Read .agents/skills/xtwin-setup/SKILL.md in this repository.
+1. Probe my local environment and existing XTwin workspaces first.
+2. Guide me through choosing solo vs team/rd-team, executor, and channels
+   (keeping missing optional CLIs like multica/dws/lark-cli disabled unless
+   I ask to configure them).
+3. Build xtwin, initialize or incrementally update my workspace, and verify
+   readiness with xtwin doctor and a live chat smoke test.
 ```
 
 ---
 
-## 1. Install or Build `xtwin`
+## Option B: Manual Setup (CLI / Docker)
 
-### Option A: Build from Source (Go 1.26+)
+### 1. Install or Build `xtwin`
+
+#### Build from Source (Go 1.26+)
 
 ```bash
 git clone https://github.com/double12gzh/xtwin.git
@@ -25,7 +33,7 @@ make build
 ./bin/xtwin version
 ```
 
-### Option B: Docker Container
+#### Or Run via Docker Container
 
 ```bash
 docker build -t xtwin:local .

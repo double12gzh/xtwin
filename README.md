@@ -13,23 +13,42 @@
 
 ---
 
+## Quick Demos
+
+### Personal AI Twin (`solo`)
+
+Workspace health check, full-pipeline chat, cache-aware token budget tracking, and multi-workspace discovery (`doctor` → `chat` → `usage summary` → `workspace list`):
+
+<p align="center">
+  <img alt="XTwin Personal AI Twin Demo" src="docs/assets/demo-solo.gif" width="100%">
+</p>
+
+### Governed AI Workforce (`rd-team`)
+
+Team diagnostics, multi-agent `/triage` routing, deterministic `ALL_MANUAL` approval queue, and end-to-end causal tracing (`doctor` → `chat` → `approval list` → `why`):
+
+<p align="center">
+  <img alt="XTwin Governed AI Workforce Demo" src="docs/assets/demo-team.gif" width="100%">
+</p>
+
+> 📚 **Full Documentation**: [Quickstart Guide](docs/QUICKSTART.md) · [CLI Command Reference (29 Commands)](docs/CLI_REFERENCE.md) · [Non-Invasive Plugin Guide](docs/PLUGIN_GUIDE.md)
+
+---
+
 ## Why XTwin?
 
 - **One Microkernel, Two Worlds**:
-  - **Individuals (`solo` preset)**: Initialize a workspace, edit `config.yaml`, and start a 24/7 personal AI twin in under 5 minutes — single static binary, embedded SQLite (`CGO_ENABLED=0`), native pure-Go **Telegram Bot** (`getUpdates` + inline approval buttons), zero external database or queue required.
-  - **Enterprises (`team` / `rd-team` presets)**: Enable multi-agent slash routing, built-in **Feishu (`lark-cli`)** & **DingTalk (`dws`)** Stream channels (`max_command_age: 90s`), **GitHub / GitCode / GitLab** Forge integration (with Quick Actions anti-injection sanitizer), reasoning `<think>` block stripping (`strip_think_tags`), human-in-the-loop approval gates (`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`), atomic approval cards, repo concurrency slot locks, 0-Token background reconcilers, and OS daemon supervision (`launchd` / `systemd`).
-- **Built-in Governance, Reliability & Security Guardrails**:
-  - **Production Reliability Kernel**: Persistent `inbound_dedup`, 3-phase SQLite Outbox (`effects`, manual `xtwin effect reconcile`), `deferred_events` replay queue, `target_fingerprint` approval drift guard (`ActorID`-only auth), Stage-1 deterministic noise filter, and per-agent `observe` shadow mode (`xtwin admission test`).
-  - **Embedded Web Control Plane**: Single-binary Web UI (`xtwin serve --web`) with CSP/Host/CSRF hardening, 30s single-use `xtwin web login-url` tickets, and zero-PII Prometheus `/metrics`.
-  - **Prompt Fencing**: Untrusted inputs are strictly isolated via dynamic-backtick / compact `PromptPayload` fences.
-  - **3-Stage Skill & Plugin Security Audit (`xtwin security scan`)**: Confined static scan (`SC01`–`SC05`/`PE01`/`EX01`/`PI01`/`CM01`), file-role contextual denoiser that never downgrades redlines or uninspected artifact findings, and optional budget-capped LLM intent review (`--with-llm`).
-  - **Token Cost Ledger & Hard-Stop Budget (`xtwin usage summary`)**: Cache-aware USD pricing (`cache_read_per_1m` / `cache_write_per_1m`), linear month-end spend projection, `doctor` budget health cards, and automatic `ErrBudgetExceeded` circuit-breaking.
-- **Universal Knowledge & Memory Flywheel (`internal/knowledge`)**:
-  - Markdown files remain the single source of truth across Mode A (local directory / Obsidian Vault with `obsidian://` deep links) and Mode B (isolated `git worktree` + Outbox `kb.git_publish` PR/MR writeback, never `--force`).
-  - Zero-middleware SQLite FTS5 + pure-Go CJK 2/3-gram & ASCII 3-way RRF search (with optional Fail-Open embeddings), fenced Pre-Dispatch prompt injection, `kb__*` tools (`kb__search`, `kb__read`, `kb__propose_draft`), `xtwin kb lint`, and approval-gated `xtwin kb promote` with global `[[wikilink]]` rewriting.
+  - **Personal (`solo` preset)**: Initialize a workspace and launch a 24/7 personal AI twin in 5 minutes — single static `CGO_ENABLED=0` binary, embedded SQLite, native pure-Go **Telegram Bot** (with inline approval buttons), zero external databases or queues.
+  - **Enterprise (`team` / `rd-team` presets)**: Multi-agent slash routing, built-in **Feishu (`lark-cli`)** & **DingTalk (`dws`)** Stream channels, **GitHub / GitCode / GitLab** Forge integration, human-in-the-loop approval gates (`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`), concurrency slot locks, 0-Token background reconcilers, and OS daemon supervision (`launchd` / `systemd`).
+- **Multi-Workspace Fleet & Embedded Web Console**:
+  - Manage multiple isolated workspaces via `@alias` (`xtwin workspace list`), inspect everything from the read-only `xtwin hub serve` dashboard, run the single-binary Web UI (`xtwin serve --web`) with 30s single-use login tickets (`xtwin web login-url`), and layer machine-local settings with `config.local.yaml`.
+- **Built-in Reliability, Security & Cost Guardrails**:
+  - Persistent inbound deduplication, 3-phase SQLite Outbox ledger (`xtwin effect reconcile`), deferred event replay, prompt fencing, 3-stage plugin/skill security auditing (`xtwin security scan`), and cache-aware token cost tracking with monthly hard-stop circuit breaking (`xtwin usage summary`).
+- **Universal Knowledge & Memory Flywheel**:
+  - Markdown files remain the single source of truth across local/Obsidian vaults and Git-backed team repositories (isolated worktree PR/MR writeback), powered by pure-Go CJK/ASCII SQLite FTS5 hybrid search, pre-dispatch fenced injection, `kb__*` tools, `xtwin kb lint`, and approval-gated `xtwin kb promote`.
 - **3-Tier Non-Invasive Plugin Architecture**:
   - **L1 · Declarative Packs**: Drop `plugin.yaml`, `SOUL.md`, and `SKILL.md` into `plugins/` for hot route & prompt injection — zero code.
-  - **L2 · Protocol Plugins & Native MCP**: Extend Hooks, Executors, Channels, or Trackers in **any language** over HTTP Webhook or `stdio` JSON-RPC 2.0, and connect community **MCP** servers (`stdio` & Streamable HTTP/SSE) with multi-turn Tool Calling.
+  - **L2 · Protocol Plugins & Native MCP**: Extend Hooks, Executors, Channels, or Trackers in any language over HTTP Webhook or `stdio` JSON-RPC 2.0, and connect **MCP** servers with multi-turn Tool Calling.
   - **L3 · Go SDK Composition (`xcaddy` style)**: Register custom `pkg/sdk` components and launch `pkg/app.Run()` to compile your own single binary without forking upstream XTwin.
 
 ## Architecture
@@ -44,21 +63,42 @@
 
 <!-- Source template: docs/assets/architecture.html (regenerate via ./docs/assets/render.sh) -->
 
+## Embedded Web Console
+
+Start the single-binary Web UI with `xtwin serve --web` and sign in via 30s single-use tickets (`xtwin web login-url`) to manage Attention Inbox, Approvals, Live Chat, Token Budget, and Why Causal Traces — or monitor all workspaces together via read-only `xtwin hub serve`:
+
+<p align="center">
+  <img alt="XTwin Embedded Web Console Demo" src="docs/assets/demo-web.gif" width="100%">
+</p>
+
 ## 5-Minute Quickstart
 
-### 0. One-Paste Setup via AI Coding Agent
+Choose **either** Option A (AI-guided end-to-end setup) **or** Option B (manual CLI / Docker setup).
 
-Clone the repository and paste this prompt to your AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.):
+### Option A · AI Agent Guided Setup (Recommended)
+
+Clone the repository and paste this prompt to your AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.). It handles host probing, building, workspace setup, and end-to-end verification — skip Option B if you use this path:
 
 ```text
-Read .agents/skills/xtwin-setup/SKILL.md in this repository. First probe my machine for installed tools, environment variable names, and any existing XTwin workspaces/ports. Then walk me through choosing solo vs team/rd-team, the executor, and channels (keeping missing optional CLIs like multica/dws/lark-cli disabled unless I choose to set them up), build xtwin, configure or incrementally update my target workspace, and verify everything end-to-end with xtwin doctor and a live chat smoke test.
+Read .agents/skills/xtwin-setup/SKILL.md in this repository.
+1. Probe my machine (read-only) for installed CLIs, env var names, and any
+   existing XTwin workspaces or ports.
+2. Walk me through choosing solo vs team/rd-team, executor, and channels
+   (keeping missing optional CLIs like multica/dws/lark-cli disabled unless
+   I ask to set them up).
+3. Build xtwin, create or incrementally update my target workspace, and verify
+   readiness with xtwin doctor and a live chat smoke test.
 ```
 
-### 1. Build (or run via Docker)
+### Option B · Manual Setup (CLI / Docker)
+
+#### 1. Build (or run via Docker)
 
 ```bash
 make build
-./bin/xtwin skill install   # optional: install built-in xtwin-setup & xtwin-ops skills into ~/.agents/skills
+
+# Optional: install built-in xtwin-setup & xtwin-ops skills into ~/.agents/skills
+./bin/xtwin skill install
 ```
 
 Or build the multi-stage container image:
@@ -68,67 +108,56 @@ docker build -t xtwin:local .
 docker run --rm xtwin:local version
 ```
 
-### 2. Initialize a Workspace
+#### 2. Initialize a Workspace
 
-Choose `solo` (personal twin), `team` (general multi-agent team), or `rd-team` (R&D workflow with Forge/Feishu/Scheduler templates):
+Choose `solo` (personal twin), `team` (multi-agent team), or `rd-team` (R&D workflow with Forge/Feishu/Scheduler templates):
 
 ```bash
-./bin/xtwin init --preset solo --dir ./my-twin
+./bin/xtwin init --preset solo --dir ~/my-twin
 ```
 
-### 3. Run Actionable Diagnostics
+#### 3. Run Actionable Diagnostics
 
 ```bash
-./bin/xtwin doctor --workspace ./my-twin
+./bin/xtwin doctor --workspace ~/my-twin
 ```
 
-### 4. Chat, Audit, Budget & Security Scan
+#### 4. Chat, Audit, Budget & Web Console
 
 ```bash
-# Full microkernel pipeline smoke test (Event -> Hooks -> Router -> Gate -> Executor -> Audit)
-./bin/xtwin chat --workspace ./my-twin "Summarize my top 3 priorities today"
+# Full microkernel pipeline smoke test
+./bin/xtwin chat -w ~/my-twin "Summarize my top 3 priorities today"
 
 # Audit any third-party skill pack or plugin before installing
 ./bin/xtwin security scan ./examples/plugins/daily-brief-pack
 
-# Inspect monthly token spend, cache savings, and projected month-end cost
-./bin/xtwin usage summary --workspace ./my-twin
+# Inspect monthly token spend, cache savings, and projected cost
+./bin/xtwin usage summary -w ~/my-twin
 
-# Run unified daemon with the embedded single-binary Web Console (http://127.0.0.1:8080)
-./bin/xtwin serve --workspace ./my-twin --web
+# Run unified daemon with the embedded Web Console (http://127.0.0.1:8080)
+./bin/xtwin serve -w ~/my-twin --web
 ```
 
-To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), set `executor.type: openai`, configure `executor.model` and `executor.base_url` in `my-twin/config.yaml`, and add your key in `my-twin/.env`.
+To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), set `executor.type: openai`, configure `executor.model` and `executor.base_url` in `~/my-twin/config.yaml`, and add your API key to `~/my-twin/.env`.
 
-See [docs/QUICKSTART.md](docs/QUICKSTART.md) for budget guardrails, Feishu/Forge setup, and OS daemon supervision (`xtwin service install`).
+See [docs/QUICKSTART.md](docs/QUICKSTART.md) for budget guardrails, Telegram/Feishu/DingTalk channels, Forge setup, and OS daemon supervision (`xtwin service install`).
 
-## CLI Command Reference
+## Core CLI Commands
 
-All subcommands default to TTY-aware output via global persistent flags (`--format` / `-o auto|pretty|json`, `--detail`, `--no-color`, env `XTWIN_FORMAT` / `NO_COLOR`): interactive terminals display clean Pretty tables and summaries (with `--detail` expanding full paths and metadata), while non-TTY pipes and automation automatically emit structured JSON (`-o json` always forces JSON).
+All subcommands use TTY-aware output via global flags (`-o auto|pretty|json`, `--detail`, `--no-color`, env `XTWIN_FORMAT` / `NO_COLOR`): interactive terminals render colorized Pretty tables and summary cards (use `--detail` for full paths and metadata), while non-TTY pipes automatically emit structured JSON.
 
 | Command | Purpose |
 | :--- | :--- |
 | `xtwin init` | Scaffold a `solo`, `team`, or `rd-team` workspace (`config.yaml`, `.env.example`, `SOUL.md`) |
-| `xtwin doctor` | Actionable health checks across config, SQLite, budget, outbox, deferred queue, KB health, plugins, and MCP |
-| `xtwin chat` | Send an event through the full microkernel pipeline with JSON output |
-| `xtwin serve` | Run the unified daemon (interactive channels + 0-Token scheduled jobs) |
+| `xtwin doctor` | Run health checks across config, SQLite, budget, outbox, deferred queue, KB, plugins, and MCP |
+| `xtwin chat` | Send a message through the full microkernel pipeline (`Hooks -> Router -> Gate -> Executor -> Audit`) |
+| `xtwin serve` | Run the unified daemon (interactive channels, 0-Token scheduler, and optional `--web` console) |
 | `xtwin approval` | Create, list, approve, defer, or reject human-in-the-loop approvals |
-| `xtwin effect` | List Outbox side-effects and reconcile `running`/`unknown` entries with evidence (`list`, `reconcile`) |
-| `xtwin deferred` | Inspect and dry-run/replay deferred inbound events (`list`, `replay`) |
-| `xtwin admission` | Offline zero-token Stage-1 noise filter, routing, and `observe` mode preview (`test`) |
-| `xtwin web` | Mint 30s single-use Web Console login ticket URLs (`login-url`) and inspect the workspace Bearer token (`token`) |
-| `xtwin kb` | Sync, hybrid-search, lint, govern drafts, promote, and archive Markdown/Obsidian/Git vaults |
-| `xtwin job` | List or dry-run/execute 0-Token background jobs (`forge_pr_reconciler`, `tracker_watcher`, `health_watchdog`, `deferred_replayer`, `data_retention_pruner`, `kb_vault_sync`) |
-| `xtwin service` | Generate, install (`--load`), inspect status, or uninstall OS services (`launchd` / `systemd`: `io.xtwin.<workspace>`) |
-| `xtwin security scan` | Run the 3-stage static + denoiser + optional `--with-llm` security audit on plugins/skills/PRs |
-| `xtwin usage` | Inspect monthly token cost/forecasts (`summary`) and simulate cheaper per-agent models (`recommend`) |
-| `xtwin why` | Trace the chronological causal chain across `request_id`, tasks, approvals, Outbox effects, KB hits, and audits |
-| `xtwin store` | Create verified online SQLite backups (`backup`) and atomically restore a backup file (`restore`) |
-| `xtwin route` | Run offline zero-side-effect routing and admission benchmark suites (`eval`) |
-| `xtwin channel` / `xtwin node` | Inspect channels or sync native slash menus (`list`, `sync-commands`), and serve confined `stdio` remote-node RPC (`--stdio`) |
-| `xtwin plugin` / `xtwin mcp` | Inspect loaded L1/L2/L3 plugins and discover or invoke MCP server tools |
-| `xtwin gate` / `xtwin audit` | Control `AUTO` / `AUTO_LOW_RISK` / `ALL_MANUAL` gates, pause/resume, and inspect audit logs |
-| `xtwin task` / `xtwin forge` | Manage local tasks/concurrency slots and interact with GitHub, GitCode, or GitLab Pull/Merge Requests |
+| `xtwin usage` | Inspect monthly token spend/forecasts (`summary`) and simulate cheaper models (`recommend`) |
+| `xtwin security scan` | Run the 3-stage static + contextual denoiser + optional `--with-llm` audit on plugins/skills |
+| `xtwin workspace` / `hub` | Discover all host workspaces (`list`), verify/publish snapshots, or launch read-only `hub serve` |
+
+See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **29** top-level commands, subcommands, and flags (`why`, `kb`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `task`, `mcp`, `node`, `store`, etc.).
 
 ## Non-Invasive Plugin Examples
 
@@ -142,7 +171,9 @@ Read the complete extension tutorial in [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE
 ## Documentation
 
 - [Quickstart Guide](docs/QUICKSTART.md)
+- [CLI Command Reference (All 29 Commands)](docs/CLI_REFERENCE.md)
 - [Non-Invasive Plugin Guide (L1 / L2 / L3)](docs/PLUGIN_GUIDE.md)
+- Built-in Agent Skills: [`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md)
 - [RFC-001: Microkernel & Non-Invasive Plugin Architecture](docs/architecture/RFC-001-microkernel-and-plugins.md)
 - [RFC-002: Runtime Control Loop, Channel-Agnostic Approvals & OS Supervision](docs/architecture/RFC-002-runtime-control-loop.md)
 - [RFC-003: Direct Pi & Oh-My-Pi (`omp`) Executor & Per-Agent Routing](docs/architecture/RFC-003-pi-executor.md)
