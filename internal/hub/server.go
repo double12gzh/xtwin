@@ -51,6 +51,7 @@ type Options struct {
 	AllowNonLoopback bool
 	ExpectedHosts    []string
 	DiscoverFunc     func(ctx context.Context) (*discovery.Report, error)
+	OnListen         func(boundAddr string)
 }
 
 // Server exposes the embedded multi-workspace Hub UI and read-only JSON aggregation API.
@@ -135,6 +136,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		zap.String("addr", s.addr),
 		zap.String("login_hint", "xtwin hub login-url"),
 	)
+	if s.opts.OnListen != nil {
+		s.opts.OnListen(ln.Addr().String())
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

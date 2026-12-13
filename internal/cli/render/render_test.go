@@ -270,3 +270,43 @@ func TestRenderWorkspaceListDeepAndGenericFail(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderLoginURLAndGenericDoesNotTruncateURLsOrTokens(t *testing.T) {
+	longTicket := strings.Repeat("AbCdEf0123456789", 10)
+	longURL := "http://127.0.0.1:8070/hub/login?ticket=" + longTicket
+
+	for _, cmdPath := range []string{"xtwin hub login-url", "xtwin web login-url"} {
+		var buf bytes.Buffer
+		err := New(Options{CommandPath: cmdPath, Detail: false, Color: false}).RenderOK(&buf, map[string]any{
+			"ok":          true,
+			"code":        0,
+			"request_id":  "cli-login-1",
+			"login_url":   longURL,
+			"path":        "/hub/login?ticket=" + longTicket,
+			"expires_at":  "2026-12-13T01:23:59Z",
+			"ttl_seconds": 30,
+		})
+		if err != nil {
+			t.Fatalf("RenderOK %s failed: %v", cmdPath, err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, longURL) || strings.Contains(out, "…") {
+			t.Fatalf("expected full untruncated login_url for %s, got:\n%s", cmdPath, out)
+		}
+	}
+
+	longToken := "xtwin-tok-" + strings.Repeat("xyz987", 25)
+	var tokBuf bytes.Buffer
+	if err := New(Options{CommandPath: "xtwin hub token", Detail: false, Color: false}).RenderOK(&tokBuf, map[string]any{
+		"ok":    true,
+		"code":  0,
+		"token": longToken,
+		"url":   longURL,
+	}); err != nil {
+		t.Fatalf("RenderOK token failed: %v", err)
+	}
+	tokOut := tokBuf.String()
+	if !strings.Contains(tokOut, longToken) || !strings.Contains(tokOut, longURL) || strings.Contains(tokOut, "…") {
+		t.Fatalf("expected untruncated token and url in generic view:\n%s", tokOut)
+	}
+}

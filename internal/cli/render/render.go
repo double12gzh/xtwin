@@ -160,6 +160,8 @@ func (r *PrettyRenderer) renderObject(w io.Writer, obj map[string]any) error {
 		out = renderMCPList(obj, r.opts.Detail, r.style)
 	case "xtwin route eval":
 		out = renderRouteEval(obj, r.opts.Detail, r.style)
+	case "xtwin web login-url", "xtwin hub login-url":
+		out = renderLoginURL(obj, r.opts.CommandPath, r.opts.Detail, r.style)
 	default:
 		if hasExplicitFailError(obj) {
 			out = renderFailObject(obj, r.opts.Detail, r.style)

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"net/url"
 	"os/signal"
 	"strings"
@@ -31,9 +32,23 @@ func (a *app) newHubCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
-			srv, err := hub.New(hub.Options{
+			var srv *hub.Server
+			var err error
+			srv, err = hub.New(hub.Options{
 				Addr:             serveAddr,
 				AllowNonLoopback: allowNonLoopback,
+				OnListen: func(boundAddr string) {
+					baseURL, baseErr := resolveWebLoginBaseURL("", boundAddr, hub.DefaultAddr)
+					if baseErr != nil {
+						baseURL = "http://" + boundAddr
+					}
+					errOut := cmd.ErrOrStderr()
+					_, _ = fmt.Fprintf(errOut, "XTwin Hub Console listening on %s (press Ctrl+C to stop)\n", baseURL)
+					if ticket, _, tErr := hub.MintLoginTicket(srv.AuthToken(), defaultWebLoginTicketTTL); tErr == nil {
+						_, _ = fmt.Fprintf(errOut, "One-time login URL (valid 30s): %s/hub/login?ticket=%s\n", strings.TrimRight(baseURL, "/"), url.QueryEscape(ticket))
+					}
+					_, _ = fmt.Fprintln(errOut, "Run 'xtwin hub login-url' in another terminal whenever you need a fresh link.")
+				},
 			})
 			if err != nil {
 				return err

@@ -529,7 +529,7 @@ func writeGenericValue(b *strings.Builder, key string, val any, indent int, deta
 		}
 	default:
 		s := fmt.Sprintf("%v", tv)
-		if !detail {
+		if !detail && !isNoTruncateKey(key) {
 			s = truncateWidth(s, 96)
 		}
 		if key == keyStatus || key == "overall_state" || key == "state" || key == "ok" {
@@ -537,6 +537,59 @@ func writeGenericValue(b *strings.Builder, key string, val any, indent int, deta
 		}
 		fmt.Fprintf(b, "%s%s %s\n", pad, label, fallbackDash(s))
 	}
+}
+
+func isNoTruncateKey(key string) bool {
+	switch key {
+	case "login_url", "url", "pr_url", "source_url", "web_url", "token", "masked_token", "path":
+		return true
+	default:
+		return false
+	}
+}
+
+func renderLoginURL(obj map[string]any, cmdPath string, detail bool, st styler) string {
+	var b strings.Builder
+
+	title := "xtwin login-url"
+	if strings.TrimSpace(cmdPath) != "" {
+		title = cmdPath
+	}
+	b.WriteString(st.green("✔ OK"))
+	b.WriteString("  ")
+	b.WriteString(st.bold(title))
+	b.WriteString("\n\n")
+
+	if loginURL := strings.TrimSpace(strVal(obj, "login_url")); loginURL != "" {
+		b.WriteString(st.dim("login_url: "))
+		b.WriteString(loginURL)
+		b.WriteByte('\n')
+	}
+	if exp := strings.TrimSpace(strVal(obj, "expires_at")); exp != "" {
+		b.WriteString(st.dim("expires_at: "))
+		b.WriteString(exp)
+		b.WriteByte('\n')
+	}
+	if ttl := intVal(obj, "ttl_seconds"); ttl > 0 {
+		fmt.Fprintf(&b, "%s %ds\n", st.dim("ttl:"), ttl)
+	}
+	if detail {
+		if path := strings.TrimSpace(strVal(obj, "path")); path != "" {
+			b.WriteString(st.dim("path: "))
+			b.WriteString(path)
+			b.WriteByte('\n')
+		}
+		if reqID := strings.TrimSpace(strVal(obj, keyRequestID)); reqID != "" {
+			b.WriteString(st.dim("request_id: "))
+			b.WriteString(reqID)
+			b.WriteByte('\n')
+		}
+	} else {
+		b.WriteByte('\n')
+		b.WriteString(st.dim(detailTip))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func allStrings(items []any) ([]string, bool) {

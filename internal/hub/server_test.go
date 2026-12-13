@@ -223,3 +223,45 @@ func TestHubStaticAuthModalGuidesLoginCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestHubServeInvokesOnListenWithBoundAddress(t *testing.T) {
+	home := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	listenCh := make(chan string, 1)
+	srv, err := New(Options{
+		Addr:    "127.0.0.1:0",
+		HomeDir: home,
+		OnListen: func(boundAddr string) {
+			listenCh <- boundAddr
+		},
+	})
+	if err != nil {
+		t.Fatalf("hub.New failed: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ctx)
+	}()
+
+	select {
+	case bound := <-listenCh:
+		if !strings.HasPrefix(bound, "127.0.0.1:") || strings.HasSuffix(bound, ":0") {
+			t.Fatalf("expected concrete ephemeral loopback addr, got %q", bound)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnListen callback")
+	}
+
+	cancel()
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil {
+			t.Fatalf("Serve returned unexpected error: %v", serveErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Serve shutdown")
+	}
+}
