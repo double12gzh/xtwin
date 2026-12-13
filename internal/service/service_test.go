@@ -352,3 +352,88 @@ func TestBuildHubSpecDarwinAndLinux(t *testing.T) {
 		t.Fatalf("unexpected dry-run hub install result: %#v err=%v", dryRes, err)
 	}
 }
+
+func TestRenderSystemdEscapesSpacesAndQuotes(t *testing.T) {
+	home := t.TempDir()
+	spacedBin := filepath.Join(home, `my "bin`, "xtwin")
+	spacedWS := filepath.Join(home, "my ws")
+	spacedLog := filepath.Join(spacedWS, "logs")
+	customBinDir := filepath.Join(home, `tools "bin`)
+	if err := os.MkdirAll(customBinDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", customBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	linSpec, err := BuildSpecWithHome(osLinux, "io.xtwin.spaced", spacedBin, spacedWS, spacedLog, home)
+	if err != nil {
+		t.Fatalf("BuildSpecWithHome linux failed: %v", err)
+	}
+	wantBin := quoteSystemdExecArg(spacedBin)
+	wantWS := quoteSystemdExecArg(spacedWS)
+	wantExec := "ExecStart=" + wantBin + " serve --workspace " + wantWS
+	if !strings.Contains(linSpec.Content, wantExec) {
+		t.Fatalf("expected %q in systemd unit, got:\n%s", wantExec, linSpec.Content)
+	}
+	if !strings.Contains(linSpec.Content, "WorkingDirectory="+spacedWS) {
+		t.Fatalf("expected WorkingDirectory=%s in systemd unit, got:\n%s", spacedWS, linSpec.Content)
+	}
+	if !strings.Contains(linSpec.Content, "StandardOutput=append:"+filepath.Join(spacedLog, "daemon.log")) {
+		t.Fatalf("expected StandardOutput append path in systemd unit, got:\n%s", linSpec.Content)
+	}
+	wantEscapedPathSegment := escapeSystemdEnvValue(customBinDir)
+	if !strings.Contains(linSpec.Content, `Environment="PATH=`+wantEscapedPathSegment) {
+		t.Fatalf("expected escaped PATH segment %q in systemd unit, got:\n%s", wantEscapedPathSegment, linSpec.Content)
+	}
+}
+
+func TestLinuxLingerWarningMetadata(t *testing.T) {
+	origLingerDir := linuxLingerDir
+	origUserFn := currentUsernameFunc
+	lingerDir := t.TempDir()
+	linuxLingerDir = lingerDir
+	currentUsernameFunc = func() string { return "opsuser" }
+	t.Cleanup(func() {
+		linuxLingerDir = origLingerDir
+		currentUsernameFunc = origUserFn
+	})
+
+	home := t.TempDir()
+	ws := filepath.Join(home, ".xtwin", "ops")
+	logDir := filepath.Join(ws, "logs")
+
+	linSpec, err := BuildSpecWithHome(osLinux, "io.xtwin.ops", "/usr/local/bin/xtwin", ws, logDir, home)
+	if err != nil {
+		t.Fatalf("BuildSpecWithHome linux failed: %v", err)
+	}
+	resMissing, err := InstallWithHome(context.Background(), linSpec, true, false, home)
+	if err != nil {
+		t.Fatalf("InstallWithHome linux dry-run failed: %v", err)
+	}
+	warn, _ := resMissing["linger_warning"].(string)
+	if !strings.Contains(warn, "loginctl enable-linger opsuser") {
+		t.Fatalf("expected linger_warning for opsuser when linger marker missing, got %#v", resMissing)
+	}
+
+	if err := os.WriteFile(filepath.Join(lingerDir, "opsuser"), []byte("LINGER=yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resEnabled, err := InstallWithHome(context.Background(), linSpec, true, false, home)
+	if err != nil {
+		t.Fatalf("InstallWithHome linux dry-run with linger enabled failed: %v", err)
+	}
+	if _, exists := resEnabled["linger_warning"]; exists {
+		t.Fatalf("expected no linger_warning when linger marker exists, got %#v", resEnabled)
+	}
+
+	macSpec, err := BuildSpecWithHome(osDarwin, "io.xtwin.ops", "/usr/local/bin/xtwin", ws, logDir, home)
+	if err != nil {
+		t.Fatalf("BuildSpecWithHome darwin failed: %v", err)
+	}
+	resDarwin, err := InstallWithHome(context.Background(), macSpec, true, false, home)
+	if err != nil {
+		t.Fatalf("InstallWithHome darwin dry-run failed: %v", err)
+	}
+	if _, exists := resDarwin["linger_warning"]; exists {
+		t.Fatalf("expected no linger_warning on darwin, got %#v", resDarwin)
+	}
+}

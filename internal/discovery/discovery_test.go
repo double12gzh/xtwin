@@ -191,6 +191,24 @@ func TestParseSystemdUnitSeed(t *testing.T) {
 	if seed.LabelHint != "io.xtwin.demo" || seed.BinaryPath != "/usr/local/bin/xtwin" || seed.RuntimeDir != "/opt/xtwin/demo ws" {
 		t.Fatalf("unexpected parsed systemd seed: %+v", seed)
 	}
+
+	home := t.TempDir()
+	spacedBin := filepath.Join(home, "my app", "xtwin")
+	spacedWS := filepath.Join(home, "demo ws")
+	spacedSpec, err := service.BuildSpecWithHome("linux", "io.xtwin.spaced", spacedBin, spacedWS, filepath.Join(spacedWS, "logs"), home)
+	if err != nil {
+		t.Fatalf("BuildSpecWithHome linux failed: %v", err)
+	}
+	if _, err := service.InstallWithHome(context.Background(), spacedSpec, false, false, home); err != nil {
+		t.Fatalf("InstallWithHome linux failed: %v", err)
+	}
+	spacedSeed, ok := parseSystemdUnitSeed(spacedSpec.ServiceFile)
+	if !ok {
+		t.Fatalf("expected parseSystemdUnitSeed to parse generated spaced systemd unit:\n%s", spacedSpec.Content)
+	}
+	if spacedSeed.LabelHint != "io.xtwin.spaced" || spacedSeed.BinaryPath != spacedBin || spacedSeed.RuntimeDir != spacedWS {
+		t.Fatalf("unexpected round-tripped systemd seed: %+v", spacedSeed)
+	}
 }
 
 func TestDiscoverIgnoresHubServiceDaemon(t *testing.T) {

@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -39,6 +41,8 @@ var (
 	darwinBootoutPoll       = 150 * time.Millisecond
 	darwinBootstrapAttempts = 4
 	darwinBootstrapBackoff  = 250 * time.Millisecond
+	linuxLingerDir          = "/var/lib/systemd/linger"
+	currentUsernameFunc     = defaultCurrentUsername
 )
 
 // Spec defines an isolated per-workspace OS daemon definition.
@@ -165,18 +169,23 @@ func Install(ctx context.Context, spec Spec, dryRun, load bool) (map[string]any,
 	return InstallWithHome(ctx, spec, dryRun, load, home)
 }
 
-// InstallWithHome writes the OS service file and attaches macOS TCC protected-path warning metadata when applicable.
+// InstallWithHome writes the OS service file and attaches macOS TCC protected-path
+// and Linux systemd user linger warning metadata when applicable.
 func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir string) (map[string]any, error) {
 	tccPaths := CheckMacOSTCCPathsForOS(spec.GOOS, homeDir, spec.BinaryPath, spec.WorkspaceDir, spec.LogDir)
-	attachTCC := func(out map[string]any) map[string]any {
+	lingerWarning := CheckLinuxLingerWarningForOS(spec.GOOS, currentUsernameFunc(), linuxLingerDir)
+	attachWarnings := func(out map[string]any) map[string]any {
 		if len(tccPaths) > 0 {
 			out["tcc_protected_paths"] = tccPaths
 			out["tcc_warning"] = "macOS launchd agents without Full Disk Access fail with EX_NOPERM (126) when accessing ~/Documents, ~/Desktop, or ~/Downloads; relocate workspace (e.g. ~/.xtwin/<name>) or grant Full Disk Access"
 		}
+		if lingerWarning != "" {
+			out["linger_warning"] = lingerWarning
+		}
 		return out
 	}
 	if dryRun {
-		return attachTCC(map[string]any{
+		return attachWarnings(map[string]any{
 			"dry_run":      true,
 			"goos":         spec.GOOS,
 			"label":        spec.Label,
@@ -209,13 +218,39 @@ func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir 
 		}
 		loaded = true
 	}
-	return attachTCC(map[string]any{
+	return attachWarnings(map[string]any{
 		"dry_run":      false,
 		"goos":         spec.GOOS,
 		"label":        spec.Label,
 		"service_file": spec.ServiceFile,
 		"loaded":       loaded,
 	}), nil
+}
+
+// CheckLinuxLingerWarningForOS checks whether systemd user linger is enabled for username on Linux
+// and returns an actionable warning when lingering is not detected.
+func CheckLinuxLingerWarningForOS(goos, username, lingerDir string) string {
+	if !strings.EqualFold(strings.TrimSpace(goos), osLinux) {
+		return ""
+	}
+	cleanUser := strings.TrimSpace(username)
+	cleanDir := strings.TrimSpace(lingerDir)
+	if cleanUser != "" && cleanDir != "" {
+		if _, err := os.Stat(filepath.Join(cleanDir, cleanUser)); err == nil {
+			return ""
+		}
+	}
+	if cleanUser != "" {
+		return fmt.Sprintf("headless Linux servers require systemd user linger so the daemon survives SSH logout and starts on boot; run: sudo loginctl enable-linger %s", cleanUser)
+	}
+	return "headless Linux servers require systemd user linger so the daemon survives SSH logout and starts on boot; run: sudo loginctl enable-linger <user>"
+}
+
+func defaultCurrentUsername() string {
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+		return strings.TrimSpace(u.Username)
+	}
+	return strings.TrimSpace(os.Getenv("USER"))
 }
 
 // CheckMacOSTCCPaths detects paths resolving inside macOS TCC-protected folders (~/Documents, ~/Desktop, ~/Downloads) on darwin.
@@ -788,8 +823,10 @@ func renderSystemdUnitArgsWithHome(label, description, binPath, wsDir, logDir, h
 		description = fmt.Sprintf("XTwin Digital Twin Daemon (%s)", label)
 	}
 	cmdParts := make([]string, 0, 1+len(args))
-	cmdParts = append(cmdParts, binPath)
-	cmdParts = append(cmdParts, args...)
+	cmdParts = append(cmdParts, quoteSystemdExecArg(binPath))
+	for _, a := range args {
+		cmdParts = append(cmdParts, quoteSystemdExecArg(a))
+	}
 	return fmt.Sprintf(`[Unit]
 Description=%s
 After=network-online.target
@@ -811,7 +848,29 @@ StandardError=append:%s
 
 [Install]
 WantedBy=default.target
-`, description, pathEnv, wsDir, strings.Join(cmdParts, " "), logPath, logPath)
+`, description, escapeSystemdEnvValue(pathEnv), wsDir, strings.Join(cmdParts, " "), logPath, logPath)
+}
+
+func quoteSystemdExecArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	needsQuote := false
+	for _, r := range arg {
+		if unicode.IsSpace(r) || r == '"' || r == '\'' || r == '\\' {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return arg
+	}
+	return `"` + escapeSystemdEnvValue(arg) + `"`
+}
+
+func escapeSystemdEnvValue(val string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return replacer.Replace(val)
 }
 
 func xmlEscape(s string) string {
