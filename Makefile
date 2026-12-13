@@ -5,7 +5,8 @@ SQLC := go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.29.0
 
 GIT_COMMIT = $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo "dev")
 GIT_TAG = $(shell git describe --tags --exact-match 2>/dev/null || git tag --points-at HEAD 2>/dev/null | head -n 1)
-VERSION ?= $(if $(GIT_TAG),$(GIT_TAG),v0.1.0-$(GIT_COMMIT))
+GIT_DESCRIBE = $(shell git describe --tags --abbrev=8 2>/dev/null)
+VERSION ?= $(if $(GIT_TAG),$(GIT_TAG),$(if $(GIT_DESCRIBE),$(GIT_DESCRIBE),v0.1.0-$(GIT_COMMIT)))
 BUILD_TIME = $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 BUILD_USER = $(shell git config user.name 2>/dev/null || whoami)
 
