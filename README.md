@@ -1,23 +1,27 @@
-<p align="center">
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-wordmark-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-wordmark-light.svg">
-    <img alt="XTwin Logo" src="docs/assets/logo-wordmark-light.svg" height="64">
+    <img alt="XTwin (xtwin)" src="docs/assets/logo-wordmark-light.svg" height="64">
   </picture>
-</p>
 
-# XTwin (`xtwin`)
+  <p>
+    <strong>A lightweight, pure-Go, pluggable AI Twin &amp; Digital Workforce Hub.</strong><br>
+    One microkernel for both 5-minute personal AI twins (<code>solo</code>) and governed enterprise AI employee teams (<code>team</code> / <code>rd-team</code>).
+  </p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+  <p>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
 
-> **A lightweight, pure-Go, pluggable AI Twin & Digital Workforce Hub.**
-> One microkernel for both 5-minute personal AI twins (`solo`) and governed enterprise AI employee teams (`team` / `rd-team`).
-
-[![CI](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg)](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/double12gzh/xtwin)](https://github.com/double12gzh/xtwin/releases)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
-[![Pure Go](https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg)](Makefile)
+  <p>
+    <a href="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="https://github.com/double12gzh/xtwin/releases"><img alt="Release" src="https://img.shields.io/github/v/release/double12gzh/xtwin"></a>
+    <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg"></a>
+    <a href="https://go.dev/"><img alt="Go" src="https://img.shields.io/badge/Go-1.26+-00ADD8.svg"></a>
+    <a href="Makefile"><img alt="Pure Go" src="https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg"></a>
+  </p>
+</div>
 
 ---
 

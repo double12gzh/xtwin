@@ -1,23 +1,27 @@
-<p align="center">
+<div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-wordmark-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-wordmark-light.svg">
-    <img alt="XTwin Logo" src="docs/assets/logo-wordmark-light.svg" height="64">
+    <img alt="XTwin (xtwin)" src="docs/assets/logo-wordmark-light.svg" height="64">
   </picture>
-</p>
 
-# XTwin (`xtwin`)
+  <p>
+    <strong>轻量级、纯 Go、可插拔的 AI 数字分身与 AI 员工中枢。</strong><br>
+    一套微内核同时支撑个人 5 分钟开箱即用的 AI 分身（<code>solo</code>）与企业级可治理 AI 员工团队（<code>team</code> / <code>rd-team</code>）。
+  </p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+  <p>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
 
-> **轻量级、纯 Go、可插拔的 AI 数字分身与 AI 员工中枢。**
-> 一套微内核同时支撑个人 5 分钟开箱即用的 AI 分身（`solo`）与企业级可治理 AI 员工团队（`team` / `rd-team`）。
-
-[![CI](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg)](https://github.com/double12gzh/xtwin/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/double12gzh/xtwin)](https://github.com/double12gzh/xtwin/releases)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
-[![Pure Go](https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg)](Makefile)
+  <p>
+    <a href="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="https://github.com/double12gzh/xtwin/releases"><img alt="Release" src="https://img.shields.io/github/v/release/double12gzh/xtwin"></a>
+    <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg"></a>
+    <a href="https://go.dev/"><img alt="Go" src="https://img.shields.io/badge/Go-1.26+-00ADD8.svg"></a>
+    <a href="Makefile"><img alt="Pure Go" src="https://img.shields.io/badge/CGO__ENABLED-0-brightgreen.svg"></a>
+  </p>
+</div>
 
 ---
 
