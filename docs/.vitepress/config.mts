@@ -128,6 +128,7 @@ export default defineConfig({
 
   themeConfig: {
     logo: '/logo.svg',
+    i18nRouting: false,
     search: {
       provider: 'local'
     },
