@@ -114,6 +114,7 @@ export default defineConfig({
           next: '下一页'
         },
         outline: {
+          level: [2, 3],
           label: '页面导航'
         },
         lastUpdated: {
@@ -129,6 +130,9 @@ export default defineConfig({
   themeConfig: {
     logo: '/logo.svg',
     i18nRouting: false,
+    outline: {
+      level: [2, 3]
+    },
     search: {
       provider: 'local'
     },

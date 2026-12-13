@@ -20,11 +20,9 @@ Read .agents/skills/xtwin-setup/SKILL.md in this repository.
 
 ---
 
-## Option B: Manual Setup (CLI / Docker)
+## 1. Manual Setup (Option B): Install or Build `xtwin`
 
-### 1. Install or Build `xtwin`
-
-#### Build from Source (Go 1.26+)
+### Build from Source (Go 1.26+)
 
 ```bash
 git clone https://github.com/double12gzh/xtwin.git
@@ -33,7 +31,7 @@ make build
 ./bin/xtwin version
 ```
 
-#### Or Run via Docker Container
+### Or Run via Docker Container
 
 ```bash
 docker build -t xtwin:local .
