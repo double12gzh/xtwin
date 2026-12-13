@@ -220,8 +220,9 @@ func (s *Server) isAllowedHost(reqHost, reqHostPort string) bool {
 }
 
 // isAllowedHealthProbeHost permits container/Kubernetes kubelet /healthz probes hitting a
-// non-loopback listener with a loopback, RFC1918 private, or link-local IP Host header even
-// when web.public_url or web.expected_hosts restricts browser traffic to public hostnames.
+// non-loopback listener with a loopback, RFC1918 private, RFC 6598 CGNAT (100.64.0.0/10),
+// or link-local IP Host header even when web.public_url or web.expected_hosts restricts
+// browser traffic to public hostnames.
 func (s *Server) isAllowedHealthProbeHost(r *http.Request, reqHost string) bool {
 	if s.isLoopback || r == nil || r.URL == nil || r.URL.Path != routeHealthz {
 		return false
@@ -230,7 +231,12 @@ func (s *Server) isAllowedHealthProbeHost(r *http.Request, reqHost string) bool 
 		return false
 	}
 	ip := net.ParseIP(strings.Trim(strings.TrimSpace(reqHost), "[]"))
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || isCGNATIP(ip))
+}
+
+func isCGNATIP(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
 func isHTTPSRequest(r *http.Request) bool {

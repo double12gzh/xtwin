@@ -702,4 +702,25 @@ func TestEnvSessionKeySharedAcrossReplicasAndActionConfirm(t *testing.T) {
 	if claims.ApprovalID != "APR-101" || claims.Fingerprint != "fp-replica-1" {
 		t.Fatalf("unexpected verified claims: %+v", claims)
 	}
+
+	// 5. Invalid short XTWIN_WEB_SESSION_KEY fails closed on MintWorkspaceActionConfirmURL
+	// rather than silently falling back to an existing <DataDir>/.web-session-key file.
+	fallbackDataDir := t.TempDir()
+	if _, keyErr := LoadOrCreateDataSecret(fallbackDataDir, webSessionKeyFilename, 32, false); keyErr != nil {
+		t.Fatal(keyErr)
+	}
+	t.Setenv("XTWIN_WEB_SESSION_KEY", "too-short")
+	failClosedCfg := &config.Config{
+		Workspace: config.WorkspaceConfig{DataDir: fallbackDataDir},
+		Web: config.WebConfig{
+			Enabled:   true,
+			PublicURL: "https://xtwin.example.com",
+		},
+	}
+	if got := MintWorkspaceActionConfirmURL(failClosedCfg, store.Approval{
+		ID:                "APR-102",
+		TargetFingerprint: "fp-short-key",
+	}, time.Hour); got != "" {
+		t.Fatalf("expected MintWorkspaceActionConfirmURL to fail closed when XTWIN_WEB_SESSION_KEY is invalid, got %q", got)
+	}
 }

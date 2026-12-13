@@ -1618,7 +1618,7 @@ func TestHostGuardNonLoopbackHealthzPrivateIPProbes(t *testing.T) {
 	h := srv.Handler()
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		for _, probeHost := range []string{"10.244.1.5:8080", "172.17.0.2:8080", "192.168.1.20:8080", "[fd00::1]:8080", "127.0.0.1:8080"} {
+		for _, probeHost := range []string{"10.244.1.5:8080", "172.17.0.2:8080", "192.168.1.20:8080", "100.64.0.10:8080", "100.127.255.254:8080", "[fd00::1]:8080", "127.0.0.1:8080"} {
 			req := httptest.NewRequest(method, "http://127.0.0.1/healthz", http.NoBody)
 			req.Host = probeHost
 			rec := httptest.NewRecorder()
@@ -1629,7 +1629,7 @@ func TestHostGuardNonLoopbackHealthzPrivateIPProbes(t *testing.T) {
 		}
 	}
 
-	for _, blockedHealthHost := range []string{"evil.example.com", "8.8.8.8:8080", ""} {
+	for _, blockedHealthHost := range []string{"evil.example.com", "8.8.8.8:8080", "100.63.255.255:8080", "100.128.0.1:8080", ""} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", http.NoBody)
 		req.Host = blockedHealthHost
 		rec := httptest.NewRecorder()
@@ -1640,12 +1640,14 @@ func TestHostGuardNonLoopbackHealthzPrivateIPProbes(t *testing.T) {
 	}
 
 	for _, restrictedPath := range []string{"/", "/api/overview"} {
-		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+restrictedPath, http.NoBody)
-		req.Host = "10.244.1.5:8080"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("expected private IP Host on %s blocked with 403, got %d", restrictedPath, rec.Code)
+		for _, privateHost := range []string{"10.244.1.5:8080", "100.64.0.10:8080"} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+restrictedPath, http.NoBody)
+			req.Host = privateHost
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected private/CGNAT IP Host %q on %s blocked with 403, got %d", privateHost, restrictedPath, rec.Code)
+			}
 		}
 	}
 
