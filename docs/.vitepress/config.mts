@@ -43,29 +43,29 @@ const zhSidebar = [
     text: '快速开始',
     items: [
       { text: '概览', link: '/zh/' },
-      { text: '5 分钟快速入门', link: '/QUICKSTART' },
-      { text: '非侵入式插件指南', link: '/PLUGIN_GUIDE' }
+      { text: '5 分钟快速入门', link: '/zh/QUICKSTART' },
+      { text: '非侵入式插件指南', link: '/zh/PLUGIN_GUIDE' }
     ]
   },
   {
     text: 'CLI 命令手册',
     items: [
-      { text: '命令总览 (29 个命令)', link: '/CLI_REFERENCE' },
-      { text: '工作区生命周期与多工作区舰队', link: '/cli/lifecycle-fleet' },
-      { text: '运行时、渠道与 Web 控制台', link: '/cli/runtime-web' },
-      { text: '治理、人工审批与成本控制', link: '/cli/governance-cost' },
-      { text: '可靠性、诊断与路由评测', link: '/cli/reliability-diagnostics' },
-      { text: '后台任务、Forge 与知识飞轮', link: '/cli/workforce-knowledge' },
-      { text: '扩展组件与远端节点', link: '/cli/extensions-node' }
+      { text: '命令总览 (29 个命令)', link: '/zh/CLI_REFERENCE' },
+      { text: '工作区生命周期与多工作区舰队', link: '/zh/cli/lifecycle-fleet' },
+      { text: '运行时、渠道与 Web 控制台', link: '/zh/cli/runtime-web' },
+      { text: '治理、人工审批与成本控制', link: '/zh/cli/governance-cost' },
+      { text: '可靠性、诊断与路由评测', link: '/zh/cli/reliability-diagnostics' },
+      { text: '后台任务、Forge 与知识飞轮', link: '/zh/cli/workforce-knowledge' },
+      { text: '扩展组件与远端节点', link: '/zh/cli/extensions-node' }
     ]
   },
   {
     text: '架构设计与 RFC',
     items: [
-      { text: 'RFC-001 微内核与插件架构', link: '/architecture/RFC-001-microkernel-and-plugins' },
-      { text: 'RFC-002 运行时控制闭环', link: '/architecture/RFC-002-runtime-control-loop' },
-      { text: 'RFC-003 Pi / omp 直连执行器', link: '/architecture/RFC-003-pi-executor' },
-      { text: 'RFC-004 可靠性内核与知识飞轮', link: '/architecture/RFC-004-reliability-and-knowledge-flywheel' }
+      { text: 'RFC-001 微内核与插件架构', link: '/zh/architecture/RFC-001-microkernel-and-plugins' },
+      { text: 'RFC-002 运行时控制闭环', link: '/zh/architecture/RFC-002-runtime-control-loop' },
+      { text: 'RFC-003 Pi / omp 直连执行器', link: '/zh/architecture/RFC-003-pi-executor' },
+      { text: 'RFC-004 可靠性内核与知识飞轮', link: '/zh/architecture/RFC-004-reliability-and-knowledge-flywheel' }
     ]
   }
 ]
@@ -103,12 +103,16 @@ export default defineConfig({
       link: '/zh/',
       themeConfig: {
         nav: [
-          { text: '快速入门', link: '/QUICKSTART' },
-          { text: 'CLI 手册', link: '/CLI_REFERENCE' },
-          { text: '插件指南', link: '/PLUGIN_GUIDE' },
-          { text: '架构 RFC', link: '/architecture/RFC-001-microkernel-and-plugins' }
+          { text: '快速入门', link: '/zh/QUICKSTART' },
+          { text: 'CLI 手册', link: '/zh/CLI_REFERENCE' },
+          { text: '插件指南', link: '/zh/PLUGIN_GUIDE' },
+          { text: '架构 RFC', link: '/zh/architecture/RFC-001-microkernel-and-plugins' }
         ],
         sidebar: zhSidebar,
+        editLink: {
+          pattern: 'https://github.com/double12gzh/xtwin/edit/main/docs/:path',
+          text: '在 GitHub 上编辑此页'
+        },
         docFooter: {
           prev: '上一页',
           next: '下一页'
@@ -129,12 +133,33 @@ export default defineConfig({
 
   themeConfig: {
     logo: '/logo.svg',
-    i18nRouting: false,
+    i18nRouting: true,
     outline: {
       level: [2, 3]
     },
     search: {
-      provider: 'local'
+      provider: 'local',
+      options: {
+        locales: {
+          zh: {
+            translations: {
+              button: {
+                buttonText: '搜索文档',
+                buttonAriaLabel: '搜索文档'
+              },
+              modal: {
+                noResultsText: '无法找到相关结果',
+                resetButtonTitle: '清除查询条件',
+                footer: {
+                  selectText: '选择',
+                  navigateText: '切换',
+                  closeText: '关闭'
+                }
+              }
+            }
+          }
+        }
+      }
     },
     socialLinks: [
       { icon: 'github', link: 'https://github.com/double12gzh/xtwin' }

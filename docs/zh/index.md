@@ -11,10 +11,10 @@ hero:
   actions:
     - theme: brand
       text: 5 分钟快速入门
-      link: /QUICKSTART
+      link: /zh/QUICKSTART
     - theme: alt
       text: CLI 命令手册（29 个命令）
-      link: /CLI_REFERENCE
+      link: /zh/CLI_REFERENCE
     - theme: alt
       text: GitHub 仓库
       link: https://github.com/double12gzh/xtwin
