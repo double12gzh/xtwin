@@ -598,3 +598,108 @@ func TestListenAndServeLogsLoginHintOnlyWhenAuthRequired(t *testing.T) {
 		t.Fatalf("expected unauthenticated loopback startup log without login_hint, got:\n%s", unauthLog)
 	}
 }
+
+func TestEnvSessionKeySharedAcrossReplicasAndActionConfirm(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Short session key (<16 chars) is rejected explicitly.
+	t.Setenv("XTWIN_WEB_SESSION_KEY", "too-short")
+	if _, _, err := resolveSessionKeyFromEnv(nil, ""); !errors.Is(err, errcode.ErrConfigInvalid) {
+		t.Fatalf("expected ErrConfigInvalid for short session key, got %v", err)
+	}
+
+	// 2. 64-char hex decodes directly to exact 32 bytes.
+	hexKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	t.Setenv("XTWIN_WEB_SESSION_KEY", hexKey)
+	decoded, ok, err := resolveSessionKeyFromEnv(nil, "")
+	if err != nil || !ok || hex.EncodeToString(decoded) != hexKey {
+		t.Fatalf("expected exact 32-byte hex decode, ok=%v err=%v got=%x", ok, err, decoded)
+	}
+
+	// 3. Passphrase (>=16 chars) derives deterministic 32-byte key shared across two separate replicas.
+	t.Setenv("XTWIN_WEB_SESSION_KEY", "shared-k8s-replica-session-passphrase")
+	t.Setenv("TEST_REPLICA_WEB_TOKEN", "shared-replica-bearer-token")
+
+	srvA, stA, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_REPLICA_WEB_TOKEN")
+	srvB, _, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_REPLICA_WEB_TOKEN")
+	if !bytes.Equal(srvA.sessionKey, srvB.sessionKey) {
+		t.Fatal("expected two servers with separate DataDirs to share the same env-derived sessionKey")
+	}
+
+	ticket, _, err := stA.CreateWebLoginTicket(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsA := httptest.NewServer(srvA.Handler())
+	defer tsA.Close()
+	tsB := httptest.NewServer(srvB.Handler())
+	defer tsB.Close()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	loginResp, err := client.Get(tsA.URL + "/console/login?ticket=" + url.QueryEscape(ticket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 login on replica A, got %d", loginResp.StatusCode)
+	}
+
+	// Present replica A's session cookie to replica B (which has a separate DataDir).
+	uA, _ := url.Parse(tsA.URL)
+	checkedSessionCookie := false
+	for _, ck := range jar.Cookies(uA) {
+		if ck.Name == sessionCookieName {
+			checkedSessionCookie = true
+			reqB, _ := http.NewRequest(http.MethodGet, tsB.URL+"/api/overview", http.NoBody)
+			reqB.AddCookie(ck)
+			respB, reqErr := (&http.Client{}).Do(reqB)
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			_ = respB.Body.Close()
+			if respB.StatusCode != http.StatusOK {
+				t.Fatalf("expected replica B to accept replica A session cookie, got %d", respB.StatusCode)
+			}
+		}
+	}
+	if !checkedSessionCookie {
+		t.Fatal("expected replica A login to issue session cookie")
+	}
+
+	// 4. MintWorkspaceActionConfirmURL works with empty DataDir via env key and verifies on replica B.
+	mintCfg := &config.Config{
+		Web: config.WebConfig{
+			Enabled:   true,
+			PublicURL: "https://xtwin.example.com",
+		},
+	}
+	actURL := MintWorkspaceActionConfirmURL(mintCfg, store.Approval{
+		ID:                "APR-101",
+		TargetFingerprint: "fp-replica-1",
+	}, time.Hour)
+	if !strings.HasPrefix(actURL, "https://xtwin.example.com/act/") {
+		t.Fatalf("unexpected minted action confirm URL: %q", actURL)
+	}
+	parsedAct, err := url.Parse(actURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawToken := strings.TrimPrefix(parsedAct.Path, "/act/")
+	claims, err := srvB.verifyActToken(rawToken)
+	if err != nil {
+		t.Fatalf("expected replica B to verify env-minted action token, got %v", err)
+	}
+	if claims.ApprovalID != "APR-101" || claims.Fingerprint != "fp-replica-1" {
+		t.Fatalf("unexpected verified claims: %+v", claims)
+	}
+}

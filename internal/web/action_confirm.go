@@ -201,6 +201,9 @@ func MintWorkspaceActionConfirmURL(cfg *config.Config, apr store.Approval, ttl t
 	if cfg == nil || (!cfg.Web.Enabled && strings.TrimSpace(cfg.Web.PublicURL) == "") {
 		return ""
 	}
+	if envKey, ok, err := resolveSessionKeyFromEnv(cfg, ""); err == nil && ok && len(envKey) > 0 {
+		return kernel.ResolveActionConfirmBaseURL(cfg.Web.PublicURL, cfg.Web.Addr) + kernel.MintActionConfirmPathWithKey(envKey, apr, ttl)
+	}
 	dataDir := strings.TrimSpace(cfg.Workspace.DataDir)
 	if dataDir == "" {
 		return ""

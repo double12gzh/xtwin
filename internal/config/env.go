@@ -141,6 +141,19 @@ func applyEnvOverridesWithLookup(cfg *Config, lookup func(string) (string, bool)
 	if v := strings.TrimSpace(getenv("XTWIN_WEB_ADDR")); v != "" {
 		cfg.Web.Addr = v
 	}
+	if v := strings.TrimSpace(getenv("XTWIN_WEB_PUBLIC_URL")); v != "" {
+		cfg.Web.PublicURL = v
+	}
+	if v := strings.TrimSpace(getenv("XTWIN_WEB_EXPECTED_HOSTS")); v != "" {
+		hosts := ParseCSV(v)
+		cleaned := make([]string, 0, len(hosts))
+		for _, h := range hosts {
+			if lowered := strings.ToLower(strings.TrimSpace(h)); lowered != "" {
+				cleaned = append(cleaned, lowered)
+			}
+		}
+		cfg.Web.ExpectedHosts = cleaned
+	}
 	if cfg.Web.Enabled && strings.TrimSpace(cfg.Web.Addr) == "" {
 		cfg.Web.Addr = "127.0.0.1:8080"
 	}

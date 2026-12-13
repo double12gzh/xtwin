@@ -35,7 +35,8 @@ const (
 
 	DefaultPostgresDSNEnv        = "XTWIN_POSTGRES_DSN"
 	DefaultPostgresNotifyChannel = "xtwin_events"
-	DefaultWebAuthTokenEnv       = "XTWIN_WEB_TOKEN" //nolint:gosec // G101: environment variable name, not a secret
+	DefaultWebAuthTokenEnv       = "XTWIN_WEB_TOKEN"       //nolint:gosec // G101: environment variable name, not a secret
+	DefaultWebSessionKeyEnv      = "XTWIN_WEB_SESSION_KEY" //nolint:gosec // G101: environment variable name, not a secret
 )
 
 // StoreConfig selects and tunes the persistence backend.
@@ -340,6 +341,7 @@ type WebConfig struct {
 	Addr                         string                         `json:"addr,omitempty" yaml:"addr,omitempty"`
 	PublicURL                    string                         `json:"public_url,omitempty" yaml:"public_url,omitempty"`
 	AuthTokenEnv                 string                         `json:"auth_token_env,omitempty" yaml:"auth_token_env,omitempty"`
+	SessionKeyEnv                string                         `json:"session_key_env,omitempty" yaml:"session_key_env,omitempty"`
 	AllowUnauthenticatedLoopback bool                           `json:"allow_unauthenticated_loopback,omitempty" yaml:"allow_unauthenticated_loopback,omitempty"`
 	DiscoverPeers                *bool                          `json:"discover_peers,omitempty" yaml:"discover_peers,omitempty"`
 	ExpectedHosts                []string                       `json:"expected_hosts,omitempty" yaml:"expected_hosts,omitempty"`

@@ -50,7 +50,7 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 func (s *Server) hostGuardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqHost, reqHostPort, ok := parseHostHeader(r.Host)
-		if !ok || !s.isAllowedHost(reqHost, reqHostPort) {
+		if !ok || (!s.isAllowedHost(reqHost, reqHostPort) && !s.isAllowedHealthProbeHost(r, reqHost)) {
 			writeFail(r.Context(), w, http.StatusForbidden, errcode.ErrUnauthorized.WithMsg("host header not allowed"))
 			return
 		}
@@ -217,6 +217,20 @@ func (s *Server) isAllowedHost(reqHost, reqHostPort string) bool {
 		return true
 	}
 	return false
+}
+
+// isAllowedHealthProbeHost permits container/Kubernetes kubelet /healthz probes hitting a
+// non-loopback listener with a loopback, RFC1918 private, or link-local IP Host header even
+// when web.public_url or web.expected_hosts restricts browser traffic to public hostnames.
+func (s *Server) isAllowedHealthProbeHost(r *http.Request, reqHost string) bool {
+	if s.isLoopback || r == nil || r.URL == nil || r.URL.Path != routeHealthz {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(reqHost), "[]"))
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
 func isHTTPSRequest(r *http.Request) bool {

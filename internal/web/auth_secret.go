@@ -2,6 +2,7 @@ package web
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 const (
 	webAuthTokenFilename  = ".web-auth-token" //nolint:gosec // G101: filename constant, not a credential
 	webSessionKeyFilename = ".web-session-key"
+	defaultSessionKeyEnv  = config.DefaultWebSessionKeyEnv
+	minEnvSessionKeyLen   = 16
 )
 
 // LoadOrCreateDataSecret loads a persistent secret file from dataDir or atomically creates it
@@ -180,4 +183,33 @@ func ReadWorkspaceAuthToken(cfg *config.Config) string {
 		return ""
 	}
 	return string(secret)
+}
+
+// resolveSessionKeyFromEnv resolves an optional Web/ActionConfirm HMAC signing key from the configured
+// environment variable. A 64-char hex string is decoded directly into 32 raw bytes; other secrets of at
+// least 16 characters are SHA-256 derived into 32 bytes so multi-replica pods can share one secret.
+func resolveSessionKeyFromEnv(cfg *config.Config, overrideEnv string) ([]byte, bool, error) {
+	envName := strings.TrimSpace(overrideEnv)
+	if envName == "" && cfg != nil {
+		envName = strings.TrimSpace(cfg.Web.SessionKeyEnv)
+	}
+	if envName == "" {
+		envName = defaultSessionKeyEnv
+	}
+	raw := strings.TrimSpace(os.Getenv(envName))
+	if raw == "" {
+		return nil, false, nil
+	}
+	if len(raw) < minEnvSessionKeyLen {
+		return nil, false, errcode.ErrConfigInvalid.
+			WithMsg(fmt.Sprintf("%s must be at least %d characters", envName, minEnvSessionKeyLen)).
+			WithHint("generate a 32-byte hex key with: openssl rand -hex 32")
+	}
+	if len(raw) == 64 {
+		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) == 32 {
+			return decoded, true, nil
+		}
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return sum[:], true, nil
 }

@@ -130,6 +130,7 @@ type RuntimeReloadResult struct {
 type Options struct {
 	Addr              string
 	AuthTokenEnv      string
+	SessionKeyEnv     string
 	Config            *config.Config
 	Store             ServerStore
 	Host              *pluginhost.Host
@@ -207,13 +208,20 @@ func New(opts Options) (*Server, error) {
 	}
 
 	var sessionKey []byte
-	if dataDir != "" {
+	envSessionKey, hasEnvSessionKey, envKeyErr := resolveSessionKeyFromEnv(opts.Config, opts.SessionKeyEnv)
+	if envKeyErr != nil {
+		return nil, envKeyErr
+	}
+	switch {
+	case hasEnvSessionKey:
+		sessionKey = envSessionKey
+	case dataDir != "":
 		var err error
 		sessionKey, err = LoadOrCreateDataSecret(dataDir, webSessionKeyFilename, 32, false)
 		if err != nil {
 			return nil, err
 		}
-	} else {
+	default:
 		sessionKey = make([]byte, 32)
 		if _, err := rand.Read(sessionKey); err != nil {
 			return nil, errcode.ErrInternal.WithMsg("failed to initialize web session key").Wrap(err)

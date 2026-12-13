@@ -1566,3 +1566,42 @@ web:
 		t.Fatalf("LoadIsolated mutated existing process env: %q", got)
 	}
 }
+
+func TestWebPublicURLAndExpectedHostsEnvOverridesAndSessionKeyDefault(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+roles:
+  default: assistant
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XTWIN_WEB_PUBLIC_URL", "https://xtwin.example.com")
+	t.Setenv("XTWIN_WEB_EXPECTED_HOSTS", "Console.Example.COM, api.internal:8443 ")
+
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Web.SessionKeyEnv != DefaultWebSessionKeyEnv {
+		t.Fatalf("expected default Web.SessionKeyEnv=%q, got %q", DefaultWebSessionKeyEnv, cfg.Web.SessionKeyEnv)
+	}
+	if cfg.Web.PublicURL != "https://xtwin.example.com" {
+		t.Fatalf("expected Web.PublicURL override, got %q", cfg.Web.PublicURL)
+	}
+	wantHosts := []string{"console.example.com", "api.internal:8443"}
+	if len(cfg.Web.ExpectedHosts) != len(wantHosts) {
+		t.Fatalf("expected %d ExpectedHosts, got %#v", len(wantHosts), cfg.Web.ExpectedHosts)
+	}
+	for i, want := range wantHosts {
+		if cfg.Web.ExpectedHosts[i] != want {
+			t.Fatalf("ExpectedHosts[%d] = %q, want %q", i, cfg.Web.ExpectedHosts[i], want)
+		}
+	}
+}

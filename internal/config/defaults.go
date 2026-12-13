@@ -149,6 +149,9 @@ func applyDefaults(cfg *Config) {
 	if strings.TrimSpace(cfg.Web.AuthTokenEnv) == "" {
 		cfg.Web.AuthTokenEnv = DefaultWebAuthTokenEnv
 	}
+	if strings.TrimSpace(cfg.Web.SessionKeyEnv) == "" {
+		cfg.Web.SessionKeyEnv = DefaultWebSessionKeyEnv
+	}
 	if len(cfg.Web.ExpectedHosts) > 0 {
 		cleaned := make([]string, 0, len(cfg.Web.ExpectedHosts))
 		for _, h := range cfg.Web.ExpectedHosts {

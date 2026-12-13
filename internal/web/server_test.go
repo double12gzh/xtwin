@@ -1610,3 +1610,50 @@ func TestConsoleLoginTabRedirectAllowlist(t *testing.T) {
 		t.Fatalf("expected unsafe tab to fall back to Location=/, got status=%d location=%q", recEvil.Code, recEvil.Header().Get("Location"))
 	}
 }
+
+func TestHostGuardNonLoopbackHealthzPrivateIPProbes(t *testing.T) {
+	t.Setenv("TEST_NONLOOPBACK_PROBE_TOKEN", "probe-secret-token")
+	srv, _, _, _ := setupTestServer(t, "0.0.0.0:0", "TEST_NONLOOPBACK_PROBE_TOKEN")
+	srv.expectedHosts = parseAllowedHostRules([]string{"xtwin.example.com"})
+	h := srv.Handler()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, probeHost := range []string{"10.244.1.5:8080", "172.17.0.2:8080", "192.168.1.20:8080", "[fd00::1]:8080", "127.0.0.1:8080"} {
+			req := httptest.NewRequest(method, "http://127.0.0.1/healthz", http.NoBody)
+			req.Host = probeHost
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected %s /healthz Host %q allowed, got %d (%s)", method, probeHost, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	for _, blockedHealthHost := range []string{"evil.example.com", "8.8.8.8:8080", ""} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", http.NoBody)
+		req.Host = blockedHealthHost
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected /healthz Host %q blocked with 403, got %d", blockedHealthHost, rec.Code)
+		}
+	}
+
+	for _, restrictedPath := range []string{"/", "/api/overview"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+restrictedPath, http.NoBody)
+		req.Host = "10.244.1.5:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected private IP Host on %s blocked with 403, got %d", restrictedPath, rec.Code)
+		}
+	}
+
+	reqPublic := httptest.NewRequest(http.MethodGet, "http://xtwin.example.com/", http.NoBody)
+	reqPublic.Host = "xtwin.example.com"
+	recPublic := httptest.NewRecorder()
+	h.ServeHTTP(recPublic, reqPublic)
+	if recPublic.Code != http.StatusOK {
+		t.Fatalf("expected configured public Host allowed on /, got %d", recPublic.Code)
+	}
+}
