@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"database/sql"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1055,5 +1056,58 @@ func TestDoctorProbesAllL2PluginKinds(t *testing.T) {
 	}
 	if chk := findDoctorCheck(t, sum, "l2-stdio-job"); chk.Kind != string(sdk.PluginKindJob) || chk.State != sdk.HealthHealthy {
 		t.Fatalf("unexpected l2-stdio-job check: %#v", chk)
+	}
+}
+
+func TestCheckMacOSTCCCodeRootsReadability(t *testing.T) {
+	fakeHome := t.TempDir()
+	safeWS := filepath.Join(fakeHome, ".xtwin", "ws")
+	docsWS := filepath.Join(fakeHome, "Documents", "ws-in-docs")
+	repoDir := filepath.Join(fakeHome, "Documents", "repos", "app")
+	for _, dir := range []string{safeWS, docsWS, repoDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Daemon runtime path inside ~/Documents always warns even if readable.
+	chkRuntime, hasRuntime := checkMacOSTCCWithProbe("darwin", fakeHome, &config.Config{
+		WorkspaceRoot: docsWS,
+		Workspace:     config.WorkspaceConfig{DataDir: filepath.Join(docsWS, "data")},
+	}, func(string) error { return nil })
+	if !hasRuntime || chkRuntime.State != sdk.HealthWarning {
+		t.Fatalf("expected runtime TCC warning even when readable, got has=%v chk=%#v", hasRuntime, chkRuntime)
+	}
+
+	cfgSafeRuntimeWithDocsRepo := &config.Config{
+		WorkspaceRoot: safeWS,
+		Workspace: config.WorkspaceConfig{
+			DataDir:    filepath.Join(safeWS, "data"),
+			LogDir:     filepath.Join(safeWS, "logs"),
+			PluginsDir: filepath.Join(safeWS, "plugins"),
+		},
+		Repos: map[string]config.RepoConfig{
+			"app": {Path: repoDir},
+		},
+	}
+
+	// 2. External CodeRoots() inside ~/Documents do not warn when readable.
+	if chk, has := checkMacOSTCCWithProbe("darwin", fakeHome, cfgSafeRuntimeWithDocsRepo, func(string) error { return nil }); has {
+		t.Fatalf("expected readable code root in ~/Documents not to warn, got %#v", chk)
+	}
+
+	// 3. External CodeRoots() inside ~/Documents warn when unreadable due to permission error.
+	chkBlocked, hasBlocked := checkMacOSTCCWithProbe("darwin", fakeHome, cfgSafeRuntimeWithDocsRepo, func(string) error {
+		return fs.ErrPermission
+	})
+	if !hasBlocked || chkBlocked.State != sdk.HealthWarning || !strings.Contains(chkBlocked.Detail, repoDir) {
+		t.Fatalf("expected warning mentioning blocked repo %q, got has=%v chk=%#v", repoDir, hasBlocked, chkBlocked)
+	}
+
+	// 4. Non-darwin OS never triggers macOS TCC warning.
+	if chk, has := checkMacOSTCCWithProbe("linux", fakeHome, cfgSafeRuntimeWithDocsRepo, func(string) error {
+		return fs.ErrPermission
+	}); has {
+		t.Fatalf("expected no macOS TCC warning on linux, got %#v", chk)
 	}
 }

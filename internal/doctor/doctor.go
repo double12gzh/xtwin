@@ -3,7 +3,10 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"runtime"
 	"sort"
@@ -466,16 +469,40 @@ func ClassifyExitCode(checks []sdk.HealthReport, uncertainEffectsCount, deadLett
 }
 
 func checkMacOSTCCForOS(goos, homeDir string, cfg *config.Config) (sdk.HealthReport, bool) {
+	return checkMacOSTCCWithProbe(goos, homeDir, cfg, probeDirReadable)
+}
+
+func checkMacOSTCCWithProbe(
+	goos, homeDir string,
+	cfg *config.Config,
+	probeDir func(string) error,
+) (sdk.HealthReport, bool) {
 	if cfg == nil {
 		return sdk.HealthReport{}, false
 	}
-	candidates := make([]string, 0, 8)
-	candidates = append(candidates, cfg.WorkspaceRoot, cfg.Workspace.DataDir, cfg.Workspace.LogDir, cfg.Workspace.PluginsDir)
-	candidates = append(candidates, cfg.CodeRoots()...)
+	runtimeCandidates := make([]string, 0, 4+len(cfg.Knowledge.Vaults))
+	runtimeCandidates = append(runtimeCandidates, cfg.WorkspaceRoot, cfg.Workspace.DataDir, cfg.Workspace.LogDir, cfg.Workspace.PluginsDir)
 	for _, v := range cfg.Knowledge.Vaults {
-		candidates = append(candidates, v.RootPath)
+		runtimeCandidates = append(runtimeCandidates, v.RootPath)
 	}
-	flagged := service.CheckMacOSTCCPathsForOS(goos, homeDir, candidates...)
+	flagged := service.CheckMacOSTCCPathsForOS(goos, homeDir, runtimeCandidates...)
+	seen := make(map[string]struct{}, len(flagged))
+	for _, p := range flagged {
+		seen[p] = struct{}{}
+	}
+
+	if probeDir != nil {
+		for _, p := range service.CheckMacOSTCCPathsForOS(goos, homeDir, cfg.CodeRoots()...) {
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			if err := probeDir(p); err != nil && (errors.Is(err, fs.ErrPermission) || os.IsPermission(err)) {
+				seen[p] = struct{}{}
+				flagged = append(flagged, p)
+			}
+		}
+	}
+
 	if len(flagged) == 0 {
 		return sdk.HealthReport{}, false
 	}
@@ -486,6 +513,18 @@ func checkMacOSTCCForOS(goos, homeDir string, cfg *config.Config) (sdk.HealthRep
 		Detail:     fmt.Sprintf("%d workspace path(s) inside macOS TCC-protected folders: %s", len(flagged), strings.Join(flagged, ", ")),
 		ActionHint: "relocate workspace outside ~/Documents, ~/Desktop, and ~/Downloads (e.g. ~/.xtwin/<name>) or grant Full Disk Access to avoid launchd EX_NOPERM (126)",
 	}, true
+}
+
+func probeDirReadable(dir string) error {
+	f, err := os.Open(dir) // #nosec G304 -- configured local workspace code root
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.Readdirnames(1); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 func checkPromptCharBudget(cfg *config.Config, host *pluginhost.Host) sdk.HealthReport {
