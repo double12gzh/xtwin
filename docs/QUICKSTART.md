@@ -20,9 +20,11 @@ Read .agents/skills/xtwin-setup/SKILL.md in this repository.
 
 ---
 
-## 1. Manual Setup (Option B): Install or Build `xtwin`
+## Option B: Manual Setup (CLI / Docker)
 
-### Build from Source (Go 1.26+)
+### 1. Install or Build `xtwin`
+
+#### Build from Source (Go 1.26+)
 
 ```bash
 git clone https://github.com/double12gzh/xtwin.git
@@ -31,7 +33,7 @@ make build
 ./bin/xtwin version
 ```
 
-### Or Run via Docker Container
+#### Or Run via Docker Container
 
 ```bash
 docker build -t xtwin:local .
@@ -41,7 +43,7 @@ docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local doctor
 
 ---
 
-## 2. Personal AI Twin (`solo` Preset)
+### 2. Personal AI Twin (`solo` Preset)
 
 Initialize a personal workspace outside the repository:
 
@@ -51,7 +53,7 @@ Initialize a personal workspace outside the repository:
 ./bin/xtwin chat --workspace ~/my-twin "Draft a focused agenda for my afternoon"
 ```
 
-### Connect Your LLM Provider
+#### Connect Your LLM Provider
 
 Edit `~/my-twin/config.yaml`:
 
@@ -86,7 +88,7 @@ Re-run diagnostics and chat:
 
 ---
 
-## 3. Enable Token Cost Ledger & Budget Hard-Stop
+### 3. Enable Token Cost Ledger & Budget Hard-Stop
 
 Add a `budget:` section to `config.yaml` to track cache-aware USD spend, show a budget health card in `xtwin doctor`, and optionally circuit-break requests when the monthly cap is reached:
 
@@ -117,7 +119,7 @@ Inspect spend, linear month-end projections, and per-agent cheaper-model cost re
 
 ---
 
-## 4. Enterprise AI Workforce (`team` / `rd-team` Preset)
+### 4. Enterprise AI Workforce (`team` / `rd-team` Preset)
 
 ```bash
 ./bin/xtwin init --preset rd-team --dir ~/team-workspace
@@ -137,11 +139,11 @@ An `rd-team` workspace ships with:
 
 ---
 
-## 5. Connect an IM Channel (Telegram, DingTalk via `dws`, or Feishu)
+### 5. Connect an IM Channel (Telegram, DingTalk via `dws`, or Feishu)
 
 XTwin ships with three zero-hardcoding `ServeableChannel` adapters you can enable directly in `config.yaml`:
 
-### Telegram Bot (Pure Go, Zero External Dependencies)
+#### Telegram Bot (Pure Go, Zero External Dependencies)
 
 1. Obtain a token from `@BotFather` and put `TELEGRAM_BOT_TOKEN=...` in `<workspace>/.env`.
 2. Enable `channels.telegram` in `config.yaml`:
@@ -156,7 +158,7 @@ channels:
 
 Supports long polling, group `@bot` mention filtering, `/cmd@BotName` normalization, and native Inline Keyboard approval buttons (`Approve` / `Defer` / `Reject`).
 
-### DingTalk (Strictly via `dws` CLI)
+#### DingTalk (Strictly via `dws` CLI)
 
 1. Install and sign in with the official DingTalk CLI: `dws auth login`.
 2. Enable `channels.dingtalk` in `config.yaml`:
@@ -176,7 +178,7 @@ channels:
 
 ---
 
-## 6. Audit Third-Party Plugins & Skills Before Installing
+### 6. Audit Third-Party Plugins & Skills Before Installing
 
 Before copying any third-party skill pack or plugin into `<workspace>/plugins/`, run XTwin's 3-stage security audit:
 
@@ -192,7 +194,7 @@ Before copying any third-party skill pack or plugin into `<workspace>/plugins/`,
 
 ---
 
-## 7. Run as a Supervised Background Daemon
+### 7. Run as a Supervised Background Daemon
 
 Generate and inspect the OS service manifest (`launchd` on macOS, `systemd --user` on Linux) before installing:
 
@@ -206,11 +208,11 @@ Each workspace gets its own isolated label (`io.xtwin.<workspace>`) so multiple 
 
 ---
 
-## 8. Production Reliability: Outbox, Deferred Queue, `target_fingerprint` & `observe` Mode
+### 8. Production Reliability: Outbox, Deferred Queue, `target_fingerprint` & `observe` Mode
 
 XTwin persists inbound deduplication (`inbound_dedup`), external write side-effects (`effects` Outbox ledger), and deferred inbound events (`deferred_events`) in embedded SQLite.
 
-### Outbox Side-Effects (`xtwin effect list|reconcile`)
+#### Outbox Side-Effects (`xtwin effect list|reconcile`)
 
 External writes (IM replies, Forge PR/MR creation, Git KB writeback) run through XTwin's 3-phase `EffectRunner` (`Reserve` TX → external I/O outside TX → `Finalize` TX). If an external call times out or crashes mid-flight, the effect transitions to `unknown` and blocks blind auto-retries (`ErrEffectUncertain` / doctor card `outbox_uncertain`). Verify the external system first, then reconcile manually with non-empty evidence:
 
@@ -221,7 +223,7 @@ External writes (IM replies, Forge PR/MR creation, Git KB writeback) run through
 
 `data_retention_pruner` only prunes terminal effects (`succeeded`/`dropped`) after `outbox.retention_days` (default `30`) and never deletes `running` or `unknown` entries.
 
-### Deferred Event Queue (`xtwin deferred list|replay`)
+#### Deferred Event Queue (`xtwin deferred list|replay`)
 
 When a remote read dependency is temporarily unreachable, XTwin queues inbound events in `deferred_events` (`outbox.deferred_ttl: 24h`, `outbox.deferred_max_items: 200`) instead of creating duplicate tasks (monitored by doctor card `deferred_queue`):
 
@@ -231,7 +233,7 @@ When a remote read dependency is temporarily unreachable, XTwin queues inbound e
 ./bin/xtwin deferred replay --workspace ~/team-workspace
 ```
 
-### Stage-1 Noise Filter & Per-Agent `observe` Shadow Mode
+#### Stage-1 Noise Filter & Per-Agent `observe` Shadow Mode
 
 Enable zero-token deterministic noise filtering (`filter_pure_ack`, `min_length`, `ignore_patterns`, `max_inline_chars`) and dry-run an agent route safely with `admission_mode: observe` (logs `event.observe_shadow` in `audit_logs` with zero LLM tokens and zero outbound replies):
 
@@ -255,17 +257,17 @@ Preview filter verdicts and routing offline with zero tokens and zero DB writes:
 ./bin/xtwin admission test "/triage check build status" --channel dingtalk --actor user-123 --workspace ~/team-workspace
 ```
 
-### Approval `target_fingerprint` Guard
+#### Approval `target_fingerprint` Guard
 
 Approvals compute a deterministic SHA-256 `target_fingerprint` over the approved action target (`ActorID`-only authorization) and bind execution to the Outbox idempotency key `approval:<approval_id>:<target_fingerprint>`, rejecting target drift (`ErrFingerprintMismatch`).
 
 ---
 
-## 9. Knowledge & Memory Flywheel (Local / Obsidian & Mode B Git)
+### 9. Knowledge & Memory Flywheel (Local / Obsidian & Mode B Git)
 
 Markdown files on disk or Git remain the single authoritative source of truth; SQLite FTS5 (`kb_notes`, `kb_notes_fts`) acts as a rebuildable zero-middleware search index using pure-Go CJK 2/3-gram + ASCII identifier tokenization, 3-way RRF (`k=60`) ranking, and optional Fail-Open embeddings.
 
-### Mode A: Local Directory or Obsidian Vault
+#### Mode A: Local Directory or Obsidian Vault
 
 > **Note:** `root_path` must be an absolute path (e.g. `/Users/you/Documents/MyObsidianVault`) or a workspace-relative path (e.g. `./vault`); leading `~` is not shell-expanded in `config.yaml`.
 
@@ -286,7 +288,7 @@ knowledge:
     include_curated_drafts: false
 ```
 
-### Mode B: Team Git Knowledge Base
+#### Mode B: Team Git Knowledge Base
 
 Switch `mode: git` to sync via `git fetch` / `git diff` (`sync_cursors`) and write back inside an isolated `git worktree` via Outbox `kb.git_publish` (`pr_branch`, `direct_push` with 3-retry PR fallback, or `readonly`; never uses `git push --force`):
 
@@ -303,7 +305,7 @@ knowledge:
       published_dir: "01-Notes"
 ```
 
-### Pre-Dispatch Injection, `kb__*` Tools, CLI & Doctor Cards
+#### Pre-Dispatch Injection, `kb__*` Tools, CLI & Doctor Cards
 
 When enabled, XTwin injects fenced knowledge hits before dispatch, exposes `kb__search`, `kb__read`, and `kb__propose_draft` via `sdk.ToolProvider` alongside MCP tools, runs `kb_vault_sync` in the background, and enables `kb_index_freshness` and `kb_health` in `xtwin doctor`:
 
@@ -318,7 +320,7 @@ When enabled, XTwin injects fenced knowledge hits before dispatch, exposes `kb__
 
 ---
 
-## 10. Control-Plane API & Runtime Hardening Summary
+### 10. Control-Plane API & Runtime Hardening Summary
 
 - **Web Console Security & Tickets**: Enforces CSP (`frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `web.expected_hosts` Host validation (loopback-only default), `HttpOnly; SameSite=Strict` session cookies + `X-XTwin-CSRF` double-submit (`GET /console/login?ticket=...`), and Bearer compatibility.
 - **Observability & Operations APIs**:

@@ -19,9 +19,11 @@
 
 ---
 
-## 1. 手动配置（Option B）：安装或构建 `xtwin`
+## Option B：手动配置（CLI / Docker）
 
-### 从源码构建（Go 1.26+）
+### 1. 安装或构建 `xtwin`
+
+#### 从源码构建（Go 1.26+）
 
 ```bash
 git clone https://github.com/double12gzh/xtwin.git
@@ -30,7 +32,7 @@ make build
 ./bin/xtwin version
 ```
 
-### 或通过 Docker 容器运行
+#### 或通过 Docker 容器运行
 
 ```bash
 docker build -t xtwin:local .
@@ -40,7 +42,7 @@ docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local doctor
 
 ---
 
-## 2. 个人 AI 分身（`solo` 预设）
+### 2. 个人 AI 分身（`solo` 预设）
 
 在仓库外部初始化一个个人工作区：
 
@@ -50,7 +52,7 @@ docker run --rm -v "$(pwd)/my-twin:/workspace" xtwin:local doctor
 ./bin/xtwin chat --workspace ~/my-twin "Draft a focused agenda for my afternoon"
 ```
 
-### 连接你的 LLM 提供商
+#### 连接你的 LLM 提供商
 
 编辑 `~/my-twin/config.yaml`：
 
@@ -85,7 +87,7 @@ OPENAI_API_KEY=sk-...
 
 ---
 
-## 3. 启用 Token 成本账本与预算硬熔断
+### 3. 启用 Token 成本账本与预算硬熔断
 
 在 `config.yaml` 中添加 `budget:` 配置段，即可追踪缓存感知的美元开销、在 `xtwin doctor` 中展示预算健康卡片，并可在达到月度上限时自动熔断请求：
 
@@ -116,7 +118,7 @@ budget:
 
 ---
 
-## 4. 企业级 AI 员工团队（`team` / `rd-team` 预设）
+### 4. 企业级 AI 员工团队（`team` / `rd-team` 预设）
 
 ```bash
 ./bin/xtwin init --preset rd-team --dir ~/team-workspace
@@ -136,11 +138,11 @@ budget:
 
 ---
 
-## 5. 接入 IM 渠道（Telegram、通过 `dws` 接入钉钉，或飞书）
+### 5. 接入 IM 渠道（Telegram、通过 `dws` 接入钉钉，或飞书）
 
 XTwin 内置三个零硬编码的 `ServeableChannel` 适配器，可直接在 `config.yaml` 中启用：
 
-### Telegram Bot（纯 Go 实现，零外部依赖）
+#### Telegram Bot（纯 Go 实现，零外部依赖）
 
 1. 从 `@BotFather` 获取 Token，并将 `TELEGRAM_BOT_TOKEN=...` 写入 `<workspace>/.env`。
 2. 在 `config.yaml` 中启用 `channels.telegram`：
@@ -155,7 +157,7 @@ channels:
 
 支持长轮询、群组 `@bot` 提及过滤、`/cmd@BotName` 规范化，以及原生 Inline Keyboard 审批按钮（`Approve` / `Defer` / `Reject`）。
 
-### 钉钉（严格通过 `dws` CLI 接入）
+#### 钉钉（严格通过 `dws` CLI 接入）
 
 1. 安装并登录官方钉钉 CLI：`dws auth login`。
 2. 在 `config.yaml` 中启用 `channels.dingtalk`：
@@ -175,7 +177,7 @@ channels:
 
 ---
 
-## 6. 安装前审计第三方插件与技能包
+### 6. 安装前审计第三方插件与技能包
 
 在将任何第三方技能包或插件复制到 `<workspace>/plugins/` 之前，先运行 XTwin 的三阶段安全审计：
 
@@ -191,7 +193,7 @@ channels:
 
 ---
 
-## 7. 作为受托管的后台守护进程运行
+### 7. 作为受托管的后台守护进程运行
 
 在安装系统服务之前，先生成并检查服务清单（macOS 为 `launchd`，Linux 为 `systemd --user`）：
 
@@ -205,11 +207,11 @@ channels:
 
 ---
 
-## 8. 生产级可靠性：Outbox、延迟队列、`target_fingerprint` 与 `observe` 模式
+### 8. 生产级可靠性：Outbox、延迟队列、`target_fingerprint` 与 `observe` 模式
 
 XTwin 将入站去重（`inbound_dedup`）、外部写副作用（`effects` Outbox 账本）以及延迟入站事件（`deferred_events`）持久化在嵌入式 SQLite 中。
 
-### Outbox 副作用（`xtwin effect list|reconcile`）
+#### Outbox 副作用（`xtwin effect list|reconcile`）
 
 外部写操作（IM 回复、Forge PR/MR 创建、Git 知识库回写）均通过 XTwin 的三阶段 `EffectRunner`（`Reserve` 事务 → 事务外执行外部 I/O → `Finalize` 事务）运行。若外部调用超时或中途崩溃，该副作用会转换至 `unknown` 状态并阻止盲目自动重试（`ErrEffectUncertain` / doctor 诊断卡片 `outbox_uncertain`）。请先核实外部系统状态，随后附带非空证据手动对账：
 
@@ -220,7 +222,7 @@ XTwin 将入站去重（`inbound_dedup`）、外部写副作用（`effects` Outb
 
 `data_retention_pruner` 仅在超过 `outbox.retention_days`（默认 `30` 天）后清理终态副作用（`succeeded`/`dropped`），绝不会删除 `running` 或 `unknown` 记录。
 
-### 延迟事件队列（`xtwin deferred list|replay`）
+#### 延迟事件队列（`xtwin deferred list|replay`）
 
 当远端只读依赖暂时不可达时，XTwin 会将入站事件暂存入 `deferred_events`（`outbox.deferred_ttl: 24h`、`outbox.deferred_max_items: 200`），而不会创建重复任务（由 doctor 诊断卡片 `deferred_queue` 监控）：
 
@@ -230,7 +232,7 @@ XTwin 将入站去重（`inbound_dedup`）、外部写副作用（`effects` Outb
 ./bin/xtwin deferred replay --workspace ~/team-workspace
 ```
 
-### 阶段 1 噪声过滤与按 Agent 配置的 `observe` 影子模式
+#### 阶段 1 噪声过滤与按 Agent 配置的 `observe` 影子模式
 
 启用零 Token 确定性噪声过滤（`filter_pure_ack`、`min_length`、`ignore_patterns`、`max_inline_chars`），并通过 `admission_mode: observe` 安全地演练 Agent 路由（仅在 `audit_logs` 中记录 `event.observe_shadow`，不消耗 LLM Token，也不发出任何出站回复）：
 
@@ -254,17 +256,17 @@ agents:
 ./bin/xtwin admission test "/triage check build status" --channel dingtalk --actor user-123 --workspace ~/team-workspace
 ```
 
-### 审批 `target_fingerprint` 守卫
+#### 审批 `target_fingerprint` 守卫
 
 审批会对获批的操作目标计算确定性 SHA-256 `target_fingerprint`（仅限 `ActorID` 鉴权），并将执行绑定至 Outbox 幂等键 `approval:<approval_id>:<target_fingerprint>`，从而拒绝目标漂移（`ErrFingerprintMismatch`）。
 
 ---
 
-## 9. 知识与记忆飞轮（本地 / Obsidian 与模式 B Git）
+### 9. 知识与记忆飞轮（本地 / Obsidian 与模式 B Git）
 
 磁盘或 Git 中的 Markdown 文件始终是唯一的权威真源；SQLite FTS5（`kb_notes`、`kb_notes_fts`）作为可重建、零中间件的检索索引，采用纯 Go CJK 2/3-gram + ASCII 标识符分词、三路 RRF（`k=60`）排序以及可选的 Fail-Open 向量嵌入。
 
-### 模式 A：本地目录或 Obsidian Vault
+#### 模式 A：本地目录或 Obsidian Vault
 
 > **注意**：`root_path` 必须是绝对路径（例如 `/Users/you/Documents/MyObsidianVault`）或工作区相对路径（例如 `./vault`）；`config.yaml` 不会对开头的 `~` 做 Shell 展开。
 
@@ -285,7 +287,7 @@ knowledge:
     include_curated_drafts: false
 ```
 
-### 模式 B：团队 Git 知识库
+#### 模式 B：团队 Git 知识库
 
 切换为 `mode: git` 即可通过 `git fetch` / `git diff`（`sync_cursors`）同步，并在隔离的 `git worktree` 中通过 Outbox `kb.git_publish` 回写（支持 `pr_branch`、带 3 次重试 PR 降级的 `direct_push` 或 `readonly`；绝不使用 `git push --force`）：
 
@@ -302,7 +304,7 @@ knowledge:
       published_dir: "01-Notes"
 ```
 
-### 派发前注入、`kb__*` 工具、CLI 与 Doctor 卡片
+#### 派发前注入、`kb__*` 工具、CLI 与 Doctor 卡片
 
 启用后，XTwin 会在派发前注入带围栏的知识命中片段，通过 `sdk.ToolProvider` 与 MCP 工具一同暴露 `kb__search`、`kb__read` 和 `kb__propose_draft`，在后台运行 `kb_vault_sync`，并在 `xtwin doctor` 中启用 `kb_index_freshness` 与 `kb_health` 检查：
 
@@ -317,7 +319,7 @@ knowledge:
 
 ---
 
-## 10. 控制面 API 与运行时安全加固概览
+### 10. 控制面 API 与运行时安全加固概览
 
 - **Web 控制台安全与登录票据**：强制启用 CSP（`frame-ancestors 'none'`）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`web.expected_hosts` Host 校验（默认仅限 loopback）、`HttpOnly; SameSite=Strict` 会话 Cookie + `X-XTwin-CSRF` 双提交（`GET /console/login?ticket=...`），并兼容 Bearer 鉴权。
 - **可观测性与运维 API**：
