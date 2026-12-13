@@ -29,7 +29,10 @@ func (a *app) newInitCmd() *cobra.Command {
 			}
 			targetDir := strings.TrimSpace(dir)
 			if targetDir == "" {
-				targetDir = a.workspaceDir
+				targetDir = strings.TrimSpace(a.workspaceDir)
+			}
+			if targetDir == "" {
+				targetDir = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
 			}
 			if targetDir == "" {
 				targetDir = "./my-xtwin"

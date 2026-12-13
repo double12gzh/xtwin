@@ -397,6 +397,35 @@ func TestServiceStopStatusCLIAndServerURLForwarding(t *testing.T) {
 	}
 }
 
+func TestInitHonorsXTWINWorkspaceEnv(t *testing.T) {
+	wsEnv := filepath.Join(t.TempDir(), "ws-from-env")
+	t.Setenv("XTWIN_WORKSPACE", wsEnv)
+
+	out, err := runCLIForTest(t, "init", "--preset", "solo")
+	if err != nil {
+		t.Fatalf("init with XTWIN_WORKSPACE failed: %v\nout=%s", err, out)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsEnv, "config.yaml")); statErr != nil {
+		t.Fatalf("expected config.yaml in XTWIN_WORKSPACE %s: %v", wsEnv, statErr)
+	}
+
+	wsDirFlag := filepath.Join(t.TempDir(), "ws-from-dir")
+	if outDir, dirErr := runCLIForTest(t, "init", "--preset", "solo", "--dir", wsDirFlag); dirErr != nil {
+		t.Fatalf("init --dir override failed: %v\nout=%s", dirErr, outDir)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsDirFlag, "config.yaml")); statErr != nil {
+		t.Fatalf("expected config.yaml in --dir %s: %v", wsDirFlag, statErr)
+	}
+
+	wsFlag := filepath.Join(t.TempDir(), "ws-from-flag")
+	if outWS, wsErr := runCLIForTest(t, "init", "--preset", "solo", "-w", wsFlag); wsErr != nil {
+		t.Fatalf("init -w override failed: %v\nout=%s", wsErr, outWS)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsFlag, "config.yaml")); statErr != nil {
+		t.Fatalf("expected config.yaml in -w %s: %v", wsFlag, statErr)
+	}
+}
+
 func mustWriteWSFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
