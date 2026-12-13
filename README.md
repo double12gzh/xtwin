@@ -31,7 +31,11 @@ Team diagnostics, multi-agent `/triage` routing, deterministic `ALL_MANUAL` appr
   <img alt="XTwin Governed AI Workforce Demo" src="docs/assets/demo-team.gif" width="100%">
 </p>
 
-> 📚 **Full Documentation**: [Quickstart Guide](docs/QUICKSTART.md) · [CLI Command Reference (29 Commands)](docs/CLI_REFERENCE.md) · [Non-Invasive Plugin Guide](docs/PLUGIN_GUIDE.md)
+> 📚 **Full Documentation**
+>
+> - [Quickstart Guide](docs/QUICKSTART.md) — Personal (`solo`) & enterprise (`team` / `rd-team`) setup
+> - [CLI Command Reference](docs/CLI_REFERENCE.md) — All 29 commands & 6 domain manuals
+> - [Non-Invasive Plugin Guide](docs/PLUGIN_GUIDE.md) — L1 Packs, L2 Protocol/MCP & L3 Go SDK
 
 ---
 

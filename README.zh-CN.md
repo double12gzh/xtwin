@@ -31,7 +31,11 @@
   <img alt="XTwin 团队审批治理演示" src="docs/assets/demo-team.gif" width="100%">
 </p>
 
-> 📚 **完整文档**：[快速入门指南（QUICKSTART）](docs/QUICKSTART.md) · [CLI 完整命令手册（29 个命令）](docs/CLI_REFERENCE.md) · [非侵入式插件指南](docs/PLUGIN_GUIDE.md)
+> 📚 **完整文档**
+>
+> - [快速入门指南](docs/QUICKSTART.md) — 个人（`solo`）与企业（`team` / `rd-team`）配置详解
+> - [CLI 命令手册](docs/CLI_REFERENCE.md) — 全部 29 个命令与 6 份领域专题指南
+> - [非侵入式插件指南](docs/PLUGIN_GUIDE.md) — L1 声明式包、L2 协议/MCP 与 L3 Go SDK
 
 ---
 
