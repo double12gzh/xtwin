@@ -127,9 +127,13 @@ func scaffoldWorkspace(root, preset string) ([]string, error) {
 	return created, nil
 }
 
+//nolint:gosec // G101: commented .env.example template placeholders
 const envExampleTemplate = `# XTwin workspace secrets (copy to .env; never commit .env to git)
 # OPENAI_API_KEY=sk-...
 # XTWIN_OWNER_IDS=operator-1
+# XTWIN_WEB_TOKEN=
+# XTWIN_WEB_SESSION_KEY=
+# XTWIN_POSTGRES_DSN=postgres://xtwin:<password>@127.0.0.1:5432/xtwin?sslmode=disable
 `
 
 const soloConfigTemplate = `# XTwin Solo Workspace — Personal AI Twin
@@ -162,7 +166,7 @@ agents:
     route_prefix: /ask
     route_label: Personal Q&A
 
-# Built-in executors: echo (zero-key local test) | openai | cli
+# Built-in executors: echo (zero-key local test) | openai | cli | pi | acp
 executor:
   type: echo
   model: gpt-4o-mini
@@ -268,13 +272,13 @@ agents:
     route_label: QA Verification
 
 executor:
-  type: echo # Switch to multica | orca | openai | cli
+  type: echo # Switch to pi | acp | openai | cli | multica | orca
   render_mode: markdown
 
 repos:
   backend-service:
     short: api
-    forge: github # github | gitcode
+    forge: github # github | gitcode | gitlab
     owner: your-org
     repo: backend-service
     token_env: GITHUB_TOKEN
