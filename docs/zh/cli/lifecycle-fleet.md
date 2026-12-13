@@ -200,6 +200,8 @@ xtwin service ps
 xtwin service restart -w @rd
 ```
 
+> **Linux `systemd --user` 说明：** 在无头 Linux 服务器上请执行 `sudo loginctl enable-linger "$USER"`，以确保登出 SSH 后服务继续保活并随系统启动。生成的 unit 使用 `StandardOutput=append:`（要求 `systemd >= 240`）。在无 systemd PID 1 的容器环境中，请直接前台运行 `xtwin serve`，不要使用 `xtwin service`。
+
 ---
 
 ## `xtwin skill`

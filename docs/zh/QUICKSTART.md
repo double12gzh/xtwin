@@ -73,7 +73,7 @@ XTWIN_WEB_SESSION_KEY="$(openssl rand -hex 32)" \
 ```
 
 > **容器与 Kubernetes 部署说明**：
-> - **反向代理与探针**：可通过 `XTWIN_WEB_PUBLIC_URL`（如 `https://xtwin.example.com`）和可选的 `XTWIN_WEB_EXPECTED_HOSTS`（逗号分隔）配置公网域名。非回环监听（`0.0.0.0:8080`）下，`GET`/`HEAD /healthz` 会自动放行 loopback、RFC1918 私网及链路本地 IP 的 `Host` 请求头，确保 K8s kubelet 探针正常通过，同时继续拦截未配置的公网域名。
+> - **反向代理与探针**：可通过 `XTWIN_WEB_PUBLIC_URL`（如 `https://xtwin.example.com`）和可选的 `XTWIN_WEB_EXPECTED_HOSTS`（逗号分隔）配置公网域名。非回环监听（`0.0.0.0:8080`）下，`GET`/`HEAD /healthz` 会自动放行 loopback、RFC1918 私网、RFC 6598 CGNAT（`100.64.0.0/10`）及链路本地 IP 的 `Host` 请求头，确保 K8s kubelet 探针正常通过，同时继续拦截未配置的公网域名。
 > - **多副本共享会话**：多副本部署时请设置 `XTWIN_WEB_SESSION_KEY`（至少 16 个字符，建议用 `openssl rand -hex 32` 生成 64 位十六进制密钥），以保证浏览器 Session Cookie 与 `/act/{token}` 确认链接在多 Pod 间无需 RWX 共享卷即可验签通过。
 > - **能力边界**：纯 Go 执行器（`echo`、`openai`）、Telegram 长轮询、HTTP Webhook、HTTP/SSE MCP、SQLite/PostgreSQL 存储、本地/Git 知识库以及 `git`/`ssh` 开箱即用；依赖外部二进制的适配器（飞书 `lark-cli`、钉钉 `dws`、`omp`/`pi`、`multica`、`orca`）未内置在基础镜像中，需基于 `FROM ghcr.io/double12gzh/xtwin:latest` 构建衍生镜像。
 
@@ -241,6 +241,10 @@ channels:
 ```
 
 每个工作区都会获得独立的服务标签（`io.xtwin.<workspace>`），因此多个工作区可以干净地并行运行而互不冲突。
+
+> **Linux `systemd --user` 说明：**
+> - 在无头 Linux 服务器上，请开启用户级 linger 以保证退出 SSH 后守护进程继续运行并支持开机自启：`sudo loginctl enable-linger "$USER"`。
+> - 生成的 unit 文件使用 `StandardOutput=append:`（要求 `systemd >= 240`，适用于 Ubuntu 20.04+、Debian 10+、RHEL 8+ 等）；CentOS 7 等旧版发行版需手动调整日志配置或改用 Docker 运行。
 
 ---
 

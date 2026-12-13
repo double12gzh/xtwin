@@ -74,7 +74,7 @@ XTWIN_WEB_SESSION_KEY="$(openssl rand -hex 32)" \
 ```
 
 > **Container & Kubernetes Notes:**
-> - **Reverse Proxy & Probes**: Set `XTWIN_WEB_PUBLIC_URL` (e.g. `https://xtwin.example.com`) and optional `XTWIN_WEB_EXPECTED_HOSTS` (CSV). On non-loopback listeners (`0.0.0.0:8080`), `GET`/`HEAD /healthz` automatically permits loopback, RFC1918 private, and link-local IP `Host` headers so Kubernetes kubelet probes succeed while rejecting unconfigured public hostnames.
+> - **Reverse Proxy & Probes**: Set `XTWIN_WEB_PUBLIC_URL` (e.g. `https://xtwin.example.com`) and optional `XTWIN_WEB_EXPECTED_HOSTS` (CSV). On non-loopback listeners (`0.0.0.0:8080`), `GET`/`HEAD /healthz` automatically permits loopback, RFC1918 private, RFC 6598 CGNAT (`100.64.0.0/10`), and link-local IP `Host` headers so Kubernetes kubelet probes succeed while rejecting unconfigured public hostnames.
 > - **Multi-Replica Sessions**: Set `XTWIN_WEB_SESSION_KEY` (at least 16 chars, or 64-char hex from `openssl rand -hex 32`) so Web Console cookies and `/act/{token}` links validate across replicas without a shared RWX volume.
 > - **Capability Boundary**: Pure-Go executors (`echo`, `openai`), `Telegram` bot polling, HTTP webhooks, HTTP/SSE MCP, SQLite/PostgreSQL stores, local/Git knowledge vaults, and `git`/`ssh` work out of the box. External CLI adapters (`lark-cli` for Feishu, `dws` for DingTalk, `omp`/`pi`, `multica`, `orca`) are not bundled and require a derived image (`FROM ghcr.io/double12gzh/xtwin:latest`).
 
@@ -242,6 +242,10 @@ Generate and inspect the OS service manifest (`launchd` on macOS, `systemd --use
 ```
 
 Each workspace gets its own isolated label (`io.xtwin.<workspace>`) so multiple workspaces can run side-by-side cleanly.
+
+> **Linux `systemd --user` Notes:**
+> - On headless Linux servers, enable user lingering so the daemon survives SSH logout and auto-starts on boot: `sudo loginctl enable-linger "$USER"`.
+> - The generated unit uses `StandardOutput=append:` (`systemd >= 240`, e.g., Ubuntu 20.04+, Debian 10+, RHEL 8+); older distros such as CentOS 7 should adjust log directives or run via Docker.
 
 ---
 

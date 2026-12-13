@@ -200,6 +200,8 @@ xtwin service ps
 xtwin service restart -w @rd
 ```
 
+> **Linux `systemd --user` notes:** Run `sudo loginctl enable-linger "$USER"` on headless servers so user units survive SSH logout and start on boot. Generated units use `StandardOutput=append:` (`systemd >= 240`). In containers without systemd as PID 1, run `xtwin serve` directly instead of `xtwin service`.
+
 ---
 
 ## `xtwin skill`
