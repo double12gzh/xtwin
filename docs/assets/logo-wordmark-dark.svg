@@ -1,0 +1,19 @@
+<svg width="218" height="80" viewBox="0 0 218 80" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="xtwin-wd-l" x1="20" y1="22" x2="60" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#4F8CFF"/>
+    </linearGradient>
+    <linearGradient id="xtwin-wd-r" x1="68" y1="22" x2="108" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(8 8) scale(0.5)">
+    <path d="M 27 27 L 53.5 64 L 27 101" stroke="url(#xtwin-wd-l)" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 101 27 L 74.5 64 L 101 101" stroke="url(#xtwin-wd-r)" stroke-width="15.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="84" y="55" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="44" letter-spacing="-1.2">
+    <tspan font-weight="700">X</tspan><tspan font-weight="500">Twin</tspan>
+  </text>
+</svg>
