@@ -57,13 +57,37 @@
   </div>
 
   <div class="modal-backdrop hidden" id="token-modal">
-    <div class="modal">
-      <h3 data-i18n="token_title">Hub 访问令牌</h3>
-      <p class="muted" data-i18n="token_desc">请输入 XTWIN_HUB_TOKEN 或 ~/.xtwin/.hub-token 内容（仅保存在当前标签页 sessionStorage），也可使用 xtwin hub login-url 免密登录。</p>
-      <input type="password" id="token-input" class="input" placeholder="Bearer token..." />
+    <div class="modal token-modal">
+      <h3 data-i18n="token_title">登录 Hub 总控台</h3>
+      <p class="muted" data-i18n="token_desc">Hub 默认开启访问保护。可通过以下任一方式完成认证：</p>
+
+      <div class="auth-option">
+        <div class="auth-option-head">
+          <span class="auth-option-title" data-i18n="token_opt_login_title">方式 1：生成 30 秒一次性免密链接</span>
+          <span class="pill" data-i18n="token_opt_recommended">推荐</span>
+        </div>
+        <p class="muted small" data-i18n="token_opt_login_desc">在本机终端运行以下命令，打开输出的链接即可自动登录：</p>
+        <div class="auth-cmd-row">
+          <code class="auth-cmd" id="token-cmd-login">xtwin hub login-url</code>
+          <button type="button" class="btn btn-ghost btn-xs" id="token-copy-login" data-i18n="btn_copy">复制</button>
+        </div>
+      </div>
+
+      <div class="auth-option">
+        <div class="auth-option-head">
+          <span class="auth-option-title" data-i18n="token_opt_bearer_title">方式 2：粘贴 Hub Bearer Token</span>
+        </div>
+        <p class="muted small" data-i18n="token_opt_bearer_desc">运行下方命令查看令牌（或读取 ~/.xtwin/.hub-token / XTWIN_HUB_TOKEN，仅保存在当前标签页 sessionStorage）：</p>
+        <div class="auth-cmd-row">
+          <code class="auth-cmd" id="token-cmd-reveal">xtwin hub token --reveal</code>
+          <button type="button" class="btn btn-ghost btn-xs" id="token-copy-reveal" data-i18n="btn_copy">复制</button>
+        </div>
+        <input type="password" id="token-input" class="input" placeholder="Bearer token..." />
+      </div>
+
       <div class="modal-actions">
-        <button class="btn btn-ghost btn-sm" id="token-cancel" data-i18n="btn_cancel">取消</button>
-        <button class="btn btn-primary btn-sm" id="token-save" data-i18n="btn_save">保存并刷新</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="token-cancel" data-i18n="btn_cancel">取消</button>
+        <button type="button" class="btn btn-primary btn-sm" id="token-save" data-i18n="btn_save">保存并刷新</button>
       </div>
     </div>
   </div>

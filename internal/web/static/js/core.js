@@ -56,7 +56,27 @@ export function getCookie(name) {
   return "";
 }
 
+export function updateTokenModalCommands() {
+  const rawWS = ($("ws-name")?.textContent || "").trim();
+  const wsArg = rawWS && rawWS !== "loading..." && rawWS !== "-" && /^[a-zA-Z0-9._-]+$/.test(rawWS)
+    ? `@${rawWS}`
+    : "<workspace>";
+  const loginEl = $("token-cmd-login");
+  const revealEl = $("token-cmd-reveal");
+  if (loginEl) loginEl.textContent = `xtwin web login-url -w ${wsArg}`;
+  if (revealEl) revealEl.textContent = `xtwin web token --reveal -w ${wsArg}`;
+}
+
+export function copyCommandText(text) {
+  const val = String(text || "").trim();
+  if (!val) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(val).then(() => showToast(t("copied"), "ok")).catch(() => {});
+  }
+}
+
 export function openTokenModal() {
+  updateTokenModalCommands();
   $("token-input").value = sessionStorage.getItem("xtwin_web_token") || "";
   $("token-modal").classList.remove("hidden");
   $("token-input").focus();

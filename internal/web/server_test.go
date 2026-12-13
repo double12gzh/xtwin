@@ -1527,3 +1527,30 @@ func TestAuditPaginationAndFiltering(t *testing.T) {
 		t.Fatalf("unexpected status+q filtered audit response: %d %s", recErr.Code, recErr.Body.String())
 	}
 }
+
+func TestWebStaticAuthModalGuidesLoginCommands(t *testing.T) {
+	t.Setenv("TEST_STATIC_AUTH_TOKEN", "static-auth-secret")
+	srv, _, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_STATIC_AUTH_TOKEN")
+	h := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", http.NoBody)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, needle := range []string{
+		`id="token-cmd-login"`,
+		`id="token-cmd-reveal"`,
+		`id="token-copy-login"`,
+		`id="token-copy-reveal"`,
+		`xtwin web login-url`,
+		`xtwin web token --reveal`,
+	} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("expected static index.html to contain %q", needle)
+		}
+	}
+}

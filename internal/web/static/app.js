@@ -6,6 +6,7 @@ import {
   closeDetailModal,
   closeReconcileModal,
   closeTokenModal,
+  copyCommandText,
   el,
   formatLocalTime,
   openConfirmModal,
@@ -467,6 +468,14 @@ function initModalsAndChrome() {
   $("btn-token").onclick = () => openTokenModal();
   $("token-cancel").onclick = () => closeTokenModal();
   $("token-save").onclick = submitTokenModal;
+  const copyLoginCmdBtn = $("token-copy-login");
+  if (copyLoginCmdBtn) {
+    copyLoginCmdBtn.onclick = () => copyCommandText($("token-cmd-login")?.textContent);
+  }
+  const copyRevealCmdBtn = $("token-copy-reveal");
+  if (copyRevealCmdBtn) {
+    copyRevealCmdBtn.onclick = () => copyCommandText($("token-cmd-reveal")?.textContent);
+  }
 
   $("confirm-cancel").onclick = () => closeConfirmModal();
   $("confirm-ok").onclick = () => {

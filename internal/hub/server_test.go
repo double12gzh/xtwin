@@ -195,3 +195,31 @@ func TestHubAuthTicketCSRFHostGuardAndWorkspaceLoginMinting(t *testing.T) {
 		t.Fatalf("unexpected mint response: status=%d body=%+v", respMint.StatusCode, mintObj)
 	}
 }
+
+func TestHubStaticAuthModalGuidesLoginCommands(t *testing.T) {
+	home := t.TempDir()
+	srv, err := New(Options{Addr: "127.0.0.1:8070", HomeDir: home})
+	if err != nil {
+		t.Fatalf("hub.New failed: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8070/", http.NoBody)
+	req.Host = "127.0.0.1:8070"
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, needle := range []string{
+		`id="token-cmd-login"`,
+		`id="token-cmd-reveal"`,
+		`id="token-copy-login"`,
+		`id="token-copy-reveal"`,
+		`xtwin hub login-url`,
+		`xtwin hub token --reveal`,
+	} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("expected hub index.html to contain %q", needle)
+		}
+	}
+}

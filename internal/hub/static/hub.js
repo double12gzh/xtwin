@@ -8,13 +8,20 @@
       btn_refresh: "刷新",
       btn_cancel: "取消",
       btn_save: "保存并刷新",
+      btn_copy: "复制",
+      btn_copied: "已复制",
       kpi_total: "发现工作区",
       kpi_running: "运行中进程",
       kpi_healthy: "完全健康",
       kpi_attention: "待人工决策总计",
       kpi_conflicts: "资源冲突",
-      token_title: "Hub 访问令牌",
-      token_desc: "请输入 XTWIN_HUB_TOKEN 或 ~/.xtwin/.hub-token 内容（仅保存在当前标签页 sessionStorage），也可使用 xtwin hub login-url 免密登录。",
+      token_title: "登录 Hub 总控台",
+      token_desc: "Hub 默认开启访问保护。可通过以下任一方式完成认证：",
+      token_opt_login_title: "方式 1：生成 30 秒一次性免密链接",
+      token_opt_recommended: "推荐",
+      token_opt_login_desc: "在本机终端运行以下命令，打开输出的链接即可自动登录：",
+      token_opt_bearer_title: "方式 2：粘贴 Hub Bearer Token",
+      token_opt_bearer_desc: "运行下方命令查看令牌（或读取 ~/.xtwin/.hub-token / XTWIN_HUB_TOKEN，仅保存在当前标签页 sessionStorage）：",
       open_console: "票据免密打开控制台",
       console_disabled: "Web 未启用",
       k_label: "服务标签",
@@ -39,13 +46,20 @@
       btn_refresh: "Refresh",
       btn_cancel: "Cancel",
       btn_save: "Save & Refresh",
+      btn_copy: "Copy",
+      btn_copied: "Copied",
       kpi_total: "Workspaces",
       kpi_running: "Running Daemons",
       kpi_healthy: "Healthy",
       kpi_attention: "Total Attention",
       kpi_conflicts: "Conflicts",
-      token_title: "Hub Access Token",
-      token_desc: "Enter XTWIN_HUB_TOKEN or ~/.xtwin/.hub-token (stored only in sessionStorage), or run `xtwin hub login-url`.",
+      token_title: "Sign in to Hub Console",
+      token_desc: "Hub APIs are protected by default. Sign in using either option:",
+      token_opt_login_title: "Option 1: Mint a 30s single-use login URL",
+      token_opt_recommended: "Recommended",
+      token_opt_login_desc: "Run this command in your terminal and open the printed URL:",
+      token_opt_bearer_title: "Option 2: Paste Hub Bearer Token",
+      token_opt_bearer_desc: "Reveal the token via CLI (or read ~/.xtwin/.hub-token / XTWIN_HUB_TOKEN; stored only in sessionStorage):",
       open_console: "Open Console (30s Ticket)",
       console_disabled: "Web Disabled",
       k_label: "Service Label",
@@ -304,6 +318,21 @@
     }
   });
   $("token-save").onclick = saveHubToken;
+  const copyCmd = (btnId, cmdId) => {
+    const btn = $(btnId);
+    const cmd = $(cmdId);
+    if (!btn || !cmd) return;
+    btn.onclick = () => {
+      const txt = (cmd.textContent || "").trim();
+      if (!txt || !navigator.clipboard || !navigator.clipboard.writeText) return;
+      navigator.clipboard.writeText(txt).then(() => {
+        btn.textContent = t("btn_copied");
+        setTimeout(() => { btn.textContent = t("btn_copy"); }, 1500);
+      }).catch(() => {});
+    };
+  };
+  copyCmd("token-copy-login", "token-cmd-login");
+  copyCmd("token-copy-reveal", "token-cmd-reveal");
 
   applyI18n();
   refresh();

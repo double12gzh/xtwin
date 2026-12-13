@@ -289,6 +289,47 @@ textarea.input {
 }
 .modal { width: min(460px, 94vw); display: flex; flex-direction: column; gap: 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.token-modal { width: min(540px, 94vw); }
+.token-modal h3 { margin: 0; font-size: 16px; }
+.token-modal p { margin: 0; font-size: 12.5px; line-height: 1.5; }
+.auth-option {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.auth-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.auth-option-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.auth-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.auth-cmd {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #cfe0ff;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex: 1;
+}
 .detail-modal { width: min(640px, 94vw); }
 .detail-modal-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .detail-modal-head h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
