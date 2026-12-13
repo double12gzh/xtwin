@@ -37,6 +37,8 @@
       d_spend: "本月花费",
       stale_bin: "二进制需重启",
       empty_ws: "未发现 XTwin 工作区。",
+      empty_filter: "当前筛选条件下无匹配工作区（点击「发现工作区」显示全部）。",
+      tile_jump_hint: "点击免密跳转控制台",
     },
     en: {
       hub_title: "XTwin Multi-Workspace Hub",
@@ -75,11 +77,15 @@
       d_spend: "Month USD",
       stale_bin: "Binary Stale",
       empty_ws: "No XTwin workspaces discovered.",
+      empty_filter: "No workspaces match the active filter (click Workspaces to show all).",
+      tile_jump_hint: "Click to open in Web Console",
     },
   };
 
   let lang = localStorage.getItem("xtwin_lang") || "zh";
   let timerId = null;
+  let latestData = null;
+  let activeFilter = "all";
   const $ = (id) => document.getElementById(id);
 
   function t(key) {
@@ -152,13 +158,13 @@
     list.appendChild(el("div", "kv-v", val || "-"));
   }
 
-  async function openWorkspaceConsole(alias, btn) {
-    btn.disabled = true;
+  async function openWorkspaceConsole(alias, btn, tab = "") {
+    if (btn) btn.disabled = true;
     try {
       showError("");
       const data = await api(`/api/v1/hub/workspaces/${encodeURIComponent(alias)}/login-ticket`, {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify(tab ? { tab } : {}),
       });
       if (data.login_url && /^https?:\/\//i.test(data.login_url)) {
         window.open(data.login_url, "_blank", "noopener,noreferrer");
@@ -166,11 +172,38 @@
     } catch (e) {
       showError(e.message);
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
 
+  function matchesFilter(ws, conflicts) {
+    if (activeFilter === "all") return true;
+    if (activeFilter === "running") return Boolean(ws.service && ws.service.running);
+    if (activeFilter === "healthy") return ws.overall_state === "healthy";
+    if (activeFilter === "attention") {
+      const deep = ws.deep || {};
+      return ((deep.pending_approvals || 0) + (deep.uncertain_effects || 0) + (deep.deferred_events || 0)) > 0;
+    }
+    if (activeFilter === "conflicts") {
+      const alias = String(ws.alias || "").toLowerCase();
+      const name = String(ws.name || "").toLowerCase();
+      return conflicts.some((c) => {
+        if (Array.isArray(c.workspaces) && c.workspaces.some((w) => {
+          const lw = String(w || "").toLowerCase();
+          return lw === alias || lw === name;
+        })) {
+          return true;
+        }
+        const detail = String(c.detail || "").toLowerCase();
+        return (alias && detail.includes(alias)) || (name && detail.includes(name));
+      });
+    }
+    return true;
+  }
+
   function renderWorkspaces(data) {
+    if (!data) return;
+    latestData = data;
     $("kpi-total").textContent = String(data.count || 0);
     $("kpi-running").textContent = String(data.running_count || 0);
     $("kpi-healthy").textContent = String(data.healthy_count || 0);
@@ -189,9 +222,14 @@
 
     const grid = $("ws-grid");
     clearEl(grid);
-    const list = Array.isArray(data.workspaces) ? data.workspaces : [];
-    if (!list.length) {
+    const allList = Array.isArray(data.workspaces) ? data.workspaces : [];
+    if (!allList.length) {
       grid.appendChild(el("div", "muted", t("empty_ws")));
+      return;
+    }
+    const list = allList.filter((ws) => matchesFilter(ws, conflicts));
+    if (!list.length) {
+      grid.appendChild(el("div", "muted", t("empty_filter")));
       return;
     }
 
@@ -230,17 +268,28 @@
 
       if (deep) {
         const drow = el("div", "deep-row");
+        const webReady = Boolean(web.enabled && web.url);
         [
-          [deep.pending_approvals || 0, t("d_approvals")],
-          [deep.uncertain_effects || 0, t("d_effects")],
-          [deep.deferred_events || 0, t("d_deferred")],
-          [deep.kb_notes || 0, t("d_kb")],
-          [`$${Number(deep.month_spend_usd || 0).toFixed(2)}`, t("d_spend")],
-        ].forEach(([num, lbl]) => {
-          const box = el("div");
-          box.appendChild(el("div", "deep-num", num));
-          box.appendChild(el("div", "deep-lbl", lbl));
-          drow.appendChild(box);
+          [deep.pending_approvals || 0, t("d_approvals"), "approvals"],
+          [deep.uncertain_effects || 0, t("d_effects"), "reliability"],
+          [deep.deferred_events || 0, t("d_deferred"), "reliability"],
+          [deep.kb_notes || 0, t("d_kb"), "knowledge"],
+          [`$${Number(deep.month_spend_usd || 0).toFixed(2)}`, t("d_spend"), "usage"],
+        ].forEach(([num, lbl, targetTab]) => {
+          if (webReady) {
+            const box = el("button", "deep-tile");
+            box.type = "button";
+            box.title = `${t("tile_jump_hint")} (#${targetTab})`;
+            box.appendChild(el("div", "deep-num", num));
+            box.appendChild(el("div", "deep-lbl", lbl));
+            box.onclick = () => openWorkspaceConsole(ws.alias, box, targetTab);
+            drow.appendChild(box);
+          } else {
+            const box = el("div", "deep-tile deep-tile-disabled");
+            box.appendChild(el("div", "deep-num", num));
+            box.appendChild(el("div", "deep-lbl", lbl));
+            drow.appendChild(box);
+          }
         });
         card.appendChild(drow);
       }
@@ -288,7 +337,24 @@
   $("btn-lang").onclick = () => {
     lang = lang === "zh" ? "en" : "zh";
     localStorage.setItem("xtwin_lang", lang);
-    applyI18n();
+    document.querySelectorAll(".kpi-card[data-filter]").forEach((card) => {
+    card.onclick = () => {
+      const f = card.dataset.filter || "all";
+      activeFilter = (f !== "all" && activeFilter === f) ? "all" : f;
+      document.querySelectorAll(".kpi-card[data-filter]").forEach((n) => {
+        n.classList.toggle("kpi-card-active", (n.dataset.filter || "all") === activeFilter);
+      });
+      if (latestData) renderWorkspaces(latestData);
+      if (activeFilter === "conflicts") {
+        const confBanner = $("banner-conflicts");
+        if (confBanner && !confBanner.classList.contains("hidden") && confBanner.scrollIntoView) {
+          confBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+    };
+  });
+
+  applyI18n();
     refresh();
   };
   $("btn-refresh").onclick = () => refresh();
@@ -333,6 +399,23 @@
   };
   copyCmd("token-copy-login", "token-cmd-login");
   copyCmd("token-copy-reveal", "token-cmd-reveal");
+
+  document.querySelectorAll(".kpi-card[data-filter]").forEach((card) => {
+    card.onclick = () => {
+      const f = card.dataset.filter || "all";
+      activeFilter = (f !== "all" && activeFilter === f) ? "all" : f;
+      document.querySelectorAll(".kpi-card[data-filter]").forEach((n) => {
+        n.classList.toggle("kpi-card-active", (n.dataset.filter || "all") === activeFilter);
+      });
+      if (latestData) renderWorkspaces(latestData);
+      if (activeFilter === "conflicts") {
+        const confBanner = $("banner-conflicts");
+        if (confBanner && !confBanner.classList.contains("hidden") && confBanner.scrollIntoView) {
+          confBanner.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+    };
+  });
 
   applyI18n();
   refresh();

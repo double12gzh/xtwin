@@ -10,6 +10,7 @@ export function mountChatComposer() {
     lang: "markdown",
     compact: true,
     fill: false,
+    showGutter: false,
     showStatusBar: false,
     wrap: true,
     indentOnTab: false,
@@ -86,6 +87,55 @@ function createChatMsgNode(role, text, meta, attention, isProgress) {
 
 export function initChatView(hooks) {
   const { loadUsage, loadAttentionInbox } = hooks;
+
+  const resizeHandle = $("chat-resize-handle");
+  const composerHost = $("chat-editor-host");
+  if (resizeHandle && composerHost) {
+    let dragging = false;
+    let startY = 0;
+    let startH = 0;
+    const clampHeight = (h) => {
+      const chatCard = composerHost.closest(".chat-card");
+      const maxH = Math.max(180, Math.min(420, Math.floor((chatCard?.clientHeight || 600) * 0.6)));
+      return Math.max(58, Math.min(maxH, Math.round(h)));
+    };
+    resizeHandle.addEventListener("pointerdown", (ev) => {
+      dragging = true;
+      startY = ev.clientY;
+      startH = composerHost.getBoundingClientRect().height;
+      resizeHandle.classList.add("dragging");
+      if (resizeHandle.setPointerCapture) {
+        try { resizeHandle.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      ev.preventDefault();
+    });
+    resizeHandle.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      const deltaY = startY - ev.clientY;
+      composerHost.style.setProperty("--chat-composer-height", `${clampHeight(startH + deltaY)}px`);
+    });
+    const endDrag = (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      resizeHandle.classList.remove("dragging");
+      if (ev && ev.pointerId !== undefined && resizeHandle.releasePointerCapture) {
+        try { resizeHandle.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
+    };
+    resizeHandle.addEventListener("pointerup", endDrag);
+    resizeHandle.addEventListener("pointercancel", endDrag);
+    resizeHandle.addEventListener("dblclick", () => {
+      composerHost.style.removeProperty("--chat-composer-height");
+    });
+    resizeHandle.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        const curH = composerHost.getBoundingClientRect().height;
+        const delta = ev.key === "ArrowUp" ? 20 : -20;
+        composerHost.style.setProperty("--chat-composer-height", `${clampHeight(curH + delta)}px`);
+      }
+    });
+  }
 
   $("chat-clear").onclick = () => {
     const feed = $("chat-feed");

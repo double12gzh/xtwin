@@ -15,6 +15,7 @@ function createPooledEditorInstance(slotKey, initialOpts) {
     placeholder: "",
     compact: false,
     fill: false,
+    showGutter: true,
     showStatusBar: true,
     wrap: true,
     indentOnTab: true,
@@ -67,6 +68,7 @@ function createPooledEditorInstance(slotKey, initialOpts) {
     if (opts.compact) cls += " xce-editor-compact";
     cls += opts.wrap ? " xce-wrap" : " xce-nowrap";
     root.className = cls;
+    gutter.classList.toggle("hidden", opts.showGutter === false);
     statusBar.classList.toggle("hidden", opts.showStatusBar === false);
     wrapBtn.textContent = opts.wrap ? t("editor_wrap") : t("editor_nowrap");
     langSpan.textContent = String(opts.lang || "markdown");
@@ -87,7 +89,7 @@ function createPooledEditorInstance(slotKey, initialOpts) {
     rafScrollPending = true;
     requestAnimationFrame(() => {
       rafScrollPending = false;
-      gutter.scrollTop = textarea.scrollTop;
+      if (opts.showGutter !== false) gutter.scrollTop = textarea.scrollTop;
       highlight.scrollTop = textarea.scrollTop;
       highlight.scrollLeft = textarea.scrollLeft;
     });
@@ -98,6 +100,7 @@ function createPooledEditorInstance(slotKey, initialOpts) {
     const val = textarea.value || "";
     const lines = val.split("\n");
     const { ln, col } = getCursorInfo();
+    const showGutter = opts.showGutter !== false;
     posSpan.textContent = t("editor_ln_col", { ln, col });
 
     const tooLarge = val.length > MAX_HIGHLIGHT_CHARS || lines.length > MAX_HIGHLIGHT_LINES;
@@ -105,8 +108,10 @@ function createPooledEditorInstance(slotKey, initialOpts) {
       textarea.classList.add("xce-plain-fallback");
       clearEl(highlight);
       clearEl(gutter);
-      const cap = Math.min(lines.length, 300);
-      for (let i = 1; i <= cap; i++) gutter.appendChild(el("div", "xce-ln", i));
+      if (showGutter) {
+        const cap = Math.min(lines.length, 300);
+        for (let i = 1; i <= cap; i++) gutter.appendChild(el("div", "xce-ln", i));
+      }
       linesSpan.textContent = `${t("editor_lines", { n: lines.length })} · ${t("editor_plain_mode")}`;
       lastRenderedText = val;
       lastActiveLine = ln;
@@ -118,27 +123,31 @@ function createPooledEditorInstance(slotKey, initialOpts) {
 
     if (force || lastRenderedText !== val || lastRenderedLang !== opts.lang) {
       const fragHL = document.createDocumentFragment();
-      const fragGutter = document.createDocumentFragment();
+      const fragGutter = showGutter ? document.createDocumentFragment() : null;
       const pState = { inFence: false, fenceLang: "" };
       for (let i = 0; i < lines.length; i++) {
         const lineNo = i + 1;
-        fragGutter.appendChild(el("div", lineNo === ln ? "xce-ln xce-ln-active" : "xce-ln", lineNo));
+        if (fragGutter) {
+          fragGutter.appendChild(el("div", lineNo === ln ? "xce-ln xce-ln-active" : "xce-ln", lineNo));
+        }
         const hlLine = el("div", lineNo === ln ? "xce-hl-line xce-hl-line-active" : "xce-hl-line");
         appendTokens(hlLine, tokenizeLine(lines[i], opts.lang, pState));
         fragHL.appendChild(hlLine);
       }
       clearEl(gutter);
-      gutter.appendChild(fragGutter);
+      if (fragGutter) gutter.appendChild(fragGutter);
       clearEl(highlight);
       highlight.appendChild(fragHL);
       lastRenderedText = val;
       lastRenderedLang = opts.lang;
       lastActiveLine = ln;
     } else if (lastActiveLine !== ln) {
-      const prevG = gutter.children[lastActiveLine - 1];
-      if (prevG) prevG.classList.remove("xce-ln-active");
-      const nextG = gutter.children[ln - 1];
-      if (nextG) nextG.classList.add("xce-ln-active");
+      if (showGutter) {
+        const prevG = gutter.children[lastActiveLine - 1];
+        if (prevG) prevG.classList.remove("xce-ln-active");
+        const nextG = gutter.children[ln - 1];
+        if (nextG) nextG.classList.add("xce-ln-active");
+      }
       const prevH = highlight.children[lastActiveLine - 1];
       if (prevH) prevH.classList.remove("xce-hl-line-active");
       const nextH = highlight.children[ln - 1];

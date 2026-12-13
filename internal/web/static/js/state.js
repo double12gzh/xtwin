@@ -3,7 +3,7 @@ export const VALID_TABS = new Set([
   "usage", "reliability", "why", "doctor", "security", "audit",
 ]);
 
-export const DEFAULT_PAGE_SIZE = 25;
+export const DEFAULT_PAGE_SIZE = 10;
 export const PAGE_SIZE_OPTIONS = [10, 25, 40];
 
 export const runtime = {

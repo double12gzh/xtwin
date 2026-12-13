@@ -31,26 +31,26 @@
     <div id="banner-conflicts" class="banner banner-warn hidden"></div>
 
     <section class="kpi-row">
-      <div class="kpi-card">
+      <button type="button" class="kpi-card kpi-card-active" data-filter="all">
         <div class="kpi-label" data-i18n="kpi_total">发现工作区</div>
         <div class="kpi-value" id="kpi-total">-</div>
-      </div>
-      <div class="kpi-card">
+      </button>
+      <button type="button" class="kpi-card" data-filter="running">
         <div class="kpi-label" data-i18n="kpi_running">运行中进程</div>
         <div class="kpi-value" id="kpi-running">-</div>
-      </div>
-      <div class="kpi-card">
+      </button>
+      <button type="button" class="kpi-card" data-filter="healthy">
         <div class="kpi-label" data-i18n="kpi_healthy">完全健康</div>
         <div class="kpi-value" id="kpi-healthy">-</div>
-      </div>
-      <div class="kpi-card">
+      </button>
+      <button type="button" class="kpi-card" data-filter="attention">
         <div class="kpi-label" data-i18n="kpi_attention">待人工决策总计</div>
         <div class="kpi-value" id="kpi-attention">-</div>
-      </div>
-      <div class="kpi-card">
+      </button>
+      <button type="button" class="kpi-card" data-filter="conflicts">
         <div class="kpi-label" data-i18n="kpi_conflicts">资源冲突</div>
         <div class="kpi-value" id="kpi-conflicts">-</div>
-      </div>
+      </button>
     </section>
 
     <section id="ws-grid" class="ws-grid"></section>
@@ -82,7 +82,7 @@
           <code class="auth-cmd" id="token-cmd-reveal">xtwin hub token --reveal</code>
           <button type="button" class="btn btn-ghost btn-xs" id="token-copy-reveal" data-i18n="btn_copy">复制</button>
         </div>
-        <input type="password" id="token-input" class="input" placeholder="Bearer token..." />
+        <input type="password" id="token-input" class="input" placeholder="Bearer token..." autocomplete="off" data-1p-ignore="true" data-lpignore="true" />
       </div>
 
       <div class="modal-actions">

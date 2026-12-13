@@ -6,8 +6,10 @@ package hub
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -25,6 +27,30 @@ import (
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
 )
+
+var validConsoleTabs = map[string]bool{
+	"inbox":       true,
+	"approvals":   true,
+	"chat":        true,
+	"tasks":       true,
+	"knowledge":   true,
+	"route":       true,
+	"usage":       true,
+	"reliability": true,
+	"why":         true,
+	"doctor":      true,
+	"security":    true,
+	"audit":       true,
+}
+
+func sanitizeConsoleTab(raw string) string {
+	tab := strings.ToLower(strings.TrimSpace(raw))
+	tab = strings.TrimPrefix(tab, "#")
+	if validConsoleTabs[tab] {
+		return tab
+	}
+	return ""
+}
 
 //go:embed static/*
 var staticFiles embed.FS
@@ -258,6 +284,21 @@ func (s *Server) handleHubLoginTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = st.Close() }()
 
+	var reqBody struct {
+		Tab string `json:"tab"`
+	}
+	if r.Body != nil {
+		rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if strings.TrimSpace(string(rawBody)) != "" {
+			_ = json.Unmarshal(rawBody, &reqBody)
+		}
+	}
+	reqTab := reqBody.Tab
+	if strings.TrimSpace(reqTab) == "" {
+		reqTab = r.URL.Query().Get("tab")
+	}
+	targetTab := sanitizeConsoleTab(reqTab)
+
 	rawTicket, expiresAt, err := st.CreateWebLoginTicket(ctx, defaultTicketTTL)
 	if err != nil {
 		writeFail(ctx, w, http.StatusInternalServerError, err)
@@ -265,6 +306,9 @@ func (s *Server) handleHubLoginTicket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	loginURL := strings.TrimRight(target.Web.URL, "/") + "/console/login?ticket=" + url.QueryEscape(rawTicket)
+	if targetTab != "" {
+		loginURL += "&tab=" + url.QueryEscape(targetTab)
+	}
 	writeJSON(ctx, w, http.StatusOK, map[string]any{
 		"alias":       target.Alias,
 		"login_url":   loginURL,

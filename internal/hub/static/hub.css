@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b0f17;
   --surface: #121826;
   --surface-2: #182133;
@@ -88,8 +89,25 @@ body {
   gap: 12px;
 }
 .kpi-card {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 14px 16px;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.kpi-card:hover {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+.kpi-card-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.45);
+  background: rgba(79, 140, 255, 0.08);
 }
 .kpi-label { font-size: 12px; color: var(--muted); }
 .kpi-value { font-size: 24px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
@@ -111,6 +129,7 @@ body {
   display: inline-flex; align-items: center; padding: 2px 8px;
   border-radius: 999px; font-size: 11px; border: 1px solid var(--border);
   background: var(--surface-2); color: var(--muted); font-family: var(--mono);
+  white-space: nowrap; flex-shrink: 0;
 }
 .pill-ok { color: #86efac; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.12); }
 .pill-warn { color: #fde68a; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
@@ -129,11 +148,31 @@ body {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   gap: 8px;
-  padding: 10px;
+  padding: 6px;
   border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   text-align: center;
+}
+.deep-tile {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 6px 4px;
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.deep-tile:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, 0.1);
+}
+.deep-tile:disabled,
+.deep-tile-disabled {
+  cursor: default;
+  opacity: 0.75;
 }
 .deep-num { font-family: var(--mono); font-weight: 700; font-size: 15px; }
 .deep-lbl { font-size: 11px; color: var(--muted); }

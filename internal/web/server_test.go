@@ -1546,11 +1546,59 @@ func TestWebStaticAuthModalGuidesLoginCommands(t *testing.T) {
 		`id="token-cmd-reveal"`,
 		`id="token-copy-login"`,
 		`id="token-copy-reveal"`,
+		`id="chat-resize-handle"`,
+		`autocomplete="off"`,
 		`xtwin web login-url`,
 		`xtwin web token --reveal`,
 	} {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("expected static index.html to contain %q", needle)
 		}
+	}
+
+	reqState := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/js/state.js", http.NoBody)
+	reqState.Host = "127.0.0.1:8080"
+	recState := httptest.NewRecorder()
+	h.ServeHTTP(recState, reqState)
+	if recState.Code != http.StatusOK || !strings.Contains(recState.Body.String(), "export const DEFAULT_PAGE_SIZE = 10;") {
+		t.Fatalf("expected /js/state.js to default pagination to 10, status=%d body=%s", recState.Code, recState.Body.String())
+	}
+
+	reqComp := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/css/components.css", http.NoBody)
+	reqComp.Host = "127.0.0.1:8080"
+	recComp := httptest.NewRecorder()
+	h.ServeHTTP(recComp, reqComp)
+	if recComp.Code != http.StatusOK || !strings.Contains(recComp.Body.String(), "white-space: nowrap;") {
+		t.Fatalf("expected /css/components.css to keep pills single-line, status=%d", recComp.Code)
+	}
+}
+
+func TestConsoleLoginTabRedirectAllowlist(t *testing.T) {
+	t.Setenv("TEST_TAB_REDIRECT_TOKEN", "tab-redirect-secret")
+	srv, st, _, _ := setupTestServer(t, "127.0.0.1:0", "TEST_TAB_REDIRECT_TOKEN")
+	ctx := context.Background()
+
+	validTicket, _, err := st.CreateWebLoginTicket(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateWebLoginTicket valid: %v", err)
+	}
+	reqValid := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/console/login?ticket="+url.QueryEscape(validTicket)+"&tab=approvals", http.NoBody)
+	reqValid.Host = "127.0.0.1:8080"
+	recValid := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recValid, reqValid)
+	if recValid.Code != http.StatusFound || recValid.Header().Get("Location") != "/#approvals" {
+		t.Fatalf("expected 302 Location=/#approvals, got status=%d location=%q", recValid.Code, recValid.Header().Get("Location"))
+	}
+
+	evilTicket, _, err := st.CreateWebLoginTicket(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateWebLoginTicket evil: %v", err)
+	}
+	reqEvil := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/console/login?ticket="+url.QueryEscape(evilTicket)+"&tab=//evil.example", http.NoBody)
+	reqEvil.Host = "127.0.0.1:8080"
+	recEvil := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recEvil, reqEvil)
+	if recEvil.Code != http.StatusFound || recEvil.Header().Get("Location") != "/" {
+		t.Fatalf("expected unsafe tab to fall back to Location=/, got status=%d location=%q", recEvil.Code, recEvil.Header().Get("Location"))
 	}
 }

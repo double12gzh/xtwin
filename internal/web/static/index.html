@@ -265,6 +265,7 @@
           <div class="chat-feed" id="chat-feed">
             <div class="chat-empty muted" data-i18n="chat_empty">输入消息或点击上方斜杠命令（如 /status、/help）测试完整微内核链路。</div>
           </div>
+          <div id="chat-resize-handle" class="chat-resize-handle" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag up/down to resize (double-click to reset)"></div>
           <form class="chat-form" id="chat-form">
             <div id="chat-editor-host" class="chat-editor-host"></div>
             <button type="submit" class="btn btn-primary" id="chat-send" data-i18n="btn_send">发送</button>
@@ -788,7 +789,7 @@
           <code class="auth-cmd" id="token-cmd-reveal">xtwin web token --reveal -w &lt;workspace&gt;</code>
           <button type="button" class="btn btn-ghost btn-xs" id="token-copy-reveal" data-i18n="btn_copy">复制</button>
         </div>
-        <input type="password" id="token-input" class="input" placeholder="Bearer token..." />
+        <input type="password" id="token-input" class="input" placeholder="Bearer token..." autocomplete="off" data-1p-ignore="true" data-lpignore="true" />
       </div>
 
       <div class="modal-actions">

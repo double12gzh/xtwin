@@ -182,9 +182,11 @@ async function loadHostWorkspaces() {
     let currentUrl = "";
     navigable.forEach((w) => {
       const dot = w.healthz_ok ? "●" : (w.running ? "◐" : "○");
-      const label = `${dot} ${w.alias || w.name}${w.web_addr ? ` (${w.web_addr})` : ""}`;
+      const alias = w.alias || w.name || "";
+      const label = `${dot} ${alias}${w.web_addr ? ` (${w.web_addr})` : ""}`;
       const opt = el("option", "", label);
       opt.value = w.web_url;
+      opt.dataset.alias = alias;
       if (w.current) {
         opt.selected = true;
         currentUrl = w.web_url;
@@ -492,7 +494,17 @@ function initModalsAndChrome() {
       const targetUrl = ev.target.value;
       const curUrl = peerSelect.dataset.currentUrl || "";
       if (targetUrl && targetUrl !== curUrl && /^https?:\/\//i.test(targetUrl)) {
-        window.open(targetUrl, "_blank", "noopener,noreferrer");
+        const selectedOpt = peerSelect.options[peerSelect.selectedIndex];
+        const targetAlias = (selectedOpt && selectedOpt.dataset && selectedOpt.dataset.alias) || "";
+        let openUrl = targetUrl;
+        try {
+          const parsed = new URL(targetUrl);
+          if (targetAlias) parsed.searchParams.set("ws", targetAlias);
+          openUrl = parsed.toString();
+        } catch (_) {
+          // Keep raw targetUrl if URL construction fails.
+        }
+        window.open(openUrl, "_blank", "noopener,noreferrer");
       }
       if (curUrl) peerSelect.value = curUrl;
     };

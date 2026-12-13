@@ -177,7 +177,7 @@ func TestHubAuthTicketCSRFHostGuardAndWorkspaceLoginMinting(t *testing.T) {
 		t.Fatal("missing CSRF cookie after login")
 	}
 
-	reqMint, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/hub/workspaces/alpha/login-ticket", strings.NewReader("{}"))
+	reqMint, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/hub/workspaces/alpha/login-ticket", strings.NewReader(`{"tab":"knowledge"}`))
 	reqMint.Header.Set("Origin", ts.URL)
 	reqMint.Header.Set(csrfHeaderName, csrfVal)
 	respMint, err := client.Do(reqMint)
@@ -191,8 +191,25 @@ func TestHubAuthTicketCSRFHostGuardAndWorkspaceLoginMinting(t *testing.T) {
 	}
 	_ = json.NewDecoder(respMint.Body).Decode(&mintObj)
 	_ = respMint.Body.Close()
-	if respMint.StatusCode != http.StatusOK || !mintObj.OK || !strings.HasPrefix(mintObj.LoginURL, "http://127.0.0.1:8090/console/login?ticket=") {
+	if respMint.StatusCode != http.StatusOK || !mintObj.OK || !strings.HasPrefix(mintObj.LoginURL, "http://127.0.0.1:8090/console/login?ticket=") || !strings.HasSuffix(mintObj.LoginURL, "&tab=knowledge") {
 		t.Fatalf("unexpected mint response: status=%d body=%+v", respMint.StatusCode, mintObj)
+	}
+
+	reqBadTab, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/hub/workspaces/alpha/login-ticket", strings.NewReader(`{"tab":"../evil"}`))
+	reqBadTab.Header.Set("Origin", ts.URL)
+	reqBadTab.Header.Set(csrfHeaderName, csrfVal)
+	respBadTab, err := client.Do(reqBadTab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badTabObj struct {
+		OK       bool   `json:"ok"`
+		LoginURL string `json:"login_url"`
+	}
+	_ = json.NewDecoder(respBadTab.Body).Decode(&badTabObj)
+	_ = respBadTab.Body.Close()
+	if respBadTab.StatusCode != http.StatusOK || !badTabObj.OK || strings.Contains(badTabObj.LoginURL, "tab=") {
+		t.Fatalf("expected invalid tab to be omitted from login_url, got status=%d body=%+v", respBadTab.StatusCode, badTabObj)
 	}
 }
 
@@ -215,6 +232,8 @@ func TestHubStaticAuthModalGuidesLoginCommands(t *testing.T) {
 		`id="token-cmd-reveal"`,
 		`id="token-copy-login"`,
 		`id="token-copy-reveal"`,
+		`data-filter="attention"`,
+		`autocomplete="off"`,
 		`xtwin hub login-url`,
 		`xtwin hub token --reveal`,
 	} {

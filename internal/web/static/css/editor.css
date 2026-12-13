@@ -17,6 +17,8 @@
 }
 .xce-editor-compact {
   border-radius: 8px;
+  height: var(--chat-composer-height, 74px);
+  min-height: 58px;
 }
 .xce-editor:focus-within {
   border-color: var(--accent);
@@ -30,8 +32,9 @@
   overflow: hidden;
 }
 .xce-editor-compact .xce-body {
-  min-height: 58px;
-  max-height: 160px;
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
 }
 .xce-gutter {
   flex: 0 0 46px;
@@ -121,8 +124,43 @@
   background: transparent;
   color: transparent;
   caret-color: #ffffff;
-  overflow-y: scroll;
+  overflow-y: auto;
   padding-bottom: 32px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(139, 155, 180, 0.35) transparent;
+}
+.xce-textarea::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.xce-textarea::-webkit-scrollbar-track {
+  background: transparent;
+}
+.xce-textarea::-webkit-scrollbar-thumb {
+  background: rgba(139, 155, 180, 0.35);
+  border-radius: 999px;
+}
+.xce-textarea::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 155, 180, 0.55);
+}
+.xce-editor-compact .xce-textarea {
+  overflow-y: auto;
+  padding-bottom: 10px;
+}
+.xce-editor-compact .xce-highlight {
+  overflow-y: auto;
+  padding-bottom: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.xce-editor-compact .xce-highlight::-webkit-scrollbar {
+  display: block;
+  width: 6px;
+  height: 6px;
+  background: transparent;
+}
+.xce-editor-compact .xce-highlight::-webkit-scrollbar-thumb {
+  background: transparent;
 }
 .xce-nowrap .xce-textarea,
 .xce-nowrap .xce-highlight {

@@ -15,6 +15,30 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
+var validConsoleTabs = map[string]bool{
+	"inbox":       true,
+	"approvals":   true,
+	"chat":        true,
+	"tasks":       true,
+	"knowledge":   true,
+	"route":       true,
+	"usage":       true,
+	"reliability": true,
+	"why":         true,
+	"doctor":      true,
+	"security":    true,
+	"audit":       true,
+}
+
+func sanitizeConsoleTab(raw string) string {
+	tab := strings.ToLower(strings.TrimSpace(raw))
+	tab = strings.TrimPrefix(tab, "#")
+	if validConsoleTabs[tab] {
+		return tab
+	}
+	return ""
+}
+
 type sessionClaims struct {
 	Exp      int64  `json:"exp"`
 	CSRFHash string `json:"csrf_hash"`
@@ -91,7 +115,11 @@ func (s *Server) handleConsoleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		Secure:   secureCookie,
 	})
-	http.Redirect(w, r, "/", http.StatusFound)
+	redirectTarget := "/"
+	if tab := sanitizeConsoleTab(r.URL.Query().Get("tab")); tab != "" {
+		redirectTarget = "/#" + tab
+	}
+	http.Redirect(w, r, redirectTarget, http.StatusFound)
 }
 
 func (s *Server) signSessionClaims(claims sessionClaims) (string, error) {

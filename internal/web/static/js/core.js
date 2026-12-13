@@ -57,9 +57,12 @@ export function getCookie(name) {
 }
 
 export function updateTokenModalCommands() {
-  const rawWS = ($("ws-name")?.textContent || "").trim();
-  const wsArg = rawWS && rawWS !== "loading..." && rawWS !== "-" && /^[a-zA-Z0-9._-]+$/.test(rawWS)
-    ? `@${rawWS}`
+  const domWS = ($("ws-name")?.textContent || "").trim();
+  const queryWS = new URLSearchParams(window.location.search).get("ws") || "";
+  const rawWS = domWS && domWS !== "loading..." && domWS !== "-" ? domWS : queryWS.trim();
+  const cleanWS = rawWS.replace(/^@/, "");
+  const wsArg = cleanWS && /^[a-zA-Z0-9._-]+$/.test(cleanWS)
+    ? `@${cleanWS}`
     : "<workspace>";
   const loginEl = $("token-cmd-login");
   const revealEl = $("token-cmd-reveal");
