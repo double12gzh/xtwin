@@ -35,14 +35,14 @@ make build
 
 #### Or Run via Docker / Compose
 
-The official multi-arch image (`ghcr.io/double12gzh/xtwin:latest`) runs as fixed non-root UID/GID `1000:1000` with `tini`, `git`, `openssh-client`, `XTWIN_WORKSPACE=/workspace`, and `EXPOSE 8080`:
+The official multi-arch image (`ghcr.io/double12gzh/xtwin:latest`, supporting `linux/amd64` and `linux/arm64`) runs as fixed non-root UID/GID `1000:1000` with `tini`, `git`, `openssh-client`, `XTWIN_WORKSPACE=/workspace`, and `EXPOSE 8080`:
 
 ```bash
-# Quick test with a named volume (recommended on Linux to avoid bind-mount UID mismatches;
-# if using a host bind mount, ensure the directory is writable by UID/GID 1000:1000)
-docker build -t xtwin:local .
-docker run --rm -v xtwin-ws:/workspace xtwin:local init --preset solo
-docker run --rm -v xtwin-ws:/workspace xtwin:local doctor
+# Quick test with a named volume using the prebuilt GHCR image (recommended on Linux to avoid
+# bind-mount UID mismatches; if using a host bind mount, ensure it is writable by UID/GID 1000:1000).
+# Optional: to build locally from source instead, run: docker build -t xtwin:local .
+docker run --rm -v xtwin-ws:/workspace ghcr.io/double12gzh/xtwin:latest init --preset solo
+docker run --rm -v xtwin-ws:/workspace ghcr.io/double12gzh/xtwin:latest doctor
 
 # Start daemon + embedded Web Console (non-loopback binding requires XTWIN_WEB_TOKEN)
 docker run -d --name xtwin \
@@ -51,7 +51,7 @@ docker run -d --name xtwin \
   -e XTWIN_EXECUTOR_TYPE=openai \
   -e OPENAI_API_KEY="sk-..." \
   -e XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
-  xtwin:local serve --web-addr 0.0.0.0:8080
+  ghcr.io/double12gzh/xtwin:latest serve --web-addr 0.0.0.0:8080
 
 docker exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
 ```

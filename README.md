@@ -117,11 +117,13 @@ make build
 ./bin/xtwin skill install
 ```
 
-Or run via Docker / Compose (non-root `1000:1000`, `XTWIN_WORKSPACE=/workspace`, `EXPOSE 8080`):
+Or run directly with the prebuilt multi-arch GHCR image (`ghcr.io/double12gzh/xtwin:latest` for `linux/amd64` + `linux/arm64`; non-root `1000:1000`, `XTWIN_WORKSPACE=/workspace`, `EXPOSE 8080`):
 
 ```bash
-docker build -t xtwin:local .
-docker run --rm xtwin:local version
+# Pull & run the prebuilt multi-arch image (or pin a release tag like :0.6.1)
+docker pull ghcr.io/double12gzh/xtwin:latest
+docker run --rm ghcr.io/double12gzh/xtwin:latest version
+# Optional: build locally from source instead -> docker build -t xtwin:local .
 
 # Quickstart with Compose (Solo SQLite or `--profile postgres` HA mode; see docs/QUICKSTART.md)
 docker compose run --rm xtwin init --preset solo

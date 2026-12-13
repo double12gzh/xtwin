@@ -114,11 +114,13 @@ make build
 ./bin/xtwin skill install
 ```
 
-也可直接通过 Docker / Compose 运行（固定非 root `1000:1000`，默认 `XTWIN_WORKSPACE=/workspace`，暴露 `8080` 端口）：
+也可直接拉取官方预构建的多架构容器镜像运行（`ghcr.io/double12gzh/xtwin:latest`，支持 `linux/amd64` + `linux/arm64`，固定非 root `1000:1000`，默认 `XTWIN_WORKSPACE=/workspace`，暴露 `8080` 端口）：
 
 ```bash
-docker build -t xtwin:local .
-docker run --rm xtwin:local version
+# 直接拉取预构建镜像运行（也可以固定版本标签，如 :0.6.1）
+docker pull ghcr.io/double12gzh/xtwin:latest
+docker run --rm ghcr.io/double12gzh/xtwin:latest version
+# 可选：如需基于源码本地构建 -> docker build -t xtwin:local .
 
 # 使用 Compose 快速启动（支持 Solo SQLite 与 `--profile postgres` HA 模式，详见 docs/zh/QUICKSTART.md）
 docker compose run --rm xtwin init --preset solo

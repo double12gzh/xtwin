@@ -34,14 +34,14 @@ make build
 
 #### 或通过 Docker / Compose 容器运行
 
-官方多架构镜像（`ghcr.io/double12gzh/xtwin:latest`）固定以非 root 用户 `1000:1000` 运行，内置 `tini`、`git`、`openssh-client`，默认设置 `XTWIN_WORKSPACE=/workspace` 并声明 `EXPOSE 8080`：
+官方多架构镜像（`ghcr.io/double12gzh/xtwin:latest`，支持 `linux/amd64` 与 `linux/arm64`）固定以非 root 用户 `1000:1000` 运行，内置 `tini`、`git`、`openssh-client`，默认设置 `XTWIN_WORKSPACE=/workspace` 并声明 `EXPOSE 8080`：
 
 ```bash
-# 使用命名卷初始化与体检（Linux 推荐命名卷以避免宿主机目录 UID 权限冲突；
-# 若使用 bind mount，请确保宿主机目录对 UID/GID 1000:1000 可写）
-docker build -t xtwin:local .
-docker run --rm -v xtwin-ws:/workspace xtwin:local init --preset solo
-docker run --rm -v xtwin-ws:/workspace xtwin:local doctor
+# 直接使用官方预构建镜像 + 命名卷初始化与体检（Linux 推荐命名卷以避免宿主机目录 UID 权限冲突；
+# 若使用 bind mount，请确保宿主机目录对 UID/GID 1000:1000 可写）。
+# 可选：如需基于源码本地构建，可执行 docker build -t xtwin:local .
+docker run --rm -v xtwin-ws:/workspace ghcr.io/double12gzh/xtwin:latest init --preset solo
+docker run --rm -v xtwin-ws:/workspace ghcr.io/double12gzh/xtwin:latest doctor
 
 # 启动守护进程与内嵌 Web 控制台（非回环地址监听必须显式设置 XTWIN_WEB_TOKEN）
 docker run -d --name xtwin \
@@ -50,7 +50,7 @@ docker run -d --name xtwin \
   -e XTWIN_EXECUTOR_TYPE=openai \
   -e OPENAI_API_KEY="sk-..." \
   -e XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
-  xtwin:local serve --web-addr 0.0.0.0:8080
+  ghcr.io/double12gzh/xtwin:latest serve --web-addr 0.0.0.0:8080
 
 docker exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
 ```

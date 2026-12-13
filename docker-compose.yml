@@ -16,7 +16,7 @@
 services:
   xtwin:
     image: ghcr.io/double12gzh/xtwin:latest
-    build: .
+    # build: . # Uncomment to build locally from source instead of pulling GHCR
     command: ["serve", "--web-addr", "0.0.0.0:8080"]
     ports:
       - "127.0.0.1:8080:8080"
