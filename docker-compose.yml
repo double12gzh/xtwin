@@ -1,0 +1,63 @@
+# XTwin Docker Compose Template
+#
+# 1. Solo SQLite mode (default):
+#    docker compose run --rm xtwin init --preset solo
+#    XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_KEY=sk-... docker compose up -d
+#    docker compose exec xtwin xtwin web login-url --base-url http://127.0.0.1:8080
+#
+# 2. Team / Multi-Replica PostgreSQL HA mode:
+#    docker compose --profile postgres run --rm xtwin init --preset team
+#    XTWIN_STORE_DRIVER=postgres \
+#    XTWIN_POSTGRES_DSN="postgres://xtwin:xtwin@postgres:5432/xtwin?sslmode=disable" \
+#    XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" \
+#    XTWIN_WEB_SESSION_KEY="$(openssl rand -hex 32)" \
+#      docker compose --profile postgres up -d
+
+services:
+  xtwin:
+    image: ghcr.io/double12gzh/xtwin:latest
+    build: .
+    command: ["serve", "--web-addr", "0.0.0.0:8080"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - xtwin_workspace:/workspace
+    environment:
+      XTWIN_WORKSPACE: /workspace
+      XTWIN_WEB_TOKEN: ${XTWIN_WEB_TOKEN:-}
+      XTWIN_WEB_SESSION_KEY: ${XTWIN_WEB_SESSION_KEY:-}
+      XTWIN_WEB_PUBLIC_URL: ${XTWIN_WEB_PUBLIC_URL:-}
+      XTWIN_WEB_EXPECTED_HOSTS: ${XTWIN_WEB_EXPECTED_HOSTS:-}
+      XTWIN_EXECUTOR_TYPE: ${XTWIN_EXECUTOR_TYPE:-echo}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      XTWIN_STORE_DRIVER: ${XTWIN_STORE_DRIVER:-sqlite}
+      XTWIN_POSTGRES_DSN: ${XTWIN_POSTGRES_DSN:-}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-xtwin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-xtwin}
+      POSTGRES_DB: ${POSTGRES_DB:-xtwin}
+    volumes:
+      - xtwin_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-xtwin} -d $${POSTGRES_DB:-xtwin}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  xtwin_workspace:
+  xtwin_postgres:

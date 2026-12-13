@@ -2,7 +2,12 @@
 .github
 bin/
 dist/
+logs/
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 *.log
+*.tmp
 *.db
 *.db-shm
 *.db-wal

@@ -28,19 +28,24 @@ RUN CGO_ENABLED=0 go build -trimpath \
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -S xtwin \
-    && adduser -S -G xtwin -h /home/xtwin xtwin \
-    && mkdir -p /workspace \
-    && chown -R xtwin:xtwin /workspace
+ARG XTWIN_UID=1000
+ARG XTWIN_GID=1000
+
+RUN apk add --no-cache ca-certificates tzdata git openssh-client tini \
+    && addgroup -g "${XTWIN_GID}" xtwin \
+    && adduser -D -u "${XTWIN_UID}" -G xtwin -h /home/xtwin xtwin \
+    && mkdir -p /workspace /home/xtwin/.ssh \
+    && chown -R "${XTWIN_UID}:${XTWIN_GID}" /workspace /home/xtwin
 
 COPY --from=builder /out/xtwin /usr/local/bin/xtwin
 COPY --from=builder /src/LICENSE /src/NOTICE /usr/share/licenses/xtwin/
 
-USER xtwin
+USER ${XTWIN_UID}:${XTWIN_GID}
 WORKDIR /workspace
 
 ENV XTWIN_WORKSPACE=/workspace
 
-ENTRYPOINT ["xtwin"]
+EXPOSE 8080
+
+ENTRYPOINT ["/sbin/tini", "--", "xtwin"]
 CMD ["doctor"]
