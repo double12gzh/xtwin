@@ -424,3 +424,29 @@ func TestMatchThreadNameRegexAndGroupEnvResolution(t *testing.T) {
 		t.Fatal("expected invalid re: match_thread_names pattern to return error")
 	}
 }
+
+func TestParseWorkflowControlCommands(t *testing.T) {
+	r := NewRouter(&config.Config{
+		Roles:  config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{"assistant": {RoutePrefix: "/ask"}},
+	})
+	cases := []struct {
+		text       string
+		wantAction string
+		wantArg    string
+		wantBody   string
+	}{
+		{"/fix ISS-42 --repos api,web fix nil pointer", ActionFix, "ISS-42", "ISS-42 --repos api,web fix nil pointer"},
+		{"/handoff T-001 coder please investigate", ActionHandoff, "T-001", "T-001 coder please investigate"},
+		{"/deploy gateway staging main", ActionDeploy, "gateway", "gateway staging main"},
+		{"/rollback gateway prod v1.2.3", ActionRollback, "gateway", "gateway prod v1.2.3"},
+		{"/flow status", ActionFlow, "status", "status"},
+		{"/flow worktree-gc", ActionFlow, "worktree-gc", "worktree-gc"},
+	}
+	for _, tc := range cases {
+		res := r.Parse(tc.text)
+		if res.Mode != RouteModeControl || res.Action != tc.wantAction || res.Arg != tc.wantArg || res.Body != tc.wantBody {
+			t.Fatalf("Parse(%q) = %+v, want action=%q arg=%q body=%q", tc.text, res, tc.wantAction, tc.wantArg, tc.wantBody)
+		}
+	}
+}

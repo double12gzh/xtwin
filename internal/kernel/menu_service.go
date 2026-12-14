@@ -248,6 +248,7 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route inta
 		"控制命令：/menu 控制面板 · /status 运行状态 · /digest 待审批汇总",
 		"策略切换：/gate 门禁 · /radar 雷达 · /engine 执行器 · /pause · /resume",
 		"审批处理：/approve 编号 · /reject 编号 · /reply 编号 内容",
+		"研发运维：/fix 任务 · /handoff 任务 角色 · /deploy 服务 环境 · /rollback 服务 环境 版本 · /flow status|advance|cancel|worktree-gc",
 	}
 	if len(agentPrefixes) > 0 {
 		mdLines = append(mdLines,

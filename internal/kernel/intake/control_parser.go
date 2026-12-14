@@ -26,6 +26,11 @@ var (
 	reApprove     = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
 	reReject      = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
 	reReply       = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reFix         = regexp.MustCompile(`(?is)^/fix(?:\s+(.*))?$`)
+	reHandoff     = regexp.MustCompile(`(?is)^/handoff(?:\s+(.*))?$`)
+	reDeploy      = regexp.MustCompile(`(?is)^/deploy(?:\s+(.*))?$`)
+	reRollback    = regexp.MustCompile(`(?is)^/rollback(?:\s+(.*))?$`)
+	reFlow        = regexp.MustCompile(`(?is)^/flow(?:\s+(.*))?$`)
 	reUnsubscribe = regexp.MustCompile(`(?i)^/unsubscribe(?:\s+(\S+))?$`)
 	reStop        = regexp.MustCompile(`(?i)^/stop(?:\s+(\S+))?$`)
 	reAbort       = regexp.MustCompile(`(?i)^/abort(?:\s+(\S+))?$`)
@@ -120,6 +125,31 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 			Body:    strings.TrimSpace(m[1]),
 			Cleaned: cleaned,
 		}, true
+	}
+	for _, spec := range []struct {
+		re     *regexp.Regexp
+		action string
+	}{
+		{re: reFix, action: ActionFix},
+		{re: reHandoff, action: ActionHandoff},
+		{re: reDeploy, action: ActionDeploy},
+		{re: reRollback, action: ActionRollback},
+		{re: reFlow, action: ActionFlow},
+	} {
+		if m := spec.re.FindStringSubmatch(cleaned); len(m) > 0 {
+			body := strings.TrimSpace(m[1])
+			arg := ""
+			if fields := strings.Fields(body); len(fields) > 0 {
+				arg = fields[0]
+			}
+			return RouteResult{
+				Mode:    RouteModeControl,
+				Action:  spec.action,
+				Arg:     arg,
+				Body:    body,
+				Cleaned: cleaned,
+			}, true
+		}
 	}
 	if m := reUnsubscribe.FindStringSubmatch(cleaned); len(m) > 0 {
 		return RouteResult{

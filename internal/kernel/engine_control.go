@@ -114,6 +114,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		gate, reply, err = e.handleControlApprovalAction(ctx, ev, route, replyPrefix)
 	case intake.ActionDecisionReply:
 		gate, reply, err = e.handleControlDecisionReply(ctx, ev, route, replyPrefix)
+	case intake.ActionFix, intake.ActionHandoff, intake.ActionDeploy, intake.ActionRollback, intake.ActionFlow:
+		gate, reply, err = e.handleControlWorkflowAction(ctx, ev, route, start, replyPrefix)
 	case intake.ActionUnsubscribe, intake.ActionStop:
 		gate, reply, err = e.handleControlThreadSubscription(ctx, ev, route, start, replyPrefix)
 	default:
@@ -180,6 +182,8 @@ func (e *Engine) formatControlHelp(replyPrefix string) string {
 			"- `/status` | `/digest` | `/pause` | `/resume` | `/reset` | `/unsubscribe` | `/stop`\n"+
 			"- `/approve <APR-ID>` | `/reject <APR-ID>` | `/reply <APR-ID> <text>` | `/edit <APR-ID> <reply>`\n"+
 			"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/autoreply [agent] [on|off|reset|status]` | `/engine <name>`\n"+
+			"- `/fix <task-or-ext-id> [--repos r1,r2] [note]` | `/handoff <task-or-ext-id> <role> [note]`\n"+
+			"- `/deploy <service> <env> [branch]` | `/rollback <service> <env> <version>` | `/flow <status|plan|answer|approve|execute|advance|cancel|snooze|worktree-gc>`\n"+
 			"- `/remember <note>`%s",
 		replyPrefix,
 		strings.Replace(routes, " | agents: ", "\n- agents: ", 1),
