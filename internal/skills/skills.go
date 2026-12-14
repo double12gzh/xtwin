@@ -112,13 +112,49 @@ type bundledFile struct {
 	data []byte
 }
 
-type skillFrontmatter struct {
+// SkillFrontmatter holds the required YAML frontmatter fields of a SKILL.md entrypoint.
+type SkillFrontmatter struct {
 	Name        string `yaml:"name"`
 	Description string `yaml:"description"`
 }
 
+// ValidateSkillFrontmatter parses and validates YAML frontmatter from SKILL.md bytes.
+// Both non-empty `name` and `description` fields are required.
+func ValidateSkillFrontmatter(data []byte) (SkillFrontmatter, error) {
+	raw := strings.ReplaceAll(string(data), "\r\n", "\n")
+	raw = strings.TrimPrefix(raw, "\ufeff")
+	if !strings.HasPrefix(raw, "---\n") {
+		return SkillFrontmatter{}, errcode.ErrConfigInvalid.WithMsg("SKILL.md missing opening YAML frontmatter delimiter '---'")
+	}
+	rest := raw[len("---\n"):]
+	idx := strings.Index(rest, "\n---\n")
+	if idx < 0 {
+		switch {
+		case strings.HasSuffix(rest, "\n---"):
+			idx = len(rest) - len("\n---")
+		case strings.TrimSpace(rest) == "---":
+			idx = 0
+		default:
+			return SkillFrontmatter{}, errcode.ErrConfigInvalid.WithMsg("SKILL.md has unterminated YAML frontmatter")
+		}
+	}
+	var fm SkillFrontmatter
+	if err := yaml.Unmarshal([]byte(rest[:idx]), &fm); err != nil {
+		return SkillFrontmatter{}, errcode.ErrConfigInvalid.WithMsg("invalid YAML frontmatter in SKILL.md").Wrap(err)
+	}
+	fm.Name = strings.TrimSpace(fm.Name)
+	fm.Description = strings.TrimSpace(fm.Description)
+	if fm.Name == "" {
+		return SkillFrontmatter{}, errcode.ErrConfigInvalid.WithMsg("SKILL.md frontmatter missing required non-empty 'name'")
+	}
+	if fm.Description == "" {
+		return SkillFrontmatter{}, errcode.ErrConfigInvalid.WithMsg("SKILL.md frontmatter missing required non-empty 'description'")
+	}
+	return fm, nil
+}
+
 // ResolveTargetDir resolves either an explicit directory path (with ~/ expansion) or a named client target
-// ("agents", "claude", "codex", "cursor"). Defaults to ~/.agents/skills when both are empty.
+// ("agents", "claude", "pi", "codex", "cursor"). Defaults to ~/.agents/skills when both are empty.
 func ResolveTargetDir(target, customDir string) (string, error) {
 	if raw := strings.TrimSpace(customDir); raw != "" {
 		return expandHomeDir(raw)
@@ -132,12 +168,14 @@ func ResolveTargetDir(target, customDir string) (string, error) {
 		return filepath.Join(home, ".agents", "skills"), nil
 	case "claude":
 		return filepath.Join(home, ".claude", "skills"), nil
+	case "pi":
+		return filepath.Join(home, ".pi", "agent", "skills"), nil
 	case "codex":
 		return filepath.Join(home, ".codex", "skills"), nil
 	case "cursor":
 		return filepath.Join(home, ".cursor", "skills"), nil
 	default:
-		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown skill target %q (supported: agents, claude, codex, cursor)", target))
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown skill target %q (supported: agents, claude, pi, codex, cursor)", target))
 	}
 }
 
@@ -398,32 +436,19 @@ func selectBundled(names []string) ([]bundledSkill, error) {
 	return selected, nil
 }
 
-func parseSkillFrontmatter(dirName string, files []bundledFile) (skillFrontmatter, error) {
+func parseSkillFrontmatter(dirName string, files []bundledFile) (SkillFrontmatter, error) {
 	for _, f := range files {
 		if f.rel != skillEntryFile {
 			continue
 		}
-		raw := strings.ReplaceAll(string(f.data), "\r\n", "\n")
-		if !strings.HasPrefix(raw, "---\n") {
-			return skillFrontmatter{}, errcode.ErrInternal.WithMsg(fmt.Sprintf("bundled skill %q %s missing frontmatter", dirName, skillEntryFile))
-		}
-		rest := raw[len("---\n"):]
-		idx := strings.Index(rest, "\n---\n")
-		if idx < 0 {
-			return skillFrontmatter{}, errcode.ErrInternal.WithMsg(fmt.Sprintf("bundled skill %q %s has unterminated frontmatter", dirName, skillEntryFile))
-		}
-		var fm skillFrontmatter
-		if err := yaml.Unmarshal([]byte(rest[:idx]), &fm); err != nil {
-			return skillFrontmatter{}, errcode.ErrInternal.WithMsg(fmt.Sprintf("invalid frontmatter in bundled skill %q", dirName)).Wrap(err)
-		}
-		fm.Name = strings.TrimSpace(fm.Name)
-		fm.Description = strings.TrimSpace(fm.Description)
-		if fm.Name == "" {
-			fm.Name = dirName
+		fm, err := ValidateSkillFrontmatter(f.data)
+		if err != nil {
+			// Bundled skills already enforce name/description, keep clear bundled attribution.
+			return SkillFrontmatter{}, errcode.ErrInternal.WithMsg(fmt.Sprintf("bundled skill %q %s: %v", dirName, skillEntryFile, err))
 		}
 		return fm, nil
 	}
-	return skillFrontmatter{}, errcode.ErrInternal.WithMsg(fmt.Sprintf("bundled skill %q missing %s", dirName, skillEntryFile))
+	return SkillFrontmatter{}, errcode.ErrInternal.WithMsg(fmt.Sprintf("bundled skill %q missing %s", dirName, skillEntryFile))
 }
 
 func computeBundledDigest(files []bundledFile) string {

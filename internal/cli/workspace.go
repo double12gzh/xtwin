@@ -33,6 +33,7 @@ const (
 	ruleBrokenReferencePath      = "broken_reference_path"
 	rulePIIPersonalPath          = "pii_personal_path"
 	ruleSymlinkDisallowed        = "symlink_disallowed"
+	ruleInvalidSkillFrontmatter  = "invalid_skill_frontmatter"
 )
 
 // WorkspaceViolation describes one deterministic validation failure from `xtwin workspace verify`.

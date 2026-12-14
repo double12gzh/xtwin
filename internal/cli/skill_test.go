@@ -48,3 +48,27 @@ func TestCLISkillListInstallStatusUninstall(t *testing.T) {
 		t.Fatalf("expected removed in skill uninstall, got: %s", outUninst)
 	}
 }
+
+func TestCLISkillSyncCommand(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), "version: \"1\"\npreset: solo\nroles:\n  default: assistant\nagents:\n  assistant:\n    soul_file: ./agents/assistant/SOUL.md\n")
+	mustWriteWSFile(t, filepath.Join(ws, "agents", "assistant", "SOUL.md"), "Assistant.")
+	mustWriteWSFile(t, filepath.Join(ws, "plugins", "demo-pack", "plugin.yaml"), "api_version: xtwin.io/v1alpha1\nname: demo-pack\nkind: pack\ntransport: declarative\n")
+	mustWriteWSFile(t, filepath.Join(ws, "plugins", "demo-pack", "SKILL.md"), "---\nname: demo-pack\ndescription: Demo pack\n---\nHello\n")
+
+	targetDir := filepath.Join(t.TempDir(), "client-skills")
+	out, err := runCLIForTest(t, "skill", "sync", "--workspace", ws, "--dir", targetDir)
+	if err != nil {
+		t.Fatalf("skill sync failed: %v\nout=%s", err, out)
+	}
+	if !strings.Contains(out, `"pack_count": 1`) {
+		t.Fatalf("expected pack_count=1 in output: %s", out)
+	}
+	verOut, err := runCLIForTest(t, "skill", "sync", "--workspace", ws, "--dir", targetDir, "--verify")
+	if err != nil {
+		t.Fatalf("skill sync --verify failed: %v\nout=%s", err, verOut)
+	}
+	if !strings.Contains(verOut, `"drift_count": 0`) {
+		t.Fatalf("expected drift_count=0: %s", verOut)
+	}
+}

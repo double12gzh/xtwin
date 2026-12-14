@@ -15,6 +15,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
+	"github.com/double12gzh/xtwin/internal/skills"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -244,6 +245,16 @@ func scanWorkspacePacks(cfg *config.Config) ([]localDeclarativePack, []Workspace
 			for _, rel := range m.SkillFiles {
 				text, vList := readAndExpandPackMarkdown(packDir, rel, m.Name, true, fragDirs)
 				violations = append(violations, vList...)
+				if len(vList) == 0 {
+					if _, fmErr := skills.ValidateSkillFrontmatter([]byte(text)); fmErr != nil {
+						violations = append(violations, WorkspaceViolation{
+							Rule:   ruleInvalidSkillFrontmatter,
+							Plugin: m.Name,
+							File:   filepath.Join(packDir, rel),
+							Detail: fmErr.Error(),
+						})
+					}
+				}
 				if text != "" {
 					pack.SkillTexts = append(pack.SkillTexts, text)
 					pack.SkillFiles = append(pack.SkillFiles, rel)
@@ -252,6 +263,18 @@ func scanWorkspacePacks(cfg *config.Config) ([]localDeclarativePack, []Workspace
 		} else {
 			text, vList := readAndExpandPackMarkdown(packDir, fileSkillMD, m.Name, false, fragDirs)
 			violations = append(violations, vList...)
+			if len(vList) == 0 {
+				if _, statErr := os.Lstat(filepath.Join(packDir, fileSkillMD)); statErr == nil {
+					if _, fmErr := skills.ValidateSkillFrontmatter([]byte(text)); fmErr != nil {
+						violations = append(violations, WorkspaceViolation{
+							Rule:   ruleInvalidSkillFrontmatter,
+							Plugin: m.Name,
+							File:   filepath.Join(packDir, fileSkillMD),
+							Detail: fmErr.Error(),
+						})
+					}
+				}
+			}
 			if text != "" {
 				pack.SkillTexts = append(pack.SkillTexts, text)
 				pack.SkillFiles = append(pack.SkillFiles, fileSkillMD)

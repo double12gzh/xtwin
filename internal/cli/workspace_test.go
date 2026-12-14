@@ -79,7 +79,7 @@ transport: declarative
 attach_to:
   - worker
 `)
-	mustWriteWSFile(t, filepath.Join(packDir, "SKILL.md"), "See references/runbook.md for steps.")
+	mustWriteWSFile(t, filepath.Join(packDir, "SKILL.md"), "---\nname: ops-pack\ndescription: Scoped worker pack\n---\nSee references/runbook.md for steps.")
 	mustWriteWSFile(t, filepath.Join(packDir, "references", "runbook.md"), "# Runbook\nUse relative ./scripts/check.sh and /home/<username>/app.")
 
 	out, err := runCLIForTest(t, "workspace", "verify", "--workspace", ws)
@@ -195,6 +195,14 @@ attach_to:
 		mustWriteWSFile(t, filepath.Join(ws, "agents", "fragments", "cyc-b.md"), "B -> {{fragment:cyc-a}}")
 		assertRuleViolation(t, ws, ruleFragmentExpansion)
 	})
+
+	t.Run("invalid_skill_frontmatter", func(t *testing.T) {
+		ws := setupWS(t, "Worker ok.")
+		badPack := filepath.Join(ws, "plugins", "bad-skill-pack")
+		mustWriteWSFile(t, filepath.Join(badPack, "plugin.yaml"), "api_version: xtwin.io/v1alpha1\nname: bad-skill-pack\nkind: pack\ntransport: declarative\n")
+		mustWriteWSFile(t, filepath.Join(badPack, "SKILL.md"), "# Missing YAML frontmatter\n")
+		assertRuleViolation(t, ws, ruleInvalidSkillFrontmatter)
+	})
 }
 
 func TestWorkspacePublishAtomicSnapshotAndGuards(t *testing.T) {
@@ -222,7 +230,7 @@ attach_to:
   - "*"
 `)
 	staleSrc := filepath.Join(ws, "plugins", "helper", "SKILL.md")
-	mustWriteWSFile(t, staleSrc, "Skill v1.")
+	mustWriteWSFile(t, staleSrc, "---\nname: helper\ndescription: Helper skill pack\n---\nSkill v1.")
 
 	target := filepath.Join(t.TempDir(), "runtime-snap")
 	// Pre-populate runtime data/ and logs/ plus a shared hardlink that publish must break.

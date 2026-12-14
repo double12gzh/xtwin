@@ -1,9 +1,13 @@
 package cli
 
 import (
+	"fmt"
+
 	"github.com/spf13/cobra"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/skills"
+	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
 )
 
@@ -60,7 +64,7 @@ func (a *app) newSkillCmd() *cobra.Command {
 			})
 		},
 	}
-	installCmd.Flags().StringVar(&installTarget, "target", skills.DefaultTarget, "Preset target directory: agents (~/.agents/skills), claude (~/.claude/skills), codex (~/.codex/skills), cursor (~/.cursor/skills)")
+	installCmd.Flags().StringVar(&installTarget, "target", skills.DefaultTarget, "Preset target directory: agents (~/.agents/skills), claude (~/.claude/skills), pi (~/.pi/agent/skills), codex (~/.codex/skills), cursor (~/.cursor/skills)")
 	installCmd.Flags().StringVar(&installDir, "dir", "", "Explicit target directory override (overrides --target)")
 	installCmd.Flags().StringSliceVar(&installNames, "skill", nil, "Specific skill name(s) to install (defaults to all bundled skills)")
 	installCmd.Flags().BoolVar(&installForce, "force", false, "Overwrite matching or symlinked destination directories")
@@ -90,7 +94,7 @@ func (a *app) newSkillCmd() *cobra.Command {
 			})
 		},
 	}
-	statusCmd.Flags().StringVar(&statusTarget, "target", skills.DefaultTarget, "Preset target directory: agents, claude, codex, cursor")
+	statusCmd.Flags().StringVar(&statusTarget, "target", skills.DefaultTarget, "Preset target directory: agents, claude, pi, codex, cursor")
 	statusCmd.Flags().StringVar(&statusDir, "dir", "", "Explicit target directory override (overrides --target)")
 	statusCmd.Flags().StringSliceVar(&statusNames, "skill", nil, "Specific skill name(s) to check (defaults to all bundled skills)")
 
@@ -120,11 +124,64 @@ func (a *app) newSkillCmd() *cobra.Command {
 			})
 		},
 	}
-	uninstallCmd.Flags().StringVar(&uninstallTarget, "target", skills.DefaultTarget, "Preset target directory: agents, claude, codex, cursor")
+	uninstallCmd.Flags().StringVar(&uninstallTarget, "target", skills.DefaultTarget, "Preset target directory: agents, claude, pi, codex, cursor")
 	uninstallCmd.Flags().StringVar(&uninstallDir, "dir", "", "Explicit target directory override (overrides --target)")
 	uninstallCmd.Flags().StringSliceVar(&uninstallNames, "skill", nil, "Specific skill name(s) to uninstall (defaults to all bundled skills)")
 	uninstallCmd.Flags().BoolVar(&uninstallDryRun, "dry-run", false, "Preview removals without deleting directories")
 
-	skillCmd.AddCommand(listCmd, installCmd, statusCmd, uninstallCmd)
+	var (
+		syncTargets []string
+		syncDir     string
+		syncDryRun  bool
+		syncVerify  bool
+	)
+	syncCmd := &cobra.Command{
+		Use:   "sync",
+		Short: "Validate and atomically sync workspace L1 skill packs into local agent skill directories",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(a.workspaceDir, a.configPath)
+			if err != nil {
+				return err
+			}
+			rep, syncErr := skills.SyncWorkspacePacks(skills.PackSyncOptions{
+				PluginsDir: cfg.Workspace.PluginsDir,
+				Targets:    syncTargets,
+				CustomDir:  syncDir,
+				DryRun:     syncDryRun,
+				VerifyOnly: syncVerify,
+			})
+			toPayload := func(r *skills.PackSyncReport) map[string]any {
+				return map[string]any{
+					"dry_run":            r.DryRun,
+					"verify_only":        r.VerifyOnly,
+					"pack_count":         r.PackCount,
+					"targets":            r.Targets,
+					"updated_count":      r.UpdatedCount,
+					"unchanged_count":    r.UnchangedCount,
+					"removed_count":      r.RemovedCount,
+					"drift_count":        r.DriftCount,
+					"frontmatter_errors": r.FrontmatterErrors,
+					"items":              r.Items,
+				}
+			}
+			if syncErr != nil {
+				if rep != nil {
+					_ = response.OK(cmd.Context(), toPayload(rep))
+				}
+				return syncErr
+			}
+			if syncVerify && rep.DriftCount > 0 {
+				_ = response.OK(cmd.Context(), toPayload(rep))
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("skill sync verify detected %d drifted file(s)", rep.DriftCount))
+			}
+			return response.OK(cmd.Context(), toPayload(rep))
+		},
+	}
+	syncCmd.Flags().StringSliceVar(&syncTargets, "target", []string{skills.DefaultTarget}, "Preset target directories: agents, claude, pi, codex, cursor")
+	syncCmd.Flags().StringVar(&syncDir, "dir", "", "Explicit target directory override (overrides --target)")
+	syncCmd.Flags().BoolVar(&syncDryRun, "dry-run", false, "Preview file sync without writing")
+	syncCmd.Flags().BoolVar(&syncVerify, "verify", false, "Verify destination skill directories match workspace packs without writing")
+
+	skillCmd.AddCommand(listCmd, installCmd, statusCmd, uninstallCmd, syncCmd)
 	return skillCmd
 }

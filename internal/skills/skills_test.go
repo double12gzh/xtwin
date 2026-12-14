@@ -47,6 +47,7 @@ func TestResolveTargetDir(t *testing.T) {
 		{"", "", filepath.Join(home, ".agents", "skills")},
 		{"agents", "", filepath.Join(home, ".agents", "skills")},
 		{"claude", "", filepath.Join(home, ".claude", "skills")},
+		{"pi", "", filepath.Join(home, ".pi", "agent", "skills")},
 		{"codex", "", filepath.Join(home, ".codex", "skills")},
 		{"cursor", "", filepath.Join(home, ".cursor", "skills")},
 		{"agents", "~/custom-skills", filepath.Join(home, "custom-skills")},
@@ -181,5 +182,81 @@ func TestInstallSymlinkGuard(t *testing.T) {
 	fi, lErr := os.Lstat(symPath)
 	if lErr != nil || fi.Mode()&os.ModeSymlink != 0 {
 		t.Fatalf("expected regular directory after Force install, got mode=%v err=%v", fi.Mode(), lErr)
+	}
+}
+
+func TestValidateSkillFrontmatterAndSyncWorkspacePacks(t *testing.T) {
+	if _, err := ValidateSkillFrontmatter([]byte("# No frontmatter\n")); err == nil {
+		t.Fatal("expected error for missing frontmatter")
+	}
+	if _, err := ValidateSkillFrontmatter([]byte("---\nname: only-name\n---\nBody")); err == nil {
+		t.Fatal("expected error for missing description")
+	}
+	if fm, err := ValidateSkillFrontmatter([]byte("---\nname: demo-pack\ndescription: Generic triage pack\n---\n# Body\n")); err != nil || fm.Name != "demo-pack" {
+		t.Fatalf("unexpected valid frontmatter result: fm=%+v err=%v", fm, err)
+	}
+
+	ws := t.TempDir()
+	pluginsDir := filepath.Join(ws, "plugins")
+	packDir := filepath.Join(pluginsDir, "demo-pack")
+	mustWrite := func(p, content string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(packDir, "plugin.yaml"), "api_version: xtwin.io/v1alpha1\nname: demo-pack\nversion: 0.1.0\nkind: pack\ntransport: declarative\n", 0o600)
+	mustWrite(filepath.Join(packDir, "SKILL.md"), "---\nname: demo-pack\ndescription: Demo skill pack\n---\nSee references/guide.md.\n", 0o600)
+	mustWrite(filepath.Join(packDir, "references", "guide.md"), "# Guide\n", 0o600)
+	mustWrite(filepath.Join(packDir, "scripts", "check.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	mustWrite(filepath.Join(packDir, "scripts", "__pycache__", "ignored.pyc"), "bin", 0o600)
+
+	// Invalid pack must fail closed without touching target.
+	badPack := filepath.Join(pluginsDir, "bad-pack")
+	mustWrite(filepath.Join(badPack, "plugin.yaml"), "api_version: xtwin.io/v1alpha1\nname: bad-pack\nkind: pack\n", 0o600)
+	mustWrite(filepath.Join(badPack, "SKILL.md"), "# Missing frontmatter\n", 0o600)
+	targetDir := filepath.Join(t.TempDir(), "out-skills")
+	if rep, err := SyncWorkspacePacks(PackSyncOptions{PluginsDir: pluginsDir, CustomDir: targetDir}); err == nil || rep == nil || len(rep.FrontmatterErrors) != 1 {
+		t.Fatalf("expected fail-closed frontmatter error, got rep=%+v err=%v", rep, err)
+	}
+	if _, err := os.Stat(targetDir); !os.IsNotExist(err) {
+		t.Fatalf("expected targetDir not created on fail-closed error, err=%v", err)
+	}
+
+	// Fix bad-pack and verify sync writes regular non-symlink files, preserves script exec bit, and prunes stale files.
+	mustWrite(filepath.Join(badPack, "SKILL.md"), "---\nname: bad-pack\ndescription: Fixed pack\n---\nOK\n", 0o600)
+	stalePath := filepath.Join(targetDir, "demo-pack", "references", "stale.md")
+	mustWrite(stalePath, "stale", 0o600)
+
+	rep, err := SyncWorkspacePacks(PackSyncOptions{PluginsDir: pluginsDir, CustomDir: targetDir})
+	if err != nil {
+		t.Fatalf("SyncWorkspacePacks failed: %v", err)
+	}
+	if !rep.OK || rep.PackCount != 2 || rep.RemovedCount != 1 || rep.UpdatedCount < 4 {
+		t.Fatalf("unexpected pack sync report: %+v", rep)
+	}
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale file removed, err=%v", err)
+	}
+	scriptFI, err := os.Lstat(filepath.Join(targetDir, "demo-pack", "scripts", "check.sh"))
+	if err != nil || scriptFI.Mode()&os.ModeSymlink != 0 || scriptFI.Mode()&0o100 == 0 {
+		t.Fatalf("expected executable regular file for script, mode=%v err=%v", scriptFI.Mode(), err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "demo-pack", "plugin.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("expected plugin.yaml excluded from skill sync, err=%v", err)
+	}
+
+	// Verify mode reports zero drift when in sync, and detects drift when tampered.
+	verOK, err := SyncWorkspacePacks(PackSyncOptions{PluginsDir: pluginsDir, CustomDir: targetDir, VerifyOnly: true})
+	if err != nil || !verOK.OK || verOK.DriftCount != 0 {
+		t.Fatalf("expected clean verify, got %+v err=%v", verOK, err)
+	}
+	mustWrite(filepath.Join(targetDir, "demo-pack", "SKILL.md"), "tampered", 0o600)
+	verDrift, err := SyncWorkspacePacks(PackSyncOptions{PluginsDir: pluginsDir, CustomDir: targetDir, VerifyOnly: true})
+	if err != nil || verDrift.OK || verDrift.DriftCount == 0 {
+		t.Fatalf("expected drift detected in verify mode, got %+v err=%v", verDrift, err)
 	}
 }
