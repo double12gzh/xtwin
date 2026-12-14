@@ -3072,6 +3072,122 @@ func TestApprovalExecutionGuardsTaskConsistencyAndUncertainReconciliation(t *tes
 	}
 }
 
+func TestDeclarativeAutoAckWithOutboxAndGuards(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "ACK", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ackTrue := true
+	ackFalse := false
+	ch := &fakeDraftChannel{}
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents: map[string]config.AgentConfig{
+			"triage": {
+				RoutePrefix: "/triage",
+				AutoAck:     &ackTrue,
+				AutoAckText: "Ack: checking logs.",
+				AutoReply:   &ackTrue,
+			},
+			"silent": {
+				RoutePrefix: "/silent",
+				AutoAck:     &ackFalse,
+				AutoReply:   &ackTrue,
+			},
+			"observer": {
+				RoutePrefix:   "/obs",
+				AdmissionMode: config.AdmissionModeObserve,
+				AutoAck:       &ackTrue,
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	eng := NewEngine(cfg, st, &fakeResolver{
+		executors: map[string]sdk.Executor{"echo": mockExec{}},
+		channels:  []sdk.Channel{ch},
+	})
+
+	// 1. Group message from non-owner with message_id -> sends quote-reply ACK with idempotency_key.
+	res1, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-ack-1",
+		Channel:  "feishu",
+		ActorID:  "user-2",
+		ThreadID: "cid_group_1",
+		Text:     "/triage service 500 error",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-100",
+		},
+	})
+	if err != nil || res1.Status != "ok" {
+		t.Fatalf("expected ok dispatch, got %+v err=%v", res1, err)
+	}
+	if len(ch.sentTexts) != 1 || ch.sentTexts[0] != "Ack: checking logs." {
+		t.Fatalf("expected 1 ACK sent, got texts=%+v", ch.sentTexts)
+	}
+	if ch.sentMetas[0][sdk.MetaKeyReplyTo] != "msg-100" || ch.sentMetas[0][sdk.MetaKeyIdempotencyKey] == "" {
+		t.Fatalf("expected reply_to and idempotency_key in ACK meta, got %+v", ch.sentMetas[0])
+	}
+
+	// 2. Same message_id under a different event ID is deduplicated by Outbox.
+	resDup, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-ack-1b",
+		Channel:  "feishu",
+		ActorID:  "user-2",
+		ThreadID: "cid_group_1",
+		Text:     "/triage service 500 error",
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-100",
+		},
+	})
+	if err != nil || resDup.Status != "ok" || len(ch.sentTexts) != 1 {
+		t.Fatalf("expected outbox to dedup duplicate auto_ack, got sends=%d res=%+v err=%v", len(ch.sentTexts), resDup, err)
+	}
+
+	// 3. Owner message, DM message, observe mode, and auto_ack:false must NOT send ACK.
+	for _, tc := range []sdk.Event{
+		{
+			ID: "ev-owner", Channel: "feishu", ActorID: "owner-1", ThreadID: "cid_group_1", Text: "/triage check",
+			Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyMessageID: "msg-101"},
+		},
+		{
+			ID: "ev-dm", Channel: "feishu", ActorID: "user-2", ThreadID: "dm:user-2", Text: "/triage check",
+			Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect, sdk.MetaKeyMessageID: "msg-102"},
+		},
+		{
+			ID: "ev-obs", Channel: "feishu", ActorID: "user-2", ThreadID: "cid_group_1", Text: "/obs check",
+			Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyMessageID: "msg-103"},
+		},
+		{
+			ID: "ev-silent", Channel: "feishu", ActorID: "user-2", ThreadID: "cid_group_1", Text: "/silent check",
+			Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyMessageID: "msg-104"},
+		},
+	} {
+		if _, gErr := eng.HandleEvent(ctx, tc); gErr != nil {
+			t.Fatalf("HandleEvent %s failed: %v", tc.ID, gErr)
+		}
+	}
+	if len(ch.sentTexts) != 1 {
+		t.Fatalf("expected no extra ACKs for guarded cases, got %d (%+v)", len(ch.sentTexts), ch.sentTexts)
+	}
+
+	// 4. Channel send failure is fail-open: dispatch still succeeds.
+	ch.failReply = true
+	resFailOpen, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-fail-open", Channel: "feishu", ActorID: "user-2", ThreadID: "cid_group_1", Text: "/triage fail open",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup, sdk.MetaKeyMessageID: "msg-105"},
+	})
+	if err != nil || resFailOpen.Status != "ok" {
+		t.Fatalf("expected fail-open dispatch on ACK failure, got %+v err=%v", resFailOpen, err)
+	}
+}
+
 func assertErrCodeMatches(t *testing.T, err error, wantCode int) {
 	t.Helper()
 	if wantCode == 0 {

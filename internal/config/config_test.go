@@ -1612,3 +1612,39 @@ executor:
 		}
 	}
 }
+
+func TestAgentAutoAckConfigParsing(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    auto_ack: true
+    auto_ack_text: "Received, checking now."
+  silent:
+    auto_ack: false
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !cfg.Agents["triage"].IsAutoAckEnabled() {
+		t.Fatal("expected triage auto_ack=true")
+	}
+	if got := cfg.Agents["triage"].EffectiveAutoAckText(); got != "Received, checking now." {
+		t.Fatalf("unexpected auto_ack_text: %q", got)
+	}
+	if cfg.Agents["silent"].IsAutoAckEnabled() {
+		t.Fatal("expected silent auto_ack=false")
+	}
+	if got := (AgentConfig{}).EffectiveAutoAckText(); got != defaultAgentAutoAckText {
+		t.Fatalf("expected default auto_ack_text %q, got %q", defaultAgentAutoAckText, got)
+	}
+}

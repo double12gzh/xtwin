@@ -37,6 +37,7 @@ const (
 	MetaKeySourceKind       = "source_kind"
 	MetaKeySourceChatID     = "source_chat_id"
 	MetaKeyActorID          = "actor_id"
+	MetaKeyIdempotencyKey   = "idempotency_key"
 
 	// Approval-card and menu interaction contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
 	MetaKeyApprovalID          = "approval_id"

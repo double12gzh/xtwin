@@ -374,6 +374,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 						return exit.result, exit.err
 					}
 				}
+				e.sendAutoAckIfEnabled(ctx, p)
 				e.startDeferredProgress(ctx, p)
 				followupCtx := ctx
 				if !guard.IsDeferredReplayContext(ctx) && !execrt.IsAutomatedBackgroundEvent(ev) {
@@ -459,6 +460,7 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		}
 	}
 
+	e.sendAutoAckIfEnabled(ctx, p)
 	e.startDeferredProgress(ctx, p)
 	dispRes, exit := e.runExecutor(ctx, p, execImpl, agentCfg, rendered, instruction, systemPrompt)
 	if exit != nil {
@@ -1307,4 +1309,88 @@ func (e *Engine) completeAsyncDispatch(
 		GateState:           &gate,
 		DurationMS:          durationMS,
 	}, nil
+}
+
+func (e *Engine) sendAutoAckIfEnabled(ctx context.Context, p *dispatchPipeline) {
+	if e == nil || p == nil || p.route.AgentName == "" {
+		return
+	}
+	ev := p.ev
+	if guard.IsDeferredReplayContext(ctx) || execrt.IsAutomatedBackgroundEvent(ev) {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(p.meta["dry_run"]), guard.MetaFlagTrue) {
+		return
+	}
+	cfg := e.currentConfig()
+	if cfg == nil {
+		return
+	}
+	agentCfg, ok := cfg.Agents[p.route.AgentName]
+	if !ok || !agentCfg.IsAutoAckEnabled() {
+		return
+	}
+	threadID := strings.TrimSpace(ev.ThreadID)
+	if threadID == "" || strings.HasPrefix(threadID, "dm:") {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(p.meta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+		return
+	}
+	if e.Radar().IsConfiguredOwner(ev.ActorID) {
+		return
+	}
+	msgID := strings.TrimSpace(p.meta[sdk.MetaKeyMessageID])
+	if msgID == "" {
+		return
+	}
+	ch := e.Radar().ResolveChannelWithContext(ctx, ev.Channel)
+	if ch == nil {
+		return
+	}
+	ackText := agentCfg.EffectiveAutoAckText()
+	idemKey := fmt.Sprintf("auto_ack:%s:%s:%s", ch.Name(), threadID, msgID)
+	sendMeta := map[string]string{
+		sdk.MetaKeyReplyTo:        msgID,
+		sdk.MetaKeyIdempotencyKey: idemKey,
+	}
+	if chatType := strings.TrimSpace(p.meta[sdk.MetaKeyChatType]); chatType != "" {
+		sendMeta[sdk.MetaKeyChatType] = chatType
+	}
+	sendCtx := e.AttachSubprocessContext(ctx, ev)
+	var (
+		cached  bool
+		sendErr error
+	)
+	if e.outbox != nil {
+		payload := map[string]string{
+			"channel":    ch.Name(),
+			"thread_id":  threadID,
+			"message_id": msgID,
+			"agent":      p.route.AgentName,
+		}
+		out, err := e.outbox.RunWithOptions(sendCtx, "channel.auto_ack", idemKey, payload, execrt.EffectRunOptions{MaxAttempts: 1}, func(runCtx context.Context) (string, error) {
+			if cErr := ch.Send(runCtx, threadID, ackText, sendMeta); cErr != nil {
+				return "", cErr
+			}
+			return `{"sent":true}`, nil
+		})
+		cached = out.Cached
+		sendErr = err
+	} else {
+		sendErr = ch.Send(sendCtx, threadID, ackText, sendMeta)
+	}
+	if sendErr != nil {
+		logger.Warn(ctx, "declarative auto_ack failed (fail-open)",
+			zap.String("agent", p.route.AgentName),
+			zap.String("channel", ch.Name()),
+			zap.String("thread_id", threadID),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
+		e.recordAudit(ctx, ev.ActorID, "event.auto_ack", p.route.AgentName, "failed", logger.RedactSecrets(sendErr.Error()), 0)
+		return
+	}
+	if !cached {
+		e.recordAudit(ctx, ev.ActorID, "event.auto_ack", p.route.AgentName, "ok", fmt.Sprintf("thread=%s msg=%s", threadID, msgID), 0)
+	}
 }

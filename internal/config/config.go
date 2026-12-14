@@ -131,7 +131,24 @@ type AgentConfig struct {
 	MissingCluePrompt    string            `json:"missing_clue_prompt,omitempty" yaml:"missing_clue_prompt,omitempty"`
 	StormKeywords        []string          `json:"storm_keywords,omitempty" yaml:"storm_keywords,omitempty"`
 	AutoReply            *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
+	AutoAck              *bool             `json:"auto_ack,omitempty" yaml:"auto_ack,omitempty"`
+	AutoAckText          string            `json:"auto_ack_text,omitempty" yaml:"auto_ack_text,omitempty"`
 	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+}
+
+const defaultAgentAutoAckText = "Ack: looking into this."
+
+// IsAutoAckEnabled reports whether declarative inbound group ACK is enabled for this agent.
+func (a AgentConfig) IsAutoAckEnabled() bool {
+	return a.AutoAck != nil && *a.AutoAck
+}
+
+// EffectiveAutoAckText returns the configured ACK reply text or a generic default.
+func (a AgentConfig) EffectiveAutoAckText() string {
+	if text := strings.TrimSpace(a.AutoAckText); text != "" {
+		return text
+	}
+	return defaultAgentAutoAckText
 }
 
 // IsAutoReplyEnabled reports whether automatic reply is permitted for this route (defaults to true when unset).
