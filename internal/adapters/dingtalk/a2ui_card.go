@@ -37,6 +37,7 @@ var (
 	_ sdk.MenuCardContextChannel = (*Channel)(nil)
 	_ sdk.OwnerDMChannel         = (*Channel)(nil)
 	_ sdk.CardRefChannel         = (*Channel)(nil)
+	_ sdk.CardLifecycleChannel   = (*Channel)(nil)
 )
 
 const (
@@ -468,4 +469,110 @@ func (c *Channel) DefaultThreadID() string { return strings.TrimSpace(c.cfg.Defa
 // ResolveCallbackRef implements sdk.CardRefChannel: DingTalk tracks cards by biz ID.
 func (c *Channel) ResolveCallbackRef(externalRef, _ string) string {
 	return strings.TrimSpace(externalRef)
+}
+
+// CreateStatusCard implements sdk.CardLifecycleChannel by creating a mutable in-place A2UI status card.
+func (c *Channel) CreateStatusCard(ctx context.Context, spec sdk.StatusCardSpec) (string, error) {
+	if c == nil {
+		return "", errcode.ErrConfigInvalid.WithMsg("dingtalk channel is nil")
+	}
+	target := nonEmpty(strings.TrimSpace(spec.Target), strings.TrimSpace(c.cfg.DefaultChatID))
+	if target == "" {
+		return "", errcode.ErrParamMissing.WithMsg("status card target or channels.dingtalk.default_chat_id is required")
+	}
+	title := strings.TrimSpace(spec.Title)
+	body := strings.TrimSpace(spec.Body)
+	if title == "" {
+		return "", errcode.ErrParamMissing.WithMsg("status card title is required")
+	}
+	if body == "" {
+		return "", errcode.ErrParamMissing.WithMsg("status card body is required")
+	}
+	surfaceID := strings.TrimSpace(spec.SurfaceID)
+	if surfaceID == "" {
+		surfaceID = "xtwin-status-" + sanitizeSurfaceID(nonEmpty(spec.IdempotencyKey, "card"))
+	} else {
+		surfaceID = sanitizeSurfaceID(surfaceID)
+	}
+	flowStatus, isTerminal := normalizeStatusCardFlowStatus(spec.Status)
+	activateInputting := flowStatus == flowStatusInputting || flowStatus == flowStatusProcessing
+	bizID, err := c.sendAndTrackA2UICardWithField(ctx, target, surfaceID, "", title, body, nil, nil, activateInputting, false)
+	if err != nil {
+		return "", err
+	}
+	if isTerminal && strings.TrimSpace(bizID) != "" {
+		if updErr := c.UpdateStatusCard(ctx, bizID, sdk.StatusCardSpec{
+			SurfaceID: surfaceID,
+			Title:     title,
+			Body:      body,
+			Status:    flowStatus,
+		}); updErr != nil {
+			return bizID, updErr
+		}
+	}
+	return bizID, nil
+}
+
+// UpdateStatusCard implements sdk.CardLifecycleChannel by updating an existing A2UI card in place.
+func (c *Channel) UpdateStatusCard(ctx context.Context, cardRef string, spec sdk.StatusCardSpec) error {
+	if c == nil {
+		return errcode.ErrConfigInvalid.WithMsg("dingtalk channel is nil")
+	}
+	bizID := nonEmpty(strings.TrimSpace(cardRef), strings.TrimSpace(spec.CardID))
+	if bizID == "" {
+		return errcode.ErrParamMissing.WithMsg("status card_id is required")
+	}
+	title := strings.TrimSpace(spec.Title)
+	body := strings.TrimSpace(spec.Body)
+	if title == "" && body == "" {
+		return errcode.ErrParamMissing.WithMsg("status card title or body is required for update")
+	}
+	flowStatus, isTerminal := normalizeStatusCardFlowStatus(spec.Status)
+	if strings.TrimSpace(spec.Status) == "" {
+		flowStatus = flowStatusFinish
+		isTerminal = true
+	}
+	surfaceID := strings.TrimSpace(spec.SurfaceID)
+	if surfaceID != "" {
+		surfaceID = sanitizeSurfaceID(surfaceID)
+	} else {
+		surfaceID = c.ensureCardPool().lookupSurfaceID(bizID, "xtwin-status-"+sanitizeSurfaceID(bizID))
+	}
+	if title != "" {
+		c.recordSentCardTitle(title)
+	}
+	contentJSON, err := EncodeA2UIMessages(buildDeltaA2UICardMessagesWithField(surfaceID, title, body, nil, nil, false))
+	if err != nil {
+		return err
+	}
+	args, err := BuildUpdateA2UICardArgs(c.cfg, bizID, contentJSON, flowStatus)
+	if err != nil {
+		return err
+	}
+	if _, err := c.runJSON(ctx, args); err != nil {
+		return err
+	}
+	if isTerminal {
+		c.ensureCardPool().markFinished(bizID, flowStatus)
+	}
+	return nil
+}
+
+func normalizeStatusCardFlowStatus(raw string) (status string, isTerminal bool) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "", flowStatusProcessing:
+		return flowStatusProcessing, false
+	case flowStatusInputting:
+		return flowStatusInputting, false
+	case flowStatusError:
+		return flowStatusError, true
+	case flowStatusFinish, "DONE", "SUCCEEDED", "SUCCESS":
+		return flowStatusFinish, true
+	case "EXECUTING", "CONFIRMING", "CONFIRMED":
+		return strings.ToUpper(strings.TrimSpace(raw)), false
+	case "ABORTED", "TIMEOUT":
+		return strings.ToUpper(strings.TrimSpace(raw)), true
+	default:
+		return flowStatusFinish, true
+	}
 }

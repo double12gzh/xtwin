@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -248,13 +249,16 @@ func parseClampedStreamDuration(raw string, fallback time.Duration) time.Duratio
 
 // DingTalkWebhookTargetConfig configures one HMAC-SHA256 signed DingTalk custom robot webhook target.
 type DingTalkWebhookTargetConfig struct {
-	GroupName      string `json:"group_name,omitempty" yaml:"group_name,omitempty"`
-	ConversationID string `json:"conversation_id,omitempty" yaml:"conversation_id,omitempty"`
-	Route          string `json:"route,omitempty" yaml:"route,omitempty"`
-	WebhookURL     string `json:"webhook_url,omitempty" yaml:"webhook_url,omitempty"`
-	WebhookURLEnv  string `json:"webhook_url_env,omitempty" yaml:"webhook_url_env,omitempty"`
-	Secret         string `json:"secret,omitempty" yaml:"secret,omitempty"`         //nolint:gosec // G117: user-configured runtime secret field
-	SecretEnv      string `json:"secret_env,omitempty" yaml:"secret_env,omitempty"` //nolint:gosec // G101: env var name, not a secret
+	GroupName      string   `json:"group_name,omitempty" yaml:"group_name,omitempty"`
+	ConversationID string   `json:"conversation_id,omitempty" yaml:"conversation_id,omitempty"`
+	Route          string   `json:"route,omitempty" yaml:"route,omitempty"`
+	Services       []string `json:"services,omitempty" yaml:"services,omitempty"`
+	Tags           []string `json:"tags,omitempty" yaml:"tags,omitempty"`
+	DeliveryMode   string   `json:"delivery_mode,omitempty" yaml:"delivery_mode,omitempty"` // webhook | card
+	WebhookURL     string   `json:"webhook_url,omitempty" yaml:"webhook_url,omitempty"`
+	WebhookURLEnv  string   `json:"webhook_url_env,omitempty" yaml:"webhook_url_env,omitempty"`
+	Secret         string   `json:"secret,omitempty" yaml:"secret,omitempty"`         //nolint:gosec // G117: user-configured runtime secret field
+	SecretEnv      string   `json:"secret_env,omitempty" yaml:"secret_env,omitempty"` //nolint:gosec // G101: env var name, not a secret
 }
 
 // ResolveEndpoint returns the webhook URL and signing secret from env vars (if configured) or direct fields.
@@ -331,6 +335,38 @@ func (b DingTalkBroadcastConfig) ResolveTarget(targetID string) (webhookURL, sec
 		ok = true
 	}
 	return webhookURL, secret, meta, ok && webhookURL != ""
+}
+
+// ResolveTargetsByService returns deterministic, deduplicated target keys matching service (case-insensitive).
+func (b DingTalkBroadcastConfig) ResolveTargetsByService(service string) []string {
+	return b.resolveTargetsByAttr(service, func(t DingTalkWebhookTargetConfig) []string { return t.Services })
+}
+
+// ResolveTargetsByTag returns deterministic, deduplicated target keys matching tag (case-insensitive).
+func (b DingTalkBroadcastConfig) ResolveTargetsByTag(tag string) []string {
+	return b.resolveTargetsByAttr(tag, func(t DingTalkWebhookTargetConfig) []string { return t.Tags })
+}
+
+func (b DingTalkBroadcastConfig) resolveTargetsByAttr(needle string, getter func(DingTalkWebhookTargetConfig) []string) []string {
+	want := strings.ToLower(strings.TrimSpace(needle))
+	if want == "" || len(b.Targets) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(b.Targets))
+	for k := range b.Targets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		for _, cand := range getter(b.Targets[k]) {
+			if strings.ToLower(strings.TrimSpace(cand)) == want {
+				out = append(out, k)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // ChannelsConfig holds optional inbound/outbound IM channel adapter configurations.

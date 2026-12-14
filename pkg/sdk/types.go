@@ -685,6 +685,17 @@ type JobResult struct {
 	DurationMS     int64             `json:"duration_ms"`
 }
 
+// StatusCardSpec describes a mutable in-place status card lifecycle payload.
+type StatusCardSpec struct {
+	Target         string `json:"target,omitempty"`
+	SurfaceID      string `json:"surface_id,omitempty"`
+	CardID         string `json:"card_id,omitempty"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	Status         string `json:"status,omitempty"` // processing | inputting | finish | error
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
 // PRSummary is the normalized Pull Request / Merge Request view returned by any Forge adapter.
 type PRSummary struct {
 	Forge     string `json:"forge"`

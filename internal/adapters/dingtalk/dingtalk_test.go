@@ -2781,3 +2781,45 @@ func TestDingTalkIdempotencyKeyRetryAndReactionActivity(t *testing.T) {
 		t.Fatalf("expected owner emoji reaction on sent bot ack to trigger preemption, active=%v actor=%q err=%v", active, actor, actErr)
 	}
 }
+
+func TestDingTalkCardLifecycleChannelCreateAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	var calls []string
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:       true,
+		DefaultChatID: "cid_default",
+	})
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if len(args) >= 3 && args[2] == "send-a2ui-card" {
+			return `{"success":true,"bizId":"biz_status_1","messageId":"msg_status_1"}`, "", nil
+		}
+		return `{"success":true}`, "", nil
+	}
+
+	var _ sdk.CardLifecycleChannel = ch
+	cardID, err := ch.CreateStatusCard(ctx, sdk.StatusCardSpec{
+		Target:         "cid_ops",
+		Title:          "Deploy service-a",
+		Body:           "Running build...",
+		Status:         "processing",
+		IdempotencyKey: "deploy-service-a-1",
+	})
+	if err != nil || cardID != "biz_status_1" {
+		t.Fatalf("CreateStatusCard failed: cardID=%q err=%v", cardID, err)
+	}
+	if err := ch.UpdateStatusCard(ctx, cardID, sdk.StatusCardSpec{
+		Title:  "Deploy service-a",
+		Body:   "Succeeded on test.",
+		Status: "finish",
+	}); err != nil {
+		t.Fatalf("UpdateStatusCard failed: %v", err)
+	}
+	joined := strings.Join(calls, "\n")
+	if !strings.Contains(joined, "chat message send-a2ui-card --conversation-id cid_ops") {
+		t.Fatalf("expected send-a2ui-card call, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "chat message update-a2ui-card --biz-id biz_status_1") || !strings.Contains(joined, "--flow-status FINISH") {
+		t.Fatalf("expected update-a2ui-card FINISH call, got:\n%s", joined)
+	}
+}

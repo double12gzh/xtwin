@@ -1648,3 +1648,54 @@ executor:
 		t.Fatalf("expected default auto_ack_text %q, got %q", defaultAgentAutoAckText, got)
 	}
 }
+
+func TestDingTalkBroadcastServiceAndTagResolution(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+preset: team
+roles:
+  default: ops
+agents:
+  ops: {}
+executor:
+  type: echo
+channels:
+  dingtalk_broadcast:
+    enabled: true
+    targets:
+      grp_b:
+        group_name: Group B
+        conversation_id: cid_b
+        services: [api-gateway, worker-svc]
+        tags: [prod-notify]
+        delivery_mode: card
+      grp_a:
+        group_name: Group A
+        conversation_id: cid_a
+        services: [api-gateway]
+        tags: [qa-notify, prod-notify]
+        delivery_mode: webhook
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	bc := cfg.Channels.DingTalkBroadcast
+	if bc == nil {
+		t.Fatal("expected dingtalk_broadcast config")
+	}
+	bySvc := bc.ResolveTargetsByService("API-GATEWAY")
+	if len(bySvc) != 2 || bySvc[0] != "grp_a" || bySvc[1] != "grp_b" {
+		t.Fatalf("unexpected ResolveTargetsByService: %#v", bySvc)
+	}
+	byTag := bc.ResolveTargetsByTag("qa-notify")
+	if len(byTag) != 1 || byTag[0] != "grp_a" {
+		t.Fatalf("unexpected ResolveTargetsByTag: %#v", byTag)
+	}
+	if bc.Targets["grp_b"].DeliveryMode != "card" {
+		t.Fatalf("expected delivery_mode=card, got %q", bc.Targets["grp_b"].DeliveryMode)
+	}
+}

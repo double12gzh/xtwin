@@ -218,6 +218,13 @@ type CardRefChannel interface {
 	ResolveCallbackRef(externalRef, threadID string) string
 }
 
+// CardLifecycleChannel is an optional Channel extension for creating and updating
+// mutable in-place status cards programmatically (such as release or workflow cards).
+type CardLifecycleChannel interface {
+	CreateStatusCard(ctx context.Context, spec StatusCardSpec) (string, error)
+	UpdateStatusCard(ctx context.Context, cardRef string, spec StatusCardSpec) error
+}
+
 // EventEnricher is an optional Channel extension that fetches external context
 // (such as linked cloud documents or comment threads) before microkernel dispatch.
 // Returning ok=false drops self-reply loops or ignored notices safely.

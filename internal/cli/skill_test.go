@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/double12gzh/xtwin/internal/store"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func TestCLISkillListInstallStatusUninstall(t *testing.T) {
@@ -70,5 +74,107 @@ func TestCLISkillSyncCommand(t *testing.T) {
 	}
 	if !strings.Contains(verOut, `"drift_count": 0`) {
 		t.Fatalf("expected drift_count=0: %s", verOut)
+	}
+}
+
+type stubCardLifecycle struct {
+	calls int
+}
+
+func (s *stubCardLifecycle) CreateStatusCard(_ context.Context, _ sdk.StatusCardSpec) (string, error) {
+	s.calls++
+	return "biz_cli_1", nil
+}
+
+func (s *stubCardLifecycle) UpdateStatusCard(_ context.Context, _ string, _ sdk.StatusCardSpec) error {
+	return nil
+}
+
+func TestCLIChannelBroadcastRoutingAndCardCommands(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), `version: "1"
+preset: team
+roles:
+  default: ops
+agents:
+  ops:
+    soul_file: ./agents/ops/SOUL.md
+channels:
+  dingtalk_broadcast:
+    enabled: true
+    targets:
+      grp_ops:
+        group_name: Ops Room
+        conversation_id: cid_ops_1
+        services: [api-gw]
+        tags: [release]
+        delivery_mode: card
+      grp_qa:
+        group_name: QA Room
+        conversation_id: cid_qa_1
+        services: [web-app]
+        tags: [qa]
+        delivery_mode: webhook
+`)
+	mustWriteWSFile(t, filepath.Join(ws, "agents", "ops", "SOUL.md"), "Ops.")
+
+	// 1. Resolve broadcast targets by --service and --tag in --dry-run mode.
+	out, err := runCLIForTest(t, "channel", "broadcast",
+		"--workspace", ws,
+		"--service", "api-gw",
+		"--tag", "qa",
+		"--title", "Release v1.2",
+		"--body", "All checks green",
+		"--dry-run=true",
+	)
+	if err != nil {
+		t.Fatalf("channel broadcast --dry-run failed: %v\nout=%s", err, out)
+	}
+	if !strings.Contains(out, `"grp_ops"`) || !strings.Contains(out, `"grp_qa"`) || !strings.Contains(out, `"card"`) {
+		t.Fatalf("expected service/tag targets and per-target delivery_mode in output:\n%s", out)
+	}
+
+	// 2. Card create/update --dry-run.
+	cardOut, err := runCLIForTest(t, "channel", "card", "create",
+		"--workspace", ws,
+		"--target", "cid_ops_1",
+		"--title", "Deploy Card",
+		"--body", "Starting...",
+		"--idempotency-key", "rel-1",
+		"--dry-run=true",
+	)
+	if err != nil || !strings.Contains(cardOut, `"Deploy Card"`) || !strings.Contains(cardOut, `"rel-1"`) {
+		t.Fatalf("channel card create --dry-run failed: err=%v out=%s", err, cardOut)
+	}
+	updOut, err := runCLIForTest(t, "channel", "card", "update",
+		"--workspace", ws,
+		"--card-id", "biz_cli_1",
+		"--body", "Completed.",
+		"--status", "finish",
+		"--dry-run=true",
+	)
+	if err != nil || !strings.Contains(updOut, `"biz_cli_1"`) {
+		t.Fatalf("channel card update --dry-run failed: err=%v out=%s", err, updOut)
+	}
+
+	// 3. Outbox idempotency helper creates once and reuses cached card_id on replay.
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(ws, "data"), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	stub := &stubCardLifecycle{}
+	id1, reused1, err := createStatusCardWithIdempotency(ctx, st, stub, sdk.StatusCardSpec{
+		Target: "cid_ops_1", Title: "T", Body: "B", IdempotencyKey: "k1",
+	})
+	if err != nil || reused1 || id1 != "biz_cli_1" || stub.calls != 1 {
+		t.Fatalf("unexpected first create: id=%q reused=%v calls=%d err=%v", id1, reused1, stub.calls, err)
+	}
+	id2, reused2, err := createStatusCardWithIdempotency(ctx, st, stub, sdk.StatusCardSpec{
+		Target: "cid_ops_1", Title: "T", Body: "B", IdempotencyKey: "k1",
+	})
+	if err != nil || !reused2 || id2 != "biz_cli_1" || stub.calls != 1 {
+		t.Fatalf("expected cached card_id without second call: id=%q reused=%v calls=%d err=%v", id2, reused2, stub.calls, err)
 	}
 }
