@@ -1226,4 +1226,13 @@ func TestDoctorKBCodeDriftInfoAndConfigDriftChecks(t *testing.T) {
 			t.Fatalf("expected no gate_state_drift after intentional operator mode change, got %#v", c)
 		}
 	}
+
+	// DingTalk owner_dm_thread_id configured as cid... or dm:cid... emits dingtalk_owner_dm warning.
+	cfg.Channels.DingTalk = &config.DingTalkChannelConfig{Enabled: true}
+	cfg.Gate.OwnerDMThreadID = "cid_not_a_dm"
+	sumCid := Run(ctx, cfg, st, host)
+	dmChk := findDoctorCheck(t, sumCid, "dingtalk_owner_dm")
+	if dmChk.State != sdk.HealthWarning || !strings.Contains(dmChk.ActionHint, "dm:<openDingTalkId>") {
+		t.Fatalf("unexpected dingtalk_owner_dm check: %#v", dmChk)
+	}
 }

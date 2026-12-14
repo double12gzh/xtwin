@@ -300,6 +300,17 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		checks = append(checks, envRep)
 	}
 
+	// 10. DingTalk owner_dm_thread_id group-cid mismatch check.
+	if cfg != nil && cfg.Channels.DingTalk != nil && cfg.Channels.DingTalk.Enabled && config.IsInvalidDingTalkDMTarget(cfg.Gate.OwnerDMThreadID) {
+		checks = append(checks, sdk.HealthReport{
+			Name:       "dingtalk_owner_dm",
+			Kind:       "channel",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("gate.owner_dm_thread_id (%q) appears to be a group cid instead of a direct openDingTalkId", strings.TrimSpace(cfg.Gate.OwnerDMThreadID)),
+			ActionHint: "set gate.owner_dm_thread_id to dm:<openDingTalkId> (from 'dws auth status' or 'dws contact')",
+		})
+	}
+
 	overall := aggregateState(checks)
 	exitCode := ClassifyExitCode(checks, uncertainEffectsCount, deadLetterDeferredCount)
 	pluginCount := 0

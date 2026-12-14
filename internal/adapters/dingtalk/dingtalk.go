@@ -327,6 +327,24 @@ func (c *Channel) Health(ctx context.Context) sdk.HealthReport {
 	if warnRep, warn := c.inspectEventBusWarning(ctx); warn {
 		return warnRep
 	}
+	for _, entry := range []struct {
+		field string
+		val   string
+	}{
+		{field: "channels.dingtalk.default_chat_id", val: c.cfg.DefaultChatID},
+		{field: "channels.dingtalk.target_chat_id", val: c.cfg.TargetChatID},
+	} {
+		trimmed := strings.TrimSpace(entry.val)
+		if strings.HasPrefix(trimmed, "dm:") && config.IsInvalidDingTalkDMTarget(trimmed) {
+			return sdk.HealthReport{
+				Name:       c.Name(),
+				Kind:       string(sdk.PluginKindChannel),
+				State:      sdk.HealthWarning,
+				Detail:     fmt.Sprintf("%s (%q) wraps a group cid inside dm:", entry.field, trimmed),
+				ActionHint: "use dm:<openDingTalkId> for DM targets or a bare cid... for group targets",
+			}
+		}
+	}
 
 	profileInfo := "default"
 	if p := strings.TrimSpace(c.cfg.Profile); p != "" {

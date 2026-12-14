@@ -203,6 +203,20 @@ func (d DingTalkChannelConfig) PollOwnerDMWindowDuration() time.Duration {
 	return ParseDurationOr(d.PollOwnerDMWindow, defaultDingTalkPollOwnerDMWindow)
 }
 
+// IsInvalidDingTalkDMTarget reports whether a DingTalk DM target uses a group conversation ID (cid...)
+// or an empty dm: prefix instead of a valid direct openDingTalkId.
+func IsInvalidDingTalkDMTarget(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "dm:") {
+		inner := strings.TrimSpace(strings.TrimPrefix(s, "dm:"))
+		return inner == "" || strings.HasPrefix(inner, "cid")
+	}
+	return strings.HasPrefix(s, "cid")
+}
+
 // EffectivePollOwnerDMLimit returns PollOwnerDMLimit with a default of 50.
 func (d DingTalkChannelConfig) EffectivePollOwnerDMLimit() int {
 	if d.PollOwnerDMLimit <= 0 {

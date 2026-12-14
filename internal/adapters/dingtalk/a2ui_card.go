@@ -9,6 +9,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -433,14 +434,14 @@ func (c *Channel) MenuCardContext(ev sdk.Event) map[string]string {
 }
 
 // OwnerDMThreadID implements sdk.OwnerDMChannel: bare openDingTalkIds become dm:<id> threads.
-// Purely numeric staff userIds (not valid openDingTalkIds for send-a2ui-card) are skipped when
-// another openDingTalkId is available in Gate.OwnerIDs.
+// Group conversation IDs (cid...), empty dm: prefixes, and purely numeric staff userIds
+// (none of which are valid openDingTalkIds for send-a2ui-card) return ("", false).
 func (c *Channel) OwnerDMThreadID(ownerID string) (string, bool) {
 	id := strings.TrimSpace(ownerID)
-	if id == "" {
+	if id == "" || config.IsInvalidDingTalkDMTarget(id) {
 		return "", false
 	}
-	if strings.HasPrefix(id, "dm:") || strings.HasPrefix(id, "cid") {
+	if strings.HasPrefix(id, "dm:") {
 		return id, true
 	}
 	if isAllASCIIUnsignedDigits(id) {

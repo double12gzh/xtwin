@@ -571,6 +571,9 @@ func BuildSendA2UICardArgs(cfg config.DingTalkChannelConfig, threadID, contentJS
 		if dmID == "" {
 			return nil, errcode.ErrParamMissing.WithMsg("empty dm: openDingTalkId target for send-a2ui-card")
 		}
+		if strings.HasPrefix(dmID, "cid") {
+			return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid dm: target %q uses a group conversation ID instead of openDingTalkId", dmID))
+		}
 		args = append(args, "--open-dingtalk-id", dmID)
 	} else {
 		args = append(args, "--conversation-id", target)

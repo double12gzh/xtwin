@@ -1989,8 +1989,24 @@ func TestDingTalkChannelSeams(t *testing.T) {
 	if tid, ok := ch.OwnerDMThreadID("dm:DdOwner"); !ok || tid != "dm:DdOwner" {
 		t.Fatalf("expected existing dm: preserved, got %q ok=%v", tid, ok)
 	}
-	if tid, ok := ch.OwnerDMThreadID("cid_group"); !ok || tid != "cid_group" {
-		t.Fatalf("expected cid conversation preserved, got %q ok=%v", tid, ok)
+	if tid, ok := ch.OwnerDMThreadID("cid_group"); ok || tid != "" {
+		t.Fatalf("expected cid conversation rejected for OwnerDMThreadID, got %q ok=%v", tid, ok)
+	}
+	if tid, ok := ch.OwnerDMThreadID("dm:cid_group"); ok || tid != "" {
+		t.Fatalf("expected dm:cid rejected for OwnerDMThreadID, got %q ok=%v", tid, ok)
+	}
+	if _, err := BuildSendA2UICardArgs(config.DingTalkChannelConfig{}, "dm:cid_group", "[]"); err == nil {
+		t.Fatalf("expected BuildSendA2UICardArgs to reject dm:cid_group")
+	}
+	badCh := NewChannel(config.DingTalkChannelConfig{
+		Enabled:       true,
+		DefaultChatID: "dm:cid_group",
+	})
+	badCh.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		return `{"success":true,"authenticated":true}`, "", nil
+	}
+	if badRep := badCh.Health(context.Background()); badRep.State != sdk.HealthWarning || !strings.Contains(badRep.Detail, "group cid") {
+		t.Fatalf("expected Health warning for dm:cid default_chat_id, got %#v", badRep)
 	}
 	if ch.DefaultThreadID() != "cid_default" {
 		t.Fatalf("unexpected default thread %q", ch.DefaultThreadID())
