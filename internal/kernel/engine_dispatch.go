@@ -503,6 +503,24 @@ func (e *Engine) runDispatch(ctx context.Context, p *dispatchPipeline, execImpl 
 		return exit.result, exit.err
 	}
 
+	if e.isExternalAutoReply(ev) {
+		ch := e.Radar().ResolveChannelWithContext(ctx, ev.Channel)
+		if preempted, actor := e.Radar().HasOwnerPreemptedThread(ctx, ch, ev.ThreadID, meta[sdk.MetaKeyMessageID], ev.Timestamp); preempted {
+			durationMS := time.Since(start).Milliseconds()
+			e.recordAudit(ctx, actor, "event.auto_reply_skipped_owner_replied", route.AgentName, "ok", fmt.Sprintf("thread=%s", ev.ThreadID), durationMS)
+			return HandleResult{
+				RequestID:           ev.RequestID,
+				Status:              "skipped_owner_replied",
+				Route:               route,
+				Reply:               "",
+				SuppressSourceReply: true,
+				Dispatch:            &dispRes,
+				GateState:           &liveGate,
+				DurationMS:          durationMS,
+			}, nil
+		}
+	}
+
 	durationMS := time.Since(start).Milliseconds()
 	e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "ok", fmt.Sprintf("executor=%s", dispRes.Executor), durationMS)
 

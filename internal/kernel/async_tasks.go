@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/kernel/guard"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -544,6 +545,10 @@ func (e *Engine) ingestTrackerReport(
 		Metadata:        payloadMeta,
 	}
 
+	if res, handled := e.tryAsyncAutoReplyCompletion(ctx, ev, task, hasTask, taskID, externalID, agentName, targetChannel, dmThread, subject, payload, rec, start); handled {
+		return res, nil
+	}
+
 	apr, err := e.RequestApproval(ctx, store.ApprovalKindDraftReply, agentName, subject, payload, targetChannel, dmThread)
 	if err != nil {
 		return HandleResult{}, err
@@ -577,6 +582,177 @@ func (e *Engine) ingestTrackerReport(
 		Approval:            &apr,
 		DurationMS:          durationMS,
 	}, nil
+}
+
+func (e *Engine) tryAsyncAutoReplyCompletion(
+	ctx context.Context,
+	ev sdk.Event,
+	task store.Task,
+	hasTask bool,
+	taskID, externalID, agentName, targetChannel, dmThread, subject string,
+	payload ApprovalPayload,
+	rec sdk.TrackerRecord,
+	start time.Time,
+) (HandleResult, bool) {
+	if e == nil || e.store == nil || strings.TrimSpace(payload.DraftReply) == "" {
+		return HandleResult{}, false
+	}
+	liveGate, err := e.store.GetGateState(ctx)
+	if err != nil {
+		return HandleResult{}, false
+	}
+	if !e.Radar().ShouldAutoReplyAsyncCompletion(agentName, liveGate, payload.SourceChatID, payload.SourceKind, payload.Metadata[guard.MetaKeyIntent]) {
+		return HandleResult{}, false
+	}
+	if e.router != nil {
+		recordedFP := strings.TrimSpace(payload.Metadata[guard.MetaKeyMandateFingerprint])
+		inCfg := false
+		if cfg := e.currentConfig(); cfg != nil {
+			_, inCfg = guard.LookupAgentConfigCaseInsensitive(cfg.Agents, agentName)
+		}
+		if recordedFP != "" || inCfg {
+			if _, mErr := e.router.VerifyPreSendMandate(agentName, liveGate, recordedFP, true); mErr != nil {
+				return HandleResult{}, false
+			}
+		}
+	}
+
+	ch := e.Radar().ResolveChannelWithContext(ctx, targetChannel)
+	if ch == nil {
+		return HandleResult{}, false
+	}
+
+	var sinceTS time.Time
+	if hasTask && strings.TrimSpace(task.CreatedAt) != "" {
+		if parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(task.CreatedAt)); pErr == nil {
+			sinceTS = parsed
+		}
+	}
+	if preempted, actor := e.Radar().HasOwnerPreemptedThread(ctx, ch, payload.SourceChatID, payload.SourceMessageID, sinceTS); preempted {
+		if hasTask && task.ID != "" && !guard.IsTerminalStage2TaskStatus(task.Status) {
+			_, _ = e.store.UpdateTask(ctx, task.ID, store.TaskPatch{Status: store.TaskStatusClosed})
+			e.maybeAutoCurateAsyncTask(ctx, taskID, externalID, agentName, subject, payload)
+		}
+		durationMS := time.Since(start).Milliseconds()
+		e.recordAudit(ctx, actor, "event.auto_reply_skipped_owner_replied", agentName, "ok", fmt.Sprintf("task=%s thread=%s", guard.NonEmpty(taskID, externalID), payload.SourceChatID), durationMS)
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              "skipped_owner_replied",
+			Reply:               "",
+			SuppressSourceReply: true,
+			DurationMS:          durationMS,
+		}, true
+	}
+
+	idemKey := fmt.Sprintf("async_auto_reply:%s:%s", guard.NonEmpty(taskID, externalID), guard.NonEmpty(rec.Hash, ev.ID))
+	sendMeta := map[string]string{
+		sdk.MetaKeyIdempotencyKey: idemKey,
+	}
+	if strings.TrimSpace(payload.SourceMessageID) != "" {
+		sendMeta[sdk.MetaKeyReplyTo] = strings.TrimSpace(payload.SourceMessageID)
+	}
+	if strings.TrimSpace(payload.SourceKind) != "" {
+		sendMeta[sdk.MetaKeyChatType] = sdk.ChatTypeGroup
+	}
+
+	sendCtx := e.AttachSubprocessContext(ctx, ev)
+	var sendErr error
+	if e.outbox != nil {
+		effPayload := map[string]string{
+			"channel":     ch.Name(),
+			"thread_id":   payload.SourceChatID,
+			"task_id":     taskID,
+			"external_id": externalID,
+			"agent":       agentName,
+		}
+		_, sendErr = e.outbox.RunWithOptions(sendCtx, "channel.async_auto_reply", idemKey, effPayload, execrt.EffectRunOptions{MaxAttempts: 1}, func(runCtx context.Context) (string, error) {
+			if cErr := ch.Send(runCtx, payload.SourceChatID, payload.DraftReply, sendMeta); cErr != nil {
+				return "", cErr
+			}
+			return `{"sent":true}`, nil
+		})
+	} else {
+		sendErr = ch.Send(sendCtx, payload.SourceChatID, payload.DraftReply, sendMeta)
+	}
+	if sendErr != nil {
+		logger.Warn(ctx, "async auto_reply delivery failed; falling back to draft_reply approval",
+			zap.String("agent", agentName),
+			zap.String("task_id", taskID),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
+		return HandleResult{}, false
+	}
+
+	if hasTask && task.ID != "" && !guard.IsTerminalStage2TaskStatus(task.Status) {
+		_, _ = e.store.UpdateTask(ctx, task.ID, store.TaskPatch{Status: store.TaskStatusClosed})
+		e.maybeAutoCurateAsyncTask(ctx, taskID, externalID, agentName, subject, payload)
+	}
+
+	if dm := strings.TrimSpace(dmThread); dm != "" && dm != payload.SourceChatID {
+		notice := fmt.Sprintf("Auto-replied to %s for %s (%s):\n%s", payload.SourceChatID, guard.NonEmpty(externalID, taskID), agentName, guard.TruncateRunes(payload.DraftReply, 600))
+		if dmErr := ch.Send(sendCtx, dm, notice, map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect}); dmErr != nil {
+			logger.Warn(ctx, "failed sending async auto_reply owner notice (non-fatal)", zap.String("error", logger.RedactSecrets(dmErr.Error())))
+		}
+	}
+
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(
+		ctx,
+		guard.NonEmpty(ev.ActorID, "tracker_watcher"),
+		"tracker.auto_replied",
+		guard.NonEmpty(taskID, externalID),
+		"ok",
+		fmt.Sprintf("agent=%s thread=%s", agentName, payload.SourceChatID),
+		durationMS,
+	)
+	return HandleResult{
+		RequestID:           ev.RequestID,
+		Status:              "auto_replied",
+		Reply:               payload.DraftReply,
+		SuppressSourceReply: true,
+		DurationMS:          durationMS,
+	}, true
+}
+
+func (e *Engine) maybeAutoCurateAsyncTask(ctx context.Context, taskID, externalID, agentName, subject string, payload ApprovalPayload) {
+	cfg := e.currentConfig()
+	if cfg == nil || !cfg.Knowledge.Enabled || !cfg.Knowledge.AutoCurateOnClose {
+		return
+	}
+	proposer := e.getKBDraftProposer()
+	if proposer == nil {
+		return
+	}
+	title := guard.TruncateRunes(guard.NonEmpty(subject, guard.NonEmpty(externalID, taskID)), 80)
+	if title == "" {
+		return
+	}
+	var body strings.Builder
+	body.WriteString("## Summary\n\n")
+	body.WriteString(strings.TrimSpace(payload.DraftReply))
+	if strings.TrimSpace(payload.OriginalText) != "" {
+		body.WriteString("\n\n## Trigger Context\n\n")
+		body.WriteString(guard.TruncateRunes(strings.TrimSpace(payload.OriginalText), 600))
+	}
+	if strings.TrimSpace(payload.SourceURL) != "" {
+		body.WriteString("\n\n## Reference\n\n")
+		body.WriteString(strings.TrimSpace(payload.SourceURL))
+	}
+	tags := []string{"auto-curated"}
+	if strings.TrimSpace(agentName) != "" {
+		tags = append(tags, strings.TrimSpace(agentName))
+	}
+	if _, err := proposer.ProposeDraft(ctx, KBDraftProposeRequest{
+		Title:        title,
+		MarkdownBody: body.String(),
+		CreatedBy:    "auto_curate_on_close",
+		Tags:         tags,
+	}); err != nil {
+		logger.Warn(ctx, "auto_curate_on_close draft proposal failed (fail-open)",
+			zap.String("task_id", taskID),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+	}
 }
 
 // AppendTaskFollowup appends fenced follow-up context to an externally orchestrated task via sdk.SessionOrchestrator.

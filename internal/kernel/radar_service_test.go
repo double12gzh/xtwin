@@ -373,3 +373,53 @@ func TestRadarServiceStandaloneEvaluateTaskSLAAlerts(t *testing.T) {
 		t.Fatalf("expected cooldown to skip duplicate 8m alert, got res=%+v err=%v", dupRes, err)
 	}
 }
+
+func TestShouldAutoReplyAsyncCompletionPolicyMatrix(t *testing.T) {
+	autoTrue := true
+	autoFalse := false
+	cfg := &config.Config{
+		Gate: config.GateConfig{
+			OwnerIDs:        []string{"owner-1"},
+			OwnerDMThreadID: "dm:owner-1",
+		},
+		Agents: map[string]config.AgentConfig{
+			"auto-agent":   {AutoReply: &autoTrue},
+			"manual-agent": {AutoReply: &autoFalse},
+			"unset-agent":  {},
+		},
+	}
+	svc := NewRadarService(RadarServiceDeps{
+		Cfg:    cfg,
+		Router: intake.NewRouter(cfg),
+	})
+
+	gateAutoLowRisk := store.GateState{Mode: config.GateAutoLowRisk, RadarMode: store.RadarModeDMDraft}
+	gateAllManual := store.GateState{Mode: config.GateAllManual, RadarMode: store.RadarModeDMDraft}
+	gatePaused := store.GateState{Mode: config.GateAutoLowRisk, RadarMode: store.RadarModeDMDraft, Paused: true}
+	gateRadarAuto := store.GateState{Mode: config.GateAutoLowRisk, RadarMode: store.RadarModeAutoLowRisk}
+
+	if !svc.ShouldAutoReplyAsyncCompletion("auto-agent", gateAutoLowRisk, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected explicit auto_reply=true under AUTO_LOW_RISK to allow async auto-reply")
+	}
+	if svc.ShouldAutoReplyAsyncCompletion("manual-agent", gateRadarAuto, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected explicit auto_reply=false to hold even under radar AUTO_LOW_RISK")
+	}
+	if svc.ShouldAutoReplyAsyncCompletion("unset-agent", gateAutoLowRisk, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected unset auto_reply under DM_DRAFT to hold as draft_reply")
+	}
+	if !svc.ShouldAutoReplyAsyncCompletion("unset-agent", gateRadarAuto, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected unset auto_reply under radar AUTO_LOW_RISK to allow async auto-reply")
+	}
+	if svc.ShouldAutoReplyAsyncCompletion("auto-agent", gateAllManual, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected ALL_MANUAL gate to block async auto-reply")
+	}
+	if svc.ShouldAutoReplyAsyncCompletion("auto-agent", gatePaused, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected paused gate to block async auto-reply")
+	}
+	if svc.ShouldAutoReplyAsyncCompletion("auto-agent", gateAutoLowRisk, "cid_grp", sdk.SourceKindIMGroup, guard.IntentDecision) {
+		t.Fatal("expected decision intent to block async auto-reply")
+	}
+	if svc.ShouldAutoReplyAsyncCompletion("auto-agent", gateAutoLowRisk, "dm:owner-1", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected DM thread not to auto-reply")
+	}
+}

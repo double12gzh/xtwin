@@ -37,11 +37,14 @@ type recordedSync struct {
 }
 
 type asyncInteractiveChannel struct {
-	mu      sync.Mutex
-	name    string
-	sends   []recordedSend
-	cards   []recordedCard
-	updates []sdk.ActionOutcome
+	mu             sync.Mutex
+	name           string
+	sends          []recordedSend
+	cards          []recordedCard
+	updates        []sdk.ActionOutcome
+	ownerPreempted bool
+	preemptedActor string
+	failGroupSends bool
 }
 
 func (c *asyncInteractiveChannel) Name() string { return c.name }
@@ -53,8 +56,17 @@ func (c *asyncInteractiveChannel) Health(_ context.Context) sdk.HealthReport {
 func (c *asyncInteractiveChannel) Send(_ context.Context, threadID, text string, meta map[string]string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failGroupSends && !strings.HasPrefix(threadID, "dm:") {
+		return errors.New("simulated group send failure")
+	}
 	c.sends = append(c.sends, recordedSend{threadID: threadID, text: text, meta: meta})
 	return nil
+}
+
+func (c *asyncInteractiveChannel) HasActorActivitySince(_ context.Context, _ string, _ string, _ time.Time, _ []string) (bool, string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ownerPreempted, c.preemptedActor, nil
 }
 
 func (c *asyncInteractiveChannel) SendApprovalCard(_ context.Context, threadID string, card sdk.ApprovalCard) (string, error) {
@@ -829,5 +841,166 @@ func TestIngestTrackerRecordResolvesCanonicalAgentKey(t *testing.T) {
 	})
 	if err != nil || outB.Status != "sent" {
 		t.Fatalf("HandleAction B failed past VerifyPreSendMandate: %+v err=%v", outB, err)
+	}
+}
+
+type asyncTestProposer struct {
+	mu    sync.Mutex
+	calls []kernel.KBDraftProposeRequest
+}
+
+func (p *asyncTestProposer) ProposeDraft(_ context.Context, req kernel.KBDraftProposeRequest) (kernel.KBDraftProposeResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, req)
+	return kernel.KBDraftProposeResult{DraftID: "DFT-1", Status: "pending_review"}, nil
+}
+
+func TestAsyncCompletionAutoReplyPreemptionAndCloseCuration(t *testing.T) {
+	ctx := context.Background()
+	eng, st, cfg, backend, ch := newAsyncTestSetup(t)
+
+	autoTrue := true
+	triageCfg := cfg.Agents["triage"]
+	triageCfg.AutoReply = &autoTrue
+	cfg.Agents["triage"] = triageCfg
+	cfg.Knowledge.Enabled = true
+	cfg.Knowledge.AutoCurateOnClose = true
+	if _, rErr := eng.ReloadPolicy(ctx, cfg, "test-auto-reply"); rErr != nil {
+		t.Fatalf("ReloadPolicy failed: %v", rErr)
+	}
+
+	proposer := &asyncTestProposer{}
+	eng.SetKBDraftProposer(proposer)
+
+	// 1. Dispatch inbound group event -> AsyncPending.
+	disp1, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:        "evt-auto-1",
+		Channel:   "dingtalk",
+		ActorID:   "colleague-1",
+		ThreadID:  "cid_group_auto",
+		Kind:      "message",
+		Text:      "/triage checkout 502",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-auto-1",
+		},
+	})
+	if err != nil || disp1.Dispatch == nil {
+		t.Fatalf("dispatch 1 failed: %+v err=%v", disp1, err)
+	}
+	taskID1 := disp1.Dispatch.Metadata[sdk.MetaKeyTaskID]
+
+	// 2. Async completion with auto_reply=true -> replies directly to source group, notifies owner DM, closes task, proposes KB draft.
+	ing1, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-auto-1",
+		TaskID:     taskID1,
+		ExternalID: disp1.Dispatch.ExternalID,
+		Title:      "Checkout 502 root cause",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Upstream pool saturated; scaled pool size.",
+			AgentName:  "triage",
+		},
+		Hash: "h-auto-1",
+	})
+	if err != nil || ing1.Status != "auto_replied" || ing1.Approval != nil {
+		t.Fatalf("expected auto_replied without approval, got %+v err=%v", ing1, err)
+	}
+	sends := ch.snapshotSends()
+	if len(sends) != 2 || sends[0].threadID != "cid_group_auto" || sends[0].meta[sdk.MetaKeyReplyTo] != "msg-auto-1" || sends[0].meta[sdk.MetaKeyIdempotencyKey] == "" {
+		t.Fatalf("expected group quote-reply + owner DM notice, got %+v", sends)
+	}
+	if sends[1].threadID != "dm:owner-1" {
+		t.Fatalf("expected owner DM notice second, got %+v", sends[1])
+	}
+	if gotTask, _ := st.GetTask(ctx, taskID1); gotTask.Status != store.TaskStatusClosed {
+		t.Fatalf("expected task closed after async auto_reply, got %q", gotTask.Status)
+	}
+	proposer.mu.Lock()
+	if len(proposer.calls) != 1 || proposer.calls[0].CreatedBy != "auto_curate_on_close" {
+		proposer.mu.Unlock()
+		t.Fatalf("expected 1 auto_curate_on_close proposal, got %+v", proposer.calls)
+	}
+	proposer.mu.Unlock()
+
+	// 3. Owner already replied in group -> completion is silently skipped without sending to group or creating approval.
+	disp2, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:        "evt-auto-2",
+		Channel:   "dingtalk",
+		ActorID:   "colleague-2",
+		ThreadID:  "cid_group_preempt",
+		Kind:      "message",
+		Text:      "/triage queue lag",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-auto-2",
+		},
+	})
+	if err != nil || disp2.Dispatch == nil {
+		t.Fatalf("dispatch 2 failed: %+v err=%v", disp2, err)
+	}
+	ch.mu.Lock()
+	ch.ownerPreempted = true
+	ch.preemptedActor = "owner-1"
+	ch.mu.Unlock()
+
+	ing2, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-auto-2",
+		TaskID:     disp2.Dispatch.Metadata[sdk.MetaKeyTaskID],
+		ExternalID: disp2.Dispatch.ExternalID,
+		Title:      "Queue lag resolved",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Lag cleared.",
+			AgentName:  "triage",
+		},
+		Hash: "h-auto-2",
+	})
+	if err != nil || ing2.Status != "skipped_owner_replied" || ing2.Approval != nil {
+		t.Fatalf("expected skipped_owner_replied, got %+v err=%v", ing2, err)
+	}
+	if len(ch.snapshotSends()) != 2 {
+		t.Fatalf("expected no additional sends when owner preempted, got %d", len(ch.snapshotSends()))
+	}
+
+	// 4. Send failure falls back cleanly to draft_reply approval card (fail-safe).
+	disp3, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:        "evt-auto-3",
+		Channel:   "dingtalk",
+		ActorID:   "colleague-3",
+		ThreadID:  "cid_group_fallback",
+		Kind:      "message",
+		Text:      "/triage cache miss",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeGroup,
+			sdk.MetaKeyMessageID: "msg-auto-3",
+		},
+	})
+	if err != nil || disp3.Dispatch == nil {
+		t.Fatalf("dispatch 3 failed: %+v err=%v", disp3, err)
+	}
+	ch.mu.Lock()
+	ch.ownerPreempted = false
+	ch.failGroupSends = true
+	ch.mu.Unlock()
+
+	ing3, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-auto-3",
+		TaskID:     disp3.Dispatch.Metadata[sdk.MetaKeyTaskID],
+		ExternalID: disp3.Dispatch.ExternalID,
+		Title:      "Cache miss summary",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			DraftReply: "Cache warmed.",
+			AgentName:  "triage",
+		},
+		Hash: "h-auto-3",
+	})
+	if err != nil || ing3.Approval == nil || ing3.Status != "pending_approval" {
+		t.Fatalf("expected fallback to pending_approval on group send failure, got %+v err=%v", ing3, err)
 	}
 }

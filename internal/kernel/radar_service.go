@@ -280,6 +280,84 @@ func (r *RadarService) ShouldSkipRadarGroupProgress(ctx context.Context, ev sdk.
 	return r.ShouldInterceptIntoDMDraft(ev, route, gs, ev.Metadata)
 }
 
+// HasOwnerPreemptedThread checks whether any configured owner has already replied or reacted
+// in the target group thread since `since`, allowing auto-reply paths to stay silent.
+func (r *RadarService) HasOwnerPreemptedThread(
+	ctx context.Context,
+	ch sdk.Channel,
+	threadID, sourceMsgID string,
+	since time.Time,
+) (bool, string) {
+	if r == nil || ch == nil {
+		return false, ""
+	}
+	tid := strings.TrimSpace(threadID)
+	if tid == "" || strings.HasPrefix(tid, "dm:") {
+		return false, ""
+	}
+	cfg := r.currentConfig()
+	if cfg == nil || len(cfg.Gate.OwnerIDs) == 0 {
+		return false, ""
+	}
+	reader, ok := ch.(sdk.ThreadActivityReader)
+	if !ok {
+		return false, ""
+	}
+	if since.IsZero() {
+		since = time.Now().UTC().Add(-15 * time.Minute)
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	active, actor, err := reader.HasActorActivitySince(qCtx, tid, strings.TrimSpace(sourceMsgID), since, cfg.Gate.OwnerIDs)
+	if err != nil {
+		logger.Warn(ctx, "pre-send owner activity check failed (fail-open)",
+			zap.String("channel", ch.Name()),
+			zap.String("thread_id", tid),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+		return false, ""
+	}
+	return active, strings.TrimSpace(actor)
+}
+
+// ShouldAutoReplyAsyncCompletion determines whether an async tracker completion should auto-reply
+// directly to the originating group thread rather than holding as an owner DM draft_reply approval.
+func (r *RadarService) ShouldAutoReplyAsyncCompletion(
+	agentName string,
+	gate store.GateState,
+	sourceChatID, sourceKind, intent string,
+) bool {
+	if r == nil || gate.Paused {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(gate.Mode), config.GateAllManual) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(intent), guard.IntentDecision) {
+		return false
+	}
+	tid := strings.TrimSpace(sourceChatID)
+	if tid == "" || strings.HasPrefix(tid, "dm:") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(sourceKind), sdk.ChatTypeDirect) {
+		return false
+	}
+	if cfg := r.currentConfig(); cfg != nil {
+		ownerDM := strings.TrimSpace(cfg.Gate.OwnerDMThreadID)
+		if ownerDM != "" && (tid == ownerDM || tid == strings.TrimPrefix(ownerDM, "dm:")) {
+			return false
+		}
+	}
+	if r.deps.Router != nil {
+		if allowed, explicit := r.deps.Router.AgentAutoReplyPolicy(agentName); explicit {
+			return allowed
+		}
+	}
+	radarMode := strings.ToUpper(strings.TrimSpace(guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)))
+	return radarMode == store.RadarModeAutoLowRisk
+}
+
 // InterceptRadarDMDraft queues a pending draft_reply approval, delivers its owner DM card,
 // records an audit entry, and suppresses any reply in the source thread.
 func (r *RadarService) InterceptRadarDMDraft(
