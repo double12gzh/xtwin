@@ -212,6 +212,8 @@ func (a *app) newKBLintCmd() *cobra.Command {
 				knowledge.WithLintVaults(selected...),
 				knowledge.WithLintStaleDays(staleDays),
 				knowledge.WithLintCodeRoots(deps.cfg.CodeRoots()...),
+				knowledge.WithLintCodeDriftSeverity(deps.cfg.Knowledge.Lint.EffectiveCodeDriftSeverity()),
+				knowledge.WithLintIgnoreCodePrefixes(deps.cfg.Knowledge.Lint.IgnoreCodePrefixes...),
 			}
 			var remoteInvWarnings []string
 			if remoteDrift && len(deps.cfg.RemoteNodes) > 0 {

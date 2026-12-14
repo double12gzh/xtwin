@@ -1,6 +1,9 @@
 package config
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Knowledge vault mode and Git write strategy constants.
 const (
@@ -53,6 +56,33 @@ func (e EmbeddingConfig) TimeoutDuration() time.Duration {
 	return ParseDurationOr(e.Timeout, 5*time.Second)
 }
 
+const (
+	// KnowledgeLintSeverityWarning treats KB code_drift findings as doctor warnings (default).
+	KnowledgeLintSeverityWarning = "warning"
+	// KnowledgeLintSeverityInfo retains KB code_drift metrics without raising doctor warnings.
+	KnowledgeLintSeverityInfo = "info"
+	// KnowledgeLintSeverityOff disables KB code_drift checks.
+	KnowledgeLintSeverityOff = "off"
+)
+
+// KnowledgeLintConfig controls how `xtwin kb lint` and `xtwin doctor` classify lint findings.
+type KnowledgeLintConfig struct {
+	CodeDriftSeverity  string   `json:"code_drift_severity,omitempty" yaml:"code_drift_severity,omitempty"` // warning | info | off
+	IgnoreCodePrefixes []string `json:"ignore_code_prefixes,omitempty" yaml:"ignore_code_prefixes,omitempty"`
+}
+
+// EffectiveCodeDriftSeverity returns normalized code_drift_severity ("warning", "info", or "off").
+func (l KnowledgeLintConfig) EffectiveCodeDriftSeverity() string {
+	switch strings.ToLower(strings.TrimSpace(l.CodeDriftSeverity)) {
+	case KnowledgeLintSeverityInfo:
+		return KnowledgeLintSeverityInfo
+	case KnowledgeLintSeverityOff, "disabled", "none":
+		return KnowledgeLintSeverityOff
+	default:
+		return KnowledgeLintSeverityWarning
+	}
+}
+
 // KnowledgeConfig configures the built-in zero-middleware knowledge engine and memory flywheel.
 type KnowledgeConfig struct {
 	Enabled           bool                  `json:"enabled" yaml:"enabled"`
@@ -60,4 +90,5 @@ type KnowledgeConfig struct {
 	Vaults            []VaultConfig         `json:"vaults,omitempty" yaml:"vaults,omitempty"`
 	Inject            KnowledgeInjectConfig `json:"inject,omitempty" yaml:"inject,omitempty"`
 	Embedding         EmbeddingConfig       `json:"embedding,omitempty" yaml:"embedding,omitempty"`
+	Lint              KnowledgeLintConfig   `json:"lint,omitempty" yaml:"lint,omitempty"`
 }

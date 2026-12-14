@@ -705,3 +705,74 @@ func TestLintScansAndResolvesDotMarkdownNotes(t *testing.T) {
 		t.Fatalf("unexpected lint issue: %#v", report.Issues[0])
 	}
 }
+
+func TestLintCodeDriftSeverityAndIgnorePrefixes(t *testing.T) {
+	ctx := context.Background()
+	vaultDir := filepath.Join(t.TempDir(), "vault")
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(vaultDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "real.go"), []byte("package pkg\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noteContent := "---\ntitle: Drift Check\nstatus: published\n---\nMissing `scripts/old.go` and `src/missing.go`, existing `pkg/real.go`.\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "drift.md"), []byte(noteContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vault, err := NewLocalVault(config.VaultConfig{
+		ID:       "default",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default / warning severity with prefix exclusion.
+	repWarn, err := NewLinter(
+		nil,
+		WithLintVaults(vault),
+		WithLintCodeRoots(repoDir),
+		WithLintIgnoreCodePrefixes("scripts/"),
+	).Run(ctx, "default")
+	if err != nil {
+		t.Fatalf("warning lint failed: %v", err)
+	}
+	if repWarn.Summary.CodeDrift != 1 || repWarn.Issues[0].Target != "src/missing.go" || repWarn.Issues[0].Severity != LintSeverityWarning {
+		t.Fatalf("unexpected warning report: %#v", repWarn)
+	}
+
+	// Info severity preserves count and marks Severity=info.
+	repInfo, err := NewLinter(
+		nil,
+		WithLintVaults(vault),
+		WithLintCodeRoots(repoDir),
+		WithLintCodeDriftSeverity("info"),
+		WithLintIgnoreCodePrefixes("scripts/"),
+	).Run(ctx, "default")
+	if err != nil {
+		t.Fatalf("info lint failed: %v", err)
+	}
+	if repInfo.Summary.CodeDrift != 1 || len(repInfo.Issues) != 1 || repInfo.Issues[0].Severity != LintSeverityInfo {
+		t.Fatalf("unexpected info report: %#v", repInfo)
+	}
+
+	// Off disables code_drift scanning completely.
+	repOff, err := NewLinter(
+		nil,
+		WithLintVaults(vault),
+		WithLintCodeRoots(repoDir),
+		WithLintCodeDriftSeverity("off"),
+	).Run(ctx, "default")
+	if err != nil {
+		t.Fatalf("off lint failed: %v", err)
+	}
+	if repOff.Summary.CodeDrift != 0 || repOff.IssueCount != 0 {
+		t.Fatalf("expected 0 code_drift issues when off, got %#v", repOff)
+	}
+}

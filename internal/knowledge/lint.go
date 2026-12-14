@@ -31,6 +31,8 @@ const (
 const (
 	LintSeverityError   = "error"
 	LintSeverityWarning = "warning"
+	LintSeverityInfo    = "info"
+	LintSeverityOff     = "off"
 )
 
 // Default knowledge lint thresholds and bounds.
@@ -175,16 +177,44 @@ func WithLintRemoteFiles(filesByProject map[string][]string) LintOption {
 	}
 }
 
+// WithLintCodeDriftSeverity sets severity ("warning", "info", or "off") for code_drift findings.
+func WithLintCodeDriftSeverity(severity string) LintOption {
+	return func(l *Linter) {
+		switch strings.ToLower(strings.TrimSpace(severity)) {
+		case LintSeverityInfo:
+			l.codeDriftSeverity = LintSeverityInfo
+		case LintSeverityOff, "disabled", "none":
+			l.codeDriftSeverity = LintSeverityOff
+		default:
+			l.codeDriftSeverity = LintSeverityWarning
+		}
+	}
+}
+
+// WithLintIgnoreCodePrefixes configures relative code-path prefixes ignored by code_drift checks.
+func WithLintIgnoreCodePrefixes(prefixes ...string) LintOption {
+	return func(l *Linter) {
+		for _, raw := range prefixes {
+			norm := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./")
+			if norm != "" {
+				l.ignoreCodePrefixes = append(l.ignoreCodePrefixes, norm)
+			}
+		}
+	}
+}
+
 // Linter inspects Markdown knowledge vaults for broken wikilinks, invalid YAML frontmatter,
 // expired valid_until notes, code-reference drift, and zero-hit zombie notes.
 type Linter struct {
-	store           store.KnowledgeStore
-	vaults          map[string]VaultProvider
-	vaultOrder      []string
-	codeRoots       []string
-	remoteFiles     map[string]struct{}
-	nowFn           func() time.Time
-	zombieThreshold time.Duration
+	store              store.KnowledgeStore
+	vaults             map[string]VaultProvider
+	vaultOrder         []string
+	codeRoots          []string
+	remoteFiles        map[string]struct{}
+	codeDriftSeverity  string
+	ignoreCodePrefixes []string
+	nowFn              func() time.Time
+	zombieThreshold    time.Duration
 }
 
 // NewLinter constructs a Linter with an optional telemetry store and functional options.
@@ -193,10 +223,11 @@ func NewLinter(st store.KnowledgeStore, opts ...LintOption) *Linter {
 		st = nil
 	}
 	l := &Linter{
-		store:           st,
-		vaults:          make(map[string]VaultProvider),
-		nowFn:           func() time.Time { return time.Now().UTC() },
-		zombieThreshold: DefaultZombieThreshold,
+		store:             st,
+		vaults:            make(map[string]VaultProvider),
+		codeDriftSeverity: LintSeverityWarning,
+		nowFn:             func() time.Time { return time.Now().UTC() },
+		zombieThreshold:   DefaultZombieThreshold,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -351,15 +382,23 @@ func (l *Linter) lintVault(ctx context.Context, vault VaultProvider, now time.Ti
 				})
 				summary.ExpiredNotes++
 			}
-			if (len(l.codeRoots) > 0 || len(l.remoteFiles) > 0) &&
+			if l.codeDriftSeverity != LintSeverityOff &&
+				(len(l.codeRoots) > 0 || len(l.remoteFiles) > 0) &&
 				!IsCatalogIndexPath(vf.RelPath) &&
 				doc.Frontmatter.Status != store.KBStatusArchived &&
 				doc.Frontmatter.Status != store.KBStatusSuperseded {
 				codeRefs := ExtractDocumentCodeRefs(doc)
+				sev := LintSeverityWarning
+				if l.codeDriftSeverity == LintSeverityInfo {
+					sev = LintSeverityInfo
+				}
 				for _, missingRef := range findMissingCodeRefsWithRemote(codeRefs, l.codeRoots, l.remoteFiles) {
+					if hasAnyCodePrefix(missingRef, l.ignoreCodePrefixes) {
+						continue
+					}
 					issues = append(issues, LintIssue{
 						Kind:     LintIssueCodeDrift,
-						Severity: LintSeverityWarning,
+						Severity: sev,
 						VaultID:  vault.ID(),
 						RelPath:  vf.RelPath,
 						Target:   missingRef,
@@ -760,6 +799,15 @@ func codeRefExistsUnderRoot(absRoot, cleanRef string) bool {
 	}
 	_, statErr := os.Stat(target)
 	return statErr == nil
+}
+
+func hasAnyCodePrefix(ref string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(ref, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortLintIssues(issues []LintIssue) {

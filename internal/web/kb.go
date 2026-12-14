@@ -210,11 +210,14 @@ func (s *Server) handleKBLint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	curCfg := s.currentConfig()
 	linter := knowledge.NewLinter(
 		s.opts.Store,
 		knowledge.WithLintVaults(selected...),
 		knowledge.WithLintStaleDays(staleDays),
-		knowledge.WithLintCodeRoots(s.currentConfig().CodeRoots()...),
+		knowledge.WithLintCodeRoots(curCfg.CodeRoots()...),
+		knowledge.WithLintCodeDriftSeverity(curCfg.Knowledge.Lint.EffectiveCodeDriftSeverity()),
+		knowledge.WithLintIgnoreCodePrefixes(curCfg.Knowledge.Lint.IgnoreCodePrefixes...),
 	)
 	report, err := linter.Run(ctx, vaultID)
 	if err != nil {

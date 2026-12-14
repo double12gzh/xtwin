@@ -264,6 +264,8 @@ func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.Health
 			st,
 			knowledge.WithLintVaults(healthyVaults...),
 			knowledge.WithLintCodeRoots(cfg.CodeRoots()...),
+			knowledge.WithLintCodeDriftSeverity(cfg.Knowledge.Lint.EffectiveCodeDriftSeverity()),
+			knowledge.WithLintIgnoreCodePrefixes(cfg.Knowledge.Lint.IgnoreCodePrefixes...),
 		).Run(ctx, "")
 		if lintErr != nil {
 			return sdk.HealthReport{
@@ -273,6 +275,13 @@ func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.Health
 				Detail:     fmt.Sprintf("knowledge linter failed: %s", logger.RedactSecrets(lintErr.Error())),
 				ActionHint: kbLintHint,
 			}
+		}
+	}
+
+	actionableIssues := 0
+	for _, iss := range report.Issues {
+		if iss.Severity != knowledge.LintSeverityInfo {
+			actionableIssues++
 		}
 	}
 
@@ -300,7 +309,7 @@ func checkKBHealth(ctx context.Context, cfg *config.Config, st Store) sdk.Health
 		detail = fmt.Sprintf("%s; drafts_err=%s", detail, logger.RedactSecrets(draftErr.Error()))
 	}
 
-	if report.IssueCount > 0 || len(vaultWarnings) > 0 || draftErr != nil {
+	if actionableIssues > 0 || len(vaultWarnings) > 0 || draftErr != nil {
 		return sdk.HealthReport{
 			Name:       doctorCheckKBHealth,
 			Kind:       doctorKindKnowledge,

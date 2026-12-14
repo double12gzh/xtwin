@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -157,6 +158,9 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 				State:  sdk.HealthHealthy,
 				Detail: fmt.Sprintf("%s (gate=%s, paused=%v)", st.BackendInfo(), gs.Mode, gs.Paused),
 			})
+			if driftRep, hasDrift := checkGateStateDrift(cfg, gs); hasDrift {
+				checks = append(checks, driftRep)
+			}
 		} else {
 			checks = append(checks, sdk.HealthReport{
 				Name:       storeCheckName,
@@ -290,6 +294,11 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 
 	// 8. Optional read-only Pi/OMP runtime model fallback & telemetry check.
 	checks = append(checks, checkModelRuntimeHealth(cfg))
+
+	// 9. Unresolved ${ENV_VAR} placeholders or empty expanded match_threads entries.
+	if envRep, hasEnvWarn := checkUnresolvedEnvPlaceholders(cfg); hasEnvWarn {
+		checks = append(checks, envRep)
+	}
 
 	overall := aggregateState(checks)
 	exitCode := ClassifyExitCode(checks, uncertainEffectsCount, deadLetterDeferredCount)
@@ -722,4 +731,99 @@ func checkDeferredQueueWithDeadLetters(ctx context.Context, cfg *config.Config, 
 		Detail:     detail,
 		ActionHint: "inspect via 'xtwin deferred list' and replay via 'xtwin deferred replay'",
 	}, len(deadLetters)
+}
+
+var unresolvedEnvPlaceholderRe = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+func checkGateStateDrift(cfg *config.Config, gs store.GateState) (sdk.HealthReport, bool) {
+	if cfg == nil {
+		return sdk.HealthReport{}, false
+	}
+	var (
+		diffs []string
+		hints []string
+	)
+	cfgExec := strings.TrimSpace(cfg.Executor.Type)
+	storeExec := strings.TrimSpace(gs.ExecutorType)
+	if cfgExec != "" && storeExec != "" && !strings.EqualFold(cfgExec, storeExec) {
+		diffs = append(diffs, fmt.Sprintf("executor_type mismatch (config=%q, store=%q)", cfgExec, storeExec))
+		hints = append(hints, fmt.Sprintf("xtwin gate executor %s", cfgExec))
+	}
+	cfgMode := strings.TrimSpace(cfg.Gate.Mode)
+	storeMode := strings.TrimSpace(gs.Mode)
+	if strings.EqualFold(strings.TrimSpace(gs.UpdatedBy), "init") &&
+		cfgMode != "" && storeMode != "" && !strings.EqualFold(cfgMode, storeMode) {
+		diffs = append(diffs, fmt.Sprintf("gate_mode mismatch with initial store state (config=%q, store=%q, updated_by=init)", cfgMode, storeMode))
+		hints = append(hints, fmt.Sprintf("xtwin gate mode %s", cfgMode))
+	}
+	if len(diffs) == 0 {
+		return sdk.HealthReport{}, false
+	}
+	return sdk.HealthReport{
+		Name:       "gate_state_drift",
+		Kind:       "store",
+		State:      sdk.HealthWarning,
+		Detail:     strings.Join(diffs, "; "),
+		ActionHint: fmt.Sprintf("align persisted gate_state with config.yaml via: %s", strings.Join(hints, " && ")),
+	}, true
+}
+
+func checkUnresolvedEnvPlaceholders(cfg *config.Config) (sdk.HealthReport, bool) {
+	if cfg == nil {
+		return sdk.HealthReport{}, false
+	}
+	var findings []string
+	inspectField := func(field, raw string) {
+		matches := unresolvedEnvPlaceholderRe.FindAllString(raw, -1)
+		if len(matches) == 0 {
+			return
+		}
+		findings = append(findings, fmt.Sprintf("%s (%s)", field, strings.Join(matches, ",")))
+	}
+
+	inspectField("gate.owner_dm_thread_id", cfg.Gate.OwnerDMThreadID)
+	inspectField("knowledge.embedding.base_url", cfg.Knowledge.Embedding.BaseURL)
+	if cfg.Channels.DingTalk != nil {
+		inspectField("channels.dingtalk.profile", cfg.Channels.DingTalk.Profile)
+		inspectField("channels.dingtalk.default_chat_id", cfg.Channels.DingTalk.DefaultChatID)
+		inspectField("channels.dingtalk.target_chat_id", cfg.Channels.DingTalk.TargetChatID)
+	}
+	if cfg.Channels.Feishu != nil {
+		inspectField("channels.feishu.default_chat_id", cfg.Channels.Feishu.DefaultChatID)
+	}
+
+	nodeNames := make([]string, 0, len(cfg.RemoteNodes))
+	for name := range cfg.RemoteNodes {
+		nodeNames = append(nodeNames, name)
+	}
+	sort.Strings(nodeNames)
+	for _, name := range nodeNames {
+		inspectField("remote_nodes."+name+".host", cfg.RemoteNodes[name].Host)
+	}
+
+	agentNames := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		agentNames = append(agentNames, name)
+	}
+	sort.Strings(agentNames)
+	for _, name := range agentNames {
+		for idx, th := range cfg.Agents[name].MatchThreads {
+			if strings.TrimSpace(th) == "" {
+				findings = append(findings, fmt.Sprintf("agents.%s.match_threads[%d] (empty)", name, idx))
+			} else {
+				inspectField(fmt.Sprintf("agents.%s.match_threads[%d]", name, idx), th)
+			}
+		}
+	}
+
+	if len(findings) == 0 {
+		return sdk.HealthReport{}, false
+	}
+	return sdk.HealthReport{
+		Name:       "unresolved_env_vars",
+		Kind:       "core",
+		State:      sdk.HealthWarning,
+		Detail:     fmt.Sprintf("%d config field(s) have unresolved env placeholders or empty entries: %s", len(findings), strings.Join(findings, "; ")),
+		ActionHint: "define missing variables in .env (or shell environment) and remove empty match_threads entries",
+	}, true
 }

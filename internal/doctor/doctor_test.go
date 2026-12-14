@@ -1111,3 +1111,119 @@ func TestCheckMacOSTCCCodeRootsReadability(t *testing.T) {
 		t.Fatalf("expected no macOS TCC warning on linux, got %#v", chk)
 	}
 }
+
+func TestDoctorKBCodeDriftInfoAndConfigDriftChecks(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	vaultDir := filepath.Join(ws, "vault")
+	repoDir := filepath.Join(ws, "repo")
+	for _, d := range []string{vaultDir, repoDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	note := "---\ntitle: Remote Service\nstatus: published\n---\nReferences `src/service/handler.go` and `scripts/excluded.py`.\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "remote.md"), []byte(note), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: ws,
+		ConfigPath:    filepath.Join(ws, "config.yaml"),
+		Workspace: config.WorkspaceConfig{
+			Name:         "test-drift",
+			TaskIDPrefix: "T",
+			DataDir:      filepath.Join(ws, "data"),
+			PluginsDir:   filepath.Join(ws, "plugins"),
+		},
+		Gate: config.GateConfig{
+			Mode:            config.GateAllManual,
+			OwnerDMThreadID: "${UNSET_OWNER_DM}",
+		},
+		Roles: config.RolesConfig{Default: "assistant"},
+		Agents: map[string]config.AgentConfig{
+			"assistant": {
+				Description:  "demo",
+				Executor:     "echo",
+				MatchThreads: []string{""},
+			},
+		},
+		Executor: config.ExecutorConfig{Type: "echo"},
+		Repos: map[string]config.RepoConfig{
+			"svc": {Path: repoDir},
+		},
+		RemoteNodes: map[string]config.RemoteNodeConfig{
+			"gpu": {Host: "${REMOTE_HOST}"},
+		},
+		Knowledge: config.KnowledgeConfig{
+			Enabled: true,
+			Vaults: []config.VaultConfig{
+				{ID: "default", Mode: config.VaultModeLocal, RootPath: vaultDir},
+			},
+			Lint: config.KnowledgeLintConfig{
+				CodeDriftSeverity:  "info",
+				IgnoreCodePrefixes: []string{"scripts/"},
+			},
+		},
+	}
+
+	// Store initialized with mismatched executor ("pi") and mismatched initial gate mode ("AUTO", updated_by="init").
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	v, err := knowledge.NewLocalVault(cfg.Knowledge.Vaults[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := knowledge.NewSyncer(st).SyncVault(ctx, v, false); err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum := Run(ctx, cfg, st, host)
+
+	// kb_health remains Healthy under code_drift_severity=info while still showing code_drift=1.
+	kbChk := findDoctorCheck(t, sum, "kb_health")
+	if kbChk.State != sdk.HealthHealthy || !strings.Contains(kbChk.Detail, "code_drift=1") {
+		t.Fatalf("expected healthy kb_health with code_drift=1 under info severity, got %#v", kbChk)
+	}
+
+	// gate_state_drift fires for both executor mismatch and init mode mismatch.
+	driftChk := findDoctorCheck(t, sum, "gate_state_drift")
+	if driftChk.State != sdk.HealthWarning ||
+		!strings.Contains(driftChk.Detail, "executor_type mismatch") ||
+		!strings.Contains(driftChk.Detail, "gate_mode mismatch") {
+		t.Fatalf("unexpected gate_state_drift check: %#v", driftChk)
+	}
+
+	// unresolved_env_vars flags unresolved ${...} and empty match_threads without leaking secrets.
+	envChk := findDoctorCheck(t, sum, "unresolved_env_vars")
+	if envChk.State != sdk.HealthWarning ||
+		!strings.Contains(envChk.Detail, "gate.owner_dm_thread_id") ||
+		!strings.Contains(envChk.Detail, "remote_nodes.gpu.host") ||
+		!strings.Contains(envChk.Detail, "agents.assistant.match_threads[0]") {
+		t.Fatalf("unexpected unresolved_env_vars check: %#v", envChk)
+	}
+
+	// Align executor_type and simulate an intentional runtime /mode switch (updated_by="operator") -> no gate_state_drift!
+	if _, err := st.SetExecutorType(ctx, "echo", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetGateMode(ctx, config.GateAuto, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	sumRuntimeMode := Run(ctx, cfg, st, host)
+	for _, c := range sumRuntimeMode.Checks {
+		if c.Name == "gate_state_drift" {
+			t.Fatalf("expected no gate_state_drift after intentional operator mode change, got %#v", c)
+		}
+	}
+}
