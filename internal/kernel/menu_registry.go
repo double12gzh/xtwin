@@ -60,9 +60,12 @@ const (
 	menuTargetGate            = "gate"
 	menuTargetRadar           = "radar"
 	menuTargetAgentMode       = "agent_mode"
+	menuTargetAgentAutoReply  = "agent_auto_reply"
 
-	menuAgentModeActive  = "active"
-	menuAgentModeObserve = config.AdmissionModeObserve
+	menuAgentModeActive   = "active"
+	menuAgentModeObserve  = config.AdmissionModeObserve
+	menuAutoReplyLabelON  = "ON"
+	menuAutoReplyLabelOFF = "OFF"
 )
 
 // StreamStatusChannel is an alias for sdk.StreamStatusChannel preserved for internal callers.

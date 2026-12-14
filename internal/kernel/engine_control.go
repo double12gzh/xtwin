@@ -99,6 +99,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		gate, reply, err = e.handleControlEngineSet(ctx, ev, route, start, replyPrefix)
 	case intake.ActionRadarSet:
 		gate, reply, err = e.handleControlRadarSet(ctx, ev, route, start, replyPrefix)
+	case intake.ActionAutoReplySet:
+		gate, reply, err = e.handleControlAutoReply(ctx, ev, route, start, replyPrefix)
 	case intake.ActionPause:
 		gate, reply, err = e.handleControlPauseResume(ctx, ev, start, replyPrefix, true)
 	case intake.ActionResume:
@@ -174,7 +176,7 @@ func (e *Engine) formatControlHelp(replyPrefix string) string {
 			"- `/menu` / `/help` — interactive control menu\n"+
 			"- `/status` | `/digest` | `/pause` | `/resume` | `/reset` | `/unsubscribe` | `/stop`\n"+
 			"- `/approve <APR-ID>` | `/reject <APR-ID>` | `/reply <APR-ID> <text>` | `/edit <APR-ID> <reply>`\n"+
-			"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/engine <name>`\n"+
+			"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/autoreply [agent] [on|off|reset|status]` | `/engine <name>`\n"+
 			"- `/remember <note>`%s",
 		replyPrefix,
 		strings.Replace(routes, " | agents: ", "\n- agents: ", 1),
@@ -231,6 +233,85 @@ func (e *Engine) handleControlRadarSet(ctx context.Context, ev sdk.Event, route 
 	e.recordAudit(ctx, ev.ActorID, "gate.set_radar", gate.RadarMode, "ok", reply, time.Since(start).Milliseconds())
 	e.NotifyPolicyChanged(ctx, "gate.set_radar")
 	return gate, reply, nil
+}
+
+func (e *Engine) handleControlAutoReply(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time, replyPrefix string) (store.GateState, string, error) {
+	var gate store.GateState
+	if e.store != nil {
+		gate, _ = e.store.GetGateState(ctx)
+	}
+	arg := strings.ToLower(strings.TrimSpace(route.Arg))
+	if arg == "" || arg == intake.ActionStatus {
+		return gate, e.formatAutoReplyStatus(ctx, replyPrefix, strings.TrimSpace(route.AgentName), gate), nil
+	}
+	ovStore, ok := e.store.(store.AgentRuntimeOverrideStore)
+	if !ok || store.IsNil(ovStore) {
+		return store.GateState{}, "", errcode.ErrConfigInvalid.WithMsg("agent runtime override store is unavailable")
+	}
+	canonicalName, _, found := e.resolveKnownAgent(route.AgentName)
+	if !found {
+		return store.GateState{}, "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown agent %q", route.AgentName))
+	}
+	rawVal := arg
+	if rawVal == "inherit" {
+		rawVal = ""
+	}
+	ov, err := ovStore.SetAgentAutoReplyOverride(ctx, canonicalName, rawVal, ev.ActorID)
+	if err != nil {
+		return store.GateState{}, "", err
+	}
+	if e.router != nil {
+		e.router.SetRuntimeAutoReplyOverride(canonicalName, ov.AutoReply)
+	}
+	e.InvalidateMenuCache()
+	stateLabel := "inherit(config)"
+	if ov.AutoReply != "" {
+		stateLabel = ov.AutoReply
+	}
+	reply := fmt.Sprintf("%s agent %s auto_reply set to %s", replyPrefix, canonicalName, stateLabel)
+	e.recordAudit(ctx, ev.ActorID, "control.autoreply", canonicalName, "ok", reply, time.Since(start).Milliseconds())
+	e.NotifyPolicyChanged(ctx, "control.autoreply")
+	return gate, reply, nil
+}
+
+func (e *Engine) formatAutoReplyStatus(ctx context.Context, replyPrefix, filterAgent string, gate store.GateState) string {
+	cfg := e.currentConfig()
+	if filterAgent != "" {
+		canonical, _, found := e.resolveKnownAgent(filterAgent)
+		if !found {
+			return fmt.Sprintf("%s unknown agent %q", replyPrefix, filterAgent)
+		}
+		allowed, explicit, source := e.Radar().ResolveAgentAutoReplyPolicy(ctx, canonical)
+		return fmt.Sprintf("%s agent %s auto_reply=%s", replyPrefix, canonical, formatEffectiveAutoReplyLabel(allowed, explicit, source, gate))
+	}
+	names := make([]string, 0)
+	if cfg != nil {
+		for k := range cfg.Agents {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return fmt.Sprintf("%s no agents configured", replyPrefix)
+	}
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		allowed, explicit, source := e.Radar().ResolveAgentAutoReplyPolicy(ctx, name)
+		parts = append(parts, fmt.Sprintf("%s=%s", name, formatEffectiveAutoReplyLabel(allowed, explicit, source, gate)))
+	}
+	return fmt.Sprintf("%s auto_reply: %s", replyPrefix, strings.Join(parts, ", "))
+}
+
+func formatEffectiveAutoReplyLabel(allowed, explicit bool, source string, gate store.GateState) string {
+	if explicit {
+		state := "off"
+		if allowed {
+			state = "on"
+		}
+		return fmt.Sprintf("%s(%s)", state, guard.NonEmpty(source, "config"))
+	}
+	radar := strings.ToUpper(strings.TrimSpace(guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft)))
+	return fmt.Sprintf("inherit(radar=%s)", radar)
 }
 
 func (e *Engine) handleControlPauseResume(ctx context.Context, ev sdk.Event, start time.Time, replyPrefix string, paused bool) (store.GateState, string, error) {

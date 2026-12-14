@@ -17,6 +17,7 @@ var (
 	reGate        = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
 	reEngine      = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
 	reRadar       = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	reAutoReply   = regexp.MustCompile(`(?i)^/autoreply(?:\s+(\S+)(?:\s+(\S+))?)?$`)
 	rePause       = regexp.MustCompile(`(?i)^/pause$`)
 	reResume      = regexp.MustCompile(`(?i)^/resume$`)
 	reReset       = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
@@ -170,6 +171,24 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 			return RouteResult{Mode: RouteModeControl, Action: ActionRadarSet, RadarMode: resolved, Cleaned: cleaned}, true
 		}
 		return RouteResult{Mode: RouteModeControl, Action: ActionInvalid, Arg: sub, Cleaned: cleaned}, true
+	}
+	if m := reAutoReply.FindStringSubmatch(cleaned); len(m) > 0 {
+		arg1 := strings.TrimSpace(m[1])
+		arg2 := strings.ToLower(strings.TrimSpace(m[2]))
+		if isStatusSubcommand(strings.ToLower(arg1)) && arg2 == "" {
+			return RouteResult{Mode: RouteModeControl, Action: ActionAutoReplySet, Arg: ActionStatus, Cleaned: cleaned}, true
+		}
+		if arg2 == "" || isStatusSubcommand(arg2) {
+			return RouteResult{Mode: RouteModeControl, Action: ActionAutoReplySet, AgentName: arg1, Arg: ActionStatus, Cleaned: cleaned}, true
+		}
+		if norm, ok := store.NormalizeAutoReplyOverride(arg2); ok {
+			val := norm
+			if val == store.AutoReplyOverrideInherit {
+				val = "inherit"
+			}
+			return RouteResult{Mode: RouteModeControl, Action: ActionAutoReplySet, AgentName: arg1, Arg: val, Cleaned: cleaned}, true
+		}
+		return RouteResult{Mode: RouteModeControl, Action: ActionInvalid, Arg: arg2, Cleaned: cleaned}, true
 	}
 	return RouteResult{}, false
 }

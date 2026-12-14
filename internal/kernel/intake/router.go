@@ -47,6 +47,7 @@ const (
 	ActionGateSet      = "gate_set"
 	ActionEngineSet    = "engine_set"
 	ActionRadarSet     = "radar_set"
+	ActionAutoReplySet = "autoreply_set"
 	ActionPause        = "pause"
 	ActionResume       = "resume"
 	ActionReset        = "reset"
@@ -163,6 +164,8 @@ type Router struct {
 	followups        *FollowupWatermarkTracker
 	policyMu         sync.RWMutex
 	dispatchPolicies []sdk.DispatchPolicy
+	overrideMu       sync.RWMutex
+	runtimeAutoReply map[string]bool
 }
 
 var rePrefix = regexp.MustCompile(`(?s)^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$`)
@@ -645,8 +648,69 @@ func (r *Router) AgentConfig(agentName string) (config.AgentConfig, bool) {
 	return cfg, ok
 }
 
+// SetRuntimeAutoReplyOverrides replaces the runtime auto_reply override map atomically.
+func (r *Router) SetRuntimeAutoReplyOverrides(overrides map[string]bool) {
+	if r == nil {
+		return
+	}
+	copied := make(map[string]bool, len(overrides))
+	for k, v := range overrides {
+		if norm := strings.ToLower(strings.TrimSpace(k)); norm != "" {
+			copied[norm] = v
+		}
+	}
+	r.overrideMu.Lock()
+	r.runtimeAutoReply = copied
+	r.overrideMu.Unlock()
+}
+
+// SetRuntimeAutoReplyOverride updates or clears a single agent's runtime auto_reply override.
+func (r *Router) SetRuntimeAutoReplyOverride(agentName, val string) {
+	if r == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(agentName))
+	if key == "" {
+		return
+	}
+	norm, ok := store.NormalizeAutoReplyOverride(val)
+	if !ok {
+		return
+	}
+	r.overrideMu.Lock()
+	defer r.overrideMu.Unlock()
+	if r.runtimeAutoReply == nil {
+		r.runtimeAutoReply = make(map[string]bool)
+	}
+	switch norm {
+	case store.AutoReplyOverrideTrue:
+		r.runtimeAutoReply[key] = true
+	case store.AutoReplyOverrideFalse:
+		r.runtimeAutoReply[key] = false
+	default:
+		delete(r.runtimeAutoReply, key)
+	}
+}
+
+func (r *Router) lookupAutoReplyOverride(agentName string) (allowed bool, explicit bool) {
+	if r == nil {
+		return false, false
+	}
+	key := strings.ToLower(strings.TrimSpace(agentName))
+	if key == "" {
+		return false, false
+	}
+	r.overrideMu.RLock()
+	val, ok := r.runtimeAutoReply[key]
+	r.overrideMu.RUnlock()
+	return val, ok
+}
+
 // AgentAutoReplyPolicy returns the per-route auto_reply setting and whether it was explicitly configured.
 func (r *Router) AgentAutoReplyPolicy(agentName string) (allowed bool, explicit bool) {
+	if ovAllowed, ovExplicit := r.lookupAutoReplyOverride(agentName); ovExplicit {
+		return ovAllowed, true
+	}
 	agentCfg, ok := r.AgentConfig(agentName)
 	if !ok {
 		return true, false
@@ -662,6 +726,7 @@ func (r *Router) RouteMandateFingerprint(agentName string, gate store.GateState)
 	r.mu.Lock()
 	cfg := r.baseCfg
 	r.mu.Unlock()
+	cfg = r.withEffectiveAutoReplyConfig(cfg, agentName)
 	mandate, ok := guard.BuildRouteMandate(cfg, agentName, gate)
 	if !ok {
 		return "", false
@@ -676,8 +741,33 @@ func (r *Router) VerifyPreSendMandate(agentName string, gate store.GateState, re
 		r.mu.Lock()
 		cfg = r.baseCfg
 		r.mu.Unlock()
+		cfg = r.withEffectiveAutoReplyConfig(cfg, agentName)
 	}
 	return guard.RevalidatePreSendMandate(cfg, agentName, gate, recordedFingerprint, requireAutoReply)
+}
+
+func (r *Router) withEffectiveAutoReplyConfig(cfg *config.Config, agentName string) *config.Config {
+	if r == nil || cfg == nil {
+		return cfg
+	}
+	allowed, explicit := r.lookupAutoReplyOverride(agentName)
+	if !explicit {
+		return cfg
+	}
+	canonicalName, existingCfg, ok := guard.LookupAgentConfigNamedCaseInsensitive(cfg.Agents, agentName)
+	if !ok {
+		return cfg
+	}
+	clonedCfg := *cfg
+	clonedAgents := make(map[string]config.AgentConfig, len(cfg.Agents))
+	for k, v := range cfg.Agents {
+		clonedAgents[k] = v
+	}
+	v := allowed
+	existingCfg.AutoReply = &v
+	clonedAgents[canonicalName] = existingCfg
+	clonedCfg.Agents = clonedAgents
+	return &clonedCfg
 }
 
 // FollowupWatermarks returns the Router's thread-safe unread_followup_ids watermark tracker.

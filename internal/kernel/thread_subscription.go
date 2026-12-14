@@ -217,11 +217,11 @@ func (e *Engine) applySubscribedRouteAndClamp(ctx context.Context, p *dispatchPi
 		route.MatchedLayer = intake.MatchedLayerThreadSubscription
 		route.BlockedExclusive = false
 		route.Body = guard.NonEmpty(route.Body, guard.NonEmpty(p.text, p.ev.Text))
+		if allowed, explicit, _ := e.Radar().ResolveAgentAutoReplyPolicy(ctx, targetAgent); explicit {
+			v := allowed
+			route.AutoReply = &v
+		}
 		if e.router != nil {
-			if allowed, explicit := e.router.AgentAutoReplyPolicy(targetAgent); explicit {
-				v := allowed
-				route.AutoReply = &v
-			}
 			e.applyRouteDispatchPolicies(ctx, p.ev, route.Body, &route)
 		}
 	}

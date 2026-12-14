@@ -38,6 +38,8 @@ type MenuServiceDeps struct {
 	HandleAction               func(ctx context.Context, act sdk.ActionEvent) (sdk.ActionOutcome, error)
 	RecordAudit                func(ctx context.Context, actor, action, target, status, summary string, durationMS int64)
 	ResolveAgentAdmissionMode  func(agentName string) string
+	ResolveAgentAutoReply      func(ctx context.Context, agentName string) (allowed bool, explicit bool, source string)
+	OnAutoReplyOverrideChanged func(agentName, val string)
 	ResolveKnownAgent          func(name string) (string, string, bool)
 	UpdateExternalApprovalCard func(ctx context.Context, apr store.Approval, fallbackChannel string, outcome sdk.ActionOutcome, actorID string)
 }
@@ -190,6 +192,33 @@ func (m *MenuService) resolveAgentAdmissionMode(agentName string) string {
 		return intake.ResolveAgentAdmissionMode(m.currentConfig(), dp, agentName)
 	}
 	return config.AdmissionModeAuto
+}
+
+func (m *MenuService) resolveAgentAutoReply(ctx context.Context, agentName string, gate store.GateState) (effectiveOn bool, explicit bool, source string) {
+	if m != nil && m.deps.ResolveAgentAutoReply != nil {
+		allowed, exp, src := m.deps.ResolveAgentAutoReply(ctx, agentName)
+		if exp {
+			return allowed, true, src
+		}
+		return strings.EqualFold(guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft), store.RadarModeAutoLowRisk), false, autoReplySourceDefault
+	}
+	if m != nil {
+		if ovStore, ok := m.deps.Store.(store.AgentRuntimeOverrideStore); ok && !store.IsNil(ovStore) {
+			if ov, found, err := ovStore.GetAgentRuntimeOverride(ctx, agentName); err == nil && found {
+				if allowed, exp := ov.AutoReplyPolicy(); exp {
+					return allowed, true, autoReplySourceOverride
+				}
+			}
+		}
+		if cfg := m.currentConfig(); cfg != nil {
+			if _, agCfg, ok := guard.LookupAgentConfigNamedCaseInsensitive(cfg.Agents, agentName); ok {
+				if allowed, exp := agCfg.AutoReplyOverride(); exp {
+					return allowed, true, autoReplySourceConfig
+				}
+			}
+		}
+	}
+	return strings.EqualFold(guard.NonEmpty(gate.RadarMode, store.RadarModeDMDraft), store.RadarModeAutoLowRisk), false, autoReplySourceDefault
 }
 
 func (m *MenuService) updateExternalApprovalCard(ctx context.Context, apr store.Approval, fallbackChannel string, outcome sdk.ActionOutcome, actorID string) {
@@ -358,7 +387,7 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route intake
 							DurationMS: time.Since(start).Milliseconds(),
 						}, nil
 					}
-				case menuTargetAgentMode, menuTargetGate, menuTargetRadar:
+				case menuTargetAgentMode, menuTargetAgentAutoReply, menuTargetGate, menuTargetRadar:
 					if intent.SubValue == "controls" {
 						view, reply, cErr := m.buildMenuControlsProjection(ctx, ev.Channel, page, statusBanner)
 						if cErr == nil {
@@ -636,6 +665,37 @@ func (m *MenuService) executeMenuConfirmIntent(ctx context.Context, ev sdk.Event
 		}
 		msg := fmt.Sprintf("Agent %s switched to %s (%s).", agentName, displayMode, applied)
 		m.recordAudit(ctx, ev.ActorID, "menu.set_agent_mode", agentName, "ok", msg, time.Since(start).Milliseconds())
+		return msg, nil
+
+	case menuTargetAgentAutoReply:
+		agentName := strings.TrimSpace(intent.Value)
+		if canonical, _, ok := m.resolveKnownAgent(agentName); ok {
+			agentName = canonical
+		}
+		if agentName == "" {
+			return "", errcode.ErrParamMissing.WithMsg("agent name is required")
+		}
+		ovStore, ok := m.deps.Store.(store.AgentRuntimeOverrideStore)
+		if !ok || store.IsNil(ovStore) {
+			return "", errcode.ErrConfigInvalid.WithMsg("agent runtime override store is unavailable")
+		}
+		gs, _ := m.deps.Store.GetGateState(ctx)
+		curOn, _, _ := m.resolveAgentAutoReply(ctx, agentName, gs)
+		nextVal := store.AutoReplyOverrideTrue
+		nextLabel := menuAutoReplyLabelON
+		if curOn {
+			nextVal = store.AutoReplyOverrideFalse
+			nextLabel = menuAutoReplyLabelOFF
+		}
+		if _, err := ovStore.SetAgentAutoReplyOverride(ctx, agentName, nextVal, ev.ActorID); err != nil {
+			return "", err
+		}
+		if m.deps.OnAutoReplyOverrideChanged != nil {
+			m.deps.OnAutoReplyOverrideChanged(agentName, nextVal)
+		}
+		m.InvalidateMenuCache()
+		msg := fmt.Sprintf("Agent %s auto_reply set to %s (override).", agentName, nextLabel)
+		m.recordAudit(ctx, ev.ActorID, "menu.set_agent_autoreply", agentName, "ok", msg, time.Since(start).Milliseconds())
 		return msg, nil
 
 	default:

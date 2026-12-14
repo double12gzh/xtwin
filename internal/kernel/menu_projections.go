@@ -391,6 +391,42 @@ func (m *MenuService) buildMenuPreviewProjection(ctx context.Context, channelNam
 			},
 		}
 
+	case menuTargetAgentAutoReply:
+		agentName := strings.TrimSpace(intent.Value)
+		var gs store.GateState
+		if m.deps.Store != nil {
+			gs, _ = m.deps.Store.GetGateState(ctx)
+		}
+		curOn, explicit, source := m.resolveAgentAutoReply(ctx, agentName, gs)
+		curLabel := menuAutoReplyLabelOFF
+		nextLabel := menuAutoReplyLabelON
+		if curOn {
+			curLabel = menuAutoReplyLabelON
+			nextLabel = menuAutoReplyLabelOFF
+		}
+		srcTag := autoReplySourceDefault
+		if explicit {
+			srcTag = source
+		}
+		title = fmt.Sprintf("Preview Agent AutoReply | %s", agentName)
+		mdLines = append(mdLines,
+			fmt.Sprintf("**Agent**: `%s`", agentName),
+			fmt.Sprintf("**AutoReply**: `%s` (%s) -> `%s` (override)", curLabel, srcTag, nextLabel),
+			"",
+			"Confirm updating per-agent auto_reply runtime override?",
+		)
+		buttons = []MenuButton{
+			{
+				Label:    fmt.Sprintf("Confirm %s AutoReply: %s", agentName, nextLabel),
+				IntentID: reg.Register(MenuIntent{Kind: MenuIntentConfirm, TargetKind: menuTargetAgentAutoReply, Page: backPage, Value: agentName, SubValue: "controls"}),
+				Primary:  true,
+			},
+			{
+				Label:    "Back to Controls",
+				IntentID: reg.Register(MenuIntent{Kind: MenuIntentControls, Page: backPage}),
+			},
+		}
+
 	default:
 		return nil, "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported menu preview target %q", intent.TargetKind))
 	}
@@ -561,11 +597,20 @@ func (m *MenuService) buildMenuControlsProjection(ctx context.Context, channelNa
 			if mode == config.AdmissionModeObserve {
 				label = menuAgentModeObserve
 			}
-			mdLines = append(mdLines, fmt.Sprintf("- `%s`: `%s`", ag, label))
+			arOn, arExplicit, arSource := m.resolveAgentAutoReply(ctx, ag, gs)
+			arState := menuAutoReplyLabelOFF
+			if arOn {
+				arState = menuAutoReplyLabelON
+			}
+			arSrc := "inherit"
+			if arExplicit {
+				arSrc = arSource
+			}
+			mdLines = append(mdLines, fmt.Sprintf("- `%s`: `%s` | AutoReply: `%s` (%s)", ag, label, arState, arSrc))
 		}
 	}
 
-	buttons := make([]MenuButton, 0, 7+len(agents))
+	buttons := make([]MenuButton, 0, 7+2*len(agents))
 	for _, gMode := range []string{config.GateAuto, config.GateAutoLowRisk, config.GateAllManual} {
 		buttons = append(buttons, MenuButton{
 			Label:    "Set Gate: " + gMode,
@@ -588,6 +633,15 @@ func (m *MenuService) buildMenuControlsProjection(ctx context.Context, channelNa
 		buttons = append(buttons, MenuButton{
 			Label:    fmt.Sprintf("%s -> %s", ag, nextLabel),
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPreview, TargetKind: menuTargetAgentMode, Page: backPage, Value: ag, SubValue: "controls"}),
+		})
+		arOn, _, _ := m.resolveAgentAutoReply(ctx, ag, gs)
+		nextAR := menuAutoReplyLabelON
+		if arOn {
+			nextAR = menuAutoReplyLabelOFF
+		}
+		buttons = append(buttons, MenuButton{
+			Label:    fmt.Sprintf("%s AutoReply -> %s", ag, nextAR),
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPreview, TargetKind: menuTargetAgentAutoReply, Page: backPage, Value: ag, SubValue: "controls"}),
 		})
 	}
 	buttons = append(buttons, MenuButton{

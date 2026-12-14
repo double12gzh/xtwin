@@ -248,13 +248,11 @@ func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (
 			prevAgent := route.AgentName
 			route.AgentName = resolvedName
 			route.Label = resolvedLabel
-			if e.router != nil {
-				if allowed, explicit := e.router.AgentAutoReplyPolicy(route.AgentName); explicit {
-					v := allowed
-					route.AutoReply = &v
-				} else {
-					route.AutoReply = nil
-				}
+			if allowed, explicit, _ := e.Radar().ResolveAgentAutoReplyPolicy(ctx, route.AgentName); explicit {
+				v := allowed
+				route.AutoReply = &v
+			} else {
+				route.AutoReply = nil
 			}
 			e.recordAudit(ctx, ev.ActorID, auditActionRouteOverride, route.AgentName, "ok",
 				fmt.Sprintf("before_route hook overrode agent from %q to %q", prevAgent, route.AgentName),

@@ -136,6 +136,7 @@ func NewEngine(cfg *config.Config, st EngineStore, plugins PluginResolver) *Engi
 	if dp, ok := plugins.(intake.DeclarativeProvider); ok && dp != nil {
 		r.RegisterAgents(dp.DeclarativeAgents())
 	}
+	syncRouterAutoReplyOverrides(context.Background(), r, st)
 	var (
 		admFilter  *intake.AdmissionFilter
 		classifier intake.IntentClassifier
@@ -331,6 +332,7 @@ func (e *Engine) ReloadRuntimeWithSouls(
 		if err := e.router.Reload(newCfg, decl); err != nil {
 			return PolicyChangeReport{}, err
 		}
+		syncRouterAutoReplyOverrides(ctx, e.router, e.store)
 	}
 
 	e.snapshot.Store(&engineSnapshot{
@@ -383,6 +385,17 @@ func (e *Engine) newMenuService() *MenuService {
 			}
 			return e.resolveAgentAdmissionMode(agentName)
 		},
+		ResolveAgentAutoReply: func(ctx context.Context, agentName string) (bool, bool, string) {
+			if e == nil {
+				return false, false, autoReplySourceDefault
+			}
+			return e.Radar().ResolveAgentAutoReplyPolicy(ctx, agentName)
+		},
+		OnAutoReplyOverrideChanged: func(agentName, val string) {
+			if e != nil && e.router != nil {
+				e.router.SetRuntimeAutoReplyOverride(agentName, val)
+			}
+		},
 		ResolveKnownAgent: func(name string) (string, string, bool) {
 			if e == nil {
 				return "", "", false
@@ -396,6 +409,30 @@ func (e *Engine) newMenuService() *MenuService {
 			e.updateExternalApprovalCard(ctx, apr, fallbackChannel, outcome, actorID)
 		},
 	})
+}
+
+func syncRouterAutoReplyOverrides(ctx context.Context, r *intake.Router, st EngineStore) {
+	if r == nil {
+		return
+	}
+	ovStore, ok := st.(store.AgentRuntimeOverrideStore)
+	if !ok || store.IsNil(ovStore) {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	items, err := ovStore.ListAgentRuntimeOverrides(qCtx)
+	if err != nil {
+		logger.Warn(ctx, "failed loading agent runtime overrides; keeping existing map", zap.Error(err))
+		return
+	}
+	overrides := make(map[string]bool, len(items))
+	for _, it := range items {
+		if allowed, explicit := it.AutoReplyPolicy(); explicit {
+			overrides[it.AgentName] = allowed
+		}
+	}
+	r.SetRuntimeAutoReplyOverrides(overrides)
 }
 
 // Menu returns the Engine's MenuService, lazily initializing one for struct-literal test Engines.

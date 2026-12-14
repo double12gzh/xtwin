@@ -1088,3 +1088,140 @@ func TestIMControlCommandsApproveRejectReplyAndDMQuoteQuickApproval(t *testing.T
 		t.Fatalf("expected non-approval DM quote NOT routed as control, got %+v", route)
 	}
 }
+
+func TestPerAgentAutoReplyRuntimeOverrideSlashAndMenuToggle(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	falseVal := false
+	cfg := &config.Config{
+		Preset: config.PresetTeam,
+		Workspace: config.WorkspaceConfig{
+			DataDir:      filepath.Join(ws, "data"),
+			TaskIDPrefix: "T",
+		},
+		Gate:  config.GateConfig{Mode: config.GateAuto, OwnerIDs: []string{"u_owner"}, OwnerDMThreadID: "dm:u_owner"},
+		Roles: config.RolesConfig{Default: "triage"},
+		Agents: map[string]config.AgentConfig{
+			"triage": {Description: "Triage", RoutePrefix: "/triage", AutoReply: &falseVal},
+		},
+		Executor: config.ExecutorConfig{Type: "echo"},
+	}
+	st, err := store.Open(ctx, cfg.Workspace.DataDir, "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	host, err := pluginhost.Load(cfg, sdk.NewRegistry(), builtin.DefaultExecutors(cfg)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(cfg, st, host)
+
+	// 1. Unauthorized user cannot mutate /autoreply.
+	if _, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-unauth", Channel: "dingtalk", ActorID: "u_other", ThreadID: "dm:u_other", Text: "/autoreply triage on",
+	}); !errors.Is(err, errcode.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-owner /autoreply, got %v", err)
+	}
+
+	// 2. Owner enables auto_reply via /autoreply triage on -> radar stops intercepting, async auto-reply allowed.
+	resOn, err := eng.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-on", Channel: "dingtalk", ActorID: "u_owner", ThreadID: "dm:u_owner", Text: "/autoreply triage on",
+	})
+	if err != nil || !strings.Contains(resOn.Reply, "auto_reply set to true") {
+		t.Fatalf("expected /autoreply triage on to succeed, res=%+v err=%v", resOn, err)
+	}
+
+	groupEv := sdk.Event{
+		Channel: "dingtalk", ActorID: "u_colleague", ThreadID: "cid_grp",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeGroup},
+	}
+	gateDMDraft := store.GateState{Mode: config.GateAuto, RadarMode: store.RadarModeDMDraft}
+	if eng.Radar().ShouldInterceptIntoDMDraft(groupEv, intake.RouteResult{AgentName: "triage"}, gateDMDraft, nil) {
+		t.Fatal("expected ShouldInterceptIntoDMDraft=false when runtime auto_reply override is true")
+	}
+	if !eng.Radar().ShouldAutoReplyAsyncCompletion("triage", gateDMDraft, "cid_grp", sdk.SourceKindIMGroup, "") {
+		t.Fatal("expected ShouldAutoReplyAsyncCompletion=true when runtime auto_reply override is true")
+	}
+
+	// Mandate fingerprint reflects the active runtime override consistently at both compute and verify time.
+	fp, ok := eng.router.RouteMandateFingerprint("triage", gateDMDraft)
+	if !ok || fp == "" {
+		t.Fatal("expected RouteMandateFingerprint for triage")
+	}
+	ver, verErr := eng.router.VerifyPreSendMandate("triage", gateDMDraft, fp, true)
+	if verErr != nil || !ver.OK {
+		t.Fatalf("expected VerifyPreSendMandate with runtime override=true to pass, ver=%+v err=%v", ver, verErr)
+	}
+
+	// 3. Restart simulation: fresh Engine backed by the same store sees persisted override.
+	engRestarted := NewEngine(cfg, st, host)
+	if allowed, explicit, src := engRestarted.Radar().ResolveAgentAutoReplyPolicy(ctx, "triage"); !explicit || !allowed || src != "override" {
+		t.Fatalf("expected persisted override=true after restart, got allowed=%v explicit=%v src=%s", allowed, explicit, src)
+	}
+	resStatus, err := engRestarted.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-status", Channel: "dingtalk", ActorID: "u_owner", ThreadID: "dm:u_owner", Text: "/autoreply status",
+	})
+	if err != nil || !strings.Contains(resStatus.Reply, "triage=on(override)") {
+		t.Fatalf("unexpected /autoreply status reply: res=%+v err=%v", resStatus, err)
+	}
+
+	// 4. Controls & Agents menu toggle Preview -> Confirm flips AutoReply from ON -> OFF.
+	menuRes, err := engRestarted.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-menu", Channel: "dingtalk", ActorID: "u_owner", ThreadID: "dm:u_owner", Text: "/menu",
+	})
+	if err != nil || menuRes.MenuCard == nil {
+		t.Fatalf("failed opening /menu: %+v err=%v", menuRes, err)
+	}
+	var ctrlTok string
+	for _, b := range menuRes.MenuCard.Buttons {
+		if b.Label == "Controls & Agents" {
+			ctrlTok = b.IntentID
+		}
+	}
+	ctrlRes, err := engRestarted.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-ctrl", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: ctrlTok},
+	})
+	if err != nil || ctrlRes.MenuCard == nil {
+		t.Fatalf("failed opening Controls & Agents: %v", err)
+	}
+	var arToggleTok string
+	for _, b := range ctrlRes.MenuCard.Buttons {
+		if b.Label == "triage AutoReply -> OFF" {
+			arToggleTok = b.IntentID
+		}
+	}
+	if arToggleTok == "" {
+		t.Fatalf("expected 'triage AutoReply -> OFF' button in Controls & Agents, got %+v", ctrlRes.MenuCard.Buttons)
+	}
+	prevRes, err := engRestarted.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-prev", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: arToggleTok},
+	})
+	if err != nil || prevRes.MenuCard == nil || !strings.Contains(prevRes.MenuCard.Markdown, "`ON` (override) -> `OFF`") {
+		t.Fatalf("unexpected preview card: res=%+v err=%v", prevRes, err)
+	}
+	confRes, err := engRestarted.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-conf", Channel: "dingtalk", ActorID: "u_owner", Kind: "card",
+		Metadata: map[string]string{sdk.MetaKeyMenuIntentID: prevRes.MenuCard.Buttons[0].IntentID},
+	})
+	if err != nil || confRes.MenuCard == nil {
+		t.Fatalf("failed confirming AutoReply toggle: %v", err)
+	}
+	if allowed, explicit, _ := engRestarted.Radar().ResolveAgentAutoReplyPolicy(ctx, "triage"); !explicit || allowed {
+		t.Fatalf("expected override=false after menu confirm, got allowed=%v explicit=%v", allowed, explicit)
+	}
+
+	// 5. /autoreply triage reset restores config default (false from config.yaml).
+	resReset, err := engRestarted.HandleEvent(ctx, sdk.Event{
+		ID: "ev-ar-reset", Channel: "dingtalk", ActorID: "u_owner", ThreadID: "dm:u_owner", Text: "/autoreply triage reset",
+	})
+	if err != nil || !strings.Contains(resReset.Reply, "inherit(config)") {
+		t.Fatalf("expected reset reply, got res=%+v err=%v", resReset, err)
+	}
+	if allowed, explicit, src := engRestarted.Radar().ResolveAgentAutoReplyPolicy(ctx, "triage"); !explicit || allowed || src != "config" {
+		t.Fatalf("expected fallback to config false after reset, got allowed=%v explicit=%v src=%s", allowed, explicit, src)
+	}
+}

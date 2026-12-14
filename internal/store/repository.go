@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -451,6 +452,40 @@ type AuditSearchFilter struct {
 type TaskAuditSearchStore interface {
 	SearchTasksFTS(ctx context.Context, query string, filter TaskSearchFilter) ([]TaskSearchMatch, error)
 	SearchAuditsFTS(ctx context.Context, query string, filter AuditSearchFilter) ([]AuditSearchMatch, error)
+}
+
+// Per-agent runtime auto_reply override constants.
+const (
+	AutoReplyOverrideInherit = ""
+	AutoReplyOverrideTrue    = "true"
+	AutoReplyOverrideFalse   = "false"
+)
+
+// AgentRuntimeOverride stores persisted runtime control overrides for a named agent.
+type AgentRuntimeOverride struct {
+	AgentName string `json:"agent_name"`
+	AutoReply string `json:"auto_reply"` // "" (inherit config) | "true" | "false"
+	UpdatedAt string `json:"updated_at"`
+	UpdatedBy string `json:"updated_by,omitempty"`
+}
+
+// AutoReplyPolicy interprets the persisted override as (allowed, explicit).
+func (o AgentRuntimeOverride) AutoReplyPolicy() (allowed bool, explicit bool) {
+	switch strings.ToLower(strings.TrimSpace(o.AutoReply)) {
+	case AutoReplyOverrideTrue:
+		return true, true
+	case AutoReplyOverrideFalse:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// AgentRuntimeOverrideStore persists runtime per-agent overrides across restarts.
+type AgentRuntimeOverrideStore interface {
+	ListAgentRuntimeOverrides(ctx context.Context) ([]AgentRuntimeOverride, error)
+	GetAgentRuntimeOverride(ctx context.Context, agentName string) (AgentRuntimeOverride, bool, error)
+	SetAgentAutoReplyOverride(ctx context.Context, agentName, autoReply, actor string) (AgentRuntimeOverride, error)
 }
 
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.

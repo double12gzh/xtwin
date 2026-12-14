@@ -320,6 +320,45 @@ func (r *RadarService) HasOwnerPreemptedThread(
 	return active, strings.TrimSpace(actor)
 }
 
+const (
+	autoReplySourceOverride = "override"
+	autoReplySourceConfig   = "config"
+	autoReplySourceDefault  = "default"
+)
+
+// ResolveAgentAutoReplyPolicy resolves effective per-agent auto_reply policy from persisted
+// runtime overrides first, falling back to router/static config.yaml settings.
+func (r *RadarService) ResolveAgentAutoReplyPolicy(ctx context.Context, agentName string) (allowed bool, explicit bool, source string) {
+	if r == nil || strings.TrimSpace(agentName) == "" {
+		return false, false, autoReplySourceDefault
+	}
+	if ctx != nil {
+		if ovStore, ok := r.deps.Store.(store.AgentRuntimeOverrideStore); ok && !store.IsNil(ovStore) {
+			qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			ov, found, err := ovStore.GetAgentRuntimeOverride(qCtx, agentName)
+			cancel()
+			if err == nil && found {
+				if ovAllowed, ovExplicit := ov.AutoReplyPolicy(); ovExplicit {
+					return ovAllowed, true, autoReplySourceOverride
+				}
+			}
+		}
+	}
+	if r.deps.Router != nil {
+		if allowed, explicit := r.deps.Router.AgentAutoReplyPolicy(agentName); explicit {
+			return allowed, true, autoReplySourceConfig
+		}
+	}
+	if cfg := r.currentConfig(); cfg != nil {
+		if _, agCfg, ok := guard.LookupAgentConfigNamedCaseInsensitive(cfg.Agents, agentName); ok {
+			if allowed, explicit := agCfg.AutoReplyOverride(); explicit {
+				return allowed, true, autoReplySourceConfig
+			}
+		}
+	}
+	return false, false, autoReplySourceDefault
+}
+
 // ShouldAutoReplyAsyncCompletion determines whether an async tracker completion should auto-reply
 // directly to the originating group thread rather than holding as an owner DM draft_reply approval.
 func (r *RadarService) ShouldAutoReplyAsyncCompletion(

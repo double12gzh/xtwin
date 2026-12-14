@@ -32,6 +32,7 @@ func TestEmbeddedMigrationsTrackedAndIdempotent(t *testing.T) {
 		migrationSessionMemory,
 		migrationMandatePause,
 		migrationDeferredNotBefore,
+		migrationAgentRuntimeOverrides,
 	}
 	if !reflect.DeepEqual(embedded, wantFiles) {
 		t.Fatalf("embedded migration files mismatch: got %v, want %v", embedded, wantFiles)
@@ -214,5 +215,49 @@ VALUES ('pi:cli:t1:dev', 'pi', 'dev', 'sess-legacy-1', '/tmp/ws', 3, '2026-11-01
 	afterReopen, found, err := st2.GetSession(ctx, "pi:cli:t1:dev")
 	if err != nil || !found || afterReopen.InstructionsHash != "abc123" {
 		t.Fatalf("expected persisted instructions_hash after re-Open, got %+v found=%v err=%v", afterReopen, found, err)
+	}
+}
+
+func TestAgentRuntimeOverridesCRUDAndRestartPersistence(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.SetAgentAutoReplyOverride(ctx, "triage", "on", "owner-1"); err != nil {
+		t.Fatalf("SetAgentAutoReplyOverride(on) failed: %v", err)
+	}
+	if _, err := st.SetAgentAutoReplyOverride(ctx, "ops", "off", "owner-1"); err != nil {
+		t.Fatalf("SetAgentAutoReplyOverride(off) failed: %v", err)
+	}
+	items, err := st.ListAgentRuntimeOverrides(ctx)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected 2 overrides, got %#v err=%v", items, err)
+	}
+	_ = st.Close()
+
+	// Re-open database -> overrides persist across restart.
+	st2, err := Open(ctx, dataDir, "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	gotTriage, found, err := st2.GetAgentRuntimeOverride(ctx, "TRIAGE")
+	if err != nil || !found {
+		t.Fatalf("expected triage override persisted across restart, found=%v err=%v", found, err)
+	}
+	if allowed, explicit := gotTriage.AutoReplyPolicy(); !explicit || !allowed {
+		t.Fatalf("expected explicit true policy, got allowed=%v explicit=%v", allowed, explicit)
+	}
+
+	// Reset clears the override row.
+	if _, err := st2.SetAgentAutoReplyOverride(ctx, "triage", "reset", "owner-1"); err != nil {
+		t.Fatalf("reset failed: %v", err)
+	}
+	if _, found, err := st2.GetAgentRuntimeOverride(ctx, "triage"); err != nil || found {
+		t.Fatalf("expected reset override cleared, found=%v err=%v", found, err)
 	}
 }
