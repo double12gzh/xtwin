@@ -238,6 +238,7 @@ func NewRootCmd() *cobra.Command {
 		a.newJobCmd(),
 		a.newKBCmd(),
 		a.newForgeCmd(),
+		a.newSyncCmd(),
 		a.newNodeCmd(),
 	)
 	addGroupedCommands(root, groupExtensions,
