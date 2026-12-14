@@ -1699,3 +1699,29 @@ channels:
 		t.Fatalf("expected delivery_mode=card, got %q", bc.Targets["grp_b"].DeliveryMode)
 	}
 }
+
+func TestAgentDecisionTargetsConfigRoundTrip(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+roles:
+  default: triage
+agents:
+  triage:
+    decision_code_target: coder
+    decision_triage_target: triage
+  coder: {}
+executor:
+  type: echo
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	ag := cfg.Agents["triage"]
+	if ag.DecisionCodeTarget != "coder" || ag.DecisionTriageTarget != "triage" {
+		t.Fatalf("unexpected decision targets: %+v", ag)
+	}
+}

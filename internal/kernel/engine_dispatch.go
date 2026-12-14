@@ -192,6 +192,12 @@ func (e *Engine) runPostInitPipeline(ctx context.Context, p *dispatchPipeline) (
 	evForRoute.Text = text
 	evForRoute.Metadata = meta
 	route := e.router.RouteEvent(evForRoute)
+	if route.Mode != intake.RouteModeControl && intake.IsDirectMessageEvent(evForRoute) && e.store != nil && e.Radar().IsConfiguredOwner(evForRoute.ActorID) {
+		utterance, _ := guard.SplitQuotedUtterance(evForRoute)
+		if decRoute, ok := e.matchPendingDecisionGateReply(ctx, evForRoute, guard.NonEmpty(strings.TrimSpace(utterance), text)); ok {
+			route = decRoute
+		}
+	}
 	if p.subscription != nil && p.subscription.Kind == intake.SubscriptionMatchOwner && route.Mode != intake.RouteModeControl {
 		route = e.applySubscribedRouteAndClamp(ctx, p, route)
 		meta = p.meta

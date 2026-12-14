@@ -89,6 +89,7 @@ const (
 	ApprovalKindKBPromote    = "kb_promote"
 	ApprovalKindKBGraduate   = "kb_graduate"
 	ApprovalKindToolApproval = "tool_approval"
+	ApprovalKindDecisionGate = "decision_gate"
 )
 
 // HealthReport is the unified health check card emitted by core checks and plugins.

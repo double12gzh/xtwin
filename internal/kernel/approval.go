@@ -201,11 +201,11 @@ func (e *Engine) resolveApprovalActionPlan(
 		return action, plan.TargetStatus, plan.SkipExecutionGate, h, nil
 	}
 	switch action {
-	case "approve", "approve_task", actionSendDraftReply:
+	case "approve", "approve_task", actionSendDraftReply, sdk.ApprovalActionDecisionCode, sdk.ApprovalActionDecisionTriage:
 		targetStatus = store.ApprovalApproved
 	case "defer", "defer_task":
 		targetStatus = store.ApprovalDeferred
-	case "reject", "cancel", "cancel_task", "ignore_draft":
+	case "reject", "cancel", "cancel_task", "ignore_draft", sdk.ApprovalActionDecisionDismiss:
 		targetStatus = store.ApprovalRejected
 	case actionResolveByOwner, store.ApprovalResolvedByOwner:
 		targetStatus = store.ApprovalResolvedByOwner
@@ -345,6 +345,19 @@ func (e *Engine) handleNonApprovedOutcome(
 		}, true
 
 	case store.ApprovalRejected:
+		if action == sdk.ApprovalActionDecisionDismiss {
+			if payload.TaskID != "" || strings.TrimSpace(payload.Metadata[sdk.MetaKeyExternalID]) != "" {
+				e.closeAndSyncExternalTask(ctx, payload.TaskID, payload.Metadata[sdk.MetaKeyExternalID], sdk.ApprovalActionDecisionDismiss, act.ActorID)
+			}
+			e.recordAudit(ctx, act.ActorID, "approval.decision_dismiss", apr.ID, "ok", apr.Subject, time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{
+				ApprovalID: apr.ID,
+				Status:     "dismissed",
+				Title:      fmt.Sprintf("Dismissed | %s", apr.ID),
+				Theme:      "grey",
+				Body:       fmt.Sprintf("Decision gate **%s** (%s) dismissed by `%s`.", apr.ID, apr.Subject, act.ActorID),
+			}, true
+		}
 		if strings.EqualFold(apr.Kind, ApprovalKindKBPromote) {
 			draftID := guard.NonEmpty(payload.Metadata[store.ApprovalMetaDraftID], payload.TaskID)
 			if draftID != "" {
@@ -398,6 +411,9 @@ func (e *Engine) dispatchApprovedAction(
 	if action == actionSendDraftReply {
 		return e.executeDraftReply(ctx, apr, payload, act, start)
 	}
+	if action == sdk.ApprovalActionDecisionCode || action == sdk.ApprovalActionDecisionTriage {
+		return e.executeDecisionDispatch(ctx, apr, payload, act, action, start)
+	}
 	switch {
 	case strings.EqualFold(apr.Kind, ApprovalKindKBPromote):
 		return e.executeKBPromote(ctx, apr, payload, act, start)
@@ -407,6 +423,8 @@ func (e *Engine) dispatchApprovedAction(
 		return e.executeDraftReply(ctx, apr, payload, act, start)
 	case strings.EqualFold(apr.Kind, store.ApprovalKindToolApproval):
 		return e.executeToolApproval(ctx, apr, payload, act, start)
+	case strings.EqualFold(apr.Kind, store.ApprovalKindDecisionGate):
+		return e.executeDecisionDispatch(ctx, apr, payload, act, sdk.ApprovalActionDecisionTriage, start)
 	default:
 		return e.executeApprovedAction(ctx, apr, payload, act, start)
 	}
@@ -574,6 +592,68 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		Theme:      "green",
 		Body:       strings.Join(bodyLines, "\n"),
 	}, nil
+}
+
+func (e *Engine) executeDecisionDispatch(
+	ctx context.Context,
+	apr store.Approval,
+	payload ApprovalPayload,
+	act sdk.ActionEvent,
+	mode string,
+	start time.Time,
+) (sdk.ActionOutcome, error) {
+	_, origAgentCfg := e.lookupAgentConfig(apr.TargetAgent)
+	var targetAgent string
+	updatedMeta := cloneMap(payload.Metadata)
+	ownerNote := strings.TrimSpace(guard.NonEmpty(act.Metadata["owner_decision_note"], act.EditedDraftReply))
+	if ownerNote != "" {
+		updatedMeta["owner_decision_note"] = ownerNote
+	}
+
+	var modeLabel string
+	if mode == sdk.ApprovalActionDecisionCode {
+		targetAgent = guard.NonEmpty(
+			strings.TrimSpace(payload.DecisionCodeAgent),
+			guard.NonEmpty(strings.TrimSpace(origAgentCfg.DecisionCodeTarget), apr.TargetAgent),
+		)
+		updatedMeta[guard.MetaKeyIntent] = guard.IntentCodeFix
+		updatedMeta[guard.MetaKeyReadOnly] = strconv.FormatBool(false)
+		updatedMeta["decision_action"] = sdk.ApprovalActionDecisionCode
+		modeLabel = fmt.Sprintf("[Decision Gate]: Routed to %s for code fix.", targetAgent)
+	} else {
+		targetAgent = guard.NonEmpty(
+			strings.TrimSpace(payload.DecisionTriageAgent),
+			guard.NonEmpty(strings.TrimSpace(origAgentCfg.DecisionTriageTarget), apr.TargetAgent),
+		)
+		updatedMeta[guard.MetaKeyIntent] = guard.IntentTriage
+		updatedMeta["decision_action"] = sdk.ApprovalActionDecisionTriage
+		modeLabel = fmt.Sprintf("[Decision Gate]: Routed to %s for triage.", targetAgent)
+	}
+
+	if targetAgent != "" && !strings.EqualFold(targetAgent, apr.TargetAgent) && e.router != nil && e.store != nil {
+		if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+			if fp, ok := e.router.RouteMandateFingerprint(targetAgent, gs); ok {
+				updatedMeta[guard.MetaKeyMandateFingerprint] = fp
+			} else {
+				delete(updatedMeta, guard.MetaKeyMandateFingerprint)
+			}
+		}
+	}
+
+	basePrompt := guard.NonEmpty(payload.Prompt, guard.NonEmpty(payload.OriginalText, apr.Subject))
+	if ownerNote != "" && !strings.Contains(basePrompt, ownerNote) {
+		payload.Prompt = fmt.Sprintf("%s\n[Owner Decision Note]: %s\n\n%s", modeLabel, ownerNote, basePrompt)
+	} else if !strings.Contains(basePrompt, modeLabel) {
+		payload.Prompt = fmt.Sprintf("%s\n\n%s", modeLabel, basePrompt)
+	}
+	payload.Metadata = updatedMeta
+	if rawPayload, mErr := json.Marshal(payload); mErr == nil {
+		apr.PayloadJSON = string(rawPayload)
+	}
+	if targetAgent != "" {
+		apr.TargetAgent = targetAgent
+	}
+	return e.executeApprovedAction(ctx, apr, payload, act, start)
 }
 
 func (e *Engine) executeApprovedAction(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {

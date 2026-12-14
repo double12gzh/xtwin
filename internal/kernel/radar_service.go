@@ -419,20 +419,37 @@ func (r *RadarService) InterceptRadarDMDraft(
 		subject = fmt.Sprintf("Draft reply for %s", guard.NonEmpty(ev.ThreadID, ev.Channel))
 	}
 
-	payload := ApprovalPayload{
-		TaskID:          meta[sdk.MetaKeyTaskID],
-		SourceKind:      sourceKind,
-		SourceChatID:    ev.ThreadID,
-		SourceMessageID: meta[sdk.MetaKeyMessageID],
-		FileToken:       meta["file_token"],
-		FileType:        meta["file_type"],
-		CommentID:       meta["comment_id"],
-		SourceURL:       meta[sdk.MetaKeySourceURL],
-		OriginalText:    ev.Text,
-		DraftReply:      draftOutput,
-		Metadata:        meta,
+	isDecision := meta != nil && strings.EqualFold(strings.TrimSpace(meta[guard.MetaKeyIntent]), guard.IntentDecision)
+	codeTarget := route.AgentName
+	triageTarget := route.AgentName
+	if cfg := r.currentConfig(); cfg != nil {
+		if agCfg, ok := guard.LookupAgentConfigCaseInsensitive(cfg.Agents, route.AgentName); ok {
+			codeTarget = guard.NonEmpty(strings.TrimSpace(agCfg.DecisionCodeTarget), codeTarget)
+			triageTarget = guard.NonEmpty(strings.TrimSpace(agCfg.DecisionTriageTarget), triageTarget)
+		}
 	}
-	apr, err := r.deps.RequestApproval(ctx, store.ApprovalKindDraftReply, route.AgentName, subject, payload, ev.Channel, dmThread)
+	aprKind := store.ApprovalKindDraftReply
+	if isDecision {
+		aprKind = store.ApprovalKindDecisionGate
+	}
+
+	payload := ApprovalPayload{
+		TaskID:              meta[sdk.MetaKeyTaskID],
+		SourceKind:          sourceKind,
+		SourceChatID:        ev.ThreadID,
+		SourceMessageID:     meta[sdk.MetaKeyMessageID],
+		FileToken:           meta["file_token"],
+		FileType:            meta["file_type"],
+		CommentID:           meta["comment_id"],
+		SourceURL:           meta[sdk.MetaKeySourceURL],
+		OriginalText:        ev.Text,
+		DraftReply:          draftOutput,
+		Question:            strings.TrimSpace(meta["llm_reason"]),
+		DecisionCodeAgent:   codeTarget,
+		DecisionTriageAgent: triageTarget,
+		Metadata:            meta,
+	}
+	apr, err := r.deps.RequestApproval(ctx, aprKind, route.AgentName, subject, payload, ev.Channel, dmThread)
 	if err != nil {
 		return HandleResult{}, err
 	}
@@ -495,11 +512,16 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
 
+	decisionGate := strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDecisionGate)
+	cardTitle := fmt.Sprintf("Draft Reply Confirmation | %s", apr.ID)
+	if decisionGate {
+		cardTitle = fmt.Sprintf("Decision Gate | %s", apr.ID)
+	}
 	if ic, ok := channelAsInteractive(ch); ok {
 		card := sdk.ApprovalCard{
 			ApprovalID: apr.ID,
 			Kind:       apr.Kind,
-			Title:      fmt.Sprintf("Draft Reply Confirmation | %s", apr.ID),
+			Title:      cardTitle,
 			Subject:    apr.Subject,
 			AgentName:  apr.TargetAgent,
 			Summary:    guard.TruncateRunes(payload.DraftReply, 800),
@@ -536,8 +558,12 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 	if cfg := r.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Identity.ReplyPrefix) != "" {
 		replyPrefix = cfg.Identity.ReplyPrefix
 	}
+	headerLine := fmt.Sprintf("%s Draft Reply Pending | %s", replyPrefix, apr.ID)
+	if decisionGate {
+		headerLine = fmt.Sprintf("%s Decision Gate | %s", replyPrefix, apr.ID)
+	}
 	lines := []string{
-		fmt.Sprintf("%s Draft Reply Pending | %s", replyPrefix, apr.ID),
+		headerLine,
 		fmt.Sprintf("Source: %s (%s)", guard.NonEmpty(payload.SourceChatID, payload.SourceKind), apr.TargetAgent),
 	}
 	if strings.TrimSpace(payload.OriginalText) != "" {
@@ -549,7 +575,12 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 	if confirmURL != "" {
 		lines = append(lines, "", "Confirm / Edit in Browser: "+confirmURL)
 	}
-	lines = append(lines, "", fmt.Sprintf("Run: xtwin approval decide %s --action send_draft_reply", apr.ID))
+	if decisionGate {
+		lines = append(lines, "",
+			fmt.Sprintf("Quote-reply this message (e.g. \"转开发修一下\" / \"先排障\" / \"忽略\") or run: xtwin approval decide %s --action decision_code|decision_triage|decision_dismiss", apr.ID))
+	} else {
+		lines = append(lines, "", fmt.Sprintf("Run: xtwin approval decide %s --action send_draft_reply", apr.ID))
+	}
 	body := strings.Join(lines, "\n")
 
 	if r.deps.Outbox != nil {

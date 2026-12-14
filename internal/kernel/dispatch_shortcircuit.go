@@ -337,22 +337,36 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		}
 	}
 
-	payload := ApprovalPayload{
-		SourceKind:      sourceKind,
-		SourceChatID:    ev.ThreadID,
-		SourceMessageID: meta[sdk.MetaKeyMessageID],
-		FileToken:       meta["file_token"],
-		FileType:        meta["file_type"],
-		CommentID:       meta["comment_id"],
-		SourceURL:       meta[sdk.MetaKeySourceURL],
-		OriginalText:    ev.Text,
-		Prompt:          prompt,
-		Question:        question,
-		Options:         decisionOptions,
-		Metadata:        decisionMeta,
+	_, agCfg := e.lookupAgentConfig(route.AgentName)
+	useTypedDecisionGate := strings.TrimSpace(agCfg.DecisionCodeTarget) != "" || strings.TrimSpace(agCfg.DecisionTriageTarget) != ""
+	aprKind := store.ApprovalKindTaskDispatch
+	codeTarget := ""
+	triageTarget := ""
+	if useTypedDecisionGate {
+		aprKind = store.ApprovalKindDecisionGate
+		codeTarget = guard.NonEmpty(strings.TrimSpace(agCfg.DecisionCodeTarget), route.AgentName)
+		triageTarget = guard.NonEmpty(strings.TrimSpace(agCfg.DecisionTriageTarget), route.AgentName)
+		decisionOptions = nil
 	}
 
-	apr, err := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, payload, ev.Channel, dmThread)
+	payload := ApprovalPayload{
+		SourceKind:          sourceKind,
+		SourceChatID:        ev.ThreadID,
+		SourceMessageID:     meta[sdk.MetaKeyMessageID],
+		FileToken:           meta["file_token"],
+		FileType:            meta["file_type"],
+		CommentID:           meta["comment_id"],
+		SourceURL:           meta[sdk.MetaKeySourceURL],
+		OriginalText:        ev.Text,
+		Prompt:              prompt,
+		Question:            question,
+		Options:             decisionOptions,
+		DecisionCodeAgent:   codeTarget,
+		DecisionTriageAgent: triageTarget,
+		Metadata:            decisionMeta,
+	}
+
+	apr, err := e.RequestApproval(ctx, aprKind, route.AgentName, subject, payload, ev.Channel, dmThread)
 	if err != nil {
 		return &stageExit{err: err}
 	}
@@ -401,6 +415,9 @@ func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval,
 		sdk.MetaKeySourceChatID: payload.SourceChatID,
 		"original_text":         payload.OriginalText,
 		"question":              payload.Question,
+	}
+	if strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDecisionGate) && strings.TrimSpace(payload.DraftReply) == "" {
+		cardMeta["has_draft_reply"] = "false"
 	}
 	if payload.SourceURL != "" {
 		cardMeta[sdk.MetaKeySourceURL] = payload.SourceURL

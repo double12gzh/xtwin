@@ -38,29 +38,30 @@ const (
 
 // Control actions handled deterministically at zero token cost.
 const (
-	ActionStatus       = "status"
-	ActionHelp         = "help"
-	ActionDigest       = "digest"
-	ControlDigest      = ActionDigest
-	ActionMenu         = "menu"
-	ControlMenu        = ActionMenu
-	ActionGateSet      = "gate_set"
-	ActionEngineSet    = "engine_set"
-	ActionRadarSet     = "radar_set"
-	ActionAutoReplySet = "autoreply_set"
-	ActionPause        = "pause"
-	ActionResume       = "resume"
-	ActionReset        = "reset"
-	ActionRemember     = "remember"
-	ActionEditDraft    = "edit_draft"
-	ActionApprove      = "approve_cmd"
-	ActionReject       = "reject_cmd"
-	ActionReply        = "reply_cmd"
-	ActionUnsubscribe  = "unsubscribe"
-	ActionStop         = "stop"
-	ActionAbort        = "abort"
-	ActionInvalid      = "invalid"
-	ActionNoRouteMatch = "no_route_match"
+	ActionStatus        = "status"
+	ActionHelp          = "help"
+	ActionDigest        = "digest"
+	ControlDigest       = ActionDigest
+	ActionMenu          = "menu"
+	ControlMenu         = ActionMenu
+	ActionGateSet       = "gate_set"
+	ActionEngineSet     = "engine_set"
+	ActionRadarSet      = "radar_set"
+	ActionAutoReplySet  = "autoreply_set"
+	ActionPause         = "pause"
+	ActionResume        = "resume"
+	ActionReset         = "reset"
+	ActionRemember      = "remember"
+	ActionEditDraft     = "edit_draft"
+	ActionApprove       = "approve_cmd"
+	ActionReject        = "reject_cmd"
+	ActionReply         = "reply_cmd"
+	ActionDecisionReply = "decision_reply"
+	ActionUnsubscribe   = "unsubscribe"
+	ActionStop          = "stop"
+	ActionAbort         = "abort"
+	ActionInvalid       = "invalid"
+	ActionNoRouteMatch  = "no_route_match"
 )
 
 // RouteResult is the deterministic output of Router.RouteEvent / Router.Parse.

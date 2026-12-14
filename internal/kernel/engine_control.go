@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -111,6 +112,8 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 		gate, reply, err = e.handleControlRemember(ctx, ev, route, start, replyPrefix)
 	case intake.ActionEditDraft, intake.ActionApprove, intake.ActionReject, intake.ActionReply:
 		gate, reply, err = e.handleControlApprovalAction(ctx, ev, route, replyPrefix)
+	case intake.ActionDecisionReply:
+		gate, reply, err = e.handleControlDecisionReply(ctx, ev, route, replyPrefix)
 	case intake.ActionUnsubscribe, intake.ActionStop:
 		gate, reply, err = e.handleControlThreadSubscription(ctx, ev, route, start, replyPrefix)
 	default:
@@ -544,6 +547,95 @@ func (e *Engine) resolveControlApprovalID(ctx context.Context, ev sdk.Event, exp
 		}
 	}
 	return ""
+}
+
+func (e *Engine) matchPendingDecisionGateReply(ctx context.Context, ev sdk.Event, utterance string) (intake.RouteResult, bool) {
+	if e == nil || e.store == nil || strings.TrimSpace(utterance) == "" {
+		return intake.RouteResult{}, false
+	}
+	aprID := e.resolveControlApprovalID(ctx, ev, "")
+	if aprID == "" {
+		return intake.RouteResult{}, false
+	}
+	apr, err := e.store.GetApproval(ctx, aprID)
+	if err != nil || apr.Status != store.ApprovalPending || !strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDecisionGate) {
+		return intake.RouteResult{}, false
+	}
+	return intake.RouteResult{
+		Mode:         intake.RouteModeControl,
+		Action:       intake.ActionDecisionReply,
+		Arg:          apr.ID,
+		Body:         strings.TrimSpace(utterance),
+		Cleaned:      strings.TrimSpace(ev.Text),
+		MatchedLayer: intake.RouteModeControl,
+	}, true
+}
+
+func classifyDecisionGateReplyAction(body string, hasDraft bool) string {
+	lower := strings.ToLower(strings.TrimSpace(body))
+	for _, kw := range []string{"忽略", "我来处理", "我自己来", "不用管", "dismiss", "ignore"} {
+		if strings.Contains(lower, kw) {
+			return sdk.ApprovalActionDecisionDismiss
+		}
+	}
+	if hasDraft {
+		for _, kw := range []string{"发送草稿", "发草稿", "直接发", "send_draft", "send draft"} {
+			if strings.Contains(lower, kw) {
+				return sdk.ApprovalActionSendDraftReply
+			}
+		}
+	}
+	for _, kw := range []string{"开发", "修复", "修一下", "改代码", "worktree", "code", "fix", "pr", "mr"} {
+		if strings.Contains(lower, kw) {
+			return sdk.ApprovalActionDecisionCode
+		}
+	}
+	return sdk.ApprovalActionDecisionTriage
+}
+
+func (e *Engine) handleControlDecisionReply(ctx context.Context, ev sdk.Event, route intake.RouteResult, replyPrefix string) (store.GateState, string, error) {
+	if !intake.IsDirectMessageEvent(ev) && !IsTrustedControlPlane(ctx) {
+		return store.GateState{}, "", errcode.ErrUnauthorized.WithMsg("decision gate quoted-reply dispatch requires direct message from owner")
+	}
+	if e.store == nil {
+		return store.GateState{}, "", errcode.ErrConfigInvalid.WithMsg("workspace store is required for decision reply")
+	}
+	aprID := e.resolveControlApprovalID(ctx, ev, route.Arg)
+	if aprID == "" {
+		return store.GateState{}, "", errcode.ErrParamInvalid.WithMsg("decision approval ID is required")
+	}
+	apr, getErr := e.store.GetApproval(ctx, aprID)
+	if getErr != nil {
+		return store.GateState{}, "", getErr
+	}
+	var payload ApprovalPayload
+	if strings.TrimSpace(apr.PayloadJSON) != "" {
+		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
+	}
+	note := strings.TrimSpace(route.Body)
+	actName := classifyDecisionGateReplyAction(note, strings.TrimSpace(payload.DraftReply) != "")
+	meta := trustedControlMeta(ctx, ev)
+	if note != "" {
+		if meta == nil {
+			meta = map[string]string{}
+		}
+		meta["owner_decision_note"] = note
+	}
+	outcome, actErr := e.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:       apr.ID,
+		Action:           actName,
+		ActorID:          ev.ActorID,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		EditedDraftReply: note,
+		Metadata:         meta,
+	})
+	if actErr != nil {
+		return store.GateState{}, "", actErr
+	}
+	e.updateExternalApprovalCard(ctx, apr, ev.Channel, outcome, ev.ActorID)
+	gate, _ := e.store.GetGateState(ctx)
+	return gate, fmt.Sprintf("%s %s (%s)", replyPrefix, outcome.Title, outcome.Status), nil
 }
 
 func (e *Engine) resolveReplyControlTarget(ctx context.Context, ev sdk.Event, route intake.RouteResult) (aprID, replyText string) {

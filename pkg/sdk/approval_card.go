@@ -17,6 +17,9 @@ const (
 	ApprovalActionSendDraftReply     = "send_draft_reply"
 	ApprovalActionConvertDraftToTask = "convert_draft_to_task"
 	ApprovalActionIgnoreDraft        = "ignore_draft"
+	ApprovalActionDecisionCode       = "decision_code"
+	ApprovalActionDecisionTriage     = "decision_triage"
+	ApprovalActionDecisionDismiss    = "decision_dismiss"
 )
 
 // Approval card button styles and themes understood by channel adapters.
@@ -59,7 +62,9 @@ type ApprovalCardView struct {
 // BuildApprovalCardView derives the shared card title, fields, and action set
 // from card. Callers that need a menu card handle Kind=="menu" themselves.
 func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
-	draft := strings.EqualFold(strings.TrimSpace(card.Kind), ApprovalKindDraftReply)
+	kind := strings.TrimSpace(card.Kind)
+	draft := strings.EqualFold(kind, ApprovalKindDraftReply)
+	decisionGate := strings.EqualFold(kind, ApprovalKindDecisionGate)
 	view := ApprovalCardView{
 		Subject:      card.Subject,
 		AgentName:    strings.TrimSpace(card.AgentName),
@@ -68,13 +73,20 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 		IsDraftReply: draft,
 	}
 	view.Title = strings.TrimSpace(card.Title)
-	if draft {
+	switch {
+	case decisionGate:
+		view.IDLabel = "Decision ID"
+		if view.Title == "" {
+			view.Title = fmt.Sprintf("Decision Gate | %s", card.ApprovalID)
+		}
+		view.Theme = ApprovalCardThemeOrange
+	case draft:
 		view.IDLabel = "Draft ID"
 		if view.Title == "" {
 			view.Title = fmt.Sprintf("Draft Reply Confirmation | %s", card.ApprovalID)
 		}
 		view.Theme = ApprovalCardThemeBlue
-	} else {
+	default:
 		view.IDLabel = "Approval ID"
 		if view.Title == "" {
 			view.Title = fmt.Sprintf("Approval Required | %s", card.ApprovalID)
@@ -88,7 +100,7 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 			view.Question = strings.TrimSpace(card.Metadata["question"])
 		}
 		view.ConfirmURL = strings.TrimSpace(card.Metadata[MetaKeyConfirmURL])
-		if draft {
+		if draft || decisionGate {
 			view.SourceURL = strings.TrimSpace(card.Metadata[MetaKeySourceURL])
 			view.OriginalText = strings.TrimSpace(card.Metadata["original_text"])
 		}
@@ -135,11 +147,24 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 		}
 		view.Attention = derived.Normalize()
 	}
-	view.Actions = buildApprovalCardActions(view, draft)
+	hasDecisionDraft := view.Summary != "" && (card.Metadata == nil || !strings.EqualFold(strings.TrimSpace(card.Metadata["has_draft_reply"]), "false"))
+	view.Actions = buildApprovalCardActions(view, draft, decisionGate, hasDecisionDraft)
 	return view
 }
 
-func buildApprovalCardActions(view ApprovalCardView, draft bool) []ApprovalCardAction {
+func buildApprovalCardActions(view ApprovalCardView, draft, decisionGate, hasDecisionDraft bool) []ApprovalCardAction {
+	if decisionGate {
+		out := make([]ApprovalCardAction, 0, 4)
+		out = append(out,
+			ApprovalCardAction{ID: ApprovalActionDecisionCode, Label: "转交开发修复", Style: ApprovalCardStylePrimary},
+			ApprovalCardAction{ID: ApprovalActionDecisionTriage, Label: "按当前角色排障", Style: ApprovalCardStyleDefault},
+		)
+		if hasDecisionDraft {
+			out = append(out, ApprovalCardAction{ID: ApprovalActionSendDraftReply, Label: "发送草稿回复", Style: ApprovalCardStyleDefault})
+		}
+		out = append(out, ApprovalCardAction{ID: ApprovalActionDecisionDismiss, Label: "忽略/我来处理", Style: ApprovalCardStyleDanger})
+		return out
+	}
 	if len(view.Options) > 0 {
 		out := make([]ApprovalCardAction, 0, len(view.Options)+1)
 		for i, opt := range view.Options {

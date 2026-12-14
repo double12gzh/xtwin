@@ -265,6 +265,16 @@ func parseDMQuoteQuickApproval(ev sdk.Event, utterance, quoted string) (RouteRes
 			Arg:    aprID,
 		}, true
 	default:
+		trimmedUtterance := strings.TrimSpace(utterance)
+		if trimmedUtterance != "" && (strings.Contains(quoted, "Decision Gate") ||
+			(ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata["approval_kind"]), store.ApprovalKindDecisionGate))) {
+			return RouteResult{
+				Mode:   RouteModeControl,
+				Action: ActionDecisionReply,
+				Arg:    aprID,
+				Body:   trimmedUtterance,
+			}, true
+		}
 		return RouteResult{}, false
 	}
 }

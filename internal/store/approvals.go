@@ -71,6 +71,7 @@ const (
 	ApprovalKindKBPromote    = sdk.ApprovalKindKBPromote
 	ApprovalKindKBGraduate   = sdk.ApprovalKindKBGraduate
 	ApprovalKindToolApproval = sdk.ApprovalKindToolApproval
+	ApprovalKindDecisionGate = sdk.ApprovalKindDecisionGate
 )
 
 // Canonical mention-radar policy mode constants.
@@ -135,22 +136,24 @@ const (
 
 // ApprovalPayload is the standard JSON body stored inside Approval.PayloadJSON.
 type ApprovalPayload struct {
-	TaskID          string            `json:"task_id,omitempty"`
-	Prompt          string            `json:"prompt,omitempty"`
-	Repo            string            `json:"repo,omitempty"`
-	Branch          string            `json:"branch,omitempty"`
-	Question        string            `json:"question,omitempty"`
-	Options         []string          `json:"options,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
-	SourceKind      string            `json:"source_kind,omitempty"` // im_group | doc_comment | comment_mention
-	SourceChatID    string            `json:"source_chat_id,omitempty"`
-	SourceMessageID string            `json:"source_message_id,omitempty"`
-	FileToken       string            `json:"file_token,omitempty"`
-	FileType        string            `json:"file_type,omitempty"`
-	CommentID       string            `json:"comment_id,omitempty"`
-	SourceURL       string            `json:"source_url,omitempty"`
-	OriginalText    string            `json:"original_text,omitempty"`
-	DraftReply      string            `json:"draft_reply,omitempty"`
+	TaskID              string            `json:"task_id,omitempty"`
+	Prompt              string            `json:"prompt,omitempty"`
+	Repo                string            `json:"repo,omitempty"`
+	Branch              string            `json:"branch,omitempty"`
+	Question            string            `json:"question,omitempty"`
+	Options             []string          `json:"options,omitempty"`
+	Metadata            map[string]string `json:"metadata,omitempty"`
+	SourceKind          string            `json:"source_kind,omitempty"` // im_group | doc_comment | comment_mention
+	SourceChatID        string            `json:"source_chat_id,omitempty"`
+	SourceMessageID     string            `json:"source_message_id,omitempty"`
+	FileToken           string            `json:"file_token,omitempty"`
+	FileType            string            `json:"file_type,omitempty"`
+	CommentID           string            `json:"comment_id,omitempty"`
+	SourceURL           string            `json:"source_url,omitempty"`
+	OriginalText        string            `json:"original_text,omitempty"`
+	DraftReply          string            `json:"draft_reply,omitempty"`
+	DecisionCodeAgent   string            `json:"decision_code_agent,omitempty"`
+	DecisionTriageAgent string            `json:"decision_triage_agent,omitempty"`
 }
 
 // CanonicalToolArgsJSON normalizes raw JSON tool arguments into a deterministic compact JSON representation

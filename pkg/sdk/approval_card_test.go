@@ -102,3 +102,45 @@ func TestBuildApprovalCardViewStructuredAttention(t *testing.T) {
 		t.Fatalf("unexpected view.Attention: %#v", view.Attention)
 	}
 }
+
+func TestBuildApprovalCardViewDecisionGateActions(t *testing.T) {
+	viewWithDraft := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-DG-1",
+		Kind:       ApprovalKindDecisionGate,
+		Subject:    "Needs code vs triage decision",
+		AgentName:  "triage",
+		Summary:    "Proposed group reply draft",
+		Options:    []string{"ignored-option"},
+		Metadata: map[string]string{
+			MetaKeySourceURL: "https://example.invalid/msg/1",
+			"original_text":  "customer sees 502 error",
+		},
+	})
+	if viewWithDraft.IDLabel != "Decision ID" || viewWithDraft.Title != "Decision Gate | APR-DG-1" {
+		t.Fatalf("unexpected decision gate header: %+v", viewWithDraft)
+	}
+	if viewWithDraft.SourceURL != "https://example.invalid/msg/1" || viewWithDraft.OriginalText != "customer sees 502 error" {
+		t.Fatalf("expected source/original text populated on decision gate view, got %+v", viewWithDraft)
+	}
+	if len(viewWithDraft.Actions) != 4 {
+		t.Fatalf("expected 4 actions when draft summary present, got %+v", viewWithDraft.Actions)
+	}
+	wantIDs := []string{ApprovalActionDecisionCode, ApprovalActionDecisionTriage, ApprovalActionSendDraftReply, ApprovalActionDecisionDismiss}
+	for i, want := range wantIDs {
+		if viewWithDraft.Actions[i].ID != want {
+			t.Fatalf("action[%d] = %q, want %q", i, viewWithDraft.Actions[i].ID, want)
+		}
+	}
+
+	viewWithoutDraft := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-DG-2",
+		Kind:       ApprovalKindDecisionGate,
+		Subject:    "No draft decision",
+	})
+	if len(viewWithoutDraft.Actions) != 3 {
+		t.Fatalf("expected 3 actions when draft summary is empty, got %+v", viewWithoutDraft.Actions)
+	}
+	if viewWithoutDraft.Actions[2].ID != ApprovalActionDecisionDismiss {
+		t.Fatalf("expected final action to be decision_dismiss, got %+v", viewWithoutDraft.Actions)
+	}
+}

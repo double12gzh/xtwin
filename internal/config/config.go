@@ -133,6 +133,8 @@ type AgentConfig struct {
 	AutoReply            *bool             `json:"auto_reply,omitempty" yaml:"auto_reply,omitempty"`
 	AutoAck              *bool             `json:"auto_ack,omitempty" yaml:"auto_ack,omitempty"`
 	AutoAckText          string            `json:"auto_ack_text,omitempty" yaml:"auto_ack_text,omitempty"`
+	DecisionCodeTarget   string            `json:"decision_code_target,omitempty" yaml:"decision_code_target,omitempty"`
+	DecisionTriageTarget string            `json:"decision_triage_target,omitempty" yaml:"decision_triage_target,omitempty"`
 	Env                  map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 }
 
