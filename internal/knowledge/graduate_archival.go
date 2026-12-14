@@ -180,16 +180,34 @@ func WriteConfinedSkillPack(
 	}
 
 	var skBuf strings.Builder
-	fmt.Fprintf(&skBuf, "# %s\n\n", strings.TrimSpace(sanitizeDraftText(title)))
-	if strings.TrimSpace(sourceRelPath) != "" {
-		if strings.TrimSpace(vaultID) != "" {
-			fmt.Fprintf(&skBuf, "> Graduated from knowledge vault `%s` note `%s`.\n\n", sanitizeDraftText(vaultID), sanitizeDraftText(sourceRelPath))
-		} else {
-			fmt.Fprintf(&skBuf, "> Graduated from knowledge note `%s`.\n\n", sanitizeDraftText(sourceRelPath))
+	trimmedBody := strings.TrimSpace(sanitizeDraftText(skillBody))
+	if strings.HasPrefix(trimmedBody, "---") {
+		skBuf.WriteString(trimmedBody)
+		skBuf.WriteByte('\n')
+	} else {
+		fmData := struct {
+			Name        string `yaml:"name"`
+			Description string `yaml:"description"`
+		}{
+			Name:        strings.TrimSpace(packSlug),
+			Description: nonEmptyStr(strings.TrimSpace(sanitizeDraftText(description)), strings.TrimSpace(sanitizeDraftText(title))),
 		}
+		if rawFM, fmErr := yaml.Marshal(fmData); fmErr == nil {
+			skBuf.WriteString("---\n")
+			skBuf.Write(rawFM)
+			skBuf.WriteString("---\n\n")
+		}
+		fmt.Fprintf(&skBuf, "# %s\n\n", strings.TrimSpace(sanitizeDraftText(title)))
+		if strings.TrimSpace(sourceRelPath) != "" {
+			if strings.TrimSpace(vaultID) != "" {
+				fmt.Fprintf(&skBuf, "> Graduated from knowledge vault `%s` note `%s`.\n\n", sanitizeDraftText(vaultID), sanitizeDraftText(sourceRelPath))
+			} else {
+				fmt.Fprintf(&skBuf, "> Graduated from knowledge note `%s`.\n\n", sanitizeDraftText(sourceRelPath))
+			}
+		}
+		skBuf.WriteString(trimmedBody)
+		skBuf.WriteByte('\n')
 	}
-	skBuf.WriteString(strings.TrimSpace(sanitizeDraftText(skillBody)))
-	skBuf.WriteByte('\n')
 
 	manifestPath = filepath.Join(packDir, "plugin.yaml")
 	skillPath = filepath.Join(packDir, "SKILL.md")
@@ -257,7 +275,7 @@ func ResolveArchiveOption(selectedOption, explicitMode string) (string, bool) {
 	case low == ArchiveModeSkillReference || low == "update_skill_reference" ||
 		strings.HasPrefix(low, "update l1 skill reference") || strings.Contains(low, "/references/") || strings.HasPrefix(low, "references/"):
 		return ArchiveModeSkillReference, true
-	case low == ArchiveModeSkillPack || low == "skill_pack":
+	case low == ArchiveModeSkillPack || low == "skill_pack" || strings.HasPrefix(low, "create l1 skill pack"):
 		return ArchiveModeSkillPack, true
 	default:
 		return "", false

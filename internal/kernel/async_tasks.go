@@ -716,7 +716,7 @@ func (e *Engine) tryAsyncAutoReplyCompletion(
 
 func (e *Engine) maybeAutoCurateAsyncTask(ctx context.Context, taskID, externalID, agentName, subject string, payload ApprovalPayload) {
 	cfg := e.currentConfig()
-	if cfg == nil || !cfg.Knowledge.Enabled || !cfg.Knowledge.AutoCurateOnClose {
+	if cfg == nil || !cfg.Knowledge.Enabled {
 		return
 	}
 	proposer := e.getKBDraftProposer()
@@ -742,16 +742,34 @@ func (e *Engine) maybeAutoCurateAsyncTask(ctx context.Context, taskID, externalI
 	if strings.TrimSpace(agentName) != "" {
 		tags = append(tags, strings.TrimSpace(agentName))
 	}
-	if _, err := proposer.ProposeDraft(ctx, KBDraftProposeRequest{
-		Title:        title,
-		MarkdownBody: body.String(),
-		CreatedBy:    "auto_curate_on_close",
-		Tags:         tags,
-	}); err != nil {
-		logger.Warn(ctx, "auto_curate_on_close draft proposal failed (fail-open)",
-			zap.String("task_id", taskID),
-			zap.String("error", logger.RedactSecrets(err.Error())),
-		)
+	if cfg.Knowledge.AutoCurateOnClose {
+		if _, err := proposer.ProposeDraft(ctx, KBDraftProposeRequest{
+			Title:        title,
+			MarkdownBody: body.String(),
+			CreatedBy:    "auto_curate_on_close",
+			Tags:         tags,
+		}); err != nil {
+			logger.Warn(ctx, "auto_curate_on_close draft proposal failed (fail-open)",
+				zap.String("task_id", taskID),
+				zap.String("error", logger.RedactSecrets(err.Error())),
+			)
+		}
+	}
+	if cfg.Knowledge.AutoProposeSkillDrafts && strings.TrimSpace(payload.DraftReply) != "" {
+		if sp, ok := proposer.(KBSkillDraftProposer); ok {
+			if _, err := sp.ProposeSkillDraft(ctx, KBSkillDraftRequest{
+				Title:        title,
+				Body:         body.String(),
+				Actor:        "auto_propose_skill_drafts",
+				SourceTaskID: taskID,
+				SourceRef:    guard.NonEmpty(externalID, payload.SourceURL),
+			}); err != nil {
+				logger.Warn(ctx, "auto_propose_skill_drafts proposal failed (fail-open)",
+					zap.String("task_id", taskID),
+					zap.String("error", logger.RedactSecrets(err.Error())),
+				)
+			}
+		}
 	}
 }
 

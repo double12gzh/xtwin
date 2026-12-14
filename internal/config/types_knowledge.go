@@ -85,10 +85,11 @@ func (l KnowledgeLintConfig) EffectiveCodeDriftSeverity() string {
 
 // KnowledgeConfig configures the built-in zero-middleware knowledge engine and memory flywheel.
 type KnowledgeConfig struct {
-	Enabled           bool                  `json:"enabled" yaml:"enabled"`
-	AutoCurateOnClose bool                  `json:"auto_curate_on_close,omitempty" yaml:"auto_curate_on_close,omitempty"`
-	Vaults            []VaultConfig         `json:"vaults,omitempty" yaml:"vaults,omitempty"`
-	Inject            KnowledgeInjectConfig `json:"inject,omitempty" yaml:"inject,omitempty"`
-	Embedding         EmbeddingConfig       `json:"embedding,omitempty" yaml:"embedding,omitempty"`
-	Lint              KnowledgeLintConfig   `json:"lint,omitempty" yaml:"lint,omitempty"`
+	Enabled                bool                  `json:"enabled" yaml:"enabled"`
+	AutoCurateOnClose      bool                  `json:"auto_curate_on_close,omitempty" yaml:"auto_curate_on_close,omitempty"`
+	AutoProposeSkillDrafts bool                  `json:"auto_propose_skill_drafts,omitempty" yaml:"auto_propose_skill_drafts,omitempty"`
+	Vaults                 []VaultConfig         `json:"vaults,omitempty" yaml:"vaults,omitempty"`
+	Inject                 KnowledgeInjectConfig `json:"inject,omitempty" yaml:"inject,omitempty"`
+	Embedding              EmbeddingConfig       `json:"embedding,omitempty" yaml:"embedding,omitempty"`
+	Lint                   KnowledgeLintConfig   `json:"lint,omitempty" yaml:"lint,omitempty"`
 }

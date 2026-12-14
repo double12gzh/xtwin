@@ -11,10 +11,36 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/skills"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 )
+
+// SkillDraftRequest configures a direct L1 skill draft proposal bypassing the Rule-of-Three threshold.
+type SkillDraftRequest struct {
+	SkillName     string
+	Title         string
+	Body          string
+	ReferenceFile string
+	Actor         string
+	SourceTaskID  string
+	SourceRef     string
+}
+
+// SkillDraftResult describes the queued ApprovalKindKBGraduate record for a direct skill draft.
+type SkillDraftResult struct {
+	ApprovalID        string              `json:"approval_id"`
+	TargetPath        string              `json:"target_path"`
+	ArchiveMode       string              `json:"archive_mode"`
+	TargetSkill       string              `json:"target_skill"`
+	TargetRefFile     string              `json:"target_ref_file,omitempty"`
+	TargetFingerprint string              `json:"target_fingerprint"`
+	AlreadyPending    bool                `json:"already_pending,omitempty"`
+	SkillOverlap      []SkillOverlapMatch `json:"skill_overlap,omitempty"`
+}
+
+const approvalMetaSkillDraft = "skill_draft"
 
 // DefaultGraduateMinHits is the Rule-of-Three threshold of distinct request_id hits before graduating a note to L1 SKILL.md.
 const DefaultGraduateMinHits = 3
@@ -609,6 +635,137 @@ func (g *Governor) prepareGraduationContent(ctx context.Context, req ExecuteGrad
 		doc = Document{Body: string(rawContent)}
 	}
 	return rawContent, doc, nil
+}
+
+// ProposeSkillDraft validates, deduplicates, and queues a direct skill draft as an ApprovalKindKBGraduate record.
+func (g *Governor) ProposeSkillDraft(ctx context.Context, req SkillDraftRequest) (SkillDraftResult, error) {
+	if g == nil || store.IsNil(g.store) {
+		return SkillDraftResult{}, errcode.ErrConfigInvalid.WithMsg("knowledge governor store is not configured")
+	}
+	ctx, reqID := logger.EnsureRequestID(ctx, "skdraft")
+	actor := nonEmptyStr(strings.TrimSpace(req.Actor), "skill-draft")
+
+	cleanBody := strings.TrimSpace(logger.RedactSecrets(sanitizeDraftText(req.Body)))
+	if cleanBody == "" {
+		return SkillDraftResult{}, errcode.ErrParamMissing.WithMsg("skill draft body is required")
+	}
+	cleanTitle := strings.TrimSpace(logger.RedactSecrets(sanitizeDraftText(req.Title)))
+	if cleanTitle == "" {
+		cleanTitle = extractFirstMarkdownHeading(cleanBody)
+	}
+
+	skillSlug := strings.TrimSpace(req.SkillName)
+	if skillSlug == "" {
+		skillSlug = DeriveSkillPackSlug(req.SourceRef, nonEmptyStr(req.SourceTaskID, cleanTitle))
+	}
+	if !IsValidSkillPackSlug(skillSlug) {
+		return SkillDraftResult{}, errcode.ErrPluginInvalid.WithMsg(fmt.Sprintf("invalid skill pack slug %q", skillSlug))
+	}
+	if cleanTitle == "" {
+		cleanTitle = skillSlug
+	}
+
+	rawRef := strings.TrimSpace(req.ReferenceFile)
+	archiveMode := ArchiveModeSkillPack
+	targetRefFile := ""
+	targetPath := path.Join(skillSlug, "SKILL.md")
+	options := []string{fmt.Sprintf("Create L1 Skill Pack (%s)", skillSlug)}
+	if rawRef != "" {
+		archiveMode = ArchiveModeSkillReference
+		targetRefFile = normalizeSkillRefTopic(rawRef, "", cleanTitle, skillSlug)
+		targetPath = path.Join(skillSlug, "references", targetRefFile)
+		options = []string{fmt.Sprintf("Update L1 Skill Reference (%s/references/%s)", skillSlug, targetRefFile)}
+	} else {
+		candidateFM := cleanBody
+		if !strings.HasPrefix(cleanBody, "---") {
+			candidateFM = fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", skillSlug, firstSentence(cleanTitle, 160), cleanBody)
+		}
+		if _, fmErr := skills.ValidateSkillFrontmatter([]byte(candidateFM)); fmErr != nil {
+			return SkillDraftResult{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid SKILL.md frontmatter: %v", fmErr)).Wrap(fmErr)
+		}
+		cleanBody = candidateFM
+	}
+
+	overlaps := g.DetectSkillOverlaps(ctx, g.pluginsDir, cleanTitle, cleanTitle, cleanBody)
+	noteSHA := ComputeSHA256Hex([]byte(cleanBody))
+	payloadMeta := map[string]string{
+		approvalMetaSkillDraft:        "true",
+		store.ApprovalMetaPackSlug:    skillSlug,
+		store.ApprovalMetaNoteSHA256:  noteSHA,
+		ApprovalMetaTargetSkill:       skillSlug,
+		store.ApprovalMetaNoteRelPath: "",
+	}
+	if targetRefFile != "" {
+		payloadMeta[ApprovalMetaTargetRefFile] = targetRefFile
+	}
+	if strings.TrimSpace(req.SourceRef) != "" {
+		payloadMeta["source_ref"] = strings.TrimSpace(req.SourceRef)
+	}
+	if len(overlaps) > 0 {
+		if rawOverlaps, mErr := json.Marshal(overlaps); mErr == nil {
+			payloadMeta[ApprovalMetaSkillOverlapJSON] = string(rawOverlaps)
+		}
+	}
+
+	payload := store.ApprovalPayload{
+		TaskID:   strings.TrimSpace(req.SourceTaskID),
+		Repo:     skillSlug,
+		Prompt:   cleanBody,
+		Question: fmt.Sprintf("Approve skill draft %q (%s):", cleanTitle, targetPath),
+		Options:  options,
+		Metadata: payloadMeta,
+	}
+	fp := store.ComputeApprovalTargetFingerprint(store.ApprovalKindKBGraduate, skillSlug, payload)
+	if pending, err := g.store.ListApprovals(ctx, store.ApprovalPending, 200); err == nil {
+		for _, apr := range pending {
+			if strings.EqualFold(apr.Kind, store.ApprovalKindKBGraduate) && apr.TargetFingerprint == fp {
+				return SkillDraftResult{
+					ApprovalID:        apr.ID,
+					TargetPath:        targetPath,
+					ArchiveMode:       archiveMode,
+					TargetSkill:       skillSlug,
+					TargetRefFile:     targetRefFile,
+					TargetFingerprint: fp,
+					AlreadyPending:    true,
+					SkillOverlap:      overlaps,
+				}, nil
+			}
+		}
+	}
+
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return SkillDraftResult{}, errcode.ErrInternal.Wrap(err)
+	}
+	subject := fmt.Sprintf("Skill draft: %s -> %s", cleanTitle, targetPath)
+	apr, err := g.store.CreateApproval(ctx, store.Approval{
+		Kind:              store.ApprovalKindKBGraduate,
+		TargetAgent:       skillSlug,
+		Subject:           subject,
+		PayloadJSON:       string(rawPayload),
+		TargetFingerprint: fp,
+		RequestID:         reqID,
+	})
+	if err != nil {
+		return SkillDraftResult{}, err
+	}
+	_ = g.store.RecordAudit(ctx, store.AuditEntry{
+		RequestID: reqID,
+		Actor:     actor,
+		Action:    "kb.skill_draft.propose",
+		Target:    apr.ID,
+		Status:    store.ApprovalPending,
+		Summary:   subject,
+	})
+	return SkillDraftResult{
+		ApprovalID:        apr.ID,
+		TargetPath:        targetPath,
+		ArchiveMode:       archiveMode,
+		TargetSkill:       skillSlug,
+		TargetRefFile:     targetRefFile,
+		TargetFingerprint: fp,
+		SkillOverlap:      overlaps,
+	}, nil
 }
 
 func (g *Governor) resolveKnowledgeStore() store.KnowledgeStore {

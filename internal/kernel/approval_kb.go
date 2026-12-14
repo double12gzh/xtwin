@@ -164,6 +164,11 @@ func (e *Engine) buildKBGraduateRequest(apr store.Approval, payload ApprovalPayl
 	if cfg := e.currentConfig(); cfg != nil {
 		pluginsDir = strings.TrimSpace(cfg.Workspace.PluginsDir)
 	}
+	archiveMode := ""
+	targetRef := strings.TrimSpace(payload.Metadata[kbMetaTargetRefFile])
+	if strings.TrimSpace(selectedOption) == "" && strings.EqualFold(strings.TrimSpace(payload.Metadata["skill_draft"]), "true") && targetRef != "" {
+		archiveMode = "skill_reference"
+	}
 	return KBGraduateRequest{
 		ApprovalID:     apr.ID,
 		ActorID:        strings.TrimSpace(actorID),
@@ -176,10 +181,11 @@ func (e *Engine) buildKBGraduateRequest(apr store.Approval, payload ApprovalPayl
 		Prompt:         payload.Prompt,
 		AllowOverwrite: allowOverwrite,
 		SelectedOption: strings.TrimSpace(selectedOption),
+		ArchiveMode:    archiveMode,
 		KBDir:          strings.TrimSpace(payload.Metadata[kbMetaArchiveKBDir]),
 		RunbooksDir:    strings.TrimSpace(payload.Metadata[kbMetaArchiveRunbookDir]),
 		TargetSkill:    strings.TrimSpace(payload.Metadata[kbMetaTargetSkill]),
-		TargetRefFile:  strings.TrimSpace(payload.Metadata[kbMetaTargetRefFile]),
+		TargetRefFile:  targetRef,
 	}
 }
 

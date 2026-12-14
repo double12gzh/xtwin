@@ -39,6 +39,7 @@ func (a *app) newKBCmd() *cobra.Command {
 		a.newKBSupersedeCmd(),
 		a.newKBDraftFromTaskCmd(),
 		a.newKBGraduateCmd(),
+		a.newKBSkillDraftsCmd(),
 	)
 	return kbCmd
 }

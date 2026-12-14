@@ -74,6 +74,28 @@ type KBDraftProposer interface {
 	ProposeDraft(ctx context.Context, req KBDraftProposeRequest) (KBDraftProposeResult, error)
 }
 
+// KBSkillDraftRequest captures parameters for queuing a direct skill draft approval.
+type KBSkillDraftRequest struct {
+	SkillName     string
+	Title         string
+	Body          string
+	ReferenceFile string
+	Actor         string
+	SourceTaskID  string
+	SourceRef     string
+}
+
+// KBSkillDraftResult summarizes a queued direct skill draft approval.
+type KBSkillDraftResult struct {
+	ApprovalID string `json:"approval_id"`
+	TargetPath string `json:"target_path"`
+}
+
+// KBSkillDraftProposer optionally supports direct skill draft proposals on task close.
+type KBSkillDraftProposer interface {
+	ProposeSkillDraft(ctx context.Context, req KBSkillDraftRequest) (KBSkillDraftResult, error)
+}
+
 // KBGraduateRequest carries verified approval target parameters for graduating a knowledge note to an L1 SKILL.md pack or 3-way archival destination.
 type KBGraduateRequest struct {
 	ApprovalID     string

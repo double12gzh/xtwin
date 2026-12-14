@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -355,5 +356,115 @@ func TestCurateFromResolvedTaskAndRuleOfThreeGraduation(t *testing.T) {
 	addendum := host.SystemPromptAddendum("assistant")
 	if !strings.Contains(addendum, "Payment Worker Pool Tuning") {
 		t.Fatalf("expected graduated SKILL.md injected into SystemPromptAddendum, got:\n%s", addendum)
+	}
+}
+
+func TestProposeSkillDraftAndExecuteGraduation(t *testing.T) {
+	ctx := context.Background()
+	pluginsDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "data"), "SK", "auto", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gov := NewGovernor(config.KnowledgeConfig{Enabled: true}, st, nil, nil)
+	gov.SetPluginsDir(pluginsDir)
+
+	// 1. Propose direct skill pack draft (with secret redacted cleanly).
+	draft1, err := gov.ProposeSkillDraft(ctx, SkillDraftRequest{
+		SkillName: "redis-timeout-ops",
+		Title:     "Redis Timeout Triage Guide",
+		Body:      "Always inspect slowlog before flushing pools; token sk-1234567890abcdef1234567890 should be redacted.",
+		Actor:     "alice",
+	})
+	if err != nil {
+		t.Fatalf("ProposeSkillDraft failed: %v", err)
+	}
+	if draft1.AlreadyPending || draft1.ArchiveMode != ArchiveModeSkillPack || draft1.TargetPath != "redis-timeout-ops/SKILL.md" {
+		t.Fatalf("unexpected draft1 result: %+v", draft1)
+	}
+
+	// Repeat proposal deduplicates to the pending approval.
+	draftDup, err := gov.ProposeSkillDraft(ctx, SkillDraftRequest{
+		SkillName: "redis-timeout-ops",
+		Title:     "Redis Timeout Triage Guide",
+		Body:      "Always inspect slowlog before flushing pools; token sk-1234567890abcdef1234567890 should be redacted.",
+		Actor:     "alice",
+	})
+	if err != nil || !draftDup.AlreadyPending || draftDup.ApprovalID != draft1.ApprovalID {
+		t.Fatalf("expected duplicate skill draft to reuse pending approval %s, got %+v err=%v", draft1.ApprovalID, draftDup, err)
+	}
+
+	// Execute graduation materializes plugin.yaml + SKILL.md with valid YAML frontmatter and zero leaked secrets.
+	apr, err := st.GetApproval(ctx, draft1.ApprovalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.ApprovalPayload
+	if err := json.Unmarshal([]byte(apr.PayloadJSON), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(payload.Prompt, "sk-1234567890abcdef1234567890") {
+		t.Fatalf("expected secret redacted in stored draft prompt, got %q", payload.Prompt)
+	}
+	res1, err := gov.ExecuteGraduation(ctx, ExecuteGraduateRequest{
+		ApprovalID:     apr.ID,
+		NoteSHA256:     payload.Metadata[store.ApprovalMetaNoteSHA256],
+		PackSlug:       payload.Metadata[store.ApprovalMetaPackSlug],
+		PluginsDir:     pluginsDir,
+		PromptFallback: payload.Prompt,
+		ActorID:        "alice",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteGraduation for direct skill pack failed: %v", err)
+	}
+	skillBytes, err := os.ReadFile(res1.SkillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(skillBytes), "---\n") || !strings.Contains(string(skillBytes), "name: redis-timeout-ops") {
+		t.Fatalf("expected valid YAML frontmatter in materialized SKILL.md, got:\n%s", string(skillBytes))
+	}
+
+	// 2. Propose a reference doc draft targeting an existing skill pack's references/<file>.md.
+	draftRef, err := gov.ProposeSkillDraft(ctx, SkillDraftRequest{
+		SkillName:     "redis-timeout-ops",
+		Title:         "Cluster Failover Checklist",
+		ReferenceFile: "failover.md",
+		Body:          "Verify sentinel quorum >= 2 before forcing failover.",
+		Actor:         "alice",
+	})
+	if err != nil {
+		t.Fatalf("ProposeSkillDraft reference failed: %v", err)
+	}
+	if draftRef.ArchiveMode != ArchiveModeSkillReference || draftRef.TargetPath != "redis-timeout-ops/references/failover.md" {
+		t.Fatalf("unexpected reference draft result: %+v", draftRef)
+	}
+	aprRef, err := st.GetApproval(ctx, draftRef.ApprovalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payloadRef store.ApprovalPayload
+	if err := json.Unmarshal([]byte(aprRef.PayloadJSON), &payloadRef); err != nil {
+		t.Fatal(err)
+	}
+	resRef, err := gov.ExecuteGraduation(ctx, ExecuteGraduateRequest{
+		ApprovalID:     aprRef.ID,
+		NoteSHA256:     payloadRef.Metadata[store.ApprovalMetaNoteSHA256],
+		PackSlug:       payloadRef.Metadata[store.ApprovalMetaPackSlug],
+		TargetSkill:    payloadRef.Metadata[ApprovalMetaTargetSkill],
+		TargetRefFile:  payloadRef.Metadata[ApprovalMetaTargetRefFile],
+		ArchiveMode:    ArchiveModeSkillReference,
+		PluginsDir:     pluginsDir,
+		PromptFallback: payloadRef.Prompt,
+		ActorID:        "alice",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteGraduation for reference draft failed: %v", err)
+	}
+	refData, err := os.ReadFile(resRef.SkillPath)
+	if err != nil || !strings.Contains(string(refData), "Verify sentinel quorum") {
+		t.Fatalf("expected materialized reference file, got err=%v data=%q", err, string(refData))
 	}
 }

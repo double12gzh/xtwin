@@ -107,6 +107,28 @@ func (a *kernelKBDraftProposerAdapter) ProposeDraft(ctx context.Context, req ker
 	}, nil
 }
 
+func (a *kernelKBDraftProposerAdapter) ProposeSkillDraft(ctx context.Context, req kernel.KBSkillDraftRequest) (kernel.KBSkillDraftResult, error) {
+	if a == nil || a.gov == nil {
+		return kernel.KBSkillDraftResult{}, errcode.ErrConfigInvalid.WithMsg(errMsgKnowledgeGovernorMissing)
+	}
+	res, err := a.gov.ProposeSkillDraft(ctx, knowledge.SkillDraftRequest{
+		SkillName:     req.SkillName,
+		Title:         req.Title,
+		Body:          req.Body,
+		ReferenceFile: req.ReferenceFile,
+		Actor:         req.Actor,
+		SourceTaskID:  req.SourceTaskID,
+		SourceRef:     req.SourceRef,
+	})
+	if err != nil {
+		return kernel.KBSkillDraftResult{}, err
+	}
+	return kernel.KBSkillDraftResult{
+		ApprovalID: res.ApprovalID,
+		TargetPath: res.TargetPath,
+	}, nil
+}
+
 type kernelKBGraduatorAdapter struct {
 	gov        *knowledge.Governor
 	pluginsDir string
