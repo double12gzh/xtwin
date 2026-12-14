@@ -33,6 +33,7 @@ func TestEmbeddedMigrationsTrackedAndIdempotent(t *testing.T) {
 		migrationMandatePause,
 		migrationDeferredNotBefore,
 		migrationAgentRuntimeOverrides,
+		migrationForgeIssueLinks,
 	}
 	if !reflect.DeepEqual(embedded, wantFiles) {
 		t.Fatalf("embedded migration files mismatch: got %v, want %v", embedded, wantFiles)
@@ -259,5 +260,49 @@ func TestAgentRuntimeOverridesCRUDAndRestartPersistence(t *testing.T) {
 	}
 	if _, found, err := st2.GetAgentRuntimeOverride(ctx, "triage"); err != nil || found {
 		t.Fatalf("expected reset override cleared, found=%v err=%v", found, err)
+	}
+}
+
+func TestForgeIssueLinksStoreCRUDAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	l1, err := st.UpsertForgeIssueLink(ctx, ForgeIssueLink{
+		TaskID:         "T-10",
+		RepoKey:        "acme-app",
+		ForgeKind:      "gitlab",
+		Owner:          "acme",
+		Repo:           "app",
+		IssueNumber:    42,
+		IssueURL:       "https://gitlab.example.com/acme/app/-/issues/42",
+		IdempotencyKey: "inc-42",
+		Status:         "opened",
+	})
+	if err != nil || l1.ID == "" || l1.IssueNumber != 42 {
+		t.Fatalf("UpsertForgeIssueLink failed: l1=%+v err=%v", l1, err)
+	}
+
+	// Re-upserting with the same (repo_key, idempotency_key) reuses the exact record idempotently.
+	l2, err := st.UpsertForgeIssueLink(ctx, ForgeIssueLink{
+		RepoKey:        "acme-app",
+		IssueNumber:    42,
+		IdempotencyKey: "inc-42",
+		Status:         "closed",
+	})
+	if err != nil || l2.ID != l1.ID || l2.Status != "closed" {
+		t.Fatalf("expected idempotent update on same idempotency_key, l2=%+v err=%v", l2, err)
+	}
+
+	got, found, err := st.GetForgeIssueLinkByIdempotencyKey(ctx, "acme-app", "inc-42")
+	if err != nil || !found || got.Status != "closed" {
+		t.Fatalf("GetForgeIssueLinkByIdempotencyKey failed: got=%+v found=%v err=%v", got, found, err)
+	}
+	byTask, err := st.ListForgeIssueLinksByTask(ctx, "T-10")
+	if err != nil || len(byTask) != 1 || byTask[0].ID != l1.ID {
+		t.Fatalf("ListForgeIssueLinksByTask failed: byTask=%+v err=%v", byTask, err)
 	}
 }

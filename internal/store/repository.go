@@ -488,6 +488,29 @@ type AgentRuntimeOverrideStore interface {
 	SetAgentAutoReplyOverride(ctx context.Context, agentName, autoReply, actor string) (AgentRuntimeOverride, error)
 }
 
+// ForgeIssueLink records an idempotent bidirectional link between an XTwin task and a Forge issue.
+type ForgeIssueLink struct {
+	ID             string `json:"id"`
+	TaskID         string `json:"task_id,omitempty"`
+	RepoKey        string `json:"repo_key"`
+	ForgeKind      string `json:"forge_kind"`
+	Owner          string `json:"owner"`
+	Repo           string `json:"repo"`
+	IssueNumber    int    `json:"issue_number"`
+	IssueURL       string `json:"issue_url"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Status         string `json:"status"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// ForgeIssueLinkStore manages idempotent Forge issue links and cross-repo bindings.
+type ForgeIssueLinkStore interface {
+	UpsertForgeIssueLink(ctx context.Context, link ForgeIssueLink) (ForgeIssueLink, error)
+	GetForgeIssueLinkByIdempotencyKey(ctx context.Context, repoKey, idempotencyKey string) (ForgeIssueLink, bool, error)
+	ListForgeIssueLinksByTask(ctx context.Context, taskID string) ([]ForgeIssueLink, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {

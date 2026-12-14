@@ -927,3 +927,127 @@ func TestNewGitLabNormalizesAPIBaseWithoutV4Suffix(t *testing.T) {
 		t.Fatalf("unexpected PR summary: %+v", prs)
 	}
 }
+
+func TestGitLabAndGitHubIssueTrackerLifecycleAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu          sync.Mutex
+		glIssues    = []map[string]any{}
+		glNotes     []string
+		ghCreated   int
+		ghLastTitle string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		bodyBytes, _ := io.ReadAll(r.Body)
+		switch {
+		// GitLab endpoints
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/issues":
+			mu.Lock()
+			_ = json.NewEncoder(w).Encode(glIssues)
+			mu.Unlock()
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/issues":
+			var req map[string]any
+			_ = json.Unmarshal(bodyBytes, &req)
+			mu.Lock()
+			num := len(glIssues) + 10
+			item := map[string]any{
+				"iid":         num,
+				"title":       req["title"],
+				"description": req["description"],
+				"state":       "opened",
+				"labels":      []string{"triage"},
+				"web_url":     "https://gitlab.example.com/org/app/-/issues/10",
+			}
+			glIssues = append(glIssues, item)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(item)
+		case r.Method == http.MethodPatch && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/issues/10":
+			var req map[string]any
+			_ = json.Unmarshal(bodyBytes, &req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":   10,
+				"title": req["title"],
+				"state": "opened",
+			})
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/v4/projects/org%2Fapp/issues/10/notes":
+			var req map[string]any
+			_ = json.Unmarshal(bodyBytes, &req)
+			mu.Lock()
+			glNotes = append(glNotes, anyStr(req["body"]))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+
+		// GitHub endpoints (verify PRs filtered from /issues)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 1, "title": "PR disguised as issue", "state": "open", "pull_request": map[string]any{"url": "x"}},
+				{"number": 2, "title": "Real issue", "state": "open", "body": "ok"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/demo/issues":
+			var req map[string]any
+			_ = json.Unmarshal(bodyBytes, &req)
+			mu.Lock()
+			ghCreated++
+			ghLastTitle = anyStr(req["title"])
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 3, "title": req["title"], "state": "open"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	gl := NewGitLab("glpat-test", "GITLAB_TOKEN", srv.URL+"/api/v4")
+	var _ sdk.IssueTrackerForge = gl
+
+	// 1. CreateOrReuseIssue creates issue #10 on first call with sanitized quick action and idempotency marker.
+	first, err := gl.CreateOrReuseIssue(ctx, sdk.CreateIssueRequest{
+		Owner:          "org",
+		Repo:           "app",
+		Title:          "Fix timeout retry",
+		Description:    "Investigate HSF timeout\n/close",
+		Labels:         []string{"triage"},
+		IdempotencyKey: "key-10",
+	})
+	if err != nil || first.Reused || first.Issue.Number != 10 {
+		t.Fatalf("expected new issue #10, got %+v err=%v", first, err)
+	}
+	if strings.Contains(first.Issue.Description, "\n/close") || !strings.Contains(first.Issue.Description, "xtwin-idempotency:key-10") {
+		t.Fatalf("expected sanitized quick action and idempotency marker, got %q", first.Issue.Description)
+	}
+
+	// 2. Second CreateOrReuseIssue reuses existing issue #10 instead of duplicating.
+	second, err := gl.CreateOrReuseIssue(ctx, sdk.CreateIssueRequest{
+		Owner:          "org",
+		Repo:           "app",
+		Title:          "Different title same key",
+		IdempotencyKey: "key-10",
+	})
+	if err != nil || !second.Reused || second.Issue.Number != 10 {
+		t.Fatalf("expected idempotent reuse of issue #10, got %+v err=%v", second, err)
+	}
+
+	// 3. UpdateIssue & AddIssueComment.
+	upd, err := gl.UpdateIssue(ctx, sdk.UpdateIssueRequest{Owner: "org", Repo: "app", Number: 10, Title: "Updated timeout retry"})
+	if err != nil || upd.Title != "Updated timeout retry" {
+		t.Fatalf("UpdateIssue failed: upd=%+v err=%v", upd, err)
+	}
+	if err := gl.AddIssueComment(ctx, "org", "app", 10, "Note\n/approve"); err != nil {
+		t.Fatalf("AddIssueComment failed: %v", err)
+	}
+	if len(glNotes) != 1 || strings.Contains(glNotes[0], "\n/approve") {
+		t.Fatalf("expected sanitized issue note, got %#v", glNotes)
+	}
+
+	// 4. GitHub ListIssues filters out PR entries and creates issues cleanly.
+	gh := NewGitHub("ghp_tok", "GITHUB_TOKEN", srv.URL)
+	listed, err := gh.ListIssues(ctx, "acme", "demo", "open", 10)
+	if err != nil || len(listed) != 1 || listed[0].Number != 2 {
+		t.Fatalf("expected GitHub ListIssues to exclude PRs, got %+v err=%v", listed, err)
+	}
+	_, err = gh.CreateIssue(ctx, sdk.CreateIssueRequest{Owner: "acme", Repo: "demo", Title: "Bug report"})
+	if err != nil || ghCreated != 1 || ghLastTitle != "Bug report" {
+		t.Fatalf("GitHub CreateIssue failed: created=%d title=%q err=%v", ghCreated, ghLastTitle, err)
+	}
+}

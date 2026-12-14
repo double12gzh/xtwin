@@ -325,6 +325,17 @@ type IssueForge interface {
 	CloseIssue(ctx context.Context, req CloseIssueRequest) (IssueSummary, error)
 }
 
+// IssueTrackerForge extends Forge and IssueForge with full issue lifecycle operations (list, create/reuse, update, comment).
+type IssueTrackerForge interface {
+	Forge
+	IssueForge
+	ListIssues(ctx context.Context, owner, repo, state string, limit int) ([]IssueSummary, error)
+	CreateIssue(ctx context.Context, req CreateIssueRequest) (IssueSummary, error)
+	CreateOrReuseIssue(ctx context.Context, req CreateIssueRequest) (IssueCreateResult, error)
+	UpdateIssue(ctx context.Context, req UpdateIssueRequest) (IssueSummary, error)
+	AddIssueComment(ctx context.Context, owner, repo string, number int, body string) error
+}
+
 // ToolCatalog is the narrow read-only tool discovery role interface.
 type ToolCatalog interface {
 	ListTools(ctx context.Context) ([]ToolDefinition, error)

@@ -56,8 +56,9 @@ const (
 )
 
 var (
-	_ sdk.Forge      = (*Client)(nil)
-	_ sdk.IssueForge = (*Client)(nil)
+	_ sdk.Forge             = (*Client)(nil)
+	_ sdk.IssueForge        = (*Client)(nil)
+	_ sdk.IssueTrackerForge = (*Client)(nil)
 )
 
 //nolint:gosec // G101: regex pattern for secret redaction, not a hardcoded credential
@@ -458,6 +459,214 @@ func (c *Client) ListComments(ctx context.Context, owner, repo string, number in
 	return out, nil
 }
 
+// ListIssues lists repository issues across GitHub, GitCode, and GitLab, excluding Pull Requests.
+func (c *Client) ListIssues(ctx context.Context, owner, repo, state string, limit int) ([]sdk.IssueSummary, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	normState := strings.ToLower(strings.TrimSpace(state))
+	if normState == "" {
+		normState = stateOpen
+	}
+	var endpoint string
+	query := map[string]string{
+		"per_page": strconv.Itoa(limit),
+	}
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(owner, repo, "issues")
+		switch normState {
+		case stateOpen, stateOpened:
+			query["state"] = stateOpened
+		case stateClosed:
+			query["state"] = stateClosed
+		default:
+			query["state"] = "all"
+		}
+	} else {
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues", c.apiBase, owner, repo)
+		if normState == stateOpened {
+			normState = stateOpen
+		}
+		query["state"] = normState
+	}
+
+	var raw []map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, query, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]sdk.IssueSummary, 0, len(raw))
+	for _, item := range raw {
+		// GitHub returns Pull Requests in /issues; filter them out unless absent.
+		if c.kind != KindGitLab && item["pull_request"] != nil {
+			continue
+		}
+		out = append(out, c.normalizeIssue(item, owner, repo))
+	}
+	return out, nil
+}
+
+// CreateIssue opens a new issue on the repository Forge after sanitizing quick-action directives.
+func (c *Client) CreateIssue(ctx context.Context, req sdk.CreateIssueRequest) (sdk.IssueSummary, error) {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return sdk.IssueSummary{}, errcode.ErrParamMissing.WithMsg("issue title is required")
+	}
+	desc := strings.TrimSpace(req.Description)
+	if c.blockQuickActions && desc != "" {
+		sanitized, blocked := SanitizeForgeMarkdown(desc)
+		if len(blocked) > 0 {
+			logger.Warn(ctx, "sanitized quick actions in forge issue description", zap.Strings("commands", blocked))
+		}
+		desc = sanitized
+	}
+	if ik := strings.TrimSpace(req.IdempotencyKey); ik != "" {
+		marker := issueIdempotencyMarker(ik)
+		if !strings.Contains(desc, marker) {
+			if desc != "" {
+				desc += "\n\n"
+			}
+			desc += marker
+		}
+	}
+
+	var (
+		endpoint string
+		payload  map[string]any
+	)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(req.Owner, req.Repo, "issues")
+		payload = map[string]any{
+			"title":       title,
+			"description": desc,
+		}
+		if len(req.Labels) > 0 {
+			payload["labels"] = strings.Join(req.Labels, ",")
+		}
+	} else {
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/issues", c.apiBase, req.Owner, req.Repo)
+		payload = map[string]any{
+			"title": title,
+			"body":  desc,
+		}
+		if len(req.Labels) > 0 {
+			payload["labels"] = req.Labels
+		}
+	}
+	var raw map[string]any
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, nil, payload, &raw); err != nil {
+		return sdk.IssueSummary{}, err
+	}
+	return c.normalizeIssue(raw, req.Owner, req.Repo), nil
+}
+
+// CreateOrReuseIssue reuses an existing open issue matching idempotency key or exact title
+// before creating a new issue on the Forge.
+func (c *Client) CreateOrReuseIssue(ctx context.Context, req sdk.CreateIssueRequest) (sdk.IssueCreateResult, error) {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return sdk.IssueCreateResult{}, errcode.ErrParamMissing.WithMsg("issue title is required")
+	}
+	openIssues, err := c.ListIssues(ctx, req.Owner, req.Repo, stateOpen, 50)
+	if err == nil {
+		marker := ""
+		if ik := strings.TrimSpace(req.IdempotencyKey); ik != "" {
+			marker = issueIdempotencyMarker(ik)
+		}
+		for _, iss := range openIssues {
+			if marker != "" && strings.Contains(iss.Description, marker) {
+				return sdk.IssueCreateResult{Issue: iss, Status: prStatusReused, Reused: true}, nil
+			}
+			if strings.EqualFold(strings.TrimSpace(iss.Title), title) {
+				return sdk.IssueCreateResult{Issue: iss, Status: prStatusReused, Reused: true}, nil
+			}
+		}
+	}
+	created, err := c.CreateIssue(ctx, req)
+	if err != nil {
+		return sdk.IssueCreateResult{}, err
+	}
+	return sdk.IssueCreateResult{Issue: created, Status: prStatusCreated, Reused: false}, nil
+}
+
+// UpdateIssue updates title, description, labels, or state of an existing Forge issue.
+func (c *Client) UpdateIssue(ctx context.Context, req sdk.UpdateIssueRequest) (sdk.IssueSummary, error) {
+	if req.Number <= 0 {
+		return sdk.IssueSummary{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid issue number %d", req.Number))
+	}
+	payload := make(map[string]any)
+	if t := strings.TrimSpace(req.Title); t != "" {
+		payload["title"] = t
+	}
+	if d := strings.TrimSpace(req.Description); d != "" {
+		clean := d
+		if c.blockQuickActions {
+			sanitized, _ := SanitizeForgeMarkdown(clean)
+			clean = sanitized
+		}
+		if c.kind == KindGitLab {
+			payload["description"] = clean
+		} else {
+			payload["body"] = clean
+		}
+	}
+	if len(req.Labels) > 0 {
+		if c.kind == KindGitLab {
+			payload["labels"] = strings.Join(req.Labels, ",")
+		} else {
+			payload["labels"] = req.Labels
+		}
+	}
+	if st := strings.ToLower(strings.TrimSpace(req.State)); st != "" {
+		if c.kind == KindGitLab {
+			if st == stateClosed {
+				payload["state_event"] = "close"
+			} else if st == stateOpen || st == stateOpened {
+				payload["state_event"] = "reopen"
+			}
+		} else {
+			if st == stateOpened {
+				st = stateOpen
+			}
+			payload["state"] = st
+		}
+	}
+	if len(payload) == 0 {
+		return c.GetIssue(ctx, req.Owner, req.Repo, req.Number)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d", c.apiBase, req.Owner, req.Repo, req.Number)
+	if c.kind == KindGitLab {
+		endpoint = c.gitLabProjectURL(req.Owner, req.Repo, fmt.Sprintf("issues/%d", req.Number))
+	}
+	var raw map[string]any
+	if err := c.doJSON(ctx, http.MethodPatch, endpoint, nil, payload, &raw); err != nil {
+		var httpErr *forgeHTTPError
+		if c.kind == KindGitLab && errors.As(err, &httpErr) && httpErr.statusCode == http.StatusMethodNotAllowed {
+			if putErr := c.doJSON(ctx, http.MethodPut, endpoint, nil, payload, &raw); putErr != nil {
+				return sdk.IssueSummary{}, putErr
+			}
+			return c.normalizeIssue(raw, req.Owner, req.Repo), nil
+		}
+		return sdk.IssueSummary{}, err
+	}
+	return c.normalizeIssue(raw, req.Owner, req.Repo), nil
+}
+
+// AddIssueComment appends a sanitized comment note to an existing Forge issue.
+func (c *Client) AddIssueComment(ctx context.Context, owner, repo string, number int, body string) error {
+	if number <= 0 {
+		return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid issue number %d", number))
+	}
+	clean := strings.TrimSpace(body)
+	if clean == "" {
+		return errcode.ErrParamMissing.WithMsg("issue comment body is required")
+	}
+	return c.addIssueNote(ctx, owner, repo, number, clean)
+}
+
+func issueIdempotencyMarker(key string) string {
+	return fmt.Sprintf("<!-- xtwin-idempotency:%s -->", strings.TrimSpace(key))
+}
+
 // GetIssue fetches a single Forge issue by owner/repo and numeric ID/IID.
 func (c *Client) GetIssue(ctx context.Context, owner, repo string, number int) (sdk.IssueSummary, error) {
 	if number <= 0 {
@@ -802,16 +1011,18 @@ func (c *Client) normalizeIssue(raw map[string]any, owner, repo string) sdk.Issu
 			}
 		}
 	}
+	desc := firstStr(anyStr(raw["description"]), anyStr(raw["body"]))
 	return sdk.IssueSummary{
-		Forge:     c.kind,
-		Owner:     owner,
-		Repo:      repo,
-		Number:    num,
-		Title:     anyStr(raw["title"]),
-		State:     state,
-		Labels:    labels,
-		HTMLURL:   htmlURL,
-		UpdatedAt: anyStr(raw["updated_at"]),
+		Forge:       c.kind,
+		Owner:       owner,
+		Repo:        repo,
+		Number:      num,
+		Title:       anyStr(raw["title"]),
+		Description: desc,
+		State:       state,
+		Labels:      labels,
+		HTMLURL:     htmlURL,
+		UpdatedAt:   anyStr(raw["updated_at"]),
 	}
 }
 

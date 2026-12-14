@@ -73,11 +73,11 @@ func TestEmbeddedMigrationsAndOpenValidation(t *testing.T) {
 	if len(files) < 2 || files[0] != "001_schema.sql" || files[1] != "002_deferred_lease.sql" {
 		t.Fatalf("unexpected embedded postgres migrations: %v", files)
 	}
-	if files[len(files)-2] != "015_deferred_not_before.sql" {
-		t.Fatalf("expected 015_deferred_not_before.sql before 016, got %v", files)
+	if files[len(files)-2] != "016_agent_runtime_overrides.sql" {
+		t.Fatalf("expected 016_agent_runtime_overrides.sql before 017, got %v", files)
 	}
-	if files[len(files)-1] != "016_agent_runtime_overrides.sql" {
-		t.Fatalf("expected latest postgres migration 016_agent_runtime_overrides.sql, got %v", files)
+	if files[len(files)-1] != "017_forge_issue_links.sql" {
+		t.Fatalf("expected latest postgres migration 017_forge_issue_links.sql, got %v", files)
 	}
 	rawCoordMig, coordErr := embeddedMigrationsFS.ReadFile("sql/migrations/014_distributed_coordination.sql")
 	if coordErr != nil {

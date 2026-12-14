@@ -31,6 +31,7 @@ const (
 	migrationMandatePause             = "014_mandate_pause.sql"
 	migrationDeferredNotBefore        = "015_deferred_not_before.sql"
 	migrationAgentRuntimeOverrides    = "016_agent_runtime_overrides.sql"
+	migrationForgeIssueLinks          = "017_forge_issue_links.sql"
 )
 
 const schemaMigrationsDDL = `

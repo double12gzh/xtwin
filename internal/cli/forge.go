@@ -27,6 +27,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 	}
 	forgeCmd.AddCommand(
 		a.newForgePRCmd(),
+		a.newForgeIssueCmd(),
 		a.newForgeCheckBranchCmd(),
 	)
 	return forgeCmd
@@ -402,4 +403,398 @@ func resolveRepoForge(deps *runtimeDeps, repoCfg config.RepoConfig) (sdk.Forge, 
 		}
 	}
 	return forge.ForRepo(repoCfg)
+}
+
+func (a *app) newForgeIssueCmd() *cobra.Command {
+	issueCmd := &cobra.Command{
+		Use:   "issue",
+		Short: "Create, list, inspect, comment, link, or close Forge issues",
+	}
+	issueCmd.AddCommand(
+		a.newForgeIssueCreateCmd(),
+		a.newForgeIssueListCmd(),
+		a.newForgeIssueGetCmd(),
+		a.newForgeIssueCommentCmd(),
+		a.newForgeIssueLinkCmd(),
+		a.newForgeIssueCloseCmd(),
+	)
+	return issueCmd
+}
+
+func resolveIssueTrackerForge(deps *runtimeDeps, repoCfg config.RepoConfig) (sdk.IssueTrackerForge, error) {
+	fg, err := resolveRepoForge(deps, repoCfg)
+	if err != nil {
+		return nil, err
+	}
+	it, ok := fg.(sdk.IssueTrackerForge)
+	if !ok {
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("forge %q does not implement IssueTrackerForge", fg.Name()))
+	}
+	return it, nil
+}
+
+func (a *app) newForgeIssueCreateCmd() *cobra.Command {
+	var (
+		repoName string
+		title    string
+		body     string
+		labels   []string
+		idemKey  string
+		taskID   string
+		dryRun   bool
+	)
+	cmd := &cobra.Command{
+		Use:   "create",
+		Short: "Idempotently create or reuse a Forge issue and record local issue link",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			canonRepo, repoCfg, ok := deps.cfg.ResolveRepo(repoName)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", repoName))
+			}
+			trimmedIdem := strings.TrimSpace(idemKey)
+			req := sdk.CreateIssueRequest{
+				Owner:          repoCfg.Owner,
+				Repo:           repoCfg.Repo,
+				Title:          strings.TrimSpace(title),
+				Description:    strings.TrimSpace(body),
+				Labels:         labels,
+				IdempotencyKey: trimmedIdem,
+			}
+			if dryRun {
+				return response.OK(ctx, map[string]any{
+					"dry_run": true,
+					"repo":    canonRepo,
+					"request": req,
+				})
+			}
+
+			linkStore, _ := deps.store.(store.ForgeIssueLinkStore)
+			if trimmedIdem != "" && linkStore != nil && !store.IsNil(linkStore) {
+				if existingLink, found, lErr := linkStore.GetForgeIssueLinkByIdempotencyKey(ctx, canonRepo, trimmedIdem); lErr == nil && found {
+					return response.OK(ctx, map[string]any{
+						"repo":   canonRepo,
+						"forge":  existingLink.ForgeKind,
+						"reused": true,
+						"issue": sdk.IssueSummary{
+							Forge:   existingLink.ForgeKind,
+							Owner:   existingLink.Owner,
+							Repo:    existingLink.Repo,
+							Number:  existingLink.IssueNumber,
+							State:   existingLink.Status,
+							HTMLURL: existingLink.IssueURL,
+						},
+						"link": existingLink,
+					})
+				}
+			}
+
+			it, err := resolveIssueTrackerForge(deps, repoCfg)
+			if err != nil {
+				return err
+			}
+			res, err := it.CreateOrReuseIssue(ctx, req)
+			if err != nil {
+				return err
+			}
+			out := map[string]any{
+				"repo":   canonRepo,
+				"forge":  it.Name(),
+				"reused": res.Reused,
+				"status": res.Status,
+				"issue":  res.Issue,
+			}
+			if linkStore != nil && !store.IsNil(linkStore) {
+				saved, uErr := linkStore.UpsertForgeIssueLink(ctx, store.ForgeIssueLink{
+					TaskID:         strings.TrimSpace(taskID),
+					RepoKey:        canonRepo,
+					ForgeKind:      it.Name(),
+					Owner:          repoCfg.Owner,
+					Repo:           repoCfg.Repo,
+					IssueNumber:    res.Issue.Number,
+					IssueURL:       res.Issue.HTMLURL,
+					IdempotencyKey: trimmedIdem,
+					Status:         res.Issue.State,
+				})
+				if uErr == nil {
+					out["link"] = saved
+				}
+			}
+			return response.OK(ctx, out)
+		},
+	}
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository key or short alias from config.yaml")
+	cmd.Flags().StringVar(&title, "title", "", "Issue title")
+	cmd.Flags().StringVar(&body, "body", "", "Issue Markdown description")
+	cmd.Flags().StringSliceVar(&labels, "labels", nil, "Optional issue labels")
+	cmd.Flags().StringVar(&idemKey, "idempotency-key", "", "Optional idempotency key preventing duplicate issues")
+	cmd.Flags().StringVar(&taskID, "task-id", "", "Optional XTwin task ID to associate in forge_issue_links")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview issue payload without remote API mutation")
+	_ = cmd.MarkFlagRequired("repo")
+	_ = cmd.MarkFlagRequired("title")
+	return cmd
+}
+
+func (a *app) newForgeIssueListCmd() *cobra.Command {
+	var (
+		repoName string
+		state    string
+		limit    int
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List issues on a configured workspace repo",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			canonRepo, repoCfg, ok := deps.cfg.ResolveRepo(repoName)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", repoName))
+			}
+			it, err := resolveIssueTrackerForge(deps, repoCfg)
+			if err != nil {
+				return err
+			}
+			issues, err := it.ListIssues(ctx, repoCfg.Owner, repoCfg.Repo, state, limit)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"repo":   canonRepo,
+				"forge":  it.Name(),
+				"count":  len(issues),
+				"issues": issues,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository key or short alias from config.yaml")
+	cmd.Flags().StringVar(&state, "state", "open", "Issue state: open | closed | all")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of issues")
+	_ = cmd.MarkFlagRequired("repo")
+	return cmd
+}
+
+func (a *app) newForgeIssueGetCmd() *cobra.Command {
+	var (
+		repoName string
+		number   int
+	)
+	cmd := &cobra.Command{
+		Use:   "get",
+		Short: "Fetch details for a single Forge issue",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			canonRepo, repoCfg, ok := deps.cfg.ResolveRepo(repoName)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", repoName))
+			}
+			it, err := resolveIssueTrackerForge(deps, repoCfg)
+			if err != nil {
+				return err
+			}
+			iss, err := it.GetIssue(ctx, repoCfg.Owner, repoCfg.Repo, number)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"repo":  canonRepo,
+				"forge": it.Name(),
+				"issue": iss,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository key or short alias from config.yaml")
+	cmd.Flags().IntVar(&number, "number", 0, "Issue number / IID")
+	_ = cmd.MarkFlagRequired("repo")
+	_ = cmd.MarkFlagRequired("number")
+	return cmd
+}
+
+func (a *app) newForgeIssueCommentCmd() *cobra.Command {
+	var (
+		repoName string
+		number   int
+		body     string
+	)
+	cmd := &cobra.Command{
+		Use:   "comment",
+		Short: "Add a sanitized comment to a Forge issue",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			canonRepo, repoCfg, ok := deps.cfg.ResolveRepo(repoName)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", repoName))
+			}
+			it, err := resolveIssueTrackerForge(deps, repoCfg)
+			if err != nil {
+				return err
+			}
+			if err := it.AddIssueComment(ctx, repoCfg.Owner, repoCfg.Repo, number, body); err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"repo":   canonRepo,
+				"forge":  it.Name(),
+				"number": number,
+				"ok":     true,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository key or short alias from config.yaml")
+	cmd.Flags().IntVar(&number, "number", 0, "Issue number / IID")
+	cmd.Flags().StringVar(&body, "body", "", "Comment body")
+	_ = cmd.MarkFlagRequired("repo")
+	_ = cmd.MarkFlagRequired("number")
+	_ = cmd.MarkFlagRequired("body")
+	return cmd
+}
+
+func (a *app) newForgeIssueLinkCmd() *cobra.Command {
+	var (
+		repoName   string
+		number     int
+		refProject string
+		refNumber  int
+		refURL     string
+		note       string
+		taskID     string
+	)
+	cmd := &cobra.Command{
+		Use:   "link",
+		Short: "Link a Forge issue with a cross-repo reference or XTwin task",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			canonRepo, repoCfg, ok := deps.cfg.ResolveRepo(repoName)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", repoName))
+			}
+			it, err := resolveIssueTrackerForge(deps, repoCfg)
+			if err != nil {
+				return err
+			}
+			if err := it.LinkIssue(ctx, sdk.LinkIssueRequest{
+				Owner:      repoCfg.Owner,
+				Repo:       repoCfg.Repo,
+				Number:     number,
+				RefProject: refProject,
+				RefNumber:  refNumber,
+				RefURL:     refURL,
+				Note:       note,
+			}); err != nil {
+				return err
+			}
+			out := map[string]any{
+				"repo":   canonRepo,
+				"forge":  it.Name(),
+				"number": number,
+				"linked": true,
+			}
+			if linkStore, ok := deps.store.(store.ForgeIssueLinkStore); ok && !store.IsNil(linkStore) && strings.TrimSpace(taskID) != "" {
+				if saved, uErr := linkStore.UpsertForgeIssueLink(ctx, store.ForgeIssueLink{
+					TaskID:      strings.TrimSpace(taskID),
+					RepoKey:     canonRepo,
+					ForgeKind:   it.Name(),
+					Owner:       repoCfg.Owner,
+					Repo:        repoCfg.Repo,
+					IssueNumber: number,
+					IssueURL:    strings.TrimSpace(refURL),
+					Status:      "open",
+				}); uErr == nil {
+					out["link"] = saved
+				}
+			}
+			return response.OK(ctx, out)
+		},
+	}
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository key or short alias from config.yaml")
+	cmd.Flags().IntVar(&number, "number", 0, "Issue number / IID")
+	cmd.Flags().StringVar(&refProject, "ref-project", "", "Referenced project path (group/repo)")
+	cmd.Flags().IntVar(&refNumber, "ref-number", 0, "Referenced PR/MR/Issue number")
+	cmd.Flags().StringVar(&refURL, "ref-url", "", "Referenced URL")
+	cmd.Flags().StringVar(&note, "note", "", "Optional link note")
+	cmd.Flags().StringVar(&taskID, "task-id", "", "Optional XTwin task ID to bind in forge_issue_links")
+	_ = cmd.MarkFlagRequired("repo")
+	_ = cmd.MarkFlagRequired("number")
+	return cmd
+}
+
+func (a *app) newForgeIssueCloseCmd() *cobra.Command {
+	var (
+		repoName string
+		number   int
+		note     string
+		labels   []string
+	)
+	cmd := &cobra.Command{
+		Use:   "close",
+		Short: "Idempotently close a Forge issue with optional closing note and labels",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			canonRepo, repoCfg, ok := deps.cfg.ResolveRepo(repoName)
+			if !ok {
+				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown repo %q in workspace config", repoName))
+			}
+			it, err := resolveIssueTrackerForge(deps, repoCfg)
+			if err != nil {
+				return err
+			}
+			iss, err := it.CloseIssue(ctx, sdk.CloseIssueRequest{
+				Owner:     repoCfg.Owner,
+				Repo:      repoCfg.Repo,
+				Number:    number,
+				Note:      note,
+				AddLabels: labels,
+			})
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"repo":  canonRepo,
+				"forge": it.Name(),
+				"issue": iss,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&repoName, "repo", "", "Repository key or short alias from config.yaml")
+	cmd.Flags().IntVar(&number, "number", 0, "Issue number / IID")
+	cmd.Flags().StringVar(&note, "note", "", "Optional closing audit comment")
+	cmd.Flags().StringSliceVar(&labels, "labels", nil, "Optional labels to apply on close")
+	_ = cmd.MarkFlagRequired("repo")
+	_ = cmd.MarkFlagRequired("number")
+	return cmd
 }

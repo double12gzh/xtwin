@@ -737,15 +737,16 @@ type PRCreateResult struct {
 
 // IssueSummary is the normalized issue view returned by an IssueForge adapter.
 type IssueSummary struct {
-	Forge     string   `json:"forge"`
-	Owner     string   `json:"owner"`
-	Repo      string   `json:"repo"`
-	Number    int      `json:"number"`
-	Title     string   `json:"title"`
-	State     string   `json:"state"`
-	Labels    []string `json:"labels,omitempty"`
-	HTMLURL   string   `json:"html_url,omitempty"`
-	UpdatedAt string   `json:"updated_at,omitempty"`
+	Forge       string   `json:"forge"`
+	Owner       string   `json:"owner"`
+	Repo        string   `json:"repo"`
+	Number      int      `json:"number"`
+	Title       string   `json:"title"`
+	Description string   `json:"description,omitempty"`
+	State       string   `json:"state"`
+	Labels      []string `json:"labels,omitempty"`
+	HTMLURL     string   `json:"html_url,omitempty"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
 }
 
 // LinkIssueRequest specifies parameters for posting a cross-repo `Refs <proj>#<iid>` link on a Forge issue.
@@ -766,6 +767,34 @@ type CloseIssueRequest struct {
 	Number    int      `json:"number"`
 	Note      string   `json:"note,omitempty"`
 	AddLabels []string `json:"add_labels,omitempty"`
+}
+
+// CreateIssueRequest specifies parameters for opening or reusing a Forge issue.
+type CreateIssueRequest struct {
+	Owner          string   `json:"owner"`
+	Repo           string   `json:"repo"`
+	Title          string   `json:"title"`
+	Description    string   `json:"description,omitempty"`
+	Labels         []string `json:"labels,omitempty"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+}
+
+// UpdateIssueRequest specifies fields to mutate on an existing Forge issue.
+type UpdateIssueRequest struct {
+	Owner       string   `json:"owner"`
+	Repo        string   `json:"repo"`
+	Number      int      `json:"number"`
+	Title       string   `json:"title,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Labels      []string `json:"labels,omitempty"`
+	State       string   `json:"state,omitempty"` // open | closed
+}
+
+// IssueCreateResult captures the idempotent outcome of CreateOrReuseIssue.
+type IssueCreateResult struct {
+	Issue  IssueSummary `json:"issue"`
+	Status string       `json:"status"` // created | reused
+	Reused bool         `json:"reused,omitempty"`
 }
 
 // PRComment represents a review or discussion comment on a Pull Request.
