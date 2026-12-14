@@ -72,6 +72,15 @@ func (c *Channel) HasActorActivitySince(ctx context.Context, threadID, afterMess
 			}
 			continue
 		}
+		if !floor.IsZero() {
+			if ts, ok := parseEventTimestampInLocation(item, c.localLoc()); ok && !ts.UTC().Truncate(time.Second).Before(floor) {
+				if reactorID := findDingTalkReactionActor(item, actors); reactorID != "" {
+					return true, reactorID, nil
+				}
+			}
+		} else if reactorID := findDingTalkReactionActor(item, actors); reactorID != "" {
+			return true, reactorID, nil
+		}
 		if msgID != "" && c.hasSentMessageID(msgID) {
 			continue
 		}
@@ -154,7 +163,7 @@ func matchingSenderActor(item map[string]any, actors map[string]struct{}) string
 }
 
 func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) string {
-	for _, key := range []string{"reactions", "reactionList", "reaction_list", "emotions"} {
+	for _, key := range []string{"reactions", "reactionList", "reaction_list", "emotions", "emojiReactions", "emoji_reactions"} {
 		rawSlice, ok := item[key].([]any)
 		if !ok {
 			continue
@@ -165,6 +174,7 @@ func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) 
 				continue
 			}
 			opMap := asJSONMap(rxMap["operator"])
+			actorMap := asJSONMap(rxMap["actor"])
 			userMap := asJSONMap(rxMap["user"])
 			senderMap := asJSONMap(rxMap["sender"])
 			if directID := firstNonEmptyString(
@@ -176,23 +186,33 @@ func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) 
 				rxMap["operator_id"],
 				rxMap["userId"],
 				rxMap["user_id"],
+				rxMap["staffId"],
+				rxMap["staff_id"],
+				rxMap["senderStaffId"],
 				rxMap["uid"],
 				opMap["openDingTalkId"],
 				opMap["open_dingtalk_id"],
 				opMap["userId"],
+				opMap["staffId"],
 				opMap["id"],
+				actorMap["openDingTalkId"],
+				actorMap["userId"],
+				actorMap["staffId"],
+				actorMap["id"],
 				userMap["openDingTalkId"],
 				userMap["open_dingtalk_id"],
 				userMap["userId"],
+				userMap["staffId"],
 				userMap["id"],
 				senderMap["openDingTalkId"],
 				senderMap["userId"],
+				senderMap["staffId"],
 			); directID != "" {
 				if _, match := actors[directID]; match {
 					return directID
 				}
 			}
-			for _, listKey := range []string{"users", "userIds", "openDingTalkIds", "reactors", "operators"} {
+			for _, listKey := range []string{"users", "userIds", "openDingTalkIds", "reactors", "operators", "reactionUsers", "emotionUsers"} {
 				uSlice, ok := rxMap[listKey].([]any)
 				if !ok {
 					continue
@@ -217,6 +237,8 @@ func findDingTalkReactionActor(item map[string]any, actors map[string]struct{}) 
 						uObj["operatorId"],
 						uObj["userId"],
 						uObj["user_id"],
+						uObj["staffId"],
+						uObj["staff_id"],
 						uObj["uid"],
 						uObj["id"],
 					)

@@ -2708,3 +2708,76 @@ func TestDingTalkChannelCapabilitiesContract(t *testing.T) {
 		t.Fatal("expected dingtalk Channel not to claim CommentReplyChannel / ThreadContextChannel")
 	}
 }
+
+func TestDingTalkIdempotencyKeyRetryAndReactionActivity(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. +messages-reply propagates --idempotency-key from sdk.MetaKeyIdempotencyKey.
+	args, err := BuildSendArgs(config.DingTalkChannelConfig{SendAs: "user"}, "cid_grp", "ack text", map[string]string{
+		sdk.MetaKeyReplyTo:        "msg_in_99",
+		sdk.MetaKeyIdempotencyKey: "auto_ack:dingtalk:cid_grp:msg_in_99",
+	})
+	if err != nil {
+		t.Fatalf("BuildSendArgs failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--idempotency-key auto_ack:dingtalk:cid_grp:msg_in_99") {
+		t.Fatalf("expected --idempotency-key in args, got %s", joined)
+	}
+
+	// 2. Transient HSF/TIMEOUT_ERROR retries up to 3 attempts on read-only & idempotent writes,
+	//    while never retrying unguarded plain writes.
+	ch := NewChannel(config.DingTalkChannelConfig{Enabled: true, ListenKind: "at-me"})
+	ch.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	attempts := 0
+	ch.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		attempts++
+		if attempts < 3 {
+			return `{"error":{"code":"TIMEOUT_ERROR","message":"HSFTimeOutException"}}`, "", nil
+		}
+		return `{"success":true,"messageId":"msg_ok_after_retry"}`, "", nil
+	}
+	if sendErr := ch.Send(ctx, "cid_grp", "retried reply", map[string]string{
+		sdk.MetaKeyReplyTo:        "msg_in_99",
+		sdk.MetaKeyIdempotencyKey: "idem-key-1",
+	}); sendErr != nil || attempts != 3 {
+		t.Fatalf("expected idempotent reply to succeed on 3rd attempt, attempts=%d err=%v", attempts, sendErr)
+	}
+
+	// Plain send without --idempotency-key must NOT retry on transient error (at-most-once).
+	plainAttempts := 0
+	ch.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		plainAttempts++
+		return `{"error":{"code":"THREADPOOL_BUSY"}}`, "", nil
+	}
+	if plainErr := ch.Send(ctx, "cid_grp", "plain send", nil); plainErr == nil || plainAttempts != 1 {
+		t.Fatalf("expected unguarded write not to retry, attempts=%d err=%v", plainAttempts, plainErr)
+	}
+
+	// Non-transient error on read-only query fails immediately in 1 attempt.
+	nonTransAttempts := 0
+	ch.execFn = func(_ context.Context, _ string, _ []string) (string, string, error) {
+		nonTransAttempts++
+		return `{"error":{"code":"PERMISSION_DENIED"}}`, "", nil
+	}
+	if _, qErr := ch.runJSON(ctx, []string{"auth", "status", "--readonly", "-f", "json"}); qErr == nil || nonTransAttempts != 1 {
+		t.Fatalf("expected non-transient error not to retry, attempts=%d err=%v", nonTransAttempts, qErr)
+	}
+
+	// 3. Owner emoji reactions on either the source message OR the bot's own sent ack count as owner activity.
+	ch.recordSentMessageID("msg_bot_ack_1")
+	now := time.Now().UTC().Truncate(time.Second)
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 2 && args[0] == "chat" && args[1] == "+chat-messages" {
+			return fmt.Sprintf(`{"items":[
+				{"messageId":"msg_bot_ack_1","createTime":%d,"emojiReactions":[{"reactionUsers":[{"staffId":"owner-staff-1"}]}]}
+			]}`, now.UnixMilli()), "", nil
+		}
+		return `{}`, "", nil
+	}
+	active, actor, actErr := ch.HasActorActivitySince(ctx, "cid_grp", "msg_in_99", now.Add(-1*time.Minute), []string{"owner-staff-1"})
+	if actErr != nil || !active || actor != "owner-staff-1" {
+		t.Fatalf("expected owner emoji reaction on sent bot ack to trigger preemption, active=%v actor=%q err=%v", active, actor, actErr)
+	}
+}

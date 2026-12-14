@@ -74,6 +74,7 @@ type Channel struct {
 	replyPrefix        string
 	auditStore         AuditRecorder
 	nowFn              func() time.Time
+	sleepFn            func(context.Context, time.Duration) error
 	localLocation      *time.Location
 	lastMenuActiveNano atomic.Int64
 	dedup              channelDedupState
@@ -400,11 +401,13 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 	senderOpenID := ""
 	eventType := ""
 	format := ""
+	idemKey := ""
 	if meta != nil {
 		replyTo = strings.TrimSpace(meta[sdk.MetaKeyReplyTo])
 		senderOpenID = strings.TrimSpace(meta[metaKeySenderOpenID])
 		eventType = strings.TrimSpace(meta[metaKeyEventType])
 		format = strings.ToLower(strings.TrimSpace(meta["format"]))
+		idemKey = strings.TrimSpace(meta[sdk.MetaKeyIdempotencyKey])
 	}
 
 	target := strings.TrimSpace(threadID)
@@ -422,6 +425,9 @@ func BuildSendArgs(cfg config.DingTalkChannelConfig, threadID, text string, meta
 			"--content", text,
 			fmt.Sprintf("--ai-tag=%t", aiTag),
 			"--yes", "-f", "json",
+		}
+		if idemKey != "" {
+			args = append(args, "--idempotency-key", idemKey)
 		}
 		args = appendProfileFlag(args, cfg.Profile)
 		if sendAs == sendAsBot {
@@ -828,7 +834,116 @@ func (c *Channel) hasStreamSeenMessageID(msgID string) bool {
 	return c.dedup.streamSeen.Has(id)
 }
 
+var dwsRetryBackoff = []time.Duration{
+	300 * time.Millisecond,
+	900 * time.Millisecond,
+}
+
 func (c *Channel) runJSON(ctx context.Context, args []string) (map[string]any, error) {
+	maxAttempts := 1
+	if isRetrySafeDWSCommand(args) {
+		maxAttempts = 1 + len(dwsRetryBackoff)
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		res, err := c.runJSONOnce(ctx, args)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if attempt+1 >= maxAttempts || !isTransientDWSError(err) || ctx.Err() != nil {
+			return nil, err
+		}
+		if sleepErr := c.waitRetryBackoff(ctx, dwsRetryBackoff[attempt]); sleepErr != nil {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Channel) waitRetryBackoff(ctx context.Context, d time.Duration) error {
+	if c != nil && c.sleepFn != nil {
+		return c.sleepFn(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isRetrySafeDWSCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for i, arg := range args {
+		switch arg {
+		case "--idempotency-key", "--uuid":
+			if i+1 < len(args) && strings.TrimSpace(args[i+1]) != "" {
+				return true
+			}
+		default:
+			if (strings.HasPrefix(arg, "--idempotency-key=") && strings.TrimSpace(strings.TrimPrefix(arg, "--idempotency-key=")) != "") ||
+				(strings.HasPrefix(arg, "--uuid=") && strings.TrimSpace(strings.TrimPrefix(arg, "--uuid=")) != "") {
+				return true
+			}
+		}
+	}
+	a0 := strings.ToLower(strings.TrimSpace(args[0]))
+	a1 := ""
+	if len(args) > 1 {
+		a1 = strings.ToLower(strings.TrimSpace(args[1]))
+	}
+	switch a0 + " " + a1 {
+	case "auth status",
+		"chat +chat-messages",
+		"event status",
+		"profile list",
+		"contact user",
+		"contact search",
+		"contact get":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransientDWSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToUpper(err.Error())
+	for _, marker := range []string{
+		"TIMEOUT_ERROR",
+		"THREADPOOL_BUSY",
+		"HSF",
+		"502",
+		"503",
+		"504",
+		"BAD GATEWAY",
+		"SERVICE UNAVAILABLE",
+		"GATEWAY TIMEOUT",
+		"CONNECTION RESET",
+		"I/O TIMEOUT",
+		"CONTEXT DEADLINE EXCEEDED",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Channel) runJSONOnce(ctx context.Context, args []string) (map[string]any, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
