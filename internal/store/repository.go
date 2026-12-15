@@ -383,6 +383,15 @@ type ScheduledActionStore interface {
 	CompleteScheduledActionPostCheck(ctx context.Context, id, postCheckStatus string) (ScheduledAction, error)
 }
 
+// ScheduledActionExecutionStore extends ScheduledActionStore with idempotent lookup,
+// explicit at-most-once claiming by ID, and persistent execution receipt recording.
+type ScheduledActionExecutionStore interface {
+	GetScheduledActionByIdempotencyKey(ctx context.Context, idempotencyKey string) (ScheduledAction, bool, error)
+	ClaimScheduledActionByID(ctx context.Context, id string, now time.Time) (ScheduledAction, error)
+	ClaimScheduledActionForExecution(ctx context.Context, id string, now time.Time, allowTimerClaimed bool) (ScheduledAction, error)
+	RecordScheduledActionResult(ctx context.Context, id, status, resultJSON string) (ScheduledAction, error)
+}
+
 // AwaitingClueStore manages short-window pending requests waiting for follow-up troubleshooting clues.
 type AwaitingClueStore interface {
 	UpsertAwaitingClue(ctx context.Context, clue AwaitingClue) (AwaitingClue, error)

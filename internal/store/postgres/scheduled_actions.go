@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,7 +13,9 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
-const pgScheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, run_at, expires_at, status, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
+var _ store.ScheduledActionExecutionStore = (*Store)(nil)
+
+const pgScheduledActionColumns = `id, kind, target_agent, channel, thread_id, prompt, payload_json, idempotency_key, payload_sha256, run_at, expires_at, status, executed_at, result_json, post_check_delay_sec, post_check_status, card_ref, created_by, created_at, updated_at`
 
 func scanPGScheduledAction(scanner interface{ Scan(dest ...any) error }) (store.ScheduledAction, error) {
 	var a store.ScheduledAction
@@ -24,9 +27,13 @@ func scanPGScheduledAction(scanner interface{ Scan(dest ...any) error }) (store.
 		&a.ThreadID,
 		&a.Prompt,
 		&a.PayloadJSON,
+		&a.IdempotencyKey,
+		&a.PayloadSHA256,
 		&a.RunAt,
 		&a.ExpiresAt,
 		&a.Status,
+		&a.ExecutedAt,
+		&a.ResultJSON,
 		&a.PostCheckDelaySec,
 		&a.PostCheckStatus,
 		&a.CardRef,
@@ -37,17 +44,30 @@ func scanPGScheduledAction(scanner interface{ Scan(dest ...any) error }) (store.
 	return a, err
 }
 
-// CreateScheduledAction inserts a new pending scheduled action in PostgreSQL.
+// CreateScheduledAction inserts a new pending scheduled action in PostgreSQL (idempotent on idempotency_key when set).
 func (s *Store) CreateScheduledAction(ctx context.Context, action store.ScheduledAction) (store.ScheduledAction, error) {
 	norm, err := store.NormalizeScheduledActionForInsert(action, nowRFC3339())
 	if err != nil {
 		return store.ScheduledAction{}, err
 	}
+	if norm.IdempotencyKey != "" {
+		existing, found, gErr := s.GetScheduledActionByIdempotencyKey(ctx, norm.IdempotencyKey)
+		if gErr != nil {
+			return store.ScheduledAction{}, gErr
+		}
+		if found {
+			if existing.PayloadSHA256 != "" && norm.PayloadSHA256 != "" && existing.PayloadSHA256 != norm.PayloadSHA256 {
+				return store.ScheduledAction{}, errcode.ErrFingerprintMismatch.WithMsg(fmt.Sprintf("scheduled action idempotency_key %q already exists with different payload", norm.IdempotencyKey))
+			}
+			return existing, nil
+		}
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_actions (`+pgScheduledActionColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
 		norm.ID, norm.Kind, norm.TargetAgent, norm.Channel, norm.ThreadID,
-		norm.Prompt, norm.PayloadJSON, norm.RunAt, norm.ExpiresAt, norm.Status,
+		norm.Prompt, norm.PayloadJSON, norm.IdempotencyKey, norm.PayloadSHA256,
+		norm.RunAt, norm.ExpiresAt, norm.Status, norm.ExecutedAt, norm.ResultJSON,
 		norm.PostCheckDelaySec, norm.PostCheckStatus, norm.CardRef,
 		norm.CreatedBy, norm.CreatedAt, norm.UpdatedAt,
 	)
@@ -55,6 +75,23 @@ func (s *Store) CreateScheduledAction(ctx context.Context, action store.Schedule
 		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
 	}
 	return norm, nil
+}
+
+// GetScheduledActionByIdempotencyKey loads one scheduled action by idempotency_key from PostgreSQL.
+func (s *Store) GetScheduledActionByIdempotencyKey(ctx context.Context, idempotencyKey string) (store.ScheduledAction, bool, error) {
+	ik := strings.TrimSpace(idempotencyKey)
+	if ik == "" {
+		return store.ScheduledAction{}, false, nil
+	}
+	row := s.db.QueryRowContext(ctx, `SELECT `+pgScheduledActionColumns+` FROM scheduled_actions WHERE idempotency_key = $1 LIMIT 1`, ik)
+	act, err := scanPGScheduledAction(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ScheduledAction{}, false, nil
+	}
+	if err != nil {
+		return store.ScheduledAction{}, false, errcode.ErrInternal.Wrap(err)
+	}
+	return act, true, nil
 }
 
 // GetScheduledAction loads one scheduled action by ID from PostgreSQL.
@@ -169,12 +206,13 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE scheduled_actions sa
-		SET status = $4, updated_at = $5
+		SET status = $4, executed_at = $5, updated_at = $5
 		FROM due
 		WHERE sa.id = due.id
 		RETURNING sa.id, sa.kind, sa.target_agent, sa.channel, sa.thread_id, sa.prompt, sa.payload_json,
-		          sa.run_at, sa.expires_at, sa.status, sa.post_check_delay_sec, sa.post_check_status, sa.card_ref,
-		          sa.created_by, sa.created_at, sa.updated_at`,
+		          sa.idempotency_key, sa.payload_sha256, sa.run_at, sa.expires_at, sa.status,
+		          sa.executed_at, sa.result_json, sa.post_check_delay_sec, sa.post_check_status,
+		          sa.card_ref, sa.created_by, sa.created_at, sa.updated_at`,
 		store.ScheduledActionStatusPending, nowStr, limit, store.ScheduledActionStatusConsumed, nowStr,
 	)
 	if err != nil {
@@ -197,6 +235,120 @@ func (s *Store) ClaimDueScheduledActions(ctx context.Context, now time.Time, lim
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
 	return claimed, nil
+}
+
+// ClaimScheduledActionByID atomically expires overdue pending actions and claims a specific pending action in PostgreSQL.
+func (s *Store) ClaimScheduledActionByID(ctx context.Context, id string, now time.Time) (store.ScheduledAction, error) {
+	return s.ClaimScheduledActionForExecution(ctx, id, now, false)
+}
+
+const pgClaimedExecutionStageJSON = `{"stage":"claimed"}`
+
+// ClaimScheduledActionForExecution atomically claims either a `pending` action or (when allowTimerClaimed is true)
+// a timer-woken `consumed` action whose `result_json` is still empty ('{}' / ”) in PostgreSQL.
+func (s *Store) ClaimScheduledActionForExecution(ctx context.Context, id string, now time.Time, allowTimerClaimed bool) (store.ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return store.ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, expErr := tx.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = $1,
+		    post_check_status = CASE WHEN post_check_status = $2 THEN $3 ELSE post_check_status END,
+		    updated_at = $4
+		WHERE id = $5 AND status = $6 AND expires_at != '' AND expires_at <= $7`,
+		store.ScheduledActionStatusExpired, store.PostCheckStatusPending, store.PostCheckStatusNone, nowStr,
+		cleanID, store.ScheduledActionStatusPending, nowStr); expErr != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(expErr)
+	}
+
+	res, updErr := tx.ExecContext(ctx, `
+		UPDATE scheduled_actions
+		SET status = $1, executed_at = $2, result_json = $3, updated_at = $2
+		WHERE id = $4 AND status = $5 AND (expires_at = '' OR expires_at > $2)`,
+		store.ScheduledActionStatusConsumed, nowStr, pgClaimedExecutionStageJSON, cleanID, store.ScheduledActionStatusPending)
+	if updErr != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(updErr)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 && allowTimerClaimed {
+		res2, updErr2 := tx.ExecContext(ctx, `
+			UPDATE scheduled_actions
+			SET result_json = $1, updated_at = $2
+			WHERE id = $3 AND status = $4 AND (result_json = '' OR result_json = '{}') AND (expires_at = '' OR expires_at > $2)`,
+			pgClaimedExecutionStageJSON, nowStr, cleanID, store.ScheduledActionStatusConsumed)
+		if updErr2 != nil {
+			return store.ScheduledAction{}, errcode.ErrInternal.Wrap(updErr2)
+		}
+		n, _ = res2.RowsAffected()
+	}
+	if n == 1 {
+		row := tx.QueryRowContext(ctx, `SELECT `+pgScheduledActionColumns+` FROM scheduled_actions WHERE id = $1`, cleanID)
+		claimed, scanErr := scanPGScheduledAction(row)
+		if scanErr != nil {
+			return store.ScheduledAction{}, errcode.ErrInternal.Wrap(scanErr)
+		}
+		if err := tx.Commit(); err != nil {
+			return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+		}
+		return claimed, nil
+	}
+
+	_ = tx.Commit()
+	existing, getErr := s.GetScheduledAction(ctx, cleanID)
+	if getErr != nil {
+		return store.ScheduledAction{}, getErr
+	}
+	if existing.Status == store.ScheduledActionStatusExpired || (existing.ExpiresAt != "" && existing.ExpiresAt <= nowStr) {
+		return store.ScheduledAction{}, errcode.ErrGateBlocked.WithMsg(fmt.Sprintf("scheduled action %s expired at %s", cleanID, existing.ExpiresAt))
+	}
+	return store.ScheduledAction{}, errcode.ErrSlotLocked.WithMsg(fmt.Sprintf("scheduled action %s already in status %q", cleanID, existing.Status))
+}
+
+// RecordScheduledActionResult stores a JSON execution receipt (and optional terminal status) in PostgreSQL.
+func (s *Store) RecordScheduledActionResult(ctx context.Context, id, status, resultJSON string) (store.ScheduledAction, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return store.ScheduledAction{}, errcode.ErrParamMissing.WithMsg("scheduled action id is required")
+	}
+	trimmedJSON := strings.TrimSpace(resultJSON)
+	if trimmedJSON == "" {
+		trimmedJSON = "{}"
+	}
+	if !json.Valid([]byte(trimmedJSON)) {
+		return store.ScheduledAction{}, errcode.ErrParamInvalid.WithMsg("result_json must be valid JSON")
+	}
+	nextStatus := strings.ToLower(strings.TrimSpace(status))
+	switch nextStatus {
+	case "", "ok", store.ScheduledActionStatusConsumed:
+		nextStatus = store.ScheduledActionStatusConsumed
+	case "error", store.ScheduledActionStatusFailed:
+		nextStatus = store.ScheduledActionStatusFailed
+	default:
+		return store.ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid execution result status %q (expected consumed|ok|failed)", status))
+	}
+	nowStr := nowRFC3339()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE scheduled_actions SET status = $1, result_json = $2, updated_at = $3 WHERE id = $4`,
+		nextStatus, trimmedJSON, nowStr, cleanID)
+	if err != nil {
+		return store.ScheduledAction{}, errcode.ErrInternal.Wrap(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return store.ScheduledAction{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("scheduled action %q not found", cleanID))
+	}
+	return s.GetScheduledAction(ctx, cleanID)
 }
 
 // CancelScheduledAction cancels a `pending` scheduled action cleanly before execution in PostgreSQL.

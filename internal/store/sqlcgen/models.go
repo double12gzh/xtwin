@@ -267,6 +267,10 @@ type ScheduledAction struct {
 	CreatedAt         string
 	UpdatedAt         string
 	ExpiresAt         string
+	IdempotencyKey    string
+	PayloadSha256     string
+	ExecutedAt        string
+	ResultJson        string
 }
 
 type Slot struct {

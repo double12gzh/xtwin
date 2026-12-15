@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -329,5 +330,99 @@ func TestScheduledActionsExpiryGuardAndValidation(t *testing.T) {
 	// Cancelling an expired action must fail cleanly.
 	if _, err := st.CancelScheduledAction(ctx, overdue.ID, "ops-user"); !errors.Is(err, errcode.ErrParamInvalid) {
 		t.Fatalf("expected ErrParamInvalid cancelling expired action, got %v", err)
+	}
+}
+
+func TestScheduledActionFrozenExecutionAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	base := time.Now().UTC().Truncate(time.Second)
+	act1, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:           "release_dispatch",
+		TargetAgent:    "ops-bot",
+		Prompt:         "Deploy acme-api",
+		PayloadJSON:    `{"service":"acme-api","env":"dev","version":"v1.2.3"}`,
+		IdempotencyKey: "rel-acme-dev-v123",
+		RunAt:          base.Add(30 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:      base.Add(90 * time.Minute).Format(time.RFC3339),
+		CreatedBy:      "ops-user",
+	})
+	if err != nil {
+		t.Fatalf("CreateScheduledAction failed: %v", err)
+	}
+	if len(act1.PayloadSHA256) != 64 || act1.IdempotencyKey != "rel-acme-dev-v123" {
+		t.Fatalf("unexpected frozen metadata on act1: %+v", act1)
+	}
+
+	// Idempotent re-creation with identical payload returns original action.
+	act1Dup, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:           "release_dispatch",
+		TargetAgent:    "ops-bot",
+		Prompt:         "Deploy acme-api",
+		PayloadJSON:    `{"service":"acme-api","env":"dev","version":"v1.2.3"}`,
+		IdempotencyKey: "rel-acme-dev-v123",
+		RunAt:          base.Add(30 * time.Minute).Format(time.RFC3339),
+	})
+	if err != nil || act1Dup.ID != act1.ID {
+		t.Fatalf("expected idempotent reuse of %s, got %+v err=%v", act1.ID, act1Dup, err)
+	}
+
+	// Conflicting payload under same idempotency_key must fail with ErrFingerprintMismatch.
+	if _, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:           "release_dispatch",
+		TargetAgent:    "ops-bot",
+		Prompt:         "Deploy acme-api",
+		PayloadJSON:    `{"service":"acme-api","env":"dev","version":"v9.9.9"}`,
+		IdempotencyKey: "rel-acme-dev-v123",
+		RunAt:          base.Add(30 * time.Minute).Format(time.RFC3339),
+	}); !errors.Is(err, errcode.ErrFingerprintMismatch) {
+		t.Fatalf("expected ErrFingerprintMismatch for conflicting payload, got %v", err)
+	}
+
+	// Atomic claim by ID succeeds once and blocks second attempt at-most-once.
+	claimed, err := st.ClaimScheduledActionByID(ctx, act1.ID, base.Add(1*time.Minute))
+	if err != nil || claimed.Status != ScheduledActionStatusConsumed || claimed.ExecutedAt == "" {
+		t.Fatalf("ClaimScheduledActionByID failed: err=%v claimed=%+v", err, claimed)
+	}
+	if _, err := st.ClaimScheduledActionByID(ctx, act1.ID, base.Add(2*time.Minute)); !errors.Is(err, errcode.ErrSlotLocked) {
+		t.Fatalf("expected ErrSlotLocked on double claim, got %v", err)
+	}
+
+	// Recording JSON receipt persists result_json cleanly.
+	recorded, err := st.RecordScheduledActionResult(ctx, act1.ID, "ok", `{"tasks":[{"project":"acme-api","id":42}]}`)
+	if err != nil || recorded.Status != ScheduledActionStatusConsumed || !strings.Contains(recorded.ResultJSON, `"id":42`) {
+		t.Fatalf("RecordScheduledActionResult failed: err=%v rec=%+v", err, recorded)
+	}
+
+	// Timer-woken consumed action (via ClaimDueScheduledActions) can be claimed once with allowTimerClaimed=true, never twice.
+	actTimer, err := st.CreateScheduledAction(ctx, ScheduledAction{
+		Kind:        "release_dispatch",
+		TargetAgent: "ops-bot",
+		Prompt:      "Wakeup deploy",
+		PayloadJSON: `{"service":"acme-api","env":"test"}`,
+		RunAt:       base.Add(-1 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:   base.Add(30 * time.Minute).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dueClaimed, err := st.ClaimDueScheduledActions(ctx, base, 10)
+	if err != nil || len(dueClaimed) != 1 || dueClaimed[0].ID != actTimer.ID {
+		t.Fatalf("ClaimDueScheduledActions failed: err=%v claimed=%+v", err, dueClaimed)
+	}
+	if _, err := st.ClaimScheduledActionForExecution(ctx, actTimer.ID, base, false); !errors.Is(err, errcode.ErrSlotLocked) {
+		t.Fatalf("expected ErrSlotLocked without allowTimerClaimed, got %v", err)
+	}
+	execClaimed, err := st.ClaimScheduledActionForExecution(ctx, actTimer.ID, base, true)
+	if err != nil || execClaimed.ResultJSON != claimedExecutionStageJSON {
+		t.Fatalf("expected allowTimerClaimed CAS to succeed, got err=%v act=%+v", err, execClaimed)
+	}
+	if _, err := st.ClaimScheduledActionForExecution(ctx, actTimer.ID, base, true); !errors.Is(err, errcode.ErrSlotLocked) {
+		t.Fatalf("expected ErrSlotLocked on replay after timer claim, got %v", err)
 	}
 }
