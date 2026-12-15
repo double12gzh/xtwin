@@ -916,14 +916,14 @@ func TestNewGitLabNormalizesAPIBaseWithoutV4Suffix(t *testing.T) {
 	defer srv.Close()
 
 	gl := NewGitLab("glpat-norm", "GITLAB_TOKEN", srv.URL+"/")
-	prs, err := gl.ListPRs(context.Background(), "ai-math", "coagent", "open", 5)
+	prs, err := gl.ListPRs(context.Background(), "example-org", "sample-repo", "open", 5)
 	if err != nil {
 		t.Fatalf("ListPRs failed: %v", err)
 	}
-	if gotPath != "/api/v4/projects/ai-math%2Fcoagent/merge_requests" {
+	if gotPath != "/api/v4/projects/example-org%2Fsample-repo/merge_requests" {
 		t.Fatalf("expected normalized /api/v4 path, got %q", gotPath)
 	}
-	if len(prs) != 1 || prs[0].HTMLURL != srv.URL+"/ai-math/coagent/-/merge_requests/7" {
+	if len(prs) != 1 || prs[0].HTMLURL != srv.URL+"/example-org/sample-repo/-/merge_requests/7" {
 		t.Fatalf("unexpected PR summary: %+v", prs)
 	}
 }
