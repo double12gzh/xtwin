@@ -782,3 +782,77 @@ func TestRPCRunnerConcurrentSessionsAndCloseRace(t *testing.T) {
 		t.Fatalf("Close failed: %v", err)
 	}
 }
+
+func TestRPCTurnClosesDoneBeforePipeAndPreservesFinishedState(t *testing.T) {
+	// 1. finish() must close turn.done before pipeW EOF unblocks the reader, and a late fail() must not overwrite err.
+	pipeR, pipeW := io.Pipe()
+	turn := newRPCTurn("turn-finish", pipeW)
+
+	readErrCh := make(chan error, 1)
+	doneWasClosedAtEOF := make(chan bool, 1)
+	readingStarted := make(chan struct{})
+	go func() {
+		defer func() { _ = pipeR.Close() }()
+		close(readingStarted)
+		buf := make([]byte, 16)
+		_, err := pipeR.Read(buf)
+		select {
+		case <-turn.done:
+			doneWasClosedAtEOF <- true
+		default:
+			doneWasClosedAtEOF <- false
+		}
+		readErrCh <- err
+	}()
+
+	<-readingStarted
+	time.Sleep(5 * time.Millisecond)
+	turn.finish()
+
+	if !<-doneWasClosedAtEOF {
+		t.Fatal("expected turn.done to already be closed when pipeR.Read observed EOF after finish()")
+	}
+	if err := <-readErrCh; !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF after finish(), got %v", err)
+	}
+	turn.fail(errors.New("late exit"))
+	if got := turn.getErr(); got != nil {
+		t.Fatalf("expected late fail() after finish() not to set err, got %v", got)
+	}
+
+	// 2. fail(sentinelErr) must also close turn.done and record sentinelErr before pipeW unblocks the reader.
+	sentinelErr := errors.New("boom sentinel")
+	pipeR2, pipeW2 := io.Pipe()
+	turn2 := newRPCTurn("turn-fail", pipeW2)
+
+	readErrCh2 := make(chan error, 1)
+	doneWasClosedAtErr := make(chan bool, 1)
+	readingStarted2 := make(chan struct{})
+	go func() {
+		defer func() { _ = pipeR2.Close() }()
+		close(readingStarted2)
+		buf := make([]byte, 16)
+		_, err := pipeR2.Read(buf)
+		select {
+		case <-turn2.done:
+			doneWasClosedAtErr <- true
+		default:
+			doneWasClosedAtErr <- false
+		}
+		readErrCh2 <- err
+	}()
+
+	<-readingStarted2
+	time.Sleep(5 * time.Millisecond)
+	turn2.fail(sentinelErr)
+
+	if !<-doneWasClosedAtErr {
+		t.Fatal("expected turn.done to already be closed when pipeR.Read returned error after fail()")
+	}
+	if err := <-readErrCh2; !errors.Is(err, sentinelErr) {
+		t.Fatalf("expected sentinelErr from pipeR.Read after fail(), got %v", err)
+	}
+	if got := turn2.getErr(); !errors.Is(got, sentinelErr) {
+		t.Fatalf("expected turn2.getErr() to wrap sentinelErr, got %v", got)
+	}
+}

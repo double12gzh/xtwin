@@ -159,27 +159,27 @@ func (t *rpcTurn) writeLine(line []byte) error {
 func (t *rpcTurn) finish() {
 	t.closeOnce.Do(func() {
 		t.closed.Store(true)
-		_ = t.pipeW.Close()
 		close(t.done)
+		_ = t.pipeW.Close()
 	})
 }
 
 func (t *rpcTurn) fail(err error) {
-	if err != nil {
-		t.errMu.Lock()
-		if t.err == nil {
-			t.err = err
-		}
-		t.errMu.Unlock()
-	}
 	t.closeOnce.Do(func() {
+		if err != nil {
+			t.errMu.Lock()
+			if t.err == nil {
+				t.err = err
+			}
+			t.errMu.Unlock()
+		}
 		t.closed.Store(true)
+		close(t.done)
 		if err != nil {
 			_ = t.pipeW.CloseWithError(err)
 		} else {
 			_ = t.pipeW.Close()
 		}
-		close(t.done)
 	})
 }
 
