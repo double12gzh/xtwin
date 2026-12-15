@@ -29,6 +29,7 @@ func (a *app) newForgeCmd() *cobra.Command {
 		a.newForgePRCmd(),
 		a.newForgeIssueCmd(),
 		a.newForgeCheckBranchCmd(),
+		a.newForgeDiffCmd(),
 	)
 	return forgeCmd
 }
