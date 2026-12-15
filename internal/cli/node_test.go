@@ -243,3 +243,166 @@ func TestNodeCommandUnixSocketAndValidation(t *testing.T) {
 		t.Fatal("timed out waiting for node --unix-socket command shutdown")
 	}
 }
+
+func TestNodeClientSubcommandsListPingLSReadExec(t *testing.T) {
+	tmpDir := t.TempDir()
+	ws := filepath.Join(tmpDir, "ws")
+	rpcRoot := filepath.Join(tmpDir, "rpc-root")
+	sockDir, err := os.MkdirTemp("", "xtncli-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "n.sock")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rpcRoot, "docs"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rpcRoot, "docs", "readme.md"), []byte("# Sample Doc\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeSSH := filepath.Join(tmpDir, "fake-ssh.sh")
+	if err := os.WriteFile(fakeSSH, []byte(`#!/bin/sh
+cmd="$1"
+shift
+if [ "$cmd" = "true" ]; then
+  exit 0
+fi
+if [ "$1" = "nonzero" ]; then
+  echo "partial"
+  echo "errline" >&2
+  exit 4
+fi
+echo "ssh-exec:$cmd:$*"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvCmd := NewRootCmd()
+	srvCmd.SetArgs([]string{"node", "--unix-socket", sockPath, "--allowed-repo-roots", rpcRoot, "--allowed-worktree-roots", rpcRoot})
+	srvErr := make(chan error, 1)
+	go func() {
+		srvErr <- srvCmd.ExecuteContext(ctx)
+	}()
+	cliProbe, err := node.NewClient("probe", config.RemoteNodeConfig{UnixSocket: sockPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cliProbe.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Lstat(sockPath); statErr == nil {
+			pCtx, pCancel := context.WithTimeout(ctx, time.Second)
+			_, pingErr := cliProbe.Ping(pCtx)
+			pCancel()
+			if pingErr == nil {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cfgContent := `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    description: Triage
+executor:
+  type: echo
+remote_nodes:
+  rpc-node:
+    unix_socket: ` + sockPath + `
+    allowed_repo_roots:
+      - ` + rpcRoot + `
+    allowed_worktree_roots:
+      - ` + rpcRoot + `
+  ssh-node:
+    transport: ssh_exec
+    host: acme-gpu-1
+    allowed_commands:
+      - sample-ctl
+    command:
+      - ` + fakeSSH + `
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. xtwin node list
+	outList, err := runCLIForTest(t, "node", "list", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("node list failed: %v out=%s", err, outList)
+	}
+	var listRes struct {
+		OK    bool `json:"ok"`
+		Count int  `json:"count"`
+		Nodes []struct {
+			Name      string `json:"name"`
+			Transport string `json:"transport"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(outList), &listRes); err != nil || !listRes.OK || listRes.Count != 2 {
+		t.Fatalf("unexpected node list output: err=%v res=%+v raw=%s", err, listRes, outList)
+	}
+
+	// 2. xtwin node ping (both ssh_exec and node_rpc)
+	outPingSSH, err := runCLIForTest(t, "node", "ping", "--workspace", ws, "ssh-node")
+	if err != nil || !strings.Contains(outPingSSH, `"ssh_exec"`) {
+		t.Fatalf("node ping ssh-node failed: err=%v out=%s", err, outPingSSH)
+	}
+	outPingRPC, err := runCLIForTest(t, "node", "ping", "--workspace", ws, "rpc-node")
+	if err != nil || !strings.Contains(outPingRPC, `"node_rpc"`) {
+		t.Fatalf("node ping rpc-node failed: err=%v out=%s", err, outPingRPC)
+	}
+
+	// 3. xtwin node ls & xtwin node read on node_rpc
+	outLS, err := runCLIForTest(t, "node", "ls", "--workspace", ws, "rpc-node", "docs")
+	if err != nil || !strings.Contains(outLS, `"readme.md"`) {
+		t.Fatalf("node ls failed: err=%v out=%s", err, outLS)
+	}
+	outRead, err := runCLIForTest(t, "node", "read", "--workspace", ws, "rpc-node", "docs/readme.md")
+	if err != nil || !strings.Contains(outRead, "# Sample Doc") {
+		t.Fatalf("node read failed: err=%v out=%s", err, outRead)
+	}
+	if _, err := runCLIForTest(t, "node", "read", "--workspace", ws, "ssh-node", "docs/readme.md"); err == nil {
+		t.Fatal("expected node read on ssh_exec node to fail")
+	}
+
+	// 4. xtwin node exec allowlisted + rejected + nonzero
+	outExecOK, err := runCLIForTest(t, "node", "exec", "--workspace", ws, "ssh-node", "--", "sample-ctl", "status", "--json")
+	if err != nil || !strings.Contains(outExecOK, "ssh-exec:sample-ctl:status --json") {
+		t.Fatalf("node exec allowlisted failed: err=%v out=%s", err, outExecOK)
+	}
+	if _, err := runCLIForTest(t, "node", "exec", "--workspace", ws, "ssh-node", "--", "forbidden-cmd"); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for disallowed cmd, got %v", err)
+	}
+	outExecNZ, err := runCLIForTest(t, "node", "exec", "--workspace", ws, "ssh-node", "--", "sample-ctl", "nonzero")
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code != 4 || !strings.Contains(outExecNZ, "errline") {
+		t.Fatalf("expected ExitError(4) with captured stderr, got err=%v out=%s", err, outExecNZ)
+	}
+	outExecAllowNZ, err := runCLIForTest(t, "node", "exec", "--workspace", ws, "--allow-nonzero", "ssh-node", "--", "sample-ctl", "nonzero")
+	if err != nil || !strings.Contains(outExecAllowNZ, `"exit_code": 4`) {
+		t.Fatalf("expected --allow-nonzero to succeed with exit_code=4, got err=%v out=%s", err, outExecAllowNZ)
+	}
+
+	// 5. xtwin node exec on node_rpc
+	outExecRPC, err := runCLIForTest(t, "node", "exec", "--workspace", ws, "rpc-node", "--", "/bin/sh", "-c", "echo rpc-ok")
+	if err != nil || !strings.Contains(outExecRPC, "rpc-ok") {
+		t.Fatalf("node exec rpc-node failed: err=%v out=%s", err, outExecRPC)
+	}
+
+	cancel()
+	select {
+	case <-srvErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out stopping unix socket server")
+	}
+}

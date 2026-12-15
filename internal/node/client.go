@@ -30,14 +30,6 @@ func BuildSSHArgs(cfg config.RemoteNodeConfig) ([]string, error) {
 
 // BuildSSHArgsForMode constructs hardened parameterized `ssh` arguments for an explicit readonly/readwrite session.
 func BuildSSHArgsForMode(cfg config.RemoteNodeConfig, readonly bool) ([]string, error) {
-	host := strings.TrimSpace(cfg.Host)
-	if host == "" || strings.HasPrefix(host, "-") || !reSafeSSHIdent.MatchString(host) {
-		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid remote node host %q", cfg.Host))
-	}
-	user := strings.TrimSpace(cfg.User)
-	if user != "" && (strings.HasPrefix(user, "-") || !reSafeSSHIdent.MatchString(user)) {
-		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid remote node user %q", cfg.User))
-	}
 	bin := strings.TrimSpace(cfg.XTwinBin)
 	if bin == "" {
 		bin = "xtwin"
@@ -46,7 +38,7 @@ func BuildSSHArgsForMode(cfg config.RemoteNodeConfig, readonly bool) ([]string, 
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid remote node xtwin_bin %q", cfg.XTwinBin))
 	}
 
-	ctlPath, err := validateControlPath(cfg.ControlPath)
+	args, dest, err := buildHardenedSSHBaseArgs(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -54,6 +46,25 @@ func BuildSSHArgsForMode(cfg config.RemoteNodeConfig, readonly bool) ([]string, 
 	remoteTokens, err := buildRemoteNodeCommandTokens(bin, cfg, readonly)
 	if err != nil {
 		return nil, err
+	}
+
+	innerCmd := strings.Join(remoteTokens, " ")
+	args = append(args, "--", dest, "sh", "-c", shellSingleQuote(innerCmd))
+	return args, nil
+}
+
+func buildHardenedSSHBaseArgs(cfg config.RemoteNodeConfig) ([]string, string, error) {
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" || strings.HasPrefix(host, "-") || !reSafeSSHIdent.MatchString(host) {
+		return nil, "", errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid remote node host %q", cfg.Host))
+	}
+	user := strings.TrimSpace(cfg.User)
+	if user != "" && (strings.HasPrefix(user, "-") || !reSafeSSHIdent.MatchString(user)) {
+		return nil, "", errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid remote node user %q", cfg.User))
+	}
+	ctlPath, err := validateControlPath(cfg.ControlPath)
+	if err != nil {
+		return nil, "", err
 	}
 
 	args := []string{
@@ -73,7 +84,7 @@ func BuildSSHArgsForMode(cfg config.RemoteNodeConfig, readonly bool) ([]string, 
 	}
 	if idFile := strings.TrimSpace(cfg.IdentityFile); idFile != "" {
 		if strings.HasPrefix(idFile, "-") {
-			return nil, errcode.ErrConfigInvalid.WithMsg("identity_file must not start with '-'")
+			return nil, "", errcode.ErrConfigInvalid.WithMsg("identity_file must not start with '-'")
 		}
 		args = append(args, "-i", idFile)
 	}
@@ -82,9 +93,7 @@ func BuildSSHArgsForMode(cfg config.RemoteNodeConfig, readonly bool) ([]string, 
 	if user != "" {
 		dest = user + "@" + host
 	}
-	innerCmd := strings.Join(remoteTokens, " ")
-	args = append(args, "--", dest, "sh", "-c", shellSingleQuote(innerCmd))
-	return args, nil
+	return args, dest, nil
 }
 
 func validateControlPath(raw string) (string, error) {
@@ -236,11 +245,8 @@ func NewClient(name string, cfg config.RemoteNodeConfig) (*Client, error) {
 	}, nil
 }
 
-func (s *rpcSession) ensureControlDir() {
-	if len(s.cfg.Command) > 0 {
-		return
-	}
-	ctl := strings.TrimSpace(s.cfg.ControlPath)
+func ensureSSHControlDir(rawControlPath string) {
+	ctl := strings.TrimSpace(rawControlPath)
 	if ctl == "" {
 		ctl = defaultControlPath
 	}
@@ -257,6 +263,13 @@ func (s *rpcSession) ensureControlDir() {
 	}
 	_ = os.MkdirAll(dir, 0o700)
 	_ = os.Chmod(dir, 0o700)
+}
+
+func (s *rpcSession) ensureControlDir() {
+	if len(s.cfg.Command) > 0 {
+		return
+	}
+	ensureSSHControlDir(s.cfg.ControlPath)
 }
 
 func (s *rpcSession) ensureStartedLocked(ctx context.Context) error {

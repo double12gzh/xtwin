@@ -199,6 +199,9 @@ func applyEnvOverridesWithLookup(cfg *Config, lookup func(string) (string, bool)
 		if v := strings.TrimSpace(getenv(prefix + "UNIX_SOCKET")); v != "" {
 			rn.UnixSocket = v
 		}
+		if v := strings.TrimSpace(getenv(prefix + "TRANSPORT")); v != "" {
+			rn.Transport = v
+		}
 		if v := strings.TrimSpace(getenv(prefix + "ALLOWED_REPO_ROOTS")); v != "" {
 			rn.AllowedRepoRoots = ParseCSV(v)
 		}

@@ -117,19 +117,51 @@ func (c *Config) Validate() error {
 		}
 	}
 	for nodeName, rn := range c.RemoteNodes {
-		hasRoots := strings.TrimSpace(rn.AllowedRoot) != "" || rn.HasDualRoots()
-		hasUnixSocket := strings.TrimSpace(rn.UnixSocket) != ""
-		if !hasRoots && len(rn.Command) == 0 && !hasUnixSocket {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root, allowed_repo_roots/allowed_worktree_roots, or unix_socket", nodeName))
-		}
-		if hasUnixSocket && (strings.HasPrefix(strings.TrimSpace(rn.UnixSocket), "-") || strings.ContainsAny(rn.UnixSocket, "\x00\r\n")) {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.unix_socket must be a valid local socket path", nodeName))
+		transport := rn.EffectiveTransport()
+		if transport != RemoteNodeTransportNodeRPC && transport != RemoteNodeTransportSSHExec {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.transport %q is invalid (expected %s or %s)", nodeName, rn.Transport, RemoteNodeTransportNodeRPC, RemoteNodeTransportSSHExec))
 		}
 		if strings.HasPrefix(strings.TrimSpace(rn.Host), "-") || strings.HasPrefix(strings.TrimSpace(rn.User), "-") {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not start with '-'", nodeName))
 		}
+		if strings.ContainsAny(rn.Host, " \t\r\n\x00") || strings.ContainsAny(rn.User, " \t\r\n\x00") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s host/user must not contain whitespace or control characters", nodeName))
+		}
 		if strings.HasPrefix(strings.TrimSpace(rn.ControlPath), "-") {
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.control_path must not start with '-'", nodeName))
+		}
+		if strings.HasPrefix(strings.TrimSpace(rn.IdentityFile), "-") || strings.ContainsAny(rn.IdentityFile, "\r\n\x00") {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.identity_file is invalid", nodeName))
+		}
+
+		hasUnixSocket := strings.TrimSpace(rn.UnixSocket) != ""
+		if hasUnixSocket && (strings.HasPrefix(strings.TrimSpace(rn.UnixSocket), "-") || strings.ContainsAny(rn.UnixSocket, "\x00\r\n")) {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.unix_socket must be a valid local socket path", nodeName))
+		}
+		if transport == RemoteNodeTransportSSHExec {
+			if strings.TrimSpace(rn.Host) == "" && len(rn.Command) == 0 {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s with transport=%s requires host (or local command for testing)", nodeName, RemoteNodeTransportSSHExec))
+			}
+			if hasUnixSocket {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s with transport=%s cannot use unix_socket", nodeName, RemoteNodeTransportSSHExec))
+			}
+			validCmds := 0
+			for i, cmdName := range rn.AllowedCommands {
+				trimmed := strings.TrimSpace(cmdName)
+				if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+					return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s.allowed_commands[%d] %q is invalid", nodeName, i, cmdName))
+				}
+				validCmds++
+			}
+			if validCmds == 0 {
+				return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s with transport=%s requires at least one entry in allowed_commands", nodeName, RemoteNodeTransportSSHExec))
+			}
+			continue
+		}
+
+		hasRoots := strings.TrimSpace(rn.AllowedRoot) != "" || rn.HasDualRoots()
+		if !hasRoots && len(rn.Command) == 0 && !hasUnixSocket {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("remote_nodes.%s requires allowed_root, allowed_repo_roots/allowed_worktree_roots, or unix_socket", nodeName))
 		}
 	}
 	if err := c.validateExecutors(); err != nil {

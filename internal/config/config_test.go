@@ -1865,3 +1865,91 @@ executor:
 		}
 	}
 }
+
+func TestRemoteNodeSSHExecValidation(t *testing.T) {
+	baseYAML := `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    description: Triage
+executor:
+  type: echo
+`
+	t.Run("valid_ssh_exec_without_allowed_root", func(t *testing.T) {
+		ws := t.TempDir()
+		cfgYAML := baseYAML + `remote_nodes:
+  ops-gpu:
+    transport: ssh_exec
+    host: acme-gpu-1
+    user: deploy
+    allowed_commands:
+      - sample-ctl
+      - /usr/local/bin/health-ctl
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(ws, "")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		rn := cfg.RemoteNodes["ops-gpu"]
+		if rn.EffectiveTransport() != RemoteNodeTransportSSHExec {
+			t.Fatalf("expected ssh_exec transport, got %q", rn.EffectiveTransport())
+		}
+		if len(rn.AllowedCommands) != 2 {
+			t.Fatalf("expected 2 allowed_commands, got %+v", rn.AllowedCommands)
+		}
+	})
+
+	t.Run("rejects_ssh_exec_empty_allowed_commands", func(t *testing.T) {
+		ws := t.TempDir()
+		cfgYAML := baseYAML + `remote_nodes:
+  ops-gpu:
+    transport: ssh_exec
+    host: acme-gpu-1
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(ws, ""); err == nil {
+			t.Fatal("expected ssh_exec without allowed_commands to fail")
+		}
+	})
+
+	t.Run("rejects_ssh_exec_with_unix_socket", func(t *testing.T) {
+		ws := t.TempDir()
+		cfgYAML := baseYAML + `remote_nodes:
+  ops-gpu:
+    transport: ssh_exec
+    host: acme-gpu-1
+    unix_socket: /tmp/node.sock
+    allowed_commands:
+      - sample-ctl
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(ws, ""); err == nil {
+			t.Fatal("expected ssh_exec with unix_socket to fail")
+		}
+	})
+
+	t.Run("rejects_unknown_transport", func(t *testing.T) {
+		ws := t.TempDir()
+		cfgYAML := baseYAML + `remote_nodes:
+  ops-gpu:
+    transport: bogus
+    host: acme-gpu-1
+    allowed_root: /srv/work
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(ws, ""); err == nil {
+			t.Fatal("expected unknown transport to fail")
+		}
+	})
+}

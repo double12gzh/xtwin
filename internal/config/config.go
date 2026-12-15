@@ -311,14 +311,24 @@ type WebhookSourceConfig struct {
 	ChannelLabel  string `json:"channel_label,omitempty" yaml:"channel_label,omitempty"`
 }
 
+const (
+	// RemoteNodeTransportNodeRPC runs `xtwin node --stdio` (or local Command / UnixSocket) over NDJSON-RPC.
+	RemoteNodeTransportNodeRPC = "node_rpc"
+	// RemoteNodeTransportSSHExec executes strictly allowlisted commands directly over hardened SSH without requiring `xtwin` on the remote host.
+	RemoteNodeTransportSSHExec = "ssh_exec"
+)
+
 // RemoteNodeConfig configures a controlled SSH, subprocess `xtwin node --stdio`,
-// or local Unix domain socket `xtwin node --unix-socket` execution host.
+// or local Unix domain socket `xtwin node --unix-socket` execution host,
+// or an allowlisted direct `ssh_exec` host (`transport: ssh_exec`).
 type RemoteNodeConfig struct {
 	Host                 string   `json:"host,omitempty" yaml:"host,omitempty"`
 	User                 string   `json:"user,omitempty" yaml:"user,omitempty"`
 	Port                 int      `json:"port,omitempty" yaml:"port,omitempty"`
 	IdentityFile         string   `json:"identity_file,omitempty" yaml:"identity_file,omitempty"`
 	UnixSocket           string   `json:"unix_socket,omitempty" yaml:"unix_socket,omitempty"`
+	Transport            string   `json:"transport,omitempty" yaml:"transport,omitempty"`
+	AllowedCommands      []string `json:"allowed_commands,omitempty" yaml:"allowed_commands,omitempty"`
 	AllowedRoot          string   `json:"allowed_root,omitempty" yaml:"allowed_root,omitempty"`
 	AllowedRepoRoots     []string `json:"allowed_repo_roots,omitempty" yaml:"allowed_repo_roots,omitempty"`
 	AllowedWorktreeRoots []string `json:"allowed_worktree_roots,omitempty" yaml:"allowed_worktree_roots,omitempty"`
@@ -326,6 +336,15 @@ type RemoteNodeConfig struct {
 	Readonly             bool     `json:"readonly,omitempty" yaml:"readonly,omitempty"`
 	XTwinBin             string   `json:"xtwin_bin,omitempty" yaml:"xtwin_bin,omitempty"`
 	Command              []string `json:"command,omitempty" yaml:"command,omitempty"`
+}
+
+// EffectiveTransport returns the normalized transport mode (`node_rpc` or `ssh_exec`).
+func (r RemoteNodeConfig) EffectiveTransport() string {
+	t := strings.ToLower(strings.TrimSpace(r.Transport))
+	if t == "" {
+		return RemoteNodeTransportNodeRPC
+	}
+	return t
 }
 
 // HasDualRoots reports whether explicit dual-root fields (allowed_repo_roots or allowed_worktree_roots) are configured.

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -29,7 +30,7 @@ func NewToolProvider(nodes map[string]config.RemoteNodeConfig) *ToolProvider {
 	if len(nodes) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(nodes))
+	rpcNames := make([]string, 0, len(nodes))
 	cp := make(map[string]config.RemoteNodeConfig, len(nodes))
 	hasWritable := false
 	for k, v := range nodes {
@@ -37,19 +38,21 @@ func NewToolProvider(nodes map[string]config.RemoteNodeConfig) *ToolProvider {
 		if clean == "" {
 			continue
 		}
-		names = append(names, clean)
 		cp[clean] = v
-		if !v.Readonly {
-			hasWritable = true
+		if v.EffectiveTransport() == config.RemoteNodeTransportNodeRPC {
+			rpcNames = append(rpcNames, clean)
+			if !v.Readonly {
+				hasWritable = true
+			}
 		}
 	}
 	if len(cp) == 0 {
 		return nil
 	}
-	sort.Strings(names)
+	sort.Strings(rpcNames)
 	def := ""
-	if len(names) == 1 {
-		def = names[0]
+	if len(rpcNames) == 1 {
+		def = rpcNames[0]
 	}
 	return &ToolProvider{
 		defaultNode: def,
@@ -294,6 +297,9 @@ func (p *ToolProvider) resolveClientAndConfig(requested string) (*Client, config
 	if !ok {
 		return nil, config.RemoteNodeConfig{}, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown remote node %q", name))
 	}
+	if cfg.EffectiveTransport() == config.RemoteNodeTransportSSHExec {
+		return nil, cfg, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("remote node %q uses transport %q and does not support node_rpc fs/git tools", name, config.RemoteNodeTransportSSHExec))
+	}
 	if c, ok := p.clients[name]; ok {
 		return c, cfg, nil
 	}
@@ -317,6 +323,29 @@ func (p *ToolProvider) Health(ctx context.Context) []sdk.HealthReport {
 	sort.Strings(names)
 	out := make([]sdk.HealthReport, 0, len(names))
 	for _, name := range names {
+		p.mu.Lock()
+		rawCfg := p.configs[name]
+		p.mu.Unlock()
+		if rawCfg.EffectiveTransport() == config.RemoteNodeTransportSSHExec {
+			res, pErr := PingSSHNode(ctx, rawCfg, 10*time.Second)
+			if pErr != nil {
+				out = append(out, sdk.HealthReport{
+					Name:       "node:" + name,
+					Kind:       "remote_node",
+					State:      sdk.HealthWarning,
+					Detail:     logger.RedactSecrets(pErr.Error()),
+					ActionHint: "verify SSH connectivity to ssh_exec remote host",
+				})
+				continue
+			}
+			out = append(out, sdk.HealthReport{
+				Name:   "node:" + name,
+				Kind:   "remote_node",
+				State:  sdk.HealthHealthy,
+				Detail: fmt.Sprintf("transport=ssh_exec host=%s allowed_commands=%v", res.Host, rawCfg.AllowedCommands),
+			})
+			continue
+		}
 		cli, _, err := p.resolveClientAndConfig(name)
 		if err != nil {
 			out = append(out, sdk.HealthReport{
