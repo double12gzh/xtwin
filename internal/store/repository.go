@@ -511,6 +511,30 @@ type ForgeIssueLinkStore interface {
 	ListForgeIssueLinksByTask(ctx context.Context, taskID string) ([]ForgeIssueLink, error)
 }
 
+// CardSession tracks a mutable outbound status card or notification batch keyed by correlation_key.
+type CardSession struct {
+	ID             string `json:"id"`
+	Channel        string `json:"channel"`
+	CorrelationKey string `json:"correlation_key"`
+	CardID         string `json:"card_id,omitempty"`
+	SurfaceID      string `json:"surface_id,omitempty"`
+	Target         string `json:"target,omitempty"`
+	Status         string `json:"status"`
+	Title          string `json:"title,omitempty"`
+	MetadataJSON   string `json:"metadata_json"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// CardSessionStore persists interactive/status card sessions and metadata by correlation_key.
+type CardSessionStore interface {
+	UpsertCardSession(ctx context.Context, sess CardSession) (CardSession, error)
+	GetCardSessionByCorrelation(ctx context.Context, channel, correlationKey string) (CardSession, bool, error)
+	GetCardSessionByCardID(ctx context.Context, channel, cardID string) (CardSession, bool, error)
+	ListCardSessions(ctx context.Context, channel, status, prefix string, limit int) ([]CardSession, error)
+	UpdateCardSessionStatus(ctx context.Context, channel, keyOrCardID, status, title, metadataJSON string) (CardSession, bool, error)
+}
+
 // Repository is the full XTwin persistence contract composed of all subdomain interfaces.
 // Alternative storage engines (such as PostgreSQL for multi-node deployments) implement this contract.
 type Repository interface {

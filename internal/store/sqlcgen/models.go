@@ -108,6 +108,20 @@ type AwaitingClue struct {
 	UpdatedAt        string
 }
 
+type CardSession struct {
+	ID             string
+	Channel        string
+	CorrelationKey string
+	CardID         string
+	SurfaceID      string
+	Target         string
+	Status         string
+	Title          string
+	MetadataJson   string
+	CreatedAt      string
+	UpdatedAt      string
+}
+
 type DeferredEvent struct {
 	ID              string
 	Source          string

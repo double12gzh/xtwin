@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/adapters/dingtalk"
 	"github.com/double12gzh/xtwin/internal/adapters/feishu"
+	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -241,7 +243,7 @@ func (a *app) newChannelCmd() *cobra.Command {
 	_ = broadcastCmd.MarkFlagRequired("title")
 	_ = broadcastCmd.MarkFlagRequired("body")
 
-	channelCmd.AddCommand(syncCmd, broadcastCmd, a.newChannelCardCmd())
+	channelCmd.AddCommand(syncCmd, broadcastCmd, a.newChannelCardCmd(), a.newChannelTargetCmd())
 	return channelCmd
 }
 
@@ -279,7 +281,7 @@ func resolveBroadcastTargets(cfg dingTalkBroadcastTargetSource, explicitTargets,
 	}
 	appendUnique(explicitTargets)
 	for _, svc := range services {
-		appendUnique(cfg.ResolveTargetsByService(svc))
+		appendUnique(cfg.MatchTargetsByService(svc))
 	}
 	for _, tag := range tags {
 		appendUnique(cfg.ResolveTargetsByTag(tag))
@@ -289,36 +291,59 @@ func resolveBroadcastTargets(cfg dingTalkBroadcastTargetSource, explicitTargets,
 
 type dingTalkBroadcastTargetSource interface {
 	ResolveTargetsByService(service string) []string
+	MatchTargetsByService(service string) []string
 	ResolveTargetsByTag(tag string) []string
 }
 
-func (a *app) newChannelCardCmd() *cobra.Command {
-	cardCmd := &cobra.Command{
-		Use:   "card",
-		Short: "Create or update in-place interactive status cards on a capable channel",
+func sanitizeBroadcastTargetView(key string, meta config.DingTalkWebhookTargetConfig, parent *config.DingTalkBroadcastConfig) map[string]any {
+	mode := broadcastDeliveryWebhook
+	if norm, err := normalizeBroadcastDeliveryMode(meta.DeliveryMode); err == nil && strings.TrimSpace(meta.DeliveryMode) != "" {
+		mode = norm
+	}
+	groupName := strings.TrimSpace(meta.GroupName)
+	if groupName == "" {
+		groupName = key
+	}
+	wURL, sec := meta.ResolveEndpoint()
+	if parent != nil && (wURL == "" || sec == "") {
+		pw, ps, _, _ := parent.ResolveTarget(key)
+		if wURL == "" {
+			wURL = pw
+		}
+		if sec == "" {
+			sec = ps
+		}
+	}
+	services := append([]string(nil), meta.Services...)
+	if services == nil {
+		services = []string{}
+	}
+	tags := append([]string(nil), meta.Tags...)
+	if tags == nil {
+		tags = []string{}
+	}
+	return map[string]any{
+		"key":             key,
+		"group_name":      groupName,
+		"conversation_id": strings.TrimSpace(meta.ConversationID),
+		"route":           strings.TrimSpace(meta.Route),
+		"delivery_mode":   mode,
+		"services":        services,
+		"tags":            tags,
+		"has_webhook":     wURL != "" || strings.TrimSpace(meta.WebhookURLEnv) != "",
+		"has_secret":      sec != "" || strings.TrimSpace(meta.SecretEnv) != "",
+	}
+}
+
+func (a *app) newChannelTargetCmd() *cobra.Command {
+	targetCmd := &cobra.Command{
+		Use:   "target",
+		Short: "Inspect and resolve configured broadcast channel targets without exposing secrets",
 	}
 
-	var (
-		createChannel string
-		createTarget  string
-		createTitle   string
-		createBody    string
-		createStatus  string
-		createSurface string
-		createIdemKey string
-		createDryRun  bool
-		updateChannel string
-		updateCardID  string
-		updateTitle   string
-		updateBody    string
-		updateStatus  string
-		updateSurface string
-		updateDryRun  bool
-	)
-
-	createCmd := &cobra.Command{
-		Use:   "create",
-		Short: "Create a mutable in-place status card and return its card_id (biz_id)",
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List configured DingTalk broadcast targets with sanitized routing metadata",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
@@ -326,6 +351,148 @@ func (a *app) newChannelCardCmd() *cobra.Command {
 				return err
 			}
 			defer deps.close()
+
+			bcfg := deps.cfg.Channels.DingTalkBroadcast
+			if bcfg == nil {
+				return response.OK(ctx, map[string]any{
+					"enabled": false,
+					"count":   0,
+					"targets": []map[string]any{},
+				})
+			}
+			keys := make([]string, 0, len(bcfg.Targets))
+			for k := range bcfg.Targets {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			items := make([]map[string]any, 0, len(keys))
+			for _, k := range keys {
+				items = append(items, sanitizeBroadcastTargetView(k, bcfg.Targets[k], bcfg))
+			}
+			return response.OK(ctx, map[string]any{
+				"enabled": bcfg.Enabled,
+				"count":   len(items),
+				"targets": items,
+			})
+		},
+	}
+
+	var (
+		resTargets  []string
+		resServices []string
+		resTags     []string
+	)
+	resolveCmd := &cobra.Command{
+		Use:   "resolve",
+		Short: "Resolve channel target(s) by --target, --service, or --tag",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			bcfg := deps.cfg.Channels.DingTalkBroadcast
+			if bcfg == nil {
+				return response.OK(ctx, map[string]any{
+					"enabled": false,
+					"matched": false,
+					"count":   0,
+					"targets": []map[string]any{},
+				})
+			}
+			// Filter explicit targets to configured entries first; fallback to default when explicitly requested or missing.
+			var validExplicit []string
+			for _, t := range resTargets {
+				trimmed := strings.TrimSpace(t)
+				if trimmed == "" {
+					continue
+				}
+				if _, ok := bcfg.Targets[trimmed]; ok {
+					validExplicit = append(validExplicit, trimmed)
+					continue
+				}
+				for key, cand := range bcfg.Targets {
+					if strings.EqualFold(strings.TrimSpace(cand.ConversationID), trimmed) {
+						validExplicit = append(validExplicit, key)
+						break
+					}
+				}
+			}
+			matchedIDs := resolveBroadcastTargets(*bcfg, validExplicit, resServices, resTags)
+			items := make([]map[string]any, 0, len(matchedIDs))
+			for _, k := range matchedIDs {
+				if meta, ok := bcfg.Targets[k]; ok {
+					items = append(items, sanitizeBroadcastTargetView(k, meta, bcfg))
+				}
+			}
+			return response.OK(ctx, map[string]any{
+				"enabled": bcfg.Enabled,
+				"matched": len(items) > 0,
+				"count":   len(items),
+				"targets": items,
+			})
+		},
+	}
+	resolveCmd.Flags().StringSliceVar(&resTargets, "target", nil, "Target key or conversation_id")
+	resolveCmd.Flags().StringSliceVar(&resServices, "service", nil, "Service name(s) matched against targets[].services")
+	resolveCmd.Flags().StringSliceVar(&resTags, "tag", nil, "Tag name(s) matched against targets[].tags")
+
+	targetCmd.AddCommand(listCmd, resolveCmd)
+	return targetCmd
+}
+
+func (a *app) newChannelCardCmd() *cobra.Command {
+	cardCmd := &cobra.Command{
+		Use:   "card",
+		Short: "Create, query, list, update, or close mutable status cards and sessions",
+	}
+
+	var (
+		createChannel       string
+		createTarget        string
+		createTitle         string
+		createBody          string
+		createStatus        string
+		createSurface       string
+		createIdemKey       string
+		createCorrKey       string
+		createMetadataJSON  string
+		createReuseExisting bool
+		createStateOnly     bool
+		createDryRun        bool
+		updateChannel       string
+		updateCardID        string
+		updateCorrKey       string
+		updateTitle         string
+		updateBody          string
+		updateStatus        string
+		updateSurface       string
+		updateMetadataJSON  string
+		updateStateOnly     bool
+		updateDryRun        bool
+	)
+
+	createCmd := &cobra.Command{
+		Use:   "create",
+		Short: "Create a mutable in-place status card (or state-only session) and return its card_id (biz_id)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			chName := strings.ToLower(strings.TrimSpace(createChannel))
+			corrKey := strings.TrimSpace(createCorrKey)
+			if createStateOnly && corrKey == "" {
+				return errcode.ErrParamMissing.WithMsg("--correlation-key is required when --state-only is set")
+			}
+			if strings.TrimSpace(createMetadataJSON) != "" && !json.Valid([]byte(createMetadataJSON)) {
+				return errcode.ErrParamInvalid.WithMsg("--metadata-json must be valid JSON")
+			}
 
 			spec := sdk.StatusCardSpec{
 				Target:         strings.TrimSpace(createTarget),
@@ -337,25 +504,74 @@ func (a *app) newChannelCardCmd() *cobra.Command {
 			}
 			if createDryRun {
 				return response.OK(ctx, map[string]any{
-					"dry_run": true,
-					"channel": createChannel,
-					"spec":    spec,
+					"dry_run":         true,
+					"channel":         chName,
+					"correlation_key": corrKey,
+					"state_only":      createStateOnly,
+					"spec":            spec,
 				})
 			}
-			cardCh, chErr := findCardLifecycleChannel(deps, createChannel)
-			if chErr != nil {
-				return chErr
+
+			csStore, hasCS := deps.store.(store.CardSessionStore)
+			if createReuseExisting && corrKey != "" && hasCS && !store.IsNil(csStore) {
+				if existing, found, gErr := csStore.GetCardSessionByCorrelation(ctx, chName, corrKey); gErr == nil && found && strings.TrimSpace(existing.CardID) != "" {
+					return response.OK(ctx, map[string]any{
+						"dry_run":         false,
+						"channel":         chName,
+						"card_id":         existing.CardID,
+						"correlation_key": corrKey,
+						"reused":          true,
+						"session":         existing,
+					})
+				}
 			}
-			cardID, reused, err := createStatusCardWithIdempotency(ctx, deps.store, cardCh, spec)
-			if err != nil {
-				return err
+
+			var (
+				cardID string
+				reused bool
+			)
+			if !createStateOnly {
+				cardCh, chErr := findCardLifecycleChannel(deps, chName)
+				if chErr != nil {
+					return chErr
+				}
+				cardID, reused, err = createStatusCardWithIdempotency(ctx, deps.store, cardCh, spec)
+				if err != nil {
+					return err
+				}
 			}
-			return response.OK(ctx, map[string]any{
-				"dry_run": false,
-				"channel": createChannel,
-				"card_id": cardID,
-				"reused":  reused,
-			})
+
+			var savedSession *store.CardSession
+			if corrKey != "" && hasCS && !store.IsNil(csStore) {
+				up, uErr := csStore.UpsertCardSession(ctx, store.CardSession{
+					Channel:        chName,
+					CorrelationKey: corrKey,
+					CardID:         cardID,
+					SurfaceID:      spec.SurfaceID,
+					Target:         spec.Target,
+					Status:         spec.Status,
+					Title:          spec.Title,
+					MetadataJSON:   createMetadataJSON,
+				})
+				if uErr != nil {
+					return uErr
+				}
+				savedSession = &up
+			}
+			resp := map[string]any{
+				"dry_run":    false,
+				"channel":    chName,
+				"card_id":    cardID,
+				"reused":     reused,
+				"state_only": createStateOnly,
+			}
+			if corrKey != "" {
+				resp["correlation_key"] = corrKey
+			}
+			if savedSession != nil {
+				resp["session"] = savedSession
+			}
+			return response.OK(ctx, resp)
 		},
 	}
 	createCmd.Flags().StringVar(&createChannel, "channel", "dingtalk", "Target channel adapter name")
@@ -365,13 +581,17 @@ func (a *app) newChannelCardCmd() *cobra.Command {
 	createCmd.Flags().StringVar(&createStatus, "status", "processing", "Initial status: processing | inputting | finish | error")
 	createCmd.Flags().StringVar(&createSurface, "surface-id", "", "Optional explicit card surface ID")
 	createCmd.Flags().StringVar(&createIdemKey, "idempotency-key", "", "Optional idempotency key persisted via XTwin outbox")
+	createCmd.Flags().StringVar(&createCorrKey, "correlation-key", "", "Optional stable key persisted in card_sessions ledger")
+	createCmd.Flags().StringVar(&createMetadataJSON, "metadata-json", "", "Optional JSON metadata stored alongside card_sessions")
+	createCmd.Flags().BoolVar(&createReuseExisting, "reuse-existing", false, "Reuse existing card_id from card_sessions matching --correlation-key")
+	createCmd.Flags().BoolVar(&createStateOnly, "state-only", false, "Record session in card_sessions without sending a live channel card")
 	createCmd.Flags().BoolVar(&createDryRun, "dry-run", false, "Preview card creation spec without sending")
 	_ = createCmd.MarkFlagRequired("title")
 	_ = createCmd.MarkFlagRequired("body")
 
 	updateCmd := &cobra.Command{
 		Use:   "update",
-		Short: "Update an existing mutable status card in place",
+		Short: "Update an existing mutable status card in place (by --card-id or --correlation-key)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
@@ -380,46 +600,330 @@ func (a *app) newChannelCardCmd() *cobra.Command {
 			}
 			defer deps.close()
 
+			chName := strings.ToLower(strings.TrimSpace(updateChannel))
+			cardID := strings.TrimSpace(updateCardID)
+			corrKey := strings.TrimSpace(updateCorrKey)
+			if cardID == "" && corrKey == "" {
+				return errcode.ErrParamMissing.WithMsg("specify --card-id or --correlation-key")
+			}
+			if strings.TrimSpace(updateMetadataJSON) != "" && !json.Valid([]byte(updateMetadataJSON)) {
+				return errcode.ErrParamInvalid.WithMsg("--metadata-json must be valid JSON")
+			}
+
+			surfaceID := strings.TrimSpace(updateSurface)
+			csStore, hasCS := deps.store.(store.CardSessionStore)
+			var existingSess store.CardSession
+			var foundSess bool
+			if hasCS && !store.IsNil(csStore) {
+				if corrKey != "" {
+					existingSess, foundSess, _ = csStore.GetCardSessionByCorrelation(ctx, chName, corrKey)
+				} else if cardID != "" {
+					existingSess, foundSess, _ = csStore.GetCardSessionByCardID(ctx, chName, cardID)
+				}
+				if foundSess {
+					if cardID == "" {
+						cardID = existingSess.CardID
+					}
+					if surfaceID == "" {
+						surfaceID = existingSess.SurfaceID
+					}
+				}
+			}
+
 			spec := sdk.StatusCardSpec{
-				CardID:    strings.TrimSpace(updateCardID),
-				SurfaceID: strings.TrimSpace(updateSurface),
+				CardID:    cardID,
+				SurfaceID: surfaceID,
 				Title:     strings.TrimSpace(updateTitle),
 				Body:      strings.TrimSpace(updateBody),
 				Status:    strings.TrimSpace(updateStatus),
 			}
 			if updateDryRun {
 				return response.OK(ctx, map[string]any{
-					"dry_run": true,
-					"channel": updateChannel,
-					"spec":    spec,
+					"dry_run":         true,
+					"channel":         chName,
+					"correlation_key": corrKey,
+					"state_only":      updateStateOnly,
+					"spec":            spec,
 				})
 			}
-			cardCh, chErr := findCardLifecycleChannel(deps, updateChannel)
-			if chErr != nil {
-				return chErr
+			if !updateStateOnly {
+				if strings.TrimSpace(spec.CardID) == "" {
+					return errcode.ErrParamMissing.WithMsg("resolved card_id is empty; pass --card-id or use --state-only")
+				}
+				cardCh, chErr := findCardLifecycleChannel(deps, chName)
+				if chErr != nil {
+					return chErr
+				}
+				if err := cardCh.UpdateStatusCard(ctx, spec.CardID, spec); err != nil {
+					return err
+				}
 			}
-			if err := cardCh.UpdateStatusCard(ctx, spec.CardID, spec); err != nil {
-				return err
+
+			var updatedSess *store.CardSession
+			if hasCS && !store.IsNil(csStore) && (corrKey != "" || cardID != "") {
+				if corrKey != "" && !foundSess {
+					up, uErr := csStore.UpsertCardSession(ctx, store.CardSession{
+						Channel:        chName,
+						CorrelationKey: corrKey,
+						CardID:         spec.CardID,
+						SurfaceID:      spec.SurfaceID,
+						Status:         spec.Status,
+						Title:          spec.Title,
+						MetadataJSON:   updateMetadataJSON,
+					})
+					if uErr != nil {
+						return uErr
+					}
+					updatedSess = &up
+				} else {
+					lookup := corrKey
+					if lookup == "" {
+						lookup = spec.CardID
+					}
+					up, okUp, uErr := csStore.UpdateCardSessionStatus(ctx, chName, lookup, spec.Status, spec.Title, updateMetadataJSON)
+					if uErr != nil {
+						return uErr
+					}
+					if okUp {
+						updatedSess = &up
+					}
+				}
 			}
-			return response.OK(ctx, map[string]any{
-				"dry_run": false,
-				"channel": updateChannel,
-				"card_id": spec.CardID,
-				"status":  spec.Status,
-			})
+			resp := map[string]any{
+				"dry_run":    false,
+				"channel":    chName,
+				"card_id":    spec.CardID,
+				"status":     spec.Status,
+				"state_only": updateStateOnly,
+			}
+			if corrKey != "" {
+				resp["correlation_key"] = corrKey
+			}
+			if updatedSess != nil {
+				resp["session"] = updatedSess
+			}
+			return response.OK(ctx, resp)
 		},
 	}
 	updateCmd.Flags().StringVar(&updateChannel, "channel", "dingtalk", "Target channel adapter name")
 	updateCmd.Flags().StringVar(&updateCardID, "card-id", "", "Existing card_id (biz_id) returned by card create")
+	updateCmd.Flags().StringVar(&updateCorrKey, "correlation-key", "", "Correlation key stored in card_sessions")
 	updateCmd.Flags().StringVar(&updateTitle, "title", "", "Updated card title")
 	updateCmd.Flags().StringVar(&updateBody, "body", "", "Updated card Markdown body")
 	updateCmd.Flags().StringVar(&updateStatus, "status", "finish", "Updated status: processing | inputting | finish | error")
 	updateCmd.Flags().StringVar(&updateSurface, "surface-id", "", "Optional explicit card surface ID")
+	updateCmd.Flags().StringVar(&updateMetadataJSON, "metadata-json", "", "Optional updated JSON metadata")
+	updateCmd.Flags().BoolVar(&updateStateOnly, "state-only", false, "Update card_sessions state only without calling channel")
 	updateCmd.Flags().BoolVar(&updateDryRun, "dry-run", false, "Preview card update spec without sending")
-	_ = updateCmd.MarkFlagRequired("card-id")
 
-	cardCmd.AddCommand(createCmd, updateCmd)
+	cardCmd.AddCommand(
+		createCmd,
+		updateCmd,
+		a.newChannelCardGetCmd(),
+		a.newChannelCardListCmd(),
+		a.newChannelCardCloseCmd(),
+	)
 	return cardCmd
+}
+
+func (a *app) newChannelCardGetCmd() *cobra.Command {
+	var channel, corrKey, cardID string
+	cmd := &cobra.Command{
+		Use:   "get",
+		Short: "Fetch a persisted card session by --correlation-key or --card-id",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			csStore, ok := deps.store.(store.CardSessionStore)
+			if !ok || store.IsNil(csStore) {
+				return errcode.ErrInternal.WithMsg("store does not support card_sessions")
+			}
+			chName := strings.ToLower(strings.TrimSpace(channel))
+			ck := strings.TrimSpace(corrKey)
+			cid := strings.TrimSpace(cardID)
+			if ck == "" && cid == "" {
+				return errcode.ErrParamMissing.WithMsg("specify --correlation-key or --card-id")
+			}
+			var (
+				sess  store.CardSession
+				found bool
+			)
+			if ck != "" {
+				sess, found, err = csStore.GetCardSessionByCorrelation(ctx, chName, ck)
+			} else {
+				sess, found, err = csStore.GetCardSessionByCardID(ctx, chName, cid)
+			}
+			if err != nil {
+				return err
+			}
+			if !found {
+				return errcode.ErrTaskNotFound.WithMsg("card session not found")
+			}
+			return response.OK(ctx, map[string]any{"found": true, "session": sess})
+		},
+	}
+	cmd.Flags().StringVar(&channel, "channel", "dingtalk", "Channel name")
+	cmd.Flags().StringVar(&corrKey, "correlation-key", "", "Correlation key")
+	cmd.Flags().StringVar(&cardID, "card-id", "", "Channel card_id (biz_id)")
+	return cmd
+}
+
+func (a *app) newChannelCardListCmd() *cobra.Command {
+	var (
+		channel string
+		status  string
+		prefix  string
+		limit   int
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List persisted card sessions",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			csStore, ok := deps.store.(store.CardSessionStore)
+			if !ok || store.IsNil(csStore) {
+				return errcode.ErrInternal.WithMsg("store does not support card_sessions")
+			}
+			items, err := csStore.ListCardSessions(ctx, channel, status, prefix, limit)
+			if err != nil {
+				return err
+			}
+			return response.OK(ctx, map[string]any{
+				"count": len(items),
+				"items": items,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&channel, "channel", "dingtalk", "Filter by channel name")
+	cmd.Flags().StringVar(&status, "status", "", "Filter by session status")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "Filter by correlation_key prefix")
+	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of sessions to return")
+	return cmd
+}
+
+func (a *app) newChannelCardCloseCmd() *cobra.Command {
+	var (
+		channel, corrKey, cardID, status, title, body, metadataJSON string
+		stateOnly, dryRun                                           bool
+	)
+	cmd := &cobra.Command{
+		Use:   "close",
+		Short: "Close a tracked card session (and optionally update the live card in place)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			deps, err := a.loadRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			defer deps.close()
+
+			chName := strings.ToLower(strings.TrimSpace(channel))
+			ck := strings.TrimSpace(corrKey)
+			cid := strings.TrimSpace(cardID)
+			if ck == "" && cid == "" {
+				return errcode.ErrParamMissing.WithMsg("specify --correlation-key or --card-id")
+			}
+			if strings.TrimSpace(metadataJSON) != "" && !json.Valid([]byte(metadataJSON)) {
+				return errcode.ErrParamInvalid.WithMsg("--metadata-json must be valid JSON")
+			}
+			targetStatus := strings.ToLower(strings.TrimSpace(status))
+			if targetStatus == "" {
+				targetStatus = "finish"
+			}
+			csStore, ok := deps.store.(store.CardSessionStore)
+			if !ok || store.IsNil(csStore) {
+				return errcode.ErrInternal.WithMsg("store does not support card_sessions")
+			}
+			lookup := ck
+			if lookup == "" {
+				lookup = cid
+			}
+			var existing store.CardSession
+			var found bool
+			if ck != "" {
+				existing, found, err = csStore.GetCardSessionByCorrelation(ctx, chName, ck)
+			} else {
+				existing, found, err = csStore.GetCardSessionByCardID(ctx, chName, cid)
+			}
+			if err != nil {
+				return err
+			}
+			if !found {
+				return errcode.ErrTaskNotFound.WithMsg("card session not found")
+			}
+			if cid == "" {
+				cid = existing.CardID
+			}
+			if dryRun {
+				return response.OK(ctx, map[string]any{
+					"dry_run":    true,
+					"channel":    chName,
+					"card_id":    cid,
+					"status":     targetStatus,
+					"state_only": stateOnly,
+					"session":    existing,
+				})
+			}
+			if !stateOnly && cid != "" && strings.TrimSpace(body) != "" {
+				cardCh, chErr := findCardLifecycleChannel(deps, chName)
+				if chErr != nil {
+					return chErr
+				}
+				cardStatus := targetStatus
+				if cardStatus == "cancelled" || cardStatus == "aborted" {
+					cardStatus = "error"
+				}
+				if updErr := cardCh.UpdateStatusCard(ctx, cid, sdk.StatusCardSpec{
+					CardID:    cid,
+					SurfaceID: existing.SurfaceID,
+					Title:     nonEmptyCardStr(title, existing.Title),
+					Body:      body,
+					Status:    cardStatus,
+				}); updErr != nil {
+					return updErr
+				}
+			}
+			updated, _, updErr := csStore.UpdateCardSessionStatus(ctx, chName, lookup, targetStatus, title, metadataJSON)
+			if updErr != nil {
+				return updErr
+			}
+			return response.OK(ctx, map[string]any{
+				"dry_run": false,
+				"channel": chName,
+				"card_id": updated.CardID,
+				"status":  updated.Status,
+				"session": updated,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&channel, "channel", "dingtalk", "Channel name")
+	cmd.Flags().StringVar(&corrKey, "correlation-key", "", "Correlation key")
+	cmd.Flags().StringVar(&cardID, "card-id", "", "Channel card_id (biz_id)")
+	cmd.Flags().StringVar(&status, "status", "finish", "Terminal status: finish | error | cancelled")
+	cmd.Flags().StringVar(&title, "title", "", "Optional updated title")
+	cmd.Flags().StringVar(&body, "body", "", "Optional updated Markdown body when updating live card")
+	cmd.Flags().StringVar(&metadataJSON, "metadata-json", "", "Optional updated JSON metadata")
+	cmd.Flags().BoolVar(&stateOnly, "state-only", false, "Update card_sessions only without updating live card")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview close without mutating state")
+	return cmd
+}
+
+func nonEmptyCardStr(val, fallback string) string {
+	if trimmed := strings.TrimSpace(val); trimmed != "" {
+		return trimmed
+	}
+	return fallback
 }
 
 func findCardLifecycleChannel(deps *runtimeDeps, channelName string) (sdk.CardLifecycleChannel, error) {

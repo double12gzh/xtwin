@@ -342,6 +342,47 @@ func (b DingTalkBroadcastConfig) ResolveTargetsByService(service string) []strin
 	return b.resolveTargetsByAttr(service, func(t DingTalkWebhookTargetConfig) []string { return t.Services })
 }
 
+// MatchTargetsByService resolves exact service matches first, falling back to longest substring pattern matches.
+func (b DingTalkBroadcastConfig) MatchTargetsByService(service string) []string {
+	if exact := b.ResolveTargetsByService(service); len(exact) > 0 {
+		return exact
+	}
+	want := strings.ToLower(strings.TrimSpace(service))
+	if want == "" || len(b.Targets) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(b.Targets))
+	for k := range b.Targets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	bestLen := 0
+	var out []string
+	for _, k := range keys {
+		if strings.EqualFold(k, "default") {
+			continue
+		}
+		targetBest := 0
+		for _, cand := range b.Targets[k].Services {
+			pat := strings.ToLower(strings.TrimSpace(cand))
+			if pat != "" && strings.Contains(want, pat) && len(pat) > targetBest {
+				targetBest = len(pat)
+			}
+		}
+		if targetBest == 0 {
+			continue
+		}
+		if targetBest > bestLen {
+			bestLen = targetBest
+			out = []string{k}
+		} else if targetBest == bestLen {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // ResolveTargetsByTag returns deterministic, deduplicated target keys matching tag (case-insensitive).
 func (b DingTalkBroadcastConfig) ResolveTargetsByTag(tag string) []string {
 	return b.resolveTargetsByAttr(tag, func(t DingTalkWebhookTargetConfig) []string { return t.Tags })
