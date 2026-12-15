@@ -322,6 +322,14 @@ func collectSnapshotEntries(cfg *config.Config) ([]snapshotFileEntry, error) {
 			return nil, err
 		}
 	}
+	for _, incPath := range cfg.IncludedFiles {
+		if strings.TrimSpace(incPath) == "" {
+			continue
+		}
+		if err := addFile(incPath, 0o600); err != nil {
+			return nil, err
+		}
+	}
 	envPath := filepath.Join(wsRoot, ".env")
 	if fi, lErr := os.Lstat(envPath); lErr == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {

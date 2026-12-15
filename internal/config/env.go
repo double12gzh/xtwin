@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -281,29 +282,214 @@ func expandYAMLStringEnvPlaceholdersWithLookup(node *yaml.Node, lookup func(stri
 	}
 }
 
+func mergeIncludedYAML(baseDoc *yaml.Node, wsRoot, cfgDir string) ([]string, error) {
+	if baseDoc == nil || baseDoc.Kind == 0 || len(baseDoc.Content) == 0 {
+		return nil, nil
+	}
+	patterns, err := extractTopLevelIncludes(baseDoc)
+	if err != nil {
+		return nil, err
+	}
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	absWSRoot, err := filepath.Abs(wsRoot)
+	if err != nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed resolving workspace root %s: %v", wsRoot, err)).Wrap(err)
+	}
+
+	resolvedPaths, err := resolveConfinedIncludePaths(patterns, absWSRoot, cfgDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(resolvedPaths) == 0 {
+		return nil, nil
+	}
+
+	var merged yaml.Node
+	for _, incPath := range resolvedPaths {
+		incDoc, readErr := readRegularYAMLNode(incPath, "included config")
+		if readErr != nil {
+			return nil, readErr
+		}
+		if hasTopLevelYAMLKey(&incDoc, "includes") {
+			return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("nested includes are disallowed in %s", incPath))
+		}
+		if incDoc.Kind == 0 || len(incDoc.Content) == 0 {
+			continue
+		}
+		if merged.Kind == 0 || len(merged.Content) == 0 {
+			merged = incDoc
+			continue
+		}
+		mergeYAMLNodes(&merged, &incDoc)
+	}
+	if merged.Kind != 0 && len(merged.Content) > 0 {
+		mergeYAMLNodes(&merged, baseDoc)
+		*baseDoc = merged
+	}
+	return resolvedPaths, nil
+}
+
+func extractTopLevelIncludes(doc *yaml.Node) ([]string, error) {
+	if doc == nil || len(doc.Content) == 0 {
+		return nil, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "includes" {
+			continue
+		}
+		val := root.Content[i+1]
+		if val.Kind == yaml.ScalarNode && (val.Tag == "!!null" || strings.TrimSpace(val.Value) == "") {
+			return nil, nil
+		}
+		if val.Kind != yaml.SequenceNode {
+			return nil, errcode.ErrConfigInvalid.WithMsg("config.yaml includes must be a YAML list of relative file or glob paths")
+		}
+		out := make([]string, 0, len(val.Content))
+		for _, item := range val.Content {
+			if item.Kind != yaml.ScalarNode {
+				return nil, errcode.ErrConfigInvalid.WithMsg("config.yaml includes entries must be strings")
+			}
+			out = append(out, item.Value)
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+func hasTopLevelYAMLKey(doc *yaml.Node, key string) bool {
+	if doc == nil || len(doc.Content) == 0 {
+		return false
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveConfinedIncludePaths(patterns []string, absWSRoot, cfgDir string) ([]string, error) {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, rawPat := range patterns {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" || filepath.IsAbs(pat) || strings.ContainsAny(pat, "\x00\r\n") {
+			return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid includes entry %q: must be a non-empty relative path inside workspace", rawPat))
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(pat), "/") {
+			if seg == ".." {
+				return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("includes entry %q escapes workspace root", rawPat))
+			}
+		}
+		joined := filepath.Join(cfgDir, filepath.FromSlash(pat))
+		var candidates []string
+		if strings.ContainsAny(pat, "*?[") {
+			if strings.Contains(pat, "**") {
+				return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("includes glob %q must be single-level (no **)", rawPat))
+			}
+			matches, gErr := filepath.Glob(joined)
+			if gErr != nil {
+				return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid includes glob %q: %v", rawPat, gErr)).Wrap(gErr)
+			}
+			sort.Strings(matches)
+			candidates = matches
+		} else {
+			if _, statErr := os.Lstat(joined); statErr != nil {
+				if os.IsNotExist(statErr) {
+					return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("included config file not found: %s", joined))
+				}
+				return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed inspecting included config %s: %v", joined, statErr)).Wrap(statErr)
+			}
+			candidates = []string{joined}
+		}
+		for _, cand := range candidates {
+			absCand, absErr := filepath.Abs(cand)
+			if absErr != nil {
+				return nil, errcode.ErrConfigInvalid.Wrap(absErr)
+			}
+			if err := verifyConfinedRegularFile(absWSRoot, absCand); err != nil {
+				return nil, err
+			}
+			if _, dup := seen[absCand]; dup {
+				continue
+			}
+			seen[absCand] = struct{}{}
+			out = append(out, absCand)
+		}
+	}
+	return out, nil
+}
+
+func verifyConfinedRegularFile(absWSRoot, absFile string) error {
+	rel, err := filepath.Rel(absWSRoot, absFile)
+	if err != nil || rel == ".." || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("included config %s escapes workspace root %s", absFile, absWSRoot))
+	}
+	cur := absWSRoot
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for idx, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, lErr := os.Lstat(cur)
+		if lErr != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed inspecting included config %s: %v", cur, lErr)).Wrap(lErr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("included config path %s must not contain symlinks", cur))
+		}
+		if idx == len(parts)-1 && !fi.Mode().IsRegular() {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("included config %s must be a regular file", cur))
+		}
+	}
+	return nil
+}
+
+func readRegularYAMLNode(path, label string) (yaml.Node, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return yaml.Node{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed inspecting %s %s: %v", label, path, err)).Wrap(err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return yaml.Node{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("%s %s must be a regular non-symlink file", label, path))
+	}
+	raw, readErr := os.ReadFile(path) // #nosec G304 -- Lstat-verified regular file within workspace root
+	if readErr != nil {
+		return yaml.Node{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed reading %s %s: %v", label, path, readErr)).Wrap(readErr)
+	}
+	var doc yaml.Node
+	if yamlErr := yaml.Unmarshal(raw, &doc); yamlErr != nil {
+		return yaml.Node{}, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", path, yamlErr)).Wrap(yamlErr)
+	}
+	return doc, nil
+}
+
 func mergeLocalOverlayYAML(baseDoc *yaml.Node, dir string) error {
 	if baseDoc == nil || strings.TrimSpace(dir) == "" {
 		return nil
 	}
 	for _, name := range []string{"config.local.yaml", "config.local.yml"} {
 		overlayPath := filepath.Join(dir, name)
-		fi, err := os.Lstat(overlayPath)
-		if err != nil {
+		if _, err := os.Lstat(overlayPath); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed inspecting %s: %v", overlayPath, err)).Wrap(err)
 		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("local overlay %s must be a regular non-symlink file", overlayPath))
-		}
-		raw, readErr := os.ReadFile(overlayPath) // #nosec G304 -- Lstat-verified regular file beside config.yaml
-		if readErr != nil {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed reading %s: %v", overlayPath, readErr)).Wrap(readErr)
-		}
-		var overlayDoc yaml.Node
-		if yamlErr := yaml.Unmarshal(raw, &overlayDoc); yamlErr != nil {
-			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", overlayPath, yamlErr)).Wrap(yamlErr)
+		overlayDoc, err := readRegularYAMLNode(overlayPath, "local overlay")
+		if err != nil {
+			return err
 		}
 		if overlayDoc.Kind == 0 || len(overlayDoc.Content) == 0 {
 			return nil

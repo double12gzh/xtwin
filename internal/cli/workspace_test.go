@@ -305,6 +305,35 @@ attach_to:
 		t.Fatalf("expected removed SKILL.md pruned from snapshot, stat err=%v", err)
 	}
 
+	// 3b. Included config fragments under config.d/ are published and pruned on removal.
+	mustWriteWSFile(t, filepath.Join(ws, "config.d", "repos.yaml"), "repos:\n  sample-service:\n    forge: github\n    owner: acme\n    repo: sample-service\n    default_branch: main\n    allowed_bases: [main]\n")
+	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), `version: "1"
+preset: solo
+includes:
+  - config.d/*.yaml
+workspace:
+  name: snap-demo
+roles:
+  default: assistant
+agents:
+  assistant:
+    description: Personal assistant
+    soul_file: ./agents/assistant/SOUL.md
+`)
+	if _, incErr := runCLIForTest(t, "workspace", "publish", "--workspace", ws, "--target", target); incErr != nil {
+		t.Fatalf("publish with includes failed: %v", incErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(target, "config.d", "repos.yaml")); statErr != nil {
+		t.Fatalf("expected included config.d/repos.yaml published to target: %v", statErr)
+	}
+	_ = os.Remove(filepath.Join(ws, "config.d", "repos.yaml"))
+	if _, incErr2 := runCLIForTest(t, "workspace", "publish", "--workspace", ws, "--target", target); incErr2 != nil {
+		t.Fatalf("publish after removing include failed: %v", incErr2)
+	}
+	if _, statErr := os.Stat(filepath.Join(target, "config.d", "repos.yaml")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected removed config.d/repos.yaml pruned from snapshot, stat err=%v", statErr)
+	}
+
 	// 4. Verify failure must abort publish before mutating target.
 	mustWriteWSFile(t, soulSrc, "Broken /Users/bob/secret in workspace.")
 	outFail, err := runCLIForTest(t, "workspace", "publish", "--workspace", ws, "--target", target)

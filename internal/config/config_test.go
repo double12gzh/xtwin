@@ -1741,3 +1741,127 @@ executor:
 		t.Fatalf("unexpected decision targets: %+v", ag)
 	}
 }
+
+func TestLoadConfinedIncludesPrecedenceAndGuards(t *testing.T) {
+	ws := t.TempDir()
+	confDir := filepath.Join(ws, "config.d")
+	if err := os.MkdirAll(confDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "01-agents.yaml"), []byte(`agents:
+  triage:
+    description: From include 01
+    auto_reply: false
+  worker:
+    description: Worker from include 01
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "02-repos.yaml"), []byte(`agents:
+  triage:
+    description: Overridden by include 02
+repos:
+  acme-api:
+    forge: github
+    owner: acme
+    repo: acme-api
+    default_branch: main
+    allowed_bases: [main]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(`version: "1"
+preset: team
+includes:
+  - config.d/*.yaml
+workspace:
+  name: acme-hub
+roles:
+  default: triage
+agents:
+  triage:
+    auto_reply: true
+executor:
+  type: echo
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte(`agents:
+  triage:
+    description: Local overlay wins
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(ws, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(cfg.IncludedFiles) != 2 {
+		t.Fatalf("expected 2 included files, got %v", cfg.IncludedFiles)
+	}
+	if cfg.Agents["worker"].Description != "Worker from include 01" {
+		t.Fatalf("expected worker agent loaded from include, got %+v", cfg.Agents["worker"])
+	}
+	if cfg.Agents["triage"].Description != "Local overlay wins" || !cfg.Agents["triage"].IsAutoReplyEnabled() {
+		t.Fatalf("unexpected triage precedence: %+v", cfg.Agents["triage"])
+	}
+	if _, ok := cfg.Repos["acme-api"]; !ok {
+		t.Fatalf("expected acme-api repo loaded from include")
+	}
+
+	// Reject path traversal outside workspace root.
+	badDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(badDir, "config.yaml"), []byte(`version: "1"
+includes:
+  - ../escape.yaml
+roles:
+  default: a
+agents:
+  a: {}
+executor:
+  type: echo
+`), 0o600)
+	if _, err := Load(badDir, ""); err == nil {
+		t.Fatal("expected traversal include to fail")
+	}
+
+	// Reject nested includes.
+	nestDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(nestDir, "config.d"), 0o750)
+	_ = os.WriteFile(filepath.Join(nestDir, "config.d", "child.yaml"), []byte("includes:\n  - other.yaml\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(nestDir, "config.yaml"), []byte(`version: "1"
+includes:
+  - config.d/child.yaml
+roles:
+  default: a
+agents:
+  a: {}
+executor:
+  type: echo
+`), 0o600)
+	if _, err := Load(nestDir, ""); err == nil {
+		t.Fatal("expected nested includes to fail")
+	}
+
+	// Reject symlinked included file.
+	symDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(symDir, "config.d"), 0o750)
+	realTarget := filepath.Join(t.TempDir(), "outside.yaml")
+	_ = os.WriteFile(realTarget, []byte("agents:\n  b: {}\n"), 0o600)
+	if err := os.Symlink(realTarget, filepath.Join(symDir, "config.d", "sym.yaml")); err == nil {
+		_ = os.WriteFile(filepath.Join(symDir, "config.yaml"), []byte(`version: "1"
+includes:
+  - config.d/*.yaml
+roles:
+  default: a
+agents:
+  a: {}
+executor:
+  type: echo
+`), 0o600)
+		if _, err := Load(symDir, ""); err == nil {
+			t.Fatal("expected symlinked include to fail")
+		}
+	}
+}

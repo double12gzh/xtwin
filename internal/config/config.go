@@ -790,6 +790,7 @@ type SecurityConfig struct {
 type Config struct {
 	Version       string                      `json:"version" yaml:"version"`
 	Preset        string                      `json:"preset" yaml:"preset"`
+	Includes      []string                    `json:"includes,omitempty" yaml:"includes,omitempty"`
 	Workspace     WorkspaceConfig             `json:"workspace" yaml:"workspace"`
 	Store         StoreConfig                 `json:"store,omitempty" yaml:"store,omitempty"`
 	Identity      IdentityConfig              `json:"identity" yaml:"identity"`
@@ -818,6 +819,7 @@ type Config struct {
 	CommandGuards []CommandGuardConfig        `json:"command_guards,omitempty" yaml:"command_guards,omitempty"`
 	WorkspaceRoot string                      `json:"workspace_root" yaml:"-"`
 	ConfigPath    string                      `json:"config_path" yaml:"-"`
+	IncludedFiles []string                    `json:"included_files,omitempty" yaml:"-"`
 }
 
 // EffectiveVision returns the active VisionConfig from top-level Vision or Admission.Vision.
@@ -876,6 +878,10 @@ func loadWithEnv(workspaceDir, explicitConfigPath string, isolated bool) (*Confi
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("invalid YAML in %s: %v", cfgPath, err)).Wrap(err)
 	}
+	includedFiles, err := mergeIncludedYAML(&doc, wsRoot, filepath.Dir(cfgPath))
+	if err != nil {
+		return nil, err
+	}
 	if err := mergeLocalOverlayYAML(&doc, filepath.Dir(cfgPath)); err != nil {
 		return nil, err
 	}
@@ -890,6 +896,7 @@ func loadWithEnv(workspaceDir, explicitConfigPath string, isolated bool) (*Confi
 
 	cfg.WorkspaceRoot = wsRoot
 	cfg.ConfigPath = cfgPath
+	cfg.IncludedFiles = includedFiles
 	applyDefaults(&cfg)
 	applyEnvOverridesWithLookup(&cfg, lookup)
 	if err := cfg.Validate(); err != nil {
