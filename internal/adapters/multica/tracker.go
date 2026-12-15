@@ -258,11 +258,6 @@ type multicaAutopilotRun struct {
 	CreatedAt string
 }
 
-func (e *Executor) pollIssueCompletion(ctx context.Context, iss multicaIssue) (sdk.TrackerRecord, bool) {
-	rec, ok, _ := e.pollIssueCompletionCached(ctx, iss)
-	return rec, ok
-}
-
 func (e *Executor) pollIssueCompletionCached(ctx context.Context, iss multicaIssue) (sdk.TrackerRecord, bool, bool) {
 	issueRef := firstNonEmpty(iss.ID, iss.Identifier)
 	extID := firstNonEmpty(iss.Identifier, iss.ID)
@@ -333,7 +328,7 @@ func (e *Executor) pollIssueCompletionCached(ctx context.Context, iss multicaIss
 	return sdk.TrackerRecord{
 		RecordID:   issueRef,
 		Title:      firstNonEmpty(iss.Title, extID),
-		Status:     "completed",
+		Status:     statusCompleted,
 		URL:        issueURL,
 		ExternalID: extID,
 		Report: &sdk.TrackerCompletionReport{
@@ -456,7 +451,7 @@ func multicaIssueFingerprint(iss multicaIssue) string {
 
 func isMulticaCompletionStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case statusDone, "in_review", "completed", "resolved":
+	case statusDone, statusInReview, statusCompleted, "resolved":
 		return true
 	default:
 		return false
@@ -716,33 +711,6 @@ func mapScalarString(m map[string]any, keys ...string) string {
 	return ""
 }
 
-// filterAndOrderPollIssues is retained for unit-level compatibility and orders active issues before done ones.
-func filterAndOrderPollIssues(issues []multicaIssue, limit int, isSilentlyClosed func(id, identifier string) bool) []multicaIssue {
-	active := make([]multicaIssue, 0, len(issues))
-	done := make([]multicaIssue, 0, len(issues))
-	for _, iss := range issues {
-		st := strings.ToLower(strings.TrimSpace(iss.Status))
-		if store.IsCancelledStatus(st) {
-			continue
-		}
-		if st == statusDone {
-			if isSilentlyClosed != nil && isSilentlyClosed(iss.ID, iss.Identifier) {
-				continue
-			}
-			done = append(done, iss)
-			continue
-		}
-		active = append(active, iss)
-	}
-	combined := make([]multicaIssue, 0, len(active)+len(done))
-	combined = append(combined, active...)
-	combined = append(combined, done...)
-	if limit > 0 && len(combined) > limit {
-		return combined[:limit]
-	}
-	return combined
-}
-
 func parseCommentListJSON(raw string) ([]multicaComment, error) {
 	items, err := parseEnvelopeSlice(raw, "comments", "items", "data")
 	if err != nil {
@@ -932,7 +900,7 @@ func computeFailureStreak(runs []multicaAutopilotRun) (multicaAutopilotRun, int)
 			streak++
 			continue
 		}
-		if st == "completed" || st == "succeeded" || st == "success" || st == statusDone {
+		if st == statusCompleted || st == "succeeded" || st == "success" || st == statusDone {
 			break
 		}
 	}
@@ -972,14 +940,14 @@ func mapKernelToMulticaStatus(status string) string {
 		return statusCancelled
 	}
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "", store.TaskStatusClosed, store.TaskStatusMerged, statusDone, "completed", "resolved":
+	case "", store.TaskStatusClosed, store.TaskStatusMerged, statusDone, statusCompleted, "resolved":
 		return statusDone
 	case statusTodo, store.TaskStatusOpen, store.ApprovalPending:
 		return statusTodo
 	case store.TaskStatusInProgress, "running":
 		return "in_progress"
-	case "in_review":
-		return "in_review"
+	case statusInReview:
+		return statusInReview
 	case "blocked":
 		return "blocked"
 	default:

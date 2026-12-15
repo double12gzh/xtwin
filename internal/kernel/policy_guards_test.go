@@ -321,6 +321,67 @@ func TestIdempotent8mAnd30mSLAOwnerDMAlerts(t *testing.T) {
 	if len(ch.sentMsgs) != 1 || ch.sentMsgs[0].ThreadID != "dm_owner_1" || !strings.Contains(ch.sentMsgs[0].Text, extTask2.ID) {
 		t.Fatalf("expected owner DM delivery to dm_owner_1, got %+v", ch.sentMsgs)
 	}
+
+	// 7. pending_approval tasks must be skipped (agent already finished; awaiting human approval).
+	pendingTask, err := st.CreateTask(ctx, "Awaiting owner click", "ops-bot", store.TaskStatusPending, "dingtalk", "ext_issue_pending", "req_sla_pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingCreated, _ := guard.ParseTaskCreatedAt(pendingTask.CreatedAt)
+	if _, err := eng.EvaluateTaskSLAAlerts(ctx, pendingCreated.Add(45*time.Minute), captureSend); err != nil {
+		t.Fatalf("EvaluateTaskSLAAlerts failed for pending_approval: %v", err)
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("expected pending_approval task to emit 0 SLA alerts, got %d (%+v)", len(delivered), delivered)
+	}
+
+	// 8. sla_reminder_enabled: false suppresses all SLA alerts even past 30m.
+	disabled := false
+	evalDisabled := guard.NewSLAEvaluator(&config.Config{
+		Scheduler: config.SchedulerConfig{
+			SLAReminderEnabled:   &disabled,
+			SLAReminderIntervals: []string{"8m", "30m"},
+		},
+	}, st)
+	disRes, err := evalDisabled.EvaluateTasks(ctx, []store.Task{
+		{
+			ID:         "T-SLA-DIS",
+			AgentName:  "ops-bot",
+			Status:     store.TaskStatusInProgress,
+			Channel:    "dingtalk",
+			ExternalID: "ext_disabled",
+			CreatedAt:  createdAt.Format(time.RFC3339),
+		},
+	}, createdAt.Add(45*time.Minute), captureSend)
+	if err != nil || len(disRes.Alerts) != 0 || len(delivered) != 2 {
+		t.Fatalf("expected 0 SLA alerts when sla_reminder_enabled=false, got res=%+v delivered=%d err=%v", disRes, len(delivered), err)
+	}
+
+	// 9. Idle activity reset: progress UpdatedAt at +6m delays 8m SLA at +9m (idle=3m), fires at +15m (idle=9m).
+	evalEnabled := guard.NewSLAEvaluator(&config.Config{
+		Scheduler: config.SchedulerConfig{
+			SLAReminderIntervals: []string{"8m", "30m"},
+		},
+	}, st)
+	progTask := []store.Task{
+		{
+			ID:         "T-SLA-IDLE",
+			AgentName:  "ops-bot",
+			Status:     store.TaskStatusInProgress,
+			Channel:    "dingtalk",
+			ExternalID: "ext_idle",
+			CreatedAt:  createdAt.Format(time.RFC3339),
+			UpdatedAt:  createdAt.Add(6 * time.Minute).Format(time.RFC3339),
+		},
+	}
+	resIdle3m, err := evalEnabled.EvaluateTasks(ctx, progTask, createdAt.Add(9*time.Minute), captureSend)
+	if err != nil || len(resIdle3m.Alerts) != 0 || len(delivered) != 2 {
+		t.Fatalf("expected 0 SLA alerts at +9m when UpdatedAt is +6m (idle=3m), got res=%+v delivered=%d err=%v", resIdle3m, len(delivered), err)
+	}
+	resIdle9m, err := evalEnabled.EvaluateTasks(ctx, progTask, createdAt.Add(15*time.Minute), captureSend)
+	if err != nil || len(resIdle9m.Alerts) != 1 || len(delivered) != 3 || delivered[2].ThresholdLabel != "8m" {
+		t.Fatalf("expected 8m SLA alert at +15m (idle=9m), got res=%+v delivered=%+v err=%v", resIdle9m, delivered, err)
+	}
 }
 
 func TestEngineHandleEvent_PolicyGuardsEndToEnd(t *testing.T) {

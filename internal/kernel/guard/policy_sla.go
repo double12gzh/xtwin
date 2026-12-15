@@ -89,7 +89,8 @@ func (s *SLAEvaluator) EvaluateTasks(
 
 	var res SLAEvalResult
 	for _, task := range tasks {
-		if IsTerminalStage2TaskStatus(task.Status) {
+		if IsTerminalStage2TaskStatus(task.Status) ||
+			strings.EqualFold(strings.TrimSpace(task.Status), store.TaskStatusPending) {
 			continue
 		}
 		if !s.includeInternal && !isExternalSLATask(task) {
@@ -100,18 +101,7 @@ func (s *SLAEvaluator) EvaluateTasks(
 			continue
 		}
 		res.Checked++
-		elapsed := now.Sub(createdAt)
-		if task.PauseAccumulatedMS > 0 {
-			elapsed -= time.Duration(task.PauseAccumulatedMS) * time.Millisecond
-		}
-		if strings.TrimSpace(task.PausedAt) != "" {
-			if pausedAt, pErr := store.ParseTimestampFlexible(task.PausedAt); pErr == nil && now.After(pausedAt) {
-				elapsed -= now.Sub(pausedAt)
-			}
-		}
-		if elapsed < 0 {
-			elapsed = 0
-		}
+		elapsed := computeSLAIdleElapsed(task, createdAt, now)
 		if elapsed < intervals[0] {
 			continue
 		}
@@ -244,6 +234,39 @@ func (s *SLAEvaluator) formatOwnerSLAAlertMessage(task store.Task, label string,
 		NonEmpty(task.Status, "open"),
 		elapsed.Truncate(time.Second),
 	)
+}
+
+func computeSLAIdleElapsed(task store.Task, createdAt, now time.Time) time.Duration {
+	elapsed := now.Sub(createdAt)
+	if task.PauseAccumulatedMS > 0 {
+		elapsed -= time.Duration(task.PauseAccumulatedMS) * time.Millisecond
+	}
+	var (
+		pausedAt    time.Time
+		hasPausedAt bool
+	)
+	if strings.TrimSpace(task.PausedAt) != "" {
+		if pTS, pErr := store.ParseTimestampFlexible(task.PausedAt); pErr == nil && now.After(pTS) {
+			pausedAt = pTS
+			hasPausedAt = true
+			elapsed -= now.Sub(pTS)
+		}
+	}
+	if strings.TrimSpace(task.UpdatedAt) != "" {
+		if updatedAt, uErr := store.ParseTimestampFlexible(task.UpdatedAt); uErr == nil && updatedAt.After(createdAt) && !updatedAt.After(now) {
+			idleSinceUpdated := now.Sub(updatedAt)
+			if hasPausedAt && pausedAt.After(updatedAt) {
+				idleSinceUpdated -= now.Sub(pausedAt)
+			}
+			if idleSinceUpdated < elapsed {
+				elapsed = idleSinceUpdated
+			}
+		}
+	}
+	if elapsed < 0 {
+		return 0
+	}
+	return elapsed
 }
 
 func isExternalSLATask(task store.Task) bool {

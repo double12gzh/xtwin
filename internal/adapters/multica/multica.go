@@ -34,7 +34,9 @@ const (
 	cmdComment            = "comment"
 	cmdStatus             = "status"
 	statusTodo            = "todo"
+	statusInReview        = "in_review"
 	statusDone            = "done"
+	statusCompleted       = "completed"
 	statusCancelled       = store.ScheduledActionStatusCancelled
 	defaultCLITimeout     = 60 * time.Second
 )

@@ -325,6 +325,9 @@ func (j *TaskSLAReminderJob) Run(ctx context.Context, dryRun bool) (sdk.JobResul
 	if j.evaluator == nil {
 		return sdk.JobResult{Summary: "sla evaluator not configured"}, nil
 	}
+	if j.cfg != nil && !j.cfg.Scheduler.IsSLAReminderEnabled() {
+		return sdk.JobResult{Summary: "skipped SLA check: sla_reminder_enabled is false"}, nil
+	}
 	if isWorkspacePaused(ctx, j.gateStore) {
 		return sdk.JobResult{Summary: "skipped SLA check: workspace is paused"}, nil
 	}
