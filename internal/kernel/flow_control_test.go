@@ -254,6 +254,23 @@ func TestOwnerDMWorkflowCommands(t *testing.T) {
 	if err != nil || !strings.Contains(snzRes.Reply, "snoozed task "+task.ID) {
 		t.Fatalf("expected /flow snooze confirmation, got res=%+v err=%v", snzRes, err)
 	}
+	if _, subErr := st.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:   "feishu",
+		ThreadID:  "oc_flow_cancel_1",
+		TaskID:    task.ID,
+		AgentName: "coder",
+		Role:      store.ThreadSubscriptionRoleOwner,
+	}); subErr != nil {
+		t.Fatal(subErr)
+	}
+	pendingApr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "coder", "Pending reply before cancel", ApprovalPayload{
+		TaskID:     task.ID,
+		DraftReply: "draft",
+	}, "feishu", "dm:ou_owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	canRes, err := eng.HandleEvent(ctx, sdk.Event{
 		Channel:  "feishu",
 		ActorID:  "ou_owner",
@@ -262,8 +279,14 @@ func TestOwnerDMWorkflowCommands(t *testing.T) {
 		Text:     "/flow cancel " + task.ID,
 		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
 	})
-	if err != nil || !strings.Contains(canRes.Reply, store.TaskStatusClosed) {
-		t.Fatalf("expected /flow cancel to close task, got res=%+v err=%v", canRes, err)
+	if err != nil || !strings.Contains(canRes.Reply, store.TaskStatusCancelled) {
+		t.Fatalf("expected /flow cancel to cancel task, got res=%+v err=%v", canRes, err)
+	}
+	if gotSubs, subErr := st.ListThreadSubscriptionsByTask(ctx, task.ID); subErr != nil || len(gotSubs) != 0 {
+		t.Fatalf("expected active thread subscriptions detached on cancel, got subs=%+v err=%v", gotSubs, subErr)
+	}
+	if gotApr, aprErr := st.GetApproval(ctx, pendingApr.ID); aprErr != nil || gotApr.Status != store.ApprovalExpired {
+		t.Fatalf("expected linked pending approval expired on cancel, got apr=%+v err=%v", gotApr, aprErr)
 	}
 
 	// worktree-gc prunes stale worktree dirs while preserving active ones.

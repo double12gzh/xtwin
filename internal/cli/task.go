@@ -14,6 +14,7 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/response"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 func (a *app) newTaskCmd() *cobra.Command {
@@ -224,7 +225,7 @@ func (a *app) newTaskUpdateCmd() *cobra.Command {
 		},
 	}
 	updateCmd.Flags().StringVar(&updID, "id", "", "Task ID to update (optional when passed as positional argument)")
-	updateCmd.Flags().StringVar(&updStatus, "status", "", "Updated canonical task status (open|pending_approval|in_progress|pr_open|merged|closed)")
+	updateCmd.Flags().StringVar(&updStatus, "status", "", "Updated canonical task status (open|pending_approval|in_progress|pr_open|merged|closed|cancelled)")
 	updateCmd.Flags().StringVar(&updRepo, "repo", "", "Repository key or short alias from config.yaml")
 	updateCmd.Flags().IntVar(&updPRNumber, "pr-number", 0, "Associated Pull Request / Merge Request number")
 	updateCmd.Flags().StringVar(&updPRURL, "pr-url", "", "Associated Pull Request / Merge Request URL")
@@ -463,11 +464,14 @@ func validateTaskStatus(raw string) (string, error) {
 		store.TaskStatusInProgress,
 		store.TaskStatusPROpen,
 		store.TaskStatusMerged,
-		store.TaskStatusClosed:
+		store.TaskStatusClosed,
+		store.TaskStatusCancelled:
 		return s, nil
+	case "canceled":
+		return store.TaskStatusCancelled, nil
 	default:
 		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf(
-			"unsupported task status %q (expected open|pending_approval|in_progress|pr_open|merged|closed)",
+			"unsupported task status %q (expected open|pending_approval|in_progress|pr_open|merged|closed|cancelled)",
 			s,
 		))
 	}
@@ -548,6 +552,9 @@ func syncTaskTrackers(ctx context.Context, deps *runtimeDeps, task store.Task, h
 	if task.SourceRef != "" {
 		fields["record_id"] = task.SourceRef
 		fields["source_ref"] = task.SourceRef
+	}
+	if task.ExternalID != "" {
+		fields[sdk.MetaKeyExternalID] = task.ExternalID
 	}
 
 	results := make([]map[string]any, 0, len(trackers))

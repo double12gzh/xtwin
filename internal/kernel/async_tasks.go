@@ -1023,6 +1023,47 @@ func (e *Engine) closeAndSyncExternalTask(ctx context.Context, taskID, externalI
 	e.syncTrackersSilentClose(ctx, tid, extID, reason, actorID)
 }
 
+func (e *Engine) detachTaskSubscriptionsAndPendingApprovals(ctx context.Context, taskID, actor string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return
+	}
+	cleanActor := guard.NonEmpty(strings.TrimSpace(actor), "system")
+
+	if subStore := e.threadSubscriptionStore(); subStore != nil {
+		if subs, err := subStore.ListThreadSubscriptionsByTask(ctx, tid); err == nil {
+			for _, sub := range subs {
+				if sub.StoppedByHuman {
+					continue
+				}
+				_, _ = subStore.DeleteThreadSubscription(ctx, sub.Channel, sub.ThreadID, tid)
+			}
+		}
+	}
+
+	if ac, ok := e.loadAsyncDispatchContext(ctx, tid); ok && !ac.SubscriptionDetached {
+		ac.SubscriptionDetached = true
+		e.saveAsyncDispatchContext(ctx, ac)
+	}
+
+	if pending, err := e.store.ListApprovals(ctx, store.ApprovalPending, 200); err == nil {
+		for _, apr := range pending {
+			var p ApprovalPayload
+			if json.Unmarshal([]byte(apr.PayloadJSON), &p) != nil || strings.TrimSpace(p.TaskID) != tid {
+				continue
+			}
+			_, _, _ = e.store.TransitionApproval(ctx, apr.ID, store.ApprovalExpired, cleanActor)
+		}
+	}
+
+	if menu := e.Menu(); menu != nil {
+		menu.InvalidateMenuCache()
+	}
+}
+
 func (e *Engine) syncTrackersSilentClose(ctx context.Context, taskID, externalID, reason, actorID string) {
 	tid := strings.TrimSpace(taskID)
 	extID := strings.TrimSpace(externalID)

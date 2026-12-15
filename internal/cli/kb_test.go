@@ -1360,6 +1360,19 @@ knowledge:
 		t.Fatalf("expected no duplicate curated_draft when updating already-closed task, got:\n%s", updAgainOut)
 	}
 
+	// Cancelling a noisy task via --status cancelled/canceled must NOT trigger auto_curate_on_close.
+	createCancelOut, err := runCLIForTest(t, "task", "create", "--workspace", ws, "--title", "noisy ping test")
+	if err != nil {
+		t.Fatalf("task create for cancel test failed: %v\nout=%s", err, createCancelOut)
+	}
+	cancelOut, err := runCLIForTest(t, "task", "update", "--workspace", ws, "T-002", "--status", "canceled")
+	if err != nil {
+		t.Fatalf("task update cancelled failed: %v\nout=%s", err, cancelOut)
+	}
+	if strings.Contains(cancelOut, `"curated_draft"`) || !strings.Contains(cancelOut, `"cancelled"`) {
+		t.Fatalf("expected cancelled task to normalize to cancelled and skip auto_curate_on_close, got:\n%s", cancelOut)
+	}
+
 	auditOut, err := runCLIForTest(t, "audit", "list", "--workspace", ws, "--limit", "20")
 	if err != nil || !strings.Contains(auditOut, `"kb.graduate"`) {
 		t.Fatalf("expected kb.graduate audit record, got err=%v out=%s", err, auditOut)

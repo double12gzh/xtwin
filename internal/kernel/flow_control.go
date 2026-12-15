@@ -477,10 +477,11 @@ func (e *Engine) handleControlFlow(ctx context.Context, ev sdk.Event, route inta
 		if !found {
 			return store.GateState{}, "", errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", args[0]))
 		}
-		updated, uErr := e.store.UpdateTask(ctx, t.ID, store.TaskPatch{Status: store.TaskStatusClosed})
+		updated, uErr := e.store.UpdateTask(ctx, t.ID, store.TaskPatch{Status: store.TaskStatusCancelled})
 		if uErr != nil {
 			return store.GateState{}, "", uErr
 		}
+		e.detachTaskSubscriptionsAndPendingApprovals(ctx, updated.ID, ev.ActorID)
 		e.recordAudit(ctx, ev.ActorID, "flow.cancel", updated.ID, "ok", "canceled by owner", time.Since(start).Milliseconds())
 		return gate, fmt.Sprintf("%s canceled task %s -> %s", replyPrefix, updated.ID, updated.Status), nil
 

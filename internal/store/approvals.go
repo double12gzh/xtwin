@@ -27,6 +27,7 @@ const (
 	TaskStatusPROpen     = "pr_open"
 	TaskStatusMerged     = "merged"
 	TaskStatusClosed     = "closed"
+	TaskStatusCancelled  = "cancelled"
 	TaskStatusExpired    = "expired"
 )
 
