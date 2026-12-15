@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+type AgentRuntimeOverride struct {
+	AgentName string
+	AutoReply string
+	UpdatedAt string
+	UpdatedBy string
+}
+
 type AgentSession struct {
 	SessionKey       string
 	Executor         string
@@ -160,6 +167,21 @@ type Effect struct {
 	RequestID         string
 	CreatedAt         string
 	UpdatedAt         string
+}
+
+type ForgeIssueLink struct {
+	ID             string
+	TaskID         string
+	RepoKey        string
+	ForgeKind      string
+	Owner          string
+	Repo           string
+	IssueNumber    int32
+	IssueUrl       string
+	IdempotencyKey string
+	Status         string
+	CreatedAt      string
+	UpdatedAt      string
 }
 
 type GateState struct {
