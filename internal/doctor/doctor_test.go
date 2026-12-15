@@ -1236,3 +1236,52 @@ func TestDoctorKBCodeDriftInfoAndConfigDriftChecks(t *testing.T) {
 		t.Fatalf("unexpected dingtalk_owner_dm check: %#v", dmChk)
 	}
 }
+
+func TestInspectModelRuntimeStructuredReport(t *testing.T) {
+	tmp := t.TempDir()
+	piPath := filepath.Join(tmp, "models.json")
+	ompCfg := filepath.Join(tmp, "omp-config.yml")
+	ompModels := filepath.Join(tmp, "omp-models.yml")
+	telPath := filepath.Join(tmp, "telemetry.jsonl")
+
+	if err := os.WriteFile(piPath, []byte(`{
+  "providers": {
+    "acme": {
+      "models": [{"id": "acme-a"}, {"id": "acme-b"}]
+    }
+  },
+  "fallbackChains": {
+    "acme-a": ["acme-b", "acme-missing"],
+    "acme-b": ["acme-a"]
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(ompCfg, []byte(""), 0o600)
+	_ = os.WriteFile(ompModels, []byte(""), 0o600)
+
+	var lines []string
+	for i := 0; i < 10; i++ {
+		lines = append(lines, `{"model":"acme-b","status":500}`)
+	}
+	_ = os.WriteFile(telPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+
+	t.Setenv("XTWIN_PI_MODELS_PATH", piPath)
+	t.Setenv("XTWIN_OMP_CONFIG_PATH", ompCfg)
+	t.Setenv("XTWIN_OMP_MODELS_PATH", ompModels)
+	t.Setenv("XTWIN_MODEL_TELEMETRY_PATH", telPath)
+
+	rep := InspectModelRuntime(nil)
+	if !rep.HasCatalog || rep.KnownModelCount < 2 {
+		t.Fatalf("expected populated runtime catalog, got %+v", rep)
+	}
+	if len(rep.BrokenReferences) == 0 || !strings.Contains(rep.BrokenReferences[0], "acme-missing") {
+		t.Fatalf("expected broken reference for acme-missing, got %+v", rep.BrokenReferences)
+	}
+	if len(rep.Cycles) == 0 {
+		t.Fatalf("expected cycle detection for acme-a <-> acme-b, got %+v", rep.Cycles)
+	}
+	if len(rep.HighErrorModels) != 1 || rep.HighErrorModels[0] != "acme-b" {
+		t.Fatalf("expected high error model acme-b, got %+v", rep.HighErrorModels)
+	}
+}

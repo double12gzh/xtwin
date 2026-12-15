@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
 )
 
 func setupUsageTestWorkspace(t *testing.T, baseURL, apiKeyEnv, pricingYAML string) string {
@@ -356,5 +359,99 @@ func TestCLIUsageProbeLiveExecutionAndScoring(t *testing.T) {
 	}
 	if payload.TotalActualUSD <= 0 || m.ActualUSD <= 0 {
 		t.Fatalf("expected positive actual USD computed from budget.pricing, got %+v", payload)
+	}
+}
+
+func TestUsageCatalogPricingAdapterParetoRecommendAndDoctorModels(t *testing.T) {
+	pricingYAML := `  pricing:
+    acme-chat-pro:
+      input_per_1m: 3.0
+      output_per_1m: 15.0
+    acme-chat-small:
+      input_per_1m: 0.5
+      output_per_1m: 2.0
+    acme-chat-mid:
+      input_per_1m: 1.0
+      output_per_1m: 4.0
+    acme-chat-weak:
+      input_per_1m: 0.4
+      output_per_1m: 1.5
+`
+	ws := setupUsageTestWorkspace(t, "http://127.0.0.1:1/v1", "TEST_USAGE_API_KEY", pricingYAML)
+
+	// 1. Ratio-based pricing JSON file parsed via --offline --pricing-file.
+	pricingPath := filepath.Join(t.TempDir(), "pricing.json")
+	pricingJSON := `{"data":[
+  {"model_name":"acme-chat-small","quota_type":0,"model_ratio":0.25,"completion_ratio":4.0},
+  {"model_name":"acme-chat-mid","quota_type":0,"model_ratio":1.0,"completion_ratio":4.0}
+]}`
+	if err := os.WriteFile(pricingPath, []byte(pricingJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	catOut, err := runCLIForTest(t, "usage", "catalog", "--workspace", ws, "--offline", "--pricing-file", pricingPath, "--quota-unit-usd", "2.0")
+	if err != nil {
+		t.Fatalf("usage catalog --pricing-file failed: %v out=%s", err, catOut)
+	}
+	if !strings.Contains(catOut, `"matched_count": 2`) || !strings.Contains(catOut, `"acme-chat-mid"`) {
+		t.Fatalf("unexpected ratio pricing reconciliation output: %s", catOut)
+	}
+
+	// 2. Quality-aware Pareto recommend via --probe-report + --min-quality.
+	st, err := store.Open(t.Context(), filepath.Join(ws, "data"), "T", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordUsage(t.Context(), store.UsageEntry{
+		RequestID:        "req-usage-1",
+		Actor:            "owner-1",
+		AgentName:        "triage",
+		Executor:         "openai",
+		Model:            "acme-chat-pro",
+		PromptTokens:     20000,
+		CompletionTokens: 2000,
+		CostUSD:          0.20,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	probePath := filepath.Join(t.TempDir(), "probe.json")
+	probeJSON := `{"models":{
+  "acme-chat-weak": {"overall_score": 45.0},
+  "acme-chat-small": {"overall_score": 82.0},
+  "acme-chat-mid": {"overall_score": 94.0}
+}}`
+	if err := os.WriteFile(probePath, []byte(probeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recOut, err := runCLIForTest(t, "usage", "recommend", "--workspace", ws, "--probe-report", probePath, "--min-quality", "70")
+	if err != nil {
+		t.Fatalf("usage recommend with probe report failed: %v out=%s", err, recOut)
+	}
+	if strings.Contains(recOut, "acme-chat-weak") {
+		t.Fatalf("expected acme-chat-weak below min-quality=70 to be filtered out: %s", recOut)
+	}
+	if !strings.Contains(recOut, `"pareto_frontier": true`) {
+		t.Fatalf("expected pareto_frontier candidates in recommend output: %s", recOut)
+	}
+
+	// 3. xtwin doctor models outputs structured ModelRuntimeReport.
+	piPath := filepath.Join(t.TempDir(), "models.json")
+	if err := os.WriteFile(piPath, []byte(`{"providers":{"acme":{"models":[{"id":"acme-chat-small"}]}},"fallbackChains":{"acme-chat-small":["missing-model"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XTWIN_PI_MODELS_PATH", piPath)
+	t.Setenv("XTWIN_OMP_CONFIG_PATH", filepath.Join(t.TempDir(), "none.yml"))
+	t.Setenv("XTWIN_OMP_MODELS_PATH", filepath.Join(t.TempDir(), "none-m.yml"))
+	t.Setenv("XTWIN_MODEL_TELEMETRY_PATH", filepath.Join(t.TempDir(), "none-t.jsonl"))
+
+	docModelsOut, err := runCLIForTest(t, "doctor", "models", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("xtwin doctor models failed: %v out=%s", err, docModelsOut)
+	}
+	if !strings.Contains(docModelsOut, `"healthy": false`) || !strings.Contains(docModelsOut, "missing-model") {
+		t.Fatalf("expected broken fallback reference in doctor models output: %s", docModelsOut)
 	}
 }

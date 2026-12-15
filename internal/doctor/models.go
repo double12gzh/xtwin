@@ -29,14 +29,30 @@ const (
 	modelRuntimeHint              = "fix broken or cyclic fallbackChains in ~/.omp/agent/config.yml or ~/.pi/agent/models.json and inspect high-error models"
 )
 
+// ModelRuntimeReport describes structured findings from Pi/OMP runtime model configs and telemetry.
+type ModelRuntimeReport struct {
+	HasCatalog         bool     `json:"has_catalog"`
+	Sources            []string `json:"sources"`
+	KnownModelCount    int      `json:"known_model_count"`
+	KnownModels        []string `json:"known_models,omitempty"`
+	FallbackChainCount int      `json:"fallback_chain_count"`
+	BrokenReferences   []string `json:"broken_references"`
+	Cycles             []string `json:"cycles"`
+	HighErrorModels    []string `json:"high_error_models"`
+	Issues             []string `json:"issues"`
+}
+
 type runtimeModelCatalogState struct {
-	knownModels    map[string]struct{}
-	modelRoles     map[string]string
-	fallbackChains map[string][]string
-	telemetry      map[string]*modelTelemetryCounters
-	sources        []string
-	issues         []string
-	hasCatalog     bool
+	knownModels      map[string]struct{}
+	modelRoles       map[string]string
+	fallbackChains   map[string][]string
+	telemetry        map[string]*modelTelemetryCounters
+	sources          []string
+	brokenReferences []string
+	cycles           []string
+	highErrorModels  []string
+	issues           []string
+	hasCatalog       bool
 }
 
 type modelTelemetryCounters struct {
@@ -73,7 +89,8 @@ type ompConfigFile struct {
 	Telemetry      any                 `yaml:"telemetry"`
 }
 
-func checkModelRuntimeHealth(cfg *config.Config) sdk.HealthReport {
+// InspectModelRuntime evaluates Pi/OMP runtime model configs and telemetry into a structured JSON report.
+func InspectModelRuntime(cfg *config.Config) ModelRuntimeReport {
 	piModelsPath, ompConfigPath, ompModelsPath, telemetryPath := resolveRuntimeConfigPaths(cfg)
 	piExists := isRegularFile(piModelsPath)
 	ompCfgExists := isRegularFile(ompConfigPath)
@@ -81,11 +98,12 @@ func checkModelRuntimeHealth(cfg *config.Config) sdk.HealthReport {
 	telExists := isRegularFile(telemetryPath)
 
 	if !piExists && !ompCfgExists && !ompModelsExists && !telExists {
-		return sdk.HealthReport{
-			Name:   doctorCheckModelRuntime,
-			Kind:   doctorKindModelRuntime,
-			State:  sdk.HealthHealthy,
-			Detail: "no pi/omp runtime model config found (skipped)",
+		return ModelRuntimeReport{
+			Sources:          []string{},
+			BrokenReferences: []string{},
+			Cycles:           []string{},
+			HighErrorModels:  []string{},
+			Issues:           []string{},
 		}
 	}
 
@@ -109,12 +127,49 @@ func checkModelRuntimeHealth(cfg *config.Config) sdk.HealthReport {
 	state.validateFallbackChains()
 	state.evaluateTelemetryRates()
 
-	if len(state.issues) > 0 {
+	knownList := make([]string, 0, len(state.knownModels))
+	for k := range state.knownModels {
+		knownList = append(knownList, k)
+	}
+	sort.Strings(knownList)
+
+	return ModelRuntimeReport{
+		HasCatalog:         state.hasCatalog,
+		Sources:            nonNilSlice(state.sources),
+		KnownModelCount:    len(state.knownModels),
+		KnownModels:        knownList,
+		FallbackChainCount: len(state.fallbackChains),
+		BrokenReferences:   nonNilSlice(state.brokenReferences),
+		Cycles:             nonNilSlice(state.cycles),
+		HighErrorModels:    nonNilSlice(state.highErrorModels),
+		Issues:             nonNilSlice(state.issues),
+	}
+}
+
+func nonNilSlice(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+func checkModelRuntimeHealth(cfg *config.Config) sdk.HealthReport {
+	rep := InspectModelRuntime(cfg)
+	if len(rep.Sources) == 0 && !rep.HasCatalog && len(rep.Issues) == 0 {
+		return sdk.HealthReport{
+			Name:   doctorCheckModelRuntime,
+			Kind:   doctorKindModelRuntime,
+			State:  sdk.HealthHealthy,
+			Detail: "no pi/omp runtime model config found (skipped)",
+		}
+	}
+
+	if len(rep.Issues) > 0 {
 		return sdk.HealthReport{
 			Name:       doctorCheckModelRuntime,
 			Kind:       doctorKindModelRuntime,
 			State:      sdk.HealthWarning,
-			Detail:     logger.RedactSecrets(strings.Join(state.issues, "; ")),
+			Detail:     logger.RedactSecrets(strings.Join(rep.Issues, "; ")),
 			ActionHint: modelRuntimeHint,
 		}
 	}
@@ -123,7 +178,7 @@ func checkModelRuntimeHealth(cfg *config.Config) sdk.HealthReport {
 		Name:   doctorCheckModelRuntime,
 		Kind:   doctorKindModelRuntime,
 		State:  sdk.HealthHealthy,
-		Detail: fmt.Sprintf("verified %d runtime model(s) and %d fallback chain(s) across %s", len(state.knownModels), len(state.fallbackChains), strings.Join(state.sources, ", ")),
+		Detail: fmt.Sprintf("verified %d runtime model(s) and %d fallback chain(s) across %s", rep.KnownModelCount, rep.FallbackChainCount, strings.Join(rep.Sources, ", ")),
 	}
 }
 
@@ -339,7 +394,9 @@ func (s *runtimeModelCatalogState) validateFallbackChains() {
 						continue
 					}
 				}
-				s.issues = append(s.issues, fmt.Sprintf("broken fallbackChains[%s] target %q not found in runtime model catalog", key, rawTarget))
+				msg := fmt.Sprintf("broken fallbackChains[%s] target %q not found in runtime model catalog", key, rawTarget)
+				s.brokenReferences = append(s.brokenReferences, msg)
+				s.issues = append(s.issues, msg)
 			}
 		}
 	}
@@ -364,7 +421,9 @@ func (s *runtimeModelCatalogState) validateFallbackChains() {
 				sig := srcBase + "->" + tgtBase
 				if _, seen := seenSelf[sig]; !seen {
 					seenSelf[sig] = struct{}{}
-					s.issues = append(s.issues, fmt.Sprintf("cyclic fallbackChains self-reference: %s -> %s", srcTrimmed, tgtTrimmed))
+					msg := fmt.Sprintf("cyclic fallbackChains self-reference: %s -> %s", srcTrimmed, tgtTrimmed)
+					s.cycles = append(s.cycles, msg)
+					s.issues = append(s.issues, msg)
 				}
 				continue
 			}
@@ -373,7 +432,9 @@ func (s *runtimeModelCatalogState) validateFallbackChains() {
 				sig := rolePrimaryBase + "->" + tgtBase
 				if _, seen := seenSelf[sig]; !seen {
 					seenSelf[sig] = struct{}{}
-					s.issues = append(s.issues, fmt.Sprintf("cyclic fallbackChains self-reference via role %s: %s -> %s", srcTrimmed, rolePrimary, tgtTrimmed))
+					msg := fmt.Sprintf("cyclic fallbackChains self-reference via role %s: %s -> %s", srcTrimmed, rolePrimary, tgtTrimmed)
+					s.cycles = append(s.cycles, msg)
+					s.issues = append(s.issues, msg)
 				}
 				continue
 			}
@@ -384,7 +445,9 @@ func (s *runtimeModelCatalogState) validateFallbackChains() {
 	}
 
 	for _, cycle := range detectDirectedCycles(adj) {
-		s.issues = append(s.issues, fmt.Sprintf("cyclic fallbackChains dependency: %s", strings.Join(cycle, " -> ")))
+		msg := fmt.Sprintf("cyclic fallbackChains dependency: %s", strings.Join(cycle, " -> "))
+		s.cycles = append(s.cycles, msg)
+		s.issues = append(s.issues, msg)
 	}
 }
 
@@ -699,12 +762,16 @@ func (s *runtimeModelCatalogState) evaluateTelemetryRates() {
 			}
 			errPct := (float64(c.errors) / float64(c.calls)) * 100.0
 			if errPct >= modelRuntimeMaxErrorRatePct {
-				s.issues = append(s.issues, fmt.Sprintf("abnormal error rate for %q: %d/%d (%.1f%% >= %.1f%%)", key, c.errors, c.calls, errPct, modelRuntimeMaxErrorRatePct))
+				msg := fmt.Sprintf("abnormal error rate for %q: %d/%d (%.1f%% >= %.1f%%)", key, c.errors, c.calls, errPct, modelRuntimeMaxErrorRatePct)
+				s.highErrorModels = append(s.highErrorModels, key)
+				s.issues = append(s.issues, msg)
 			}
 			continue
 		}
 		if c.hasExplicitRate && c.explicitRatePct >= modelRuntimeMaxErrorRatePct {
-			s.issues = append(s.issues, fmt.Sprintf("abnormal error rate for %q: %.1f%% >= %.1f%%", key, c.explicitRatePct, modelRuntimeMaxErrorRatePct))
+			msg := fmt.Sprintf("abnormal error rate for %q: %.1f%% >= %.1f%%", key, c.explicitRatePct, modelRuntimeMaxErrorRatePct)
+			s.highErrorModels = append(s.highErrorModels, key)
+			s.issues = append(s.issues, msg)
 		}
 	}
 }

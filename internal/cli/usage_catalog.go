@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -93,16 +94,19 @@ type catalogReconcileReport struct {
 
 func (a *app) newUsageCatalogCmd() *cobra.Command {
 	var (
-		baseURL   string
-		apiKey    string
-		apiKeyEnv string
-		timeout   time.Duration
-		offline   bool
+		baseURL      string
+		apiKey       string
+		apiKeyEnv    string
+		pricingURL   string
+		pricingFile  string
+		quotaUnitUSD float64
+		timeout      time.Duration
+		offline      bool
 	)
 	cmd := &cobra.Command{
 		Use:     "catalog",
 		Aliases: []string{"reconcile"},
-		Short:   "Reconcile online /v1/models catalog and pricing against local budget.pricing",
+		Short:   "Reconcile online /v1/models or pricing adapter payloads against local budget.pricing",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			rt, err := a.loadRuntime(ctx)
@@ -132,12 +136,37 @@ func (a *app) newUsageCatalogCmd() *cobra.Command {
 				}
 			}
 
-			report := reconcilePricingCatalog(rt.cfg, endpoint, offline, remoteModels)
+			var extraPricing map[string]config.ModelPricing
+			if pf := strings.TrimSpace(pricingFile); pf != "" {
+				rawPF, readErr := os.ReadFile(pf)
+				if readErr != nil {
+					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("failed reading --pricing-file %q: %v", pf, readErr))
+				}
+				extraPricing, err = parseGenericPricingPayload(rawPF, quotaUnitUSD)
+				if err != nil {
+					return err
+				}
+			} else if pu := strings.TrimSpace(pricingURL); pu != "" && !offline {
+				rawPU, fetchErr := fetchRemotePricingBytes(ctx, pu, opts.APIKey, opts.Timeout)
+				if fetchErr != nil {
+					return fetchErr
+				}
+				extraPricing, err = parseGenericPricingPayload(rawPU, quotaUnitUSD)
+				if err != nil {
+					return err
+				}
+			}
+			if len(extraPricing) > 0 {
+				remoteModels = mergePricingIntoCatalog(remoteModels, extraPricing)
+			}
+
+			report := reconcilePricingCatalog(rt.cfg, endpoint, offline && len(extraPricing) == 0, remoteModels)
 			return response.OK(ctx, map[string]any{
 				"workspace":           report.Workspace,
 				"offline":             report.Offline,
 				"endpoint":            report.Endpoint,
 				"remote_model_count":  report.RemoteModelCount,
+				"remote_models":       remoteModels,
 				"local_pricing_count": report.LocalPricingCount,
 				"has_default_pricing": report.HasDefaultPricing,
 				"matched_count":       report.MatchedCount,
@@ -152,8 +181,11 @@ func (a *app) newUsageCatalogCmd() *cobra.Command {
 	cmd.Flags().StringVar(&baseURL, "base-url", "", "OpenAI-compatible base URL (defaults to executor.base_url or OPENAI_BASE_URL)")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "Explicit API key override (prefer --api-key-env or workspace .env)")
 	cmd.Flags().StringVar(&apiKeyEnv, "api-key-env", "", "Env var name holding API key (defaults to executor.api_key_env or OPENAI_API_KEY)")
+	cmd.Flags().StringVar(&pricingURL, "pricing-url", "", "Optional upstream pricing JSON URL supporting direct or ratio-based items")
+	cmd.Flags().StringVar(&pricingFile, "pricing-file", "", "Optional local pricing JSON file supporting direct or ratio-based items")
+	cmd.Flags().Float64Var(&quotaUnitUSD, "quota-unit-usd", 2.0, "USD per 1M input tokens at model_ratio=1.0 for ratio-based pricing items")
 	cmd.Flags().DurationVar(&timeout, "timeout", 15*time.Second, "HTTP request timeout for /v1/models")
-	cmd.Flags().BoolVar(&offline, "offline", false, "Skip online /v1/models fetch and inspect local budget.pricing only")
+	cmd.Flags().BoolVar(&offline, "offline", false, "Skip online /v1/models fetch and inspect local budget.pricing (or --pricing-file) only")
 	return cmd
 }
 
@@ -407,5 +439,166 @@ func collectConfiguredModels(cfg *config.Config) []string {
 	for _, name := range agentNames {
 		add(cfg.Agents[name].Model)
 	}
+	return out
+}
+
+func fetchRemotePricingBytes(ctx context.Context, endpoint, apiKey string, timeout time.Duration) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimSpace(endpoint), http.NoBody)
+	if err != nil {
+		return nil, errcode.ErrExecutorFailed.Wrap(err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
+		req.Header.Set(logger.RequestIDHeader, reqID)
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("failed fetching pricing %s: %s", endpoint, logger.RedactSecrets(err.Error()))).Wrap(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBodyBytes))
+	if err != nil {
+		return nil, errcode.ErrExecutorFailed.Wrap(err)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("upstream pricing %s returned HTTP %d", endpoint, resp.StatusCode))
+	}
+	return raw, nil
+}
+
+// parseGenericPricingPayload normalizes both direct per-1M pricing objects and ratio-based pricing arrays.
+func parseGenericPricingPayload(raw []byte, quotaUnitUSD float64) (map[string]config.ModelPricing, error) {
+	type pricingItem struct {
+		ID              string             `json:"id"`
+		ModelName       string             `json:"model_name"`
+		Model           string             `json:"model"`
+		QuotaType       *int               `json:"quota_type"`
+		ModelRatio      *float64           `json:"model_ratio"`
+		CompletionRatio *float64           `json:"completion_ratio"`
+		Pricing         *remotePricingWire `json:"pricing"`
+		Cost            *remotePricingWire `json:"cost"`
+		InputPer1M      *float64           `json:"input_per_1m"`
+		OutputPer1M     *float64           `json:"output_per_1m"`
+		CacheReadPer1M  *float64           `json:"cache_read_per_1m"`
+		CacheWritePer1M *float64           `json:"cache_write_per_1m"`
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errcode.ErrParamInvalid.WithMsg("empty pricing payload")
+	}
+
+	var items []pricingItem
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return nil, errcode.ErrParamInvalid.WithMsg("invalid pricing JSON array").Wrap(err)
+		}
+	} else {
+		var wrapper struct {
+			Data []pricingItem `json:"data"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapper); err != nil || wrapper.Data == nil {
+			return nil, errcode.ErrParamInvalid.WithMsg("invalid pricing payload (expected JSON array or {data: [...]})")
+		}
+		items = wrapper.Data
+	}
+
+	out := make(map[string]config.ModelPricing, len(items))
+	for _, it := range items {
+		name := strings.TrimSpace(it.ID)
+		if name == "" {
+			name = strings.TrimSpace(it.ModelName)
+		}
+		if name == "" {
+			name = strings.TrimSpace(it.Model)
+		}
+		if name == "" {
+			continue
+		}
+
+		if it.Pricing != nil {
+			if p, ok := it.Pricing.toModelPricing(); ok {
+				out[name] = p
+				continue
+			}
+		}
+		if it.Cost != nil {
+			if p, ok := it.Cost.toModelPricing(); ok {
+				out[name] = p
+				continue
+			}
+		}
+		if it.InputPer1M != nil || it.OutputPer1M != nil {
+			var p config.ModelPricing
+			if it.InputPer1M != nil {
+				p.InputPer1M = *it.InputPer1M
+			}
+			if it.OutputPer1M != nil {
+				p.OutputPer1M = *it.OutputPer1M
+			}
+			if it.CacheReadPer1M != nil {
+				p.CacheReadPer1M = *it.CacheReadPer1M
+			}
+			if it.CacheWritePer1M != nil {
+				p.CacheWritePer1M = *it.CacheWritePer1M
+			}
+			out[name] = p
+			continue
+		}
+
+		quotaType := 0
+		if it.QuotaType != nil {
+			quotaType = *it.QuotaType
+		}
+		if quotaType == 0 && it.ModelRatio != nil && *it.ModelRatio > 0 && quotaUnitUSD > 0 {
+			inPer1M := math.Round((*it.ModelRatio)*quotaUnitUSD*1_000_000) / 1_000_000
+			compRatio := 1.0
+			if it.CompletionRatio != nil && *it.CompletionRatio > 0 {
+				compRatio = *it.CompletionRatio
+			}
+			outPer1M := math.Round(inPer1M*compRatio*1_000_000) / 1_000_000
+			out[name] = config.ModelPricing{
+				InputPer1M:  inPer1M,
+				OutputPer1M: outPer1M,
+			}
+		}
+	}
+	return out, nil
+}
+
+func mergePricingIntoCatalog(base []remoteCatalogModel, extra map[string]config.ModelPricing) []remoteCatalogModel {
+	byLower := make(map[string]int, len(base))
+	out := append([]remoteCatalogModel(nil), base...)
+	for i, m := range out {
+		byLower[strings.ToLower(m.ID)] = i
+	}
+	extraKeys := make([]string, 0, len(extra))
+	for k := range extra {
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		p := extra[k]
+		pCopy := p
+		if idx, ok := byLower[strings.ToLower(k)]; ok {
+			out[idx].HasRemotePrice = true
+			out[idx].RemotePricing = &pCopy
+		} else {
+			out = append(out, remoteCatalogModel{
+				ID:             k,
+				HasRemotePrice: true,
+				RemotePricing:  &pCopy,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }

@@ -16,7 +16,7 @@ import (
 )
 
 func (a *app) newDoctorCmd() *cobra.Command {
-	return &cobra.Command{
+	doctorCmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Run actionable health and freshness diagnostics across the workspace",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -41,6 +41,31 @@ func (a *app) newDoctorCmd() *cobra.Command {
 			return nil
 		},
 	}
+
+	doctorCmd.AddCommand(&cobra.Command{
+		Use:   "models",
+		Short: "Inspect Pi/OMP runtime model configs, fallback cycles, and high-error telemetry as JSON",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var loadedCfg *config.Config
+			if cfg, err := config.Load(a.workspaceDir, a.configPath); err == nil && cfg != nil {
+				loadedCfg = cfg
+			}
+			rep := doctor.InspectModelRuntime(loadedCfg)
+			return response.OK(cmd.Context(), map[string]any{
+				"has_catalog":          rep.HasCatalog,
+				"sources":              rep.Sources,
+				"known_model_count":    rep.KnownModelCount,
+				"known_models":         rep.KnownModels,
+				"fallback_chain_count": rep.FallbackChainCount,
+				"broken_references":    rep.BrokenReferences,
+				"cycles":               rep.Cycles,
+				"high_error_models":    rep.HighErrorModels,
+				"issues":               rep.Issues,
+				"healthy":              len(rep.Issues) == 0,
+			})
+		},
+	})
+	return doctorCmd
 }
 
 func (a *app) newPluginCmd() *cobra.Command {
