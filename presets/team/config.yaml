@@ -30,6 +30,19 @@ roles:
   default: triage
   coordinator: coordinator
 
+# Optional strict routing guard (prevents unmatched messages from falling through to roles.default)
+# router:
+#   drop_unmatched_group_events: true
+#   drop_unmatched_dm_events: true
+
+# Optional scheduler & SLA thresholds (default: [8m, 30m]; set sla_reminder_enabled: false to disable)
+# scheduler:
+#   enabled: true
+#   sla_reminder_enabled: true
+#   sla_reminder_intervals:
+#     - 30m
+#     - 2h
+
 agents:
   triage:
     description: Front-desk intake and intent router for team requests.

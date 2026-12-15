@@ -240,6 +240,7 @@ type SchedulerConfig struct {
 	RadarDigestEnabled       bool                `json:"radar_digest_enabled,omitempty" yaml:"radar_digest_enabled,omitempty"`
 	AlertCooldown            string              `json:"alert_cooldown,omitempty" yaml:"alert_cooldown,omitempty"`
 	CleanupWorktree          bool                `json:"cleanup_worktree,omitempty" yaml:"cleanup_worktree,omitempty"`
+	SLAReminderEnabled       *bool               `json:"sla_reminder_enabled,omitempty" yaml:"sla_reminder_enabled,omitempty"`
 	SLAReminderIntervals     []string            `json:"sla_reminder_intervals,omitempty" yaml:"sla_reminder_intervals,omitempty"`
 	PostCheckCommand         []string            `json:"post_check_command,omitempty" yaml:"post_check_command,omitempty"`
 	PostCheckCommands        map[string][]string `json:"post_check_commands,omitempty" yaml:"post_check_commands,omitempty"`
@@ -249,9 +250,20 @@ type SchedulerConfig struct {
 
 var defaultSLAReminderIntervals = []time.Duration{8 * time.Minute, 30 * time.Minute}
 
+// IsSLAReminderEnabled reports whether SLA reminder alerts are enabled (default true).
+func (s SchedulerConfig) IsSLAReminderEnabled() bool {
+	if s.SLAReminderEnabled == nil {
+		return true
+	}
+	return *s.SLAReminderEnabled
+}
+
 // EffectiveSLAReminderIntervals returns sorted, deduplicated positive SLA reminder thresholds,
-// defaulting to [8m, 30m] when SLAReminderIntervals is unset.
+// returning nil when SLAReminderEnabled is false and defaulting to [8m, 30m] when unset.
 func (s SchedulerConfig) EffectiveSLAReminderIntervals() []time.Duration {
+	if !s.IsSLAReminderEnabled() {
+		return nil
+	}
 	if len(s.SLAReminderIntervals) == 0 {
 		out := make([]time.Duration, len(defaultSLAReminderIntervals))
 		copy(out, defaultSLAReminderIntervals)

@@ -770,6 +770,15 @@ executor:
 	if err := cfg.Validate(); !errors.Is(err, errcode.ErrConfigInvalid) {
 		t.Fatalf("expected ErrConfigInvalid for negative sla_reminder_intervals, got %v", err)
 	}
+
+	// Explicit sla_reminder_enabled: false disables SLA intervals even when unset or populated.
+	disabled := false
+	if got := (SchedulerConfig{SLAReminderEnabled: &disabled}).EffectiveSLAReminderIntervals(); len(got) != 0 {
+		t.Fatalf("expected nil/empty SLA intervals when sla_reminder_enabled=false, got %+v", got)
+	}
+	if got := (SchedulerConfig{SLAReminderEnabled: &disabled, SLAReminderIntervals: []string{"8m", "30m"}}).EffectiveSLAReminderIntervals(); len(got) != 0 {
+		t.Fatalf("expected nil/empty SLA intervals when sla_reminder_enabled=false with configured list, got %+v", got)
+	}
 }
 
 func TestLoadExpandsYAMLStringEnvPlaceholdersSafely(t *testing.T) {
@@ -1384,6 +1393,13 @@ func TestOpsPolicyConfigurableVocabularyAndPresetEnablement(t *testing.T) {
 	}
 	if len(rdCfg.OpsPolicy.ProdEnvKeywords) == 0 || len(rdCfg.OpsPolicy.DecisionOptions) != 2 {
 		t.Fatalf("expected rd-team ops_policy vocabularies configured, got %+v", rdCfg.OpsPolicy)
+	}
+	if !rdCfg.Router.DropUnmatchedGroupEvents || !rdCfg.Router.DropUnmatchedDMEvents {
+		t.Fatalf("expected rd-team preset to enable drop_unmatched_group_events & drop_unmatched_dm_events, got %+v", rdCfg.Router)
+	}
+	rdSLA := rdCfg.Scheduler.EffectiveSLAReminderIntervals()
+	if len(rdSLA) != 2 || rdSLA[0] != 30*time.Minute || rdSLA[1] != 2*time.Hour {
+		t.Fatalf("expected rd-team sla_reminder_intervals [30m 2h], got %+v", rdSLA)
 	}
 }
 

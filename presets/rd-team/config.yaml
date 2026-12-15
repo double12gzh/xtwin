@@ -40,6 +40,10 @@ roles:
   default: triage
   coordinator: pm
 
+router:
+  drop_unmatched_group_events: true
+  drop_unmatched_dm_events: true
+
 agents:
   triage:
     description: Front-desk requirement intake and read-only diagnostics router.
@@ -121,6 +125,12 @@ repos:
     stack: Go + PostgreSQL
     verify_commands:
       - go test -race ./...
+
+scheduler:
+  enabled: true
+  sla_reminder_intervals:
+    - 30m
+    - 2h
 
 # Optional RFC-004 Stage-1 inbound noise filter & shadow mode
 # admission:
