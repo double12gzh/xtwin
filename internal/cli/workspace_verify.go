@@ -44,9 +44,6 @@ var (
 		"glab mr merge",
 		"xtwin forge pr create",
 		"dws chat +messages-send",
-		"flow_orchestrator.py",
-		"release_scheduler.py",
-		"dingtalk_notify.py",
 	}
 )
 
