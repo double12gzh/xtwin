@@ -79,7 +79,7 @@ func ShouldTrackThreadSubscription(ev sdk.Event) bool {
 		return false
 	}
 	kind := strings.ToLower(strings.TrimSpace(ev.Kind))
-	if kind == sdk.EventKindTrackerReport || kind == "trigger" || kind == "reaction" {
+	if kind == sdk.EventKindTrackerReport || kind == sdk.EventKindTrackerStatus || kind == "trigger" || kind == "reaction" {
 		return false
 	}
 	if ev.Metadata != nil {

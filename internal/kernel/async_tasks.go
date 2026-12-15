@@ -412,6 +412,104 @@ func (e *Engine) handleTrackerReportEvent(ctx context.Context, ev sdk.Event, sta
 	return e.ingestTrackerReport(ctx, trackerName, rec, ev, start)
 }
 
+func (e *Engine) handleTrackerStatusEvent(ctx context.Context, ev sdk.Event, start time.Time) (HandleResult, error) {
+	if e == nil || e.store == nil {
+		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("store is required to ingest tracker status events")
+	}
+	var rec sdk.TrackerRecord
+	if raw := strings.TrimSpace(ev.UntrustedPayload); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &rec)
+	}
+	if ev.Metadata != nil {
+		if rec.RecordID == "" {
+			rec.RecordID = ev.Metadata["record_id"]
+		}
+		if rec.TaskID == "" {
+			rec.TaskID = ev.Metadata[sdk.MetaKeyTaskID]
+		}
+		if rec.ExternalID == "" {
+			rec.ExternalID = ev.Metadata[sdk.MetaKeyExternalID]
+		}
+		if rec.Status == "" {
+			rec.Status = ev.Metadata["status"]
+		}
+	}
+	trackerName := ev.Channel
+	if ev.Metadata != nil {
+		trackerName = guard.NonEmpty(ev.Metadata["tracker_name"], ev.Channel)
+	}
+
+	taskID := strings.TrimSpace(rec.TaskID)
+	externalID := strings.TrimSpace(rec.ExternalID)
+	task, hasTask := e.lookupAsyncTask(ctx, taskID, externalID)
+	if !hasTask || store.IsTerminalTaskStatus(task.Status) {
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              "ignored",
+			SuppressSourceReply: true,
+			DurationMS:          time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	if store.IsCancelledStatus(rec.Status) {
+		if _, err := e.store.UpdateTask(ctx, task.ID, store.TaskPatch{Status: store.TaskStatusCancelled}); err != nil {
+			return HandleResult{}, err
+		}
+		e.detachTaskSubscriptionsAndPendingApprovals(ctx, task.ID, guard.NonEmpty(ev.ActorID, "tracker_watcher"))
+
+		reason := "external_cancelled"
+		if r, ok := rec.Fields["reason"].(string); ok && strings.TrimSpace(r) != "" {
+			reason = strings.TrimSpace(r)
+		}
+		durationMS := time.Since(start).Milliseconds()
+		e.recordAudit(
+			ctx,
+			guard.NonEmpty(ev.ActorID, "tracker_watcher"),
+			"tracker.external_cancelled",
+			task.ID,
+			store.TaskStatusCancelled,
+			fmt.Sprintf("tracker=%s external_id=%s reason=%s", guard.NonEmpty(trackerName, "-"), guard.NonEmpty(externalID, "-"), reason),
+			durationMS,
+		)
+		return HandleResult{
+			RequestID:           ev.RequestID,
+			Status:              store.TaskStatusCancelled,
+			SuppressSourceReply: true,
+			DurationMS:          durationMS,
+		}, nil
+	}
+
+	var lastActivityRaw string
+	if rec.Fields != nil {
+		if s, ok := rec.Fields["last_activity_at"].(string); ok {
+			lastActivityRaw = strings.TrimSpace(s)
+		}
+	}
+	if lastActivityRaw == "" && ev.Metadata != nil {
+		lastActivityRaw = strings.TrimSpace(ev.Metadata["last_activity_at"])
+	}
+
+	shouldTouch := true
+	if lastActivityRaw != "" {
+		if actTS, actErr := store.ParseTimestampFlexible(lastActivityRaw); actErr == nil {
+			if updTS, updErr := store.ParseTimestampFlexible(task.UpdatedAt); updErr == nil && !actTS.After(updTS) {
+				shouldTouch = false
+			}
+		}
+	}
+	if shouldTouch {
+		if _, err := e.store.UpdateTask(ctx, task.ID, store.TaskPatch{}); err != nil {
+			return HandleResult{}, err
+		}
+	}
+	return HandleResult{
+		RequestID:           ev.RequestID,
+		Status:              "progress_recorded",
+		SuppressSourceReply: true,
+		DurationMS:          time.Since(start).Milliseconds(),
+	}, nil
+}
+
 func (e *Engine) ingestTrackerReport(
 	ctx context.Context,
 	trackerName string,

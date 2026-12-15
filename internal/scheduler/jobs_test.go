@@ -583,6 +583,78 @@ func TestTrackerWatcherJobHandlesAsyncReportsAndFailureAlerts(t *testing.T) {
 	}
 }
 
+type targetedStubTracker struct {
+	stubTracker
+	queriedExternalIDs []string
+}
+
+func (s *targetedStubTracker) PollTrackedRecords(_ context.Context, externalIDs []string, _ int) ([]sdk.TrackerRecord, error) {
+	s.queriedExternalIDs = append([]string(nil), externalIDs...)
+	return s.records, nil
+}
+
+func TestTrackerWatcherJobEmitsTrackerStatusForCancelledAndProgressOnly(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "TW", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.CreateTask(ctx, "Tracked active", "triage", "dispatched", "dingtalk", "EXT-ACT", "req-tw-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTask(ctx, "Tracked terminal", "triage", store.TaskStatusCancelled, "dingtalk", "EXT-TERM", "req-tw-2"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{Scheduler: config.SchedulerConfig{TrackerWatchInterval: "1m"}}
+	tr := &targetedStubTracker{
+		stubTracker: stubTracker{
+			records: []sdk.TrackerRecord{
+				{
+					RecordID:   "ext-prog",
+					ExternalID: "EXT-ACT",
+					Title:      "In progress heartbeat",
+					Status:     store.TaskStatusInProgress,
+					Fields: map[string]any{
+						"progress_only":    true,
+						"last_activity_at": "2026-12-15T20:14:52Z",
+					},
+					Hash: "h-prog-1",
+				},
+				{
+					RecordID:   "ext-cancel",
+					ExternalID: "EXT-ACT",
+					Title:      "External cancelled",
+					Status:     store.TaskStatusCancelled,
+					Hash:       "h-cancel-1",
+				},
+			},
+		},
+	}
+
+	var emitted []sdk.Event
+	job := NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{tr}, func(_ context.Context, ev sdk.Event) error {
+		emitted = append(emitted, ev)
+		return nil
+	})
+	res, err := job.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("TrackerWatcherJob.Run failed: %v", err)
+	}
+	if len(tr.queriedExternalIDs) != 1 || tr.queriedExternalIDs[0] != "EXT-ACT" {
+		t.Fatalf("expected only non-terminal EXT-ACT passed to PollTrackedRecords, got %v", tr.queriedExternalIDs)
+	}
+	if res.Changed != 2 || len(emitted) != 2 {
+		t.Fatalf("expected 2 tracker_status events, got res=%+v emitted=%+v", res, emitted)
+	}
+	if emitted[0].Kind != sdk.EventKindTrackerStatus || emitted[0].Metadata["last_activity_at"] != "2026-12-15T20:14:52Z" ||
+		emitted[1].Kind != sdk.EventKindTrackerStatus || emitted[1].Metadata["status"] != store.TaskStatusCancelled {
+		t.Fatalf("unexpected tracker_status events: %+v", emitted)
+	}
+}
+
 type stubIssueForgeTracker struct {
 	mu      sync.Mutex
 	synced  map[string]string

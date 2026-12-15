@@ -43,25 +43,28 @@ const (
 type ExecFunc func(ctx context.Context, bin string, args []string) (stdout, stderr string, err error)
 
 // Executor dispatches XTwin requests as structured Multica Issues and implements
-// sdk.Executor, sdk.SessionOrchestrator, and sdk.WatchableTracker.
+// sdk.Executor, sdk.SessionOrchestrator, sdk.WatchableTracker, and sdk.TargetedWatchableTracker.
 type Executor struct {
-	cfg         config.MulticaExecutorConfig
-	execFn      ExecFunc
-	dirOnce     sync.Once
-	dir         *agentDirectory
-	projDirOnce sync.Once
-	projDir     *projectDirectory
-	limiterMu   sync.RWMutex
-	limiter     sdk.SubprocessAcquireFunc
-	closedMu    sync.RWMutex
-	closedIDs   map[string]struct{}
+	cfg                config.MulticaExecutorConfig
+	execFn             ExecFunc
+	dirOnce            sync.Once
+	dir                *agentDirectory
+	projDirOnce        sync.Once
+	projDir            *projectDirectory
+	limiterMu          sync.RWMutex
+	limiter            sdk.SubprocessAcquireFunc
+	closedMu           sync.RWMutex
+	closedIDs          map[string]struct{}
+	pollCacheMu        sync.Mutex
+	polledFingerprints map[string]string
 }
 
 var (
-	_ sdk.Executor            = (*Executor)(nil)
-	_ sdk.CapabilityExecutor  = (*Executor)(nil)
-	_ sdk.SessionOrchestrator = (*Executor)(nil)
-	_ sdk.WatchableTracker    = (*Executor)(nil)
+	_ sdk.Executor                 = (*Executor)(nil)
+	_ sdk.CapabilityExecutor       = (*Executor)(nil)
+	_ sdk.SessionOrchestrator      = (*Executor)(nil)
+	_ sdk.WatchableTracker         = (*Executor)(nil)
+	_ sdk.TargetedWatchableTracker = (*Executor)(nil)
 )
 
 // New constructs a Multica Executor from workspace configuration.
@@ -73,10 +76,11 @@ func New(cfg config.MulticaExecutorConfig) *Executor {
 		cfg.DefaultStatus = statusTodo
 	}
 	return &Executor{
-		cfg:       cfg,
-		dir:       newAgentDirectory(defaultDirectoryTTL),
-		projDir:   newProjectDirectory(defaultDirectoryTTL),
-		closedIDs: make(map[string]struct{}),
+		cfg:                cfg,
+		dir:                newAgentDirectory(defaultDirectoryTTL),
+		projDir:            newProjectDirectory(defaultDirectoryTTL),
+		closedIDs:          make(map[string]struct{}),
+		polledFingerprints: make(map[string]string),
 	}
 }
 

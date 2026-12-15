@@ -3,6 +3,7 @@ package multica
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -760,5 +761,242 @@ func TestExecuteNormalizesNonMulticaTrackerStatus(t *testing.T) {
 
 	if len(seenStatuses) != 2 || seenStatuses[0] != "todo" || seenStatuses[1] != "backlog" {
 		t.Fatalf("unexpected statuses passed to multica issue create: %v", seenStatuses)
+	}
+}
+
+func TestMulticaTargetedCancelledReconcileFullDoneListAndMenuDrop(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "MC", config.GateAllManual, "multica")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents:   map[string]config.AgentConfig{"triage": {RoutePrefix: "/triage", Executor: "multica"}},
+		Executor: config.ExecutorConfig{Type: "multica", RenderMode: "markdown"},
+	}
+
+	recentDoneAt := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica", WorkspaceID: "ws-1", WorkspaceSlug: "acme"})
+	var listArgs []string
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "get" && args[2] == "ACME-372" {
+			return `{"id":"uuid-372","identifier":"ACME-372","title":"Old noise","status":"cancelled"}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			listArgs = append([]string(nil), args...)
+			// Simulate issue list saturated with historical done items (none cancelled).
+			return fmt.Sprintf(`{"issues":[{"id":"uuid-old-done","identifier":"ACME-100","title":"Old done","status":"done","updated_at":%q,"revision":1}]}`, recentDoneAt), "", nil
+		}
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "comment" && args[2] == "list" {
+			return `{"comments":[]}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "autopilot" && args[1] == "list" {
+			return `{"autopilots":[]}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+
+	task, err := st.CreateTask(ctx, "Noisy DM", "triage", kernel.TaskStatusDispatched, "dingtalk", "ACME-372", "req-cancel-sync-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, subErr := st.UpsertThreadSubscription(ctx, store.ThreadSubscription{
+		Channel:   "dingtalk",
+		ThreadID:  "cid_grp_cancel",
+		TaskID:    task.ID,
+		AgentName: "triage",
+		Role:      store.ThreadSubscriptionRoleOwner,
+	}); subErr != nil {
+		t.Fatal(subErr)
+	}
+
+	ch := &stubChannel{}
+	eng := kernel.NewEngine(cfg, st, &stubResolver{ex: ex, ch: ch, tr: ex})
+	pendingApr, err := eng.RequestApproval(ctx, store.ApprovalKindDraftReply, "triage", "Pending draft", kernel.ApprovalPayload{
+		TaskID:     task.ID,
+		DraftReply: "draft",
+	}, "dingtalk", "dm:owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	watchJob := scheduler.NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{ex}, func(sCtx context.Context, ev sdk.Event) error {
+		_, hErr := eng.HandleEvent(sdk.WithInteractiveExecution(sCtx, false), ev)
+		return hErr
+	})
+	jobRes, err := watchJob.Run(ctx, false)
+	if err != nil || jobRes.Changed != 1 {
+		t.Fatalf("expected 1 cancelled reconcile change, got %+v err=%v", jobRes, err)
+	}
+	if !strings.Contains(strings.Join(listArgs, " "), "--sort created_at --direction desc") {
+		t.Fatalf("expected newest-first issue list sorting, got %v", listArgs)
+	}
+
+	gotTask, _ := st.GetTask(ctx, task.ID)
+	if gotTask.Status != store.TaskStatusCancelled {
+		t.Fatalf("expected task status reconciled to cancelled, got %q", gotTask.Status)
+	}
+	if subs, _ := st.ListThreadSubscriptionsByTask(ctx, task.ID); len(subs) != 0 {
+		t.Fatalf("expected thread subscriptions detached on external cancel, got %+v", subs)
+	}
+	if gotApr, _ := st.GetApproval(ctx, pendingApr.ID); gotApr.Status != store.ApprovalExpired {
+		t.Fatalf("expected linked pending approval expired, got %q", gotApr.Status)
+	}
+	menuRes, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:       "ev-menu-after-cancel",
+		Channel:  "dingtalk",
+		ActorID:  "owner-1",
+		ThreadID: "dm:owner-1",
+		Kind:     "message",
+		Text:     "/menu",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(menuRes.Reply, task.ID) {
+		t.Fatalf("expected cancelled task %s dropped from control menu, got:\n%s", task.ID, menuRes.Reply)
+	}
+}
+
+func TestMulticaInProgressEmitsProgressHeartbeatWithoutPrematureApproval(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "MC", config.GateAllManual, "multica")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := &config.Config{
+		Identity: config.IdentityConfig{DisplayName: "XTwin", ReplyPrefix: "[XTwin]"},
+		Gate:     config.GateConfig{Mode: config.GateAllManual, OwnerIDs: []string{"owner-1"}},
+		Roles:    config.RolesConfig{Default: "triage"},
+		Agents:   map[string]config.AgentConfig{"triage": {RoutePrefix: "/triage", Executor: "multica"}},
+		Executor: config.ExecutorConfig{Type: "multica", RenderMode: "markdown"},
+	}
+
+	task, err := st.CreateTask(ctx, "Multi-turn thread", "triage", kernel.TaskStatusDispatched, "dingtalk", "ACME-391", "req-prog-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldUpdatedAt := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	futureActivity := time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339)
+	commentCalls := 0
+	issueStatus := "in_progress"
+
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica", WorkspaceID: "ws-1", WorkspaceSlug: "acme"})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "get" && args[2] == "ACME-391" {
+			return fmt.Sprintf(`{"id":"uuid-391","identifier":"ACME-391","title":"Multi-turn thread","status":%q,"last_activity_at":%q,"updated_at":%q}`, issueStatus, futureActivity, oldUpdatedAt), "", nil
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			return `{"issues":[]}`, "", nil
+		}
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "comment" && args[2] == "list" {
+			commentCalls++
+			return `{"comments":[{"id":"cm-1","author_type":"agent","author_name":"triage","content":"First interim reply","created_at":"2026-12-15T20:14:52Z"}]}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "autopilot" && args[1] == "list" {
+			return `{"autopilots":[]}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+
+	ch := &stubChannel{}
+	eng := kernel.NewEngine(cfg, st, &stubResolver{ex: ex, ch: ch, tr: ex})
+	watchJob := scheduler.NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{ex}, func(sCtx context.Context, ev sdk.Event) error {
+		_, hErr := eng.HandleEvent(sdk.WithInteractiveExecution(sCtx, false), ev)
+		return hErr
+	})
+
+	// While in_progress: comment list must NOT be polled and 0 approval cards should be pushed.
+	res1, err := watchJob.Run(ctx, false)
+	if err != nil || res1.Changed != 1 {
+		t.Fatalf("expected 1 progress heartbeat change, got %+v err=%v", res1, err)
+	}
+	if commentCalls != 0 {
+		t.Fatalf("expected 0 comment list calls while issue is in_progress, got %d", commentCalls)
+	}
+	if len(ch.cards) != 0 {
+		t.Fatalf("expected 0 premature approval cards while issue is in_progress, got %+v", ch.cards)
+	}
+	gotTask, _ := st.GetTask(ctx, task.ID)
+	if gotTask.Status != kernel.TaskStatusDispatched {
+		t.Fatalf("expected task to remain dispatched while in_progress, got %q", gotTask.Status)
+	}
+
+	// Once issue transitions to done: comment list IS queried and approval card IS emitted.
+	issueStatus = "done"
+	res2, err := watchJob.Run(ctx, false)
+	if err != nil || res2.Changed != 1 {
+		t.Fatalf("expected 1 completion change after status becomes done, got %+v err=%v", res2, err)
+	}
+	if commentCalls != 1 || len(ch.cards) != 1 {
+		t.Fatalf("expected 1 comment fetch and 1 approval card on done, got comments=%d cards=%d", commentCalls, len(ch.cards))
+	}
+}
+
+func TestMulticaFingerprintCacheStaleDoneAndNotFoundVsTransientError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	recentTS := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	staleTS := now.Add(-48 * time.Hour).Format(time.RFC3339)
+
+	commentCalls := map[string]int{}
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica", WorkspaceID: "ws-1", WorkspaceSlug: "acme"})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "get" {
+			switch args[2] {
+			case "ACME-GONE":
+				return "", "issue not found (404)", errors.New("exit 1")
+			case "ACME-NETERR":
+				return "", "could not reach multica server: connection refused", errors.New("exit 1")
+			}
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			return fmt.Sprintf(`{"issues":[
+				{"id":"uuid-fresh","identifier":"ACME-FRESH","title":"Fresh done","status":"done","updated_at":%q,"revision":10},
+				{"id":"uuid-stale","identifier":"ACME-STALE","title":"Stale done","status":"done","updated_at":%q,"revision":1}
+			]}`, recentTS, staleTS), "", nil
+		}
+		if len(args) >= 3 && args[0] == "issue" && args[1] == "comment" && args[2] == "list" {
+			commentCalls[args[3]]++
+			return `{"comments":[{"id":"cm-fresh","author_type":"agent","author_name":"triage","content":"Resolved","created_at":"2026-12-15T12:00:00Z"}]}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "autopilot" && args[1] == "list" {
+			return `{"autopilots":[]}`, "", nil
+		}
+		return `{}`, "", nil
+	}
+
+	recs1, err := ex.PollTrackedRecords(ctx, []string{"ACME-GONE", "ACME-NETERR"}, 50)
+	if err != nil {
+		t.Fatalf("PollTrackedRecords failed: %v", err)
+	}
+	if len(recs1) != 2 {
+		t.Fatalf("expected 2 records (ACME-GONE cancelled + ACME-FRESH done; neterr & stale skipped), got %+v", recs1)
+	}
+	if recs1[0].ExternalID != "ACME-GONE" || recs1[0].Status != store.TaskStatusCancelled {
+		t.Fatalf("expected 404 issue to emit cancelled record, got %+v", recs1[0])
+	}
+	if recs1[1].ExternalID != "ACME-FRESH" || recs1[1].Status != "completed" {
+		t.Fatalf("expected fresh done issue to emit completed record, got %+v", recs1[1])
+	}
+	if commentCalls["uuid-stale"] != 0 || commentCalls["uuid-fresh"] != 1 {
+		t.Fatalf("unexpected comment calls on first tick: %+v", commentCalls)
+	}
+
+	// Second tick with unchanged revision/updated_at: fingerprint cache avoids re-querying uuid-fresh comments.
+	recs2, err := ex.PollTrackedRecords(ctx, nil, 50)
+	if err != nil {
+		t.Fatalf("second PollTrackedRecords failed: %v", err)
+	}
+	if len(recs2) != 0 || commentCalls["uuid-fresh"] != 1 {
+		t.Fatalf("expected cached fingerprint skip on tick 2, got recs=%+v commentCalls=%+v", recs2, commentCalls)
 	}
 }

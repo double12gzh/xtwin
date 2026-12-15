@@ -66,8 +66,17 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 		}
 	}
 
+	activeExternalIDs := collectActiveExternalIDs(ctx, j.store)
 	for _, tr := range j.trackers {
-		records, err := tr.PollRecords(ctx, 50)
+		var (
+			records []sdk.TrackerRecord
+			err     error
+		)
+		if targeted, ok := tr.(sdk.TargetedWatchableTracker); ok {
+			records, err = targeted.PollTrackedRecords(ctx, activeExternalIDs, 50)
+		} else {
+			records, err = tr.PollRecords(ctx, 50)
+		}
 		if err != nil {
 			res.Alerts = append(res.Alerts, sdk.AlertNotice{
 				Key:      "tracker_poll:" + tr.Name(),
@@ -83,7 +92,9 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 			externalID := strings.TrimSpace(nonEmptyStr(rec.ExternalID, trackerFieldString(rec.Fields, "external_id")))
 			report := extractTrackerCompletionReport(rec)
 			alert := extractTrackerAlertNotice(tr.Name(), rec, taskID, externalID)
-			isAsync := report != nil || alert != nil || externalID != "" || taskID != ""
+			isCancelled := store.IsCancelledStatus(rec.Status)
+			isProgress := isTrackerProgressRecord(rec)
+			isAsync := report != nil || alert != nil || isCancelled || isProgress || externalID != "" || taskID != ""
 
 			if !isAsync {
 				if len(triggerSet) > 0 {
@@ -91,7 +102,7 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 						continue
 					}
 				}
-			} else if alert == nil && report == nil {
+			} else if alert == nil && report == nil && !isCancelled && !isProgress {
 				if isTrackerCompletionStatus(rec.Status) {
 					report = &sdk.TrackerCompletionReport{
 						Summary:     nonEmptyStr(trackerFieldString(rec.Fields, "summary"), rec.Title),
@@ -139,6 +150,21 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 				}
 			}
 
+			if isCancelled || isProgress {
+				if j.sink != nil {
+					ev := buildTrackerStatusEvent(tr.Name(), cursorKey, cursorVal, rec, taskID, externalID)
+					if sinkErr := j.sink(ctx, ev); sinkErr != nil {
+						logger.Warn(ctx, "failed handling tracker status update",
+							zap.String("tracker", tr.Name()),
+							zap.String("record_id", recKey),
+							zap.String("status", rec.Status),
+							zap.String("error", logger.RedactSecrets(sinkErr.Error())),
+						)
+					}
+				}
+				continue
+			}
+
 			if report != nil {
 				if j.sink != nil {
 					ev := buildTrackerReportEvent(tr.Name(), cursorKey, cursorVal, rec, taskID, externalID, report)
@@ -175,6 +201,90 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 	}
 	res.Summary = fmt.Sprintf("checked %d tracker record(s), triggered %d", res.Checked, res.Changed)
 	return res, nil
+}
+
+func buildTrackerStatusEvent(
+	trackerName, cursorKey, cursorVal string,
+	rec sdk.TrackerRecord,
+	taskID, externalID string,
+) sdk.Event {
+	normRec := rec
+	normRec.TaskID = taskID
+	normRec.ExternalID = externalID
+	rawPayload, _ := json.Marshal(normRec)
+
+	meta := map[string]string{
+		"record_id":          rec.RecordID,
+		"tracker_name":       trackerName,
+		"status":             rec.Status,
+		sdk.MetaKeySourceURL: rec.URL,
+	}
+	if taskID != "" {
+		meta[sdk.MetaKeyTaskID] = taskID
+	}
+	if externalID != "" {
+		meta[sdk.MetaKeyExternalID] = externalID
+	}
+	if lastAct := trackerFieldString(rec.Fields, "last_activity_at"); lastAct != "" {
+		meta["last_activity_at"] = lastAct
+	}
+	return sdk.Event{
+		ID:               cursorKey + ":" + cursorVal,
+		Channel:          trackerName,
+		ActorID:          "tracker_watcher",
+		Kind:             sdk.EventKindTrackerStatus,
+		Text:             nonEmptyStr(rec.Title, externalID, rec.RecordID),
+		UntrustedPayload: string(rawPayload),
+		Metadata:         meta,
+		Timestamp:        time.Now().UTC(),
+	}
+}
+
+func collectActiveExternalIDs(ctx context.Context, st WatcherStore) []string {
+	taskStore, ok := st.(store.TaskStore)
+	if !ok || taskStore == nil {
+		return nil
+	}
+	tasks, err := taskStore.ListTasks(ctx, 200)
+	if err != nil || len(tasks) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	out := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		if store.IsTerminalTaskStatus(t.Status) {
+			continue
+		}
+		extID := strings.TrimSpace(t.ExternalID)
+		if extID == "" {
+			continue
+		}
+		if _, dup := seen[extID]; dup {
+			continue
+		}
+		seen[extID] = struct{}{}
+		out = append(out, extID)
+	}
+	return out
+}
+
+func isTrackerProgressRecord(rec sdk.TrackerRecord) bool {
+	if rec.Fields == nil {
+		return false
+	}
+	v, ok := rec.Fields["progress_only"]
+	if !ok || v == nil {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		low := strings.ToLower(strings.TrimSpace(b))
+		return low == "true" || low == "1" || low == "yes"
+	default:
+		return false
+	}
 }
 
 func buildTrackerReportEvent(

@@ -65,7 +65,7 @@ func IsHumanPriorityContext(ctx context.Context) bool {
 // (such as CI webhooks, tracker polling, or scheduled actions) rather than an interactive human.
 func IsAutomatedBackgroundEvent(ev sdk.Event) bool {
 	switch strings.ToLower(strings.TrimSpace(ev.Kind)) {
-	case eventKindTrigger, eventKindTrackerRow, sdk.EventKindTrackerReport:
+	case eventKindTrigger, eventKindTrackerRow, sdk.EventKindTrackerReport, sdk.EventKindTrackerStatus:
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(ev.Channel), channelWebhook) {

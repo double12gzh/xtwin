@@ -54,6 +54,9 @@ func (e *Engine) HandleEvent(ctx context.Context, ev sdk.Event) (res HandleResul
 	if strings.EqualFold(strings.TrimSpace(ev.Kind), sdk.EventKindTrackerReport) {
 		return e.handleTrackerReportEvent(ctx, ev, start)
 	}
+	if strings.EqualFold(strings.TrimSpace(ev.Kind), sdk.EventKindTrackerStatus) {
+		return e.handleTrackerStatusEvent(ctx, ev, start)
+	}
 
 	ctx, ev = e.enrichInboundEvent(ctx, ev)
 	text := ev.Text

@@ -58,6 +58,7 @@ const (
 	MetaKeyOrchestratorTargetPrefix    = "orchestrator_target_"
 	MetaKeyHandoffTarget               = "handoff_target"
 	EventKindTrackerReport             = "tracker_report"
+	EventKindTrackerStatus             = "tracker_status"
 	TrackerSyncFieldNoWake             = "no_wake"
 	ApprovalOptionSendReply            = "📤 发送"
 	ApprovalOptionHandoffFix           = "🛠️ 转交修复"

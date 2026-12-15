@@ -300,6 +300,13 @@ type WatchableTracker interface {
 	PollRecords(ctx context.Context, limit int) ([]TrackerRecord, error)
 }
 
+// TargetedWatchableTracker is an optional extension of WatchableTracker supporting direct
+// point-lookup polling for locally tracked non-terminal external IDs.
+type TargetedWatchableTracker interface {
+	WatchableTracker
+	PollTrackedRecords(ctx context.Context, externalIDs []string, limit int) ([]TrackerRecord, error)
+}
+
 // Job is a periodic 0-Token background reconciler, watcher, or watchdog managed by XTwin's Scheduler.
 type Job interface {
 	Name() string
