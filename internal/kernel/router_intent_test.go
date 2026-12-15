@@ -413,3 +413,119 @@ agents:
 		t.Fatalf("expected EvaluateAdmissionPreview ignored/no_route_match, got %+v err=%v", preview, err)
 	}
 }
+
+func TestRouterDropUnmatchedDMEvents(t *testing.T) {
+	ws := t.TempDir()
+	cfgYAML := `version: "1"
+gate:
+  mode: auto
+  owner_ids: ["owner-1"]
+roles:
+  default: assistant
+router:
+  drop_unmatched_group_events: true
+  drop_unmatched_dm_events: true
+agents:
+  assistant:
+    route_prefix: /ask
+    mention_aliases: ["helper"]
+`
+	if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedCfg, err := config.Load(ws, "")
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !loadedCfg.Router.DropUnmatchedDMEvents {
+		t.Fatal("expected router.drop_unmatched_dm_events=true from config.Load")
+	}
+
+	r := intake.NewRouter(loadedCfg)
+
+	// 1. Plain DM text or file note without /prefix or @alias returns no_route_match.
+	for _, ev := range []sdk.Event{
+		{
+			Channel:  "dingtalk",
+			ActorID:  "owner-1",
+			ThreadID: "cidOwnerSelfDM",
+			Text:     "quick personal note",
+			Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+		},
+		{
+			Channel:  "dingtalk",
+			ActorID:  "owner-1",
+			ThreadID: "dm:owner-1",
+			Text:     "[文件] backup.zip fileId: abc123",
+		},
+	} {
+		res := r.RouteEvent(ev)
+		if res.Mode != intake.RouteModeIgnore || res.Action != intake.ActionNoRouteMatch || res.AgentName != "" {
+			t.Fatalf("expected unmatched DM ignored with no_route_match, got %+v", res)
+		}
+	}
+
+	// 2. Explicit control command, /prefix, @alias, and quote approval still work in DM.
+	if ctrl := r.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ThreadID: "cidOwnerSelfDM",
+		Text:     "/status",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	}); ctrl.Mode != intake.RouteModeControl || ctrl.Action != intake.ActionStatus {
+		t.Fatalf("expected /status control routed in DM, got %+v", ctrl)
+	}
+	if pfx := r.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ThreadID: "cidOwnerSelfDM",
+		Text:     "/ask summarize notes",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	}); pfx.Mode != intake.RouteModeDirect || pfx.AgentName != "assistant" {
+		t.Fatalf("expected explicit /ask routed in DM, got %+v", pfx)
+	}
+	if alias := r.RouteEvent(sdk.Event{
+		Channel:  "dingtalk",
+		ThreadID: "cidOwnerSelfDM",
+		Text:     "@helper summarize notes",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	}); alias.Mode != intake.RouteModeDirect || alias.AgentName != "assistant" {
+		t.Fatalf("expected @helper alias routed in DM, got %+v", alias)
+	}
+	if nonDM := r.RouteEvent(sdk.Event{
+		Channel:  "cli",
+		ThreadID: "cli-session-1",
+		Text:     "hello world",
+	}); nonDM.Mode != intake.RouteModeDefault || nonDM.AgentName != "assistant" {
+		t.Fatalf("expected non-DM CLI event to retain Roles.Default fallback, got %+v", nonDM)
+	}
+
+	// 3. End-to-end Engine verification: unmatched DM returns ignored with 0 Stage-2 and 0 executor calls.
+	ctx := context.Background()
+	st, err := store.Open(ctx, loadedCfg.Workspace.DataDir, loadedCfg.Workspace.TaskIDPrefix, loadedCfg.Gate.Mode, loadedCfg.Executor.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	capExec := &capturePromptExecutor{}
+	eng := NewEngine(loadedCfg, st, &mockRadarHost{exec: capExec})
+	cls := &spyClassifier{}
+	eng.SetIntentClassifier(cls)
+
+	ev := sdk.Event{
+		ID:       "ev-no-route-dm",
+		Channel:  "dingtalk",
+		ActorID:  "owner-1",
+		ThreadID: "cidOwnerSelfDM",
+		Text:     "quick personal note",
+		Metadata: map[string]string{sdk.MetaKeyChatType: sdk.ChatTypeDirect},
+	}
+	res, err := eng.HandleEvent(ctx, ev)
+	if err != nil || res.Status != "ignored" || res.Route.Action != intake.ActionNoRouteMatch || cls.calls != 0 || capExec.calls != 0 {
+		t.Fatalf("expected Engine to drop unmatched DM event cleanly, got res=%+v cls=%d exec=%d err=%v",
+			res, cls.calls, capExec.calls, err)
+	}
+	preview, err := intake.EvaluateAdmissionPreview(*loadedCfg, r, nil, ev)
+	if err != nil || preview.Decision != intake.AdmissionDecisionIgnored || preview.Reason != intake.ActionNoRouteMatch {
+		t.Fatalf("expected EvaluateAdmissionPreview ignored/no_route_match for DM, got %+v err=%v", preview, err)
+	}
+}

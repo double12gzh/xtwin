@@ -207,6 +207,7 @@ func (a AgentConfig) ResolveThreadEnv(threadID, threadTitle string) string {
 // RouterConfig configures deterministic inbound event routing behavior.
 type RouterConfig struct {
 	DropUnmatchedGroupEvents bool `json:"drop_unmatched_group_events,omitempty" yaml:"drop_unmatched_group_events,omitempty"`
+	DropUnmatchedDMEvents    bool `json:"drop_unmatched_dm_events,omitempty" yaml:"drop_unmatched_dm_events,omitempty"`
 }
 
 // CronJobConfig declares a 5-field timezone-aware cron job in config.yaml for solo/local scheduling.

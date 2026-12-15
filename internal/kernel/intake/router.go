@@ -149,6 +149,7 @@ type routerTable struct {
 	defaultAgent             string
 	coordinatorPrefix        string
 	dropUnmatchedGroupEvents bool
+	dropUnmatchedDMEvents    bool
 	routes                   map[string]prefixRoute
 	agents                   map[string]prefixRoute
 	agentsLower              map[string]prefixRoute
@@ -422,6 +423,7 @@ func buildRouterTable(cfg *config.Config, extra map[string]config.AgentConfig, s
 		defaultAgent:             cfg.Roles.Default,
 		coordinatorPrefix:        coordPrefix,
 		dropUnmatchedGroupEvents: cfg.Router.DropUnmatchedGroupEvents,
+		dropUnmatchedDMEvents:    cfg.Router.DropUnmatchedDMEvents,
 		routes:                   routes,
 		agents:                   agents,
 		agentsLower:              agentsLower,
@@ -1000,8 +1002,9 @@ func (r *Router) routeEvent(ev sdk.Event, observeDirectory bool) RouteMatch {
 		}
 	}
 
-	// Layer 6: Roles.Default fallback (guarded against unmatched group events when configured).
-	if tbl.dropUnmatchedGroupEvents && guard.IsGroupEvent(ev) {
+	// Layer 6: Roles.Default fallback (guarded against unmatched group or DM events when configured).
+	if (tbl.dropUnmatchedGroupEvents && guard.IsGroupEvent(ev)) ||
+		(tbl.dropUnmatchedDMEvents && isDirectMessageEvent(ev)) {
 		return RouteResult{
 			Mode:         RouteModeIgnore,
 			Action:       ActionNoRouteMatch,
