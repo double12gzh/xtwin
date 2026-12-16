@@ -82,6 +82,58 @@ func isBotPayload(raw map[string]any) bool {
 				return true
 			}
 		}
+		for _, key := range []string{"sender_chatbot_user_id", "senderChatbotUserId", "sender_robot_code", "senderRobotCode"} {
+			if anyToString(m[key]) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBotAlertMsgType(raw map[string]any) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	containers := []map[string]any{raw}
+	if payload := asJSONMap(raw["payload"]); len(payload) > 0 {
+		containers = append(containers, payload)
+	}
+	for _, m := range containers {
+		msgType := strings.ToLower(strings.TrimSpace(firstNonEmptyString(m["msgtype"], m["msgType"])))
+		switch msgType {
+		case "interactivecard", "actioncard", "card", msgFormatMarkdown:
+			return true
+		}
+	}
+	return false
+}
+
+func extractStreamSenderLabel(raw map[string]any, ev sdk.Event) string {
+	if label := strings.TrimSpace(ev.ActorName); label != "" {
+		return label
+	}
+	senderObj := asJSONMap(raw["sender"])
+	label := firstNonEmptyString(raw["senderNick"], senderObj["nick"], senderObj["name"])
+	if label == "" {
+		if s, ok := raw["sender"].(string); ok {
+			label = strings.TrimSpace(s)
+		}
+	}
+	return label
+}
+
+func (c *Channel) isStreamBotAlertMessage(raw map[string]any, ev sdk.Event) bool {
+	if ev.Kind == eventKindAction || ev.Kind == eventKindReaction {
+		return false
+	}
+	if isBotAlertMsgType(raw) {
+		return true
+	}
+	if c != nil && c.botAlertSenderRe != nil && !c.isConfiguredOwnerEvent(raw, ev) {
+		if label := extractStreamSenderLabel(raw, ev); label != "" && c.botAlertSenderRe.MatchString(label) {
+			return true
+		}
 	}
 	return false
 }

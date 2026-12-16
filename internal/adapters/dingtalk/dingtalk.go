@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +77,7 @@ type Channel struct {
 	nowFn              func() time.Time
 	sleepFn            func(context.Context, time.Duration) error
 	localLocation      *time.Location
+	botAlertSenderRe   *regexp.Regexp
 	lastMenuActiveNano atomic.Int64
 	dedup              channelDedupState
 	cards              channelCardState
@@ -148,9 +150,10 @@ func NewChannel(cfg config.DingTalkChannelConfig) *Channel {
 		cfg.ReplyMode = replyModeQuote
 	}
 	return &Channel{
-		cfg:   cfg,
-		bin:   ResolveDWSBinary(cfg.CLIBin),
-		nowFn: func() time.Time { return time.Now().UTC() },
+		cfg:              cfg,
+		bin:              ResolveDWSBinary(cfg.CLIBin),
+		botAlertSenderRe: compileOptionalPattern(cfg.BotAlertSenderPattern),
+		nowFn:            func() time.Time { return time.Now().UTC() },
 		dedup: channelDedupState{
 			sentMsgs:       newBoundedDedupSet(maxTrackedSentMessages),
 			sentCardTitles: newBoundedDedupSet(maxTrackedSentMessages),
@@ -732,6 +735,19 @@ func (c *Channel) acceptInboundEventAt(ctx context.Context, rawLine string, now 
 	raw = unwrapDWSEnvelope(raw)
 	ev, ok, hasTimestamp := parseInboundEventMapInLocation(raw, now, c.localLoc())
 	if !ok {
+		return sdk.Event{}, false
+	}
+	if c.isStreamBotAlertMessage(raw, ev) {
+		if ev.Metadata != nil {
+			if msgID := strings.TrimSpace(ev.Metadata[sdk.MetaKeyMessageID]); msgID != "" {
+				c.recordStreamSeenMessageID(msgID)
+			}
+		}
+		logger.Debug(ctx, "ignoring dingtalk bot or alert stream event",
+			zap.String("event_id", ev.ID),
+			zap.String("actor_name", ev.ActorName),
+			zap.String("message_id", ev.Metadata[sdk.MetaKeyMessageID]),
+		)
 		return sdk.Event{}, false
 	}
 	if c.isSelfEcho(raw, ev) {

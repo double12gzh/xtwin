@@ -2823,3 +2823,103 @@ func TestDingTalkCardLifecycleChannelCreateAndUpdate(t *testing.T) {
 		t.Fatalf("expected update-a2ui-card FINISH call, got:\n%s", joined)
 	}
 }
+
+func TestDingTalkStreamBotAndAlertFilter(t *testing.T) {
+	ctx := context.Background()
+	ch := NewChannel(config.DingTalkChannelConfig{
+		Enabled:               true,
+		ListenKind:            "at-me",
+		SendAs:                "user",
+		BotAlertSenderPattern: `(?i)(alert|monitor|\bbot\b)`,
+	})
+	ch.SetOwnerIDs([]string{"u_owner"})
+
+	dropped := []struct {
+		name string
+		raw  string
+		mid  string
+	}{
+		{
+			name: "third_party_sender_chatbot_user_id",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb1","message_id":"mb1","conversation_id":"c1","sender":"Alert Hook","sender_open_dingtalk_id":"u_hook1","senderChatbotUserId":"chatbot_ext_99","content":"@Owner [WARN] CPU high"}`,
+			mid:  "mb1",
+		},
+		{
+			name: "third_party_sender_robot_code",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb2","message_id":"mb2","conversation_id":"c1","sender":"Deploy Notifier","sender_open_dingtalk_id":"u_hook2","sender_robot_code":"robot_ext_42","content":"@Owner build finished"}`,
+			mid:  "mb2",
+		},
+		{
+			name: "action_card_msgtype",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb3","message_id":"mb3","conversation_id":"c1","sender":"Service","sender_open_dingtalk_id":"u_hook3","msgtype":"actionCard","content":"@Owner alert card"}`,
+			mid:  "mb3",
+		},
+		{
+			name: "interactive_card_msgtype",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb4","message_id":"mb4","conversation_id":"c1","sender":"Notifier","sender_open_dingtalk_id":"u_hook4","msgType":"interactiveCard","content":"@Owner incident card"}`,
+			mid:  "mb4",
+		},
+		{
+			name: "markdown_msgtype",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb5","message_id":"mb5","conversation_id":"c1","sender":"Reporter","sender_open_dingtalk_id":"u_hook5","msgtype":"markdown","content":"@Owner daily metrics"}`,
+			mid:  "mb5",
+		},
+		{
+			name: "bot_alert_sender_pattern_match",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb6","message_id":"mb6","conversation_id":"c1","senderNick":"CI Monitor","sender_open_dingtalk_id":"u_hook6","content":"@Owner pipeline failed"}`,
+			mid:  "mb6",
+		},
+		{
+			name: "bot_alert_sender_pattern_alert_bot",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"eb7","message_id":"mb7","conversation_id":"c1","sender":"Alert-Bot","sender_open_dingtalk_id":"u_hook7","content":"@Owner 502 spike"}`,
+			mid:  "mb7",
+		},
+	}
+
+	for _, tc := range dropped {
+		t.Run(tc.name, func(t *testing.T) {
+			if ev, ok := ch.AcceptInboundEvent(ctx, tc.raw); ok {
+				t.Fatalf("expected stream event %s to be dropped, got %#v", tc.name, ev)
+			}
+			if tc.name != "third_party_sender_chatbot_user_id" && tc.name != "third_party_sender_robot_code" {
+				if !ch.hasStreamSeenMessageID(tc.mid) {
+					t.Fatalf("expected dropped message_id %q recorded in streamSeen", tc.mid)
+				}
+			}
+		})
+	}
+
+	accepted := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "human_with_recipient_robot_code_and_no_sender_nick",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"ea1","message_id":"ma1","conversation_id":"c1","sender_open_dingtalk_id":"u_alice","robotCode":"bot_target_123","content":"@Owner please check checkout"}`,
+		},
+		{
+			name: "human_named_alice",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"ea2","message_id":"ma2","conversation_id":"c1","sender":"Alice","sender_open_dingtalk_id":"u_alice","content":"@Owner service error"}`,
+		},
+		{
+			name: "configured_owner_exempt_from_pattern",
+			raw:  `{"type":"user_im_message_receive_at_me","event_id":"ea3","message_id":"ma3","conversation_id":"c1","sender":"Owner Alert","sender_open_dingtalk_id":"u_owner","content":"@Owner check logs"}`,
+		},
+		{
+			name: "card_callback_not_dropped_by_pattern",
+			raw:  `{"type":"user_card_action_triggered","subscribe_id":"sub1","payload":{"body":{"callbackId":"cb_1","a2uiEvent":{"action":{"name":"approve_btn","context":{"approval_id":"APR-1","action":"approve"}}},"bizInfoDTO":{"bizId":"biz_1","openConversationId":"c1"},"operatorDTO":{"openDingTalkId":"u_owner","nick":"CI Monitor"}}}}`,
+		},
+		{
+			name: "reaction_event_not_dropped_by_pattern",
+			raw:  `{"type":"user_im_message_reaction","event_id":"ea5","conversation_id":"c1","sender":"CI Monitor","sender_open_dingtalk_id":"u_alice","message_id":"ma2","emoji":"👍"}`,
+		},
+	}
+
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := ch.AcceptInboundEvent(ctx, tc.raw); !ok {
+				t.Fatalf("expected stream event %s to be accepted", tc.name)
+			}
+		})
+	}
+}
