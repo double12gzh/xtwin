@@ -19,6 +19,12 @@ import (
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
+const (
+	metaKeyDecisionDefaultAction = "decision_default_action"
+	metaKeyPreCreatedTicket      = "pre_created_ticket"
+	metaKeySourceAgent           = "source_agent"
+)
+
 // classifyAmbiguousIntent implements Stage 4b: the optional Stage-2 lightweight intent gate for
 // ambiguous non-command group messages (Fail-Open). Off-topic chatter (`ignore`) and incomplete
 // reports (`missing_clue`) short-circuit before spamming operators with manual approvals.
@@ -131,6 +137,12 @@ func (e *Engine) classifyAmbiguousIntent(ctx context.Context, p *dispatchPipelin
 		return e.handleHelpOrStatusShortCircuit(ctx, p, verdict)
 	case guard.IntentDecision:
 		return e.handleDecisionShortCircuit(ctx, p, verdict)
+	case guard.IntentCodeFix:
+		_, agCfg := e.lookupAgentConfig(p.route.AgentName)
+		if strings.TrimSpace(agCfg.DecisionCodeTarget) != "" {
+			return e.handleCodeFixDecisionShortCircuit(ctx, p, verdict)
+		}
+		return nil
 	case intake.IntentKBQA:
 		return e.handleKBQAShortCircuit(ctx, p, verdict, quoted)
 	default:
@@ -281,6 +293,14 @@ func metaOrCachedThreadTitle(e *Engine, ev sdk.Event) string {
 }
 
 func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification) *stageExit {
+	return e.handleDecisionGateShortCircuit(ctx, p, verdict, false)
+}
+
+func (e *Engine) handleCodeFixDecisionShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification) *stageExit {
+	return e.handleDecisionGateShortCircuit(ctx, p, verdict, true)
+}
+
+func (e *Engine) handleDecisionGateShortCircuit(ctx context.Context, p *dispatchPipeline, verdict intake.IntentClassification, preCreateTicket bool) *stageExit {
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	if e.store == nil {
 		durationMS := time.Since(start).Milliseconds()
@@ -302,11 +322,21 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 	if subject == "" {
 		subject = fmt.Sprintf("Decision required for %s", guard.NonEmpty(ev.ThreadID, ev.Channel))
 	}
-	question := guard.NonEmpty(strings.TrimSpace(verdict.Reason), "Owner decision required before dispatching downstream triage.")
+	defaultQuestion := "Owner decision required before dispatching downstream triage."
+	if preCreateTicket {
+		defaultQuestion = "Feature/code-change request detected; confirm before waking development agent."
+	}
+	question := guard.NonEmpty(strings.TrimSpace(verdict.Reason), defaultQuestion)
 	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
 
 	decisionMeta := cloneMap(meta)
-	decisionMeta[guard.MetaKeyIntent] = guard.IntentDecision
+	if preCreateTicket {
+		decisionMeta[guard.MetaKeyIntent] = guard.IntentCodeFix
+		decisionMeta[metaKeyDecisionDefaultAction] = sdk.ApprovalActionDecisionCode
+		decisionMeta[metaKeySourceAgent] = route.AgentName
+	} else {
+		decisionMeta[guard.MetaKeyIntent] = guard.IntentDecision
+	}
 	if sourceKind != "" {
 		decisionMeta[sdk.MetaKeySourceKind] = sourceKind
 	}
@@ -349,7 +379,13 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		decisionOptions = nil
 	}
 
+	var preTaskID string
+	if preCreateTicket && strings.TrimSpace(decisionMeta[sdk.MetaKeyExternalID]) == "" && strings.TrimSpace(decisionMeta["followup_external_id"]) == "" {
+		preTaskID = e.tryCreatePreApprovalDraftTicket(ctx, p, codeTarget, agCfg, subject, prompt, sourceKind, decisionMeta)
+	}
+
 	payload := ApprovalPayload{
+		TaskID:              preTaskID,
 		SourceKind:          sourceKind,
 		SourceChatID:        ev.ThreadID,
 		SourceMessageID:     meta[sdk.MetaKeyMessageID],
@@ -371,15 +407,7 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 		return &stageExit{err: err}
 	}
 
-	summaryLines := []string{
-		fmt.Sprintf("Source: `%s` (actor `%s`, agent `%s`)", guard.NonEmpty(ev.ThreadID, guard.NonEmpty(sourceKind, ev.Channel)), guard.NonEmpty(ev.ActorID, "-"), guard.NonEmpty(route.AgentName, "-")),
-		"Policy: 0-token gate (no external ticket created or agent woken without owner approval).",
-		"",
-		"**Request**:",
-		guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 600),
-		"",
-		fmt.Sprintf("Reply `/approve %s <note>` (or quote-reply) to inject `owner_decision_note` into downstream dispatch.", apr.ID),
-	}
+	summaryLines := buildDecisionGateSummaryLines(ev, route, apr, codeTarget, preCreateTicket, decisionMeta)
 	e.deliverDecisionDMCard(ctx, &apr, payload, strings.Join(summaryLines, "\n"), dmThread)
 
 	durationMS := time.Since(start).Milliseconds()
@@ -398,6 +426,167 @@ func (e *Engine) handleDecisionShortCircuit(ctx context.Context, p *dispatchPipe
 			DurationMS:          durationMS,
 		},
 	}
+}
+
+func (e *Engine) tryCreatePreApprovalDraftTicket(
+	ctx context.Context,
+	p *dispatchPipeline,
+	codeTarget string,
+	sourceAgentCfg config.AgentConfig,
+	subject string,
+	prompt string,
+	sourceKind string,
+	decisionMeta map[string]string,
+) string {
+	plugins := e.currentPlugins()
+	if plugins == nil {
+		return ""
+	}
+	execName := e.resolveExecutorName(codeTarget, p.gate.ExecutorType)
+	execImpl, ok := plugins.ResolveExecutor(execName)
+	if !ok {
+		return ""
+	}
+	draftOrch, ok := execImpl.(sdk.DraftTicketOrchestrator)
+	if !ok {
+		return ""
+	}
+
+	_, codeTargetCfg := e.lookupAgentConfig(codeTarget)
+	draftMeta := stripOrchestratorTargetMeta(decisionMeta)
+	draftMeta = applyOrchestratorTargetMeta(draftMeta, codeTargetCfg.OrchestratorTarget)
+	draftMeta = applyOrchestratorTargetMeta(draftMeta, sourceAgentCfg.OrchestratorTarget)
+
+	renderMode := ""
+	if cfg := e.currentConfig(); cfg != nil {
+		renderMode = cfg.Executor.RenderMode
+	}
+	ev := p.ev
+	rendered := guard.PromptPayload{
+		SourceLabel:      guard.NonEmpty(ev.Channel, "group"),
+		UntrustedContent: prompt,
+		Instruction:      fmt.Sprintf("Pre-created draft ticket pending owner confirmation for %s.", guard.NonEmpty(codeTarget, p.route.AgentName)),
+		Meta:             draftMeta,
+	}.Render(renderMode)
+
+	draftRes, err := draftOrch.CreateDraftTicket(e.withSubprocessContext(ctx, true), sdk.DraftTicketRequest{
+		RequestID:        ev.RequestID,
+		AgentName:        guard.NonEmpty(codeTarget, p.route.AgentName),
+		Title:            subject,
+		Channel:          ev.Channel,
+		ThreadID:         ev.ThreadID,
+		ActorID:          ev.ActorID,
+		UntrustedContent: prompt,
+		RenderedPrompt:   rendered,
+		Status:           "backlog",
+		Metadata:         draftMeta,
+	})
+	if err != nil {
+		logger.Warn(ctx, "failed creating pre-approval draft ticket; continuing with decision gate",
+			zap.String("agent", codeTarget),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+		return ""
+	}
+	extID := strings.TrimSpace(draftRes.ExternalID)
+	if extID == "" {
+		return ""
+	}
+
+	targetAgent := guard.NonEmpty(codeTarget, p.route.AgentName)
+	var taskID string
+	if e.store != nil {
+		task, taskErr := e.store.CreateTask(ctx, subject, targetAgent, store.TaskStatusPending, ev.Channel, extID, ev.RequestID)
+		if taskErr != nil {
+			logger.Warn(ctx, "failed persisting local task for pre-approval draft ticket",
+				zap.String("external_id", extID),
+				zap.String("error", logger.RedactSecrets(taskErr.Error())),
+			)
+		} else {
+			taskID = task.ID
+			savedMeta := cloneMap(decisionMeta)
+			savedMeta[sdk.MetaKeyTaskID] = task.ID
+			savedMeta[sdk.MetaKeyExternalID] = extID
+			savedMeta[metaKeyPreCreatedTicket] = guard.MetaFlagTrue
+			if strings.TrimSpace(draftRes.URL) != "" {
+				savedMeta["issue_url"] = strings.TrimSpace(draftRes.URL)
+			}
+			e.saveAsyncDispatchContext(ctx, asyncDispatchContext{
+				TaskID:          task.ID,
+				ExternalID:      extID,
+				Executor:        guard.NonEmpty(draftRes.Executor, execImpl.Name()),
+				AgentName:       targetAgent,
+				Channel:         ev.Channel,
+				ThreadID:        ev.ThreadID,
+				ActorID:         ev.ActorID,
+				SourceKind:      sourceKind,
+				SourceChatID:    ev.ThreadID,
+				SourceMessageID: decisionMeta[sdk.MetaKeyMessageID],
+				SourceURL:       decisionMeta[sdk.MetaKeySourceURL],
+				OriginalText:    ev.Text,
+				RequestID:       ev.RequestID,
+				Metadata:        savedMeta,
+			})
+		}
+	}
+
+	if taskID != "" {
+		decisionMeta[sdk.MetaKeyTaskID] = taskID
+	}
+	decisionMeta[sdk.MetaKeyExternalID] = extID
+	decisionMeta[metaKeyPreCreatedTicket] = guard.MetaFlagTrue
+	if strings.TrimSpace(draftRes.URL) != "" {
+		decisionMeta["issue_url"] = strings.TrimSpace(draftRes.URL)
+	}
+	e.recordAudit(ctx, ev.ActorID, "event.draft_ticket", guard.NonEmpty(taskID, extID), store.TaskStatusPending,
+		fmt.Sprintf("pre-created backlog ticket external_id=%s agent=%s", extID, targetAgent), 0)
+	return taskID
+}
+
+func buildDecisionGateSummaryLines(
+	ev sdk.Event,
+	route intake.RouteResult,
+	apr store.Approval,
+	codeTarget string,
+	preCreateTicket bool,
+	decisionMeta map[string]string,
+) []string {
+	sourceLabel := guard.NonEmpty(ev.ThreadID, guard.NonEmpty(decisionMeta[sdk.MetaKeySourceKind], ev.Channel))
+	summaryLines := []string{
+		fmt.Sprintf("Source: `%s` (actor `%s`, agent `%s`)", sourceLabel, guard.NonEmpty(ev.ActorID, "-"), guard.NonEmpty(route.AgentName, "-")),
+	}
+	extID := strings.TrimSpace(decisionMeta[sdk.MetaKeyExternalID])
+	if preCreateTicket {
+		if extID != "" {
+			ticketLine := fmt.Sprintf("Ticket: `%s` (backlog, unassigned; target dev agent `%s`)", extID, guard.NonEmpty(codeTarget, route.AgentName))
+			if issueURL := strings.TrimSpace(decisionMeta["issue_url"]); issueURL != "" {
+				ticketLine += " — " + issueURL
+			}
+			summaryLines = append(summaryLines,
+				ticketLine,
+				"Policy: pre-created backlog ticket (no dev agent woken until owner confirms).",
+			)
+		} else {
+			summaryLines = append(summaryLines,
+				fmt.Sprintf("Target Dev Agent: `%s`", guard.NonEmpty(codeTarget, route.AgentName)),
+				"Policy: 0-token gate (no external ticket created or dev agent woken without owner approval).",
+			)
+		}
+	} else {
+		summaryLines = append(summaryLines, "Policy: 0-token gate (no external ticket created or agent woken without owner approval).")
+	}
+	actionHint := fmt.Sprintf("Reply `/approve %s <note>` (or quote-reply) to inject `owner_decision_note` into downstream dispatch.", apr.ID)
+	if preCreateTicket && extID != "" {
+		actionHint = fmt.Sprintf("Reply `/approve %s <note>` (or quote-reply / click button) to assign `%s` to `%s`.", apr.ID, extID, guard.NonEmpty(codeTarget, route.AgentName))
+	}
+	summaryLines = append(summaryLines,
+		"",
+		"**Request**:",
+		guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 600),
+		"",
+		actionHint,
+	)
+	return summaryLines
 }
 
 func (e *Engine) deliverDecisionDMCard(ctx context.Context, apr *store.Approval, payload ApprovalPayload, summary, dmThread string) {

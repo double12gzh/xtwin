@@ -58,6 +58,20 @@ func applyOrchestratorTargetMeta(meta, target map[string]string) map[string]stri
 	return out
 }
 
+func stripOrchestratorTargetMeta(meta map[string]string) map[string]string {
+	out := cloneMap(meta)
+	if len(out) == 0 {
+		return out
+	}
+	delete(out, sdk.MetaKeyOrchestratorTarget)
+	for k := range out {
+		if strings.HasPrefix(k, sdk.MetaKeyOrchestratorTargetPrefix) {
+			delete(out, k)
+		}
+	}
+	return out
+}
+
 // applyDispatchPolicyStage evaluates mounted DispatchPolicy extensions after Stage-2 intent
 // classification and records an audit entry whenever a policy requests auditing.
 func (e *Engine) applyDispatchPolicyStage(ctx context.Context, p *dispatchPipeline) {

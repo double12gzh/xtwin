@@ -424,7 +424,11 @@ func (e *Engine) dispatchApprovedAction(
 	case strings.EqualFold(apr.Kind, store.ApprovalKindToolApproval):
 		return e.executeToolApproval(ctx, apr, payload, act, start)
 	case strings.EqualFold(apr.Kind, store.ApprovalKindDecisionGate):
-		return e.executeDecisionDispatch(ctx, apr, payload, act, sdk.ApprovalActionDecisionTriage, start)
+		defaultMode := sdk.ApprovalActionDecisionTriage
+		if strings.EqualFold(strings.TrimSpace(payload.Metadata[metaKeyDecisionDefaultAction]), sdk.ApprovalActionDecisionCode) {
+			defaultMode = sdk.ApprovalActionDecisionCode
+		}
+		return e.executeDecisionDispatch(ctx, apr, payload, act, defaultMode, start)
 	default:
 		return e.executeApprovedAction(ctx, apr, payload, act, start)
 	}
@@ -630,12 +634,15 @@ func (e *Engine) executeDecisionDispatch(
 		modeLabel = fmt.Sprintf("[Decision Gate]: Routed to %s for triage.", targetAgent)
 	}
 
-	if targetAgent != "" && !strings.EqualFold(targetAgent, apr.TargetAgent) && e.router != nil && e.store != nil {
-		if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
-			if fp, ok := e.router.RouteMandateFingerprint(targetAgent, gs); ok {
-				updatedMeta[guard.MetaKeyMandateFingerprint] = fp
-			} else {
-				delete(updatedMeta, guard.MetaKeyMandateFingerprint)
+	if targetAgent != "" && !strings.EqualFold(targetAgent, apr.TargetAgent) {
+		updatedMeta = stripOrchestratorTargetMeta(updatedMeta)
+		if e.router != nil && e.store != nil {
+			if gs, gsErr := e.store.GetGateState(ctx); gsErr == nil {
+				if fp, ok := e.router.RouteMandateFingerprint(targetAgent, gs); ok {
+					updatedMeta[guard.MetaKeyMandateFingerprint] = fp
+				} else {
+					delete(updatedMeta, guard.MetaKeyMandateFingerprint)
+				}
 			}
 		}
 	}
@@ -839,7 +846,7 @@ func (e *Engine) executeApprovedDispatch(
 			MaxAttempts:       3,
 			AllowRetryDropped: true,
 		}, func(runCtx context.Context) (string, error) {
-			res, callErr := e.executeWithSubprocessBudget(runCtx, execImpl, dispReq, true)
+			res, callErr := e.runApprovedExecutorOrHandoff(runCtx, apr, execImpl, dispReq)
 			if callErr != nil {
 				return "", callErr
 			}
@@ -879,7 +886,7 @@ func (e *Engine) executeApprovedDispatch(
 	}
 
 	var execErr error
-	dispRes, execErr = e.executeWithSubprocessBudget(execCtx, execImpl, dispReq, true)
+	dispRes, execErr = e.runApprovedExecutorOrHandoff(execCtx, apr, execImpl, dispReq)
 	if execErr != nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
 		e.recordAudit(ctx, act.ActorID, auditActionApprovalDispatch, apr.ID, approvalAuditError, logger.RedactSecrets(execErr.Error()), time.Since(start).Milliseconds())
@@ -887,6 +894,62 @@ func (e *Engine) executeApprovedDispatch(
 	}
 	e.recordUsage(ctx, act.ActorID, apr.TargetAgent, dispRes)
 	return dispRes, nil
+}
+
+func (e *Engine) runApprovedExecutorOrHandoff(
+	runCtx context.Context,
+	apr store.Approval,
+	execImpl sdk.Executor,
+	dispReq sdk.DispatchRequest,
+) (sdk.DispatchResult, error) {
+	if dispReq.Metadata != nil && dispReq.Metadata[metaKeyPreCreatedTicket] == guard.MetaFlagTrue {
+		if extID := strings.TrimSpace(dispReq.Metadata[sdk.MetaKeyExternalID]); extID != "" {
+			if orch, isOrch := execImpl.(sdk.SessionOrchestrator); isOrch {
+				handoffRole := guard.IntentTriage
+				if dispReq.Metadata["decision_action"] == sdk.ApprovalActionDecisionCode {
+					handoffRole = "implement"
+				}
+				handoffRes, err := orch.HandoffTask(
+					sdk.WithAgentName(e.withSubprocessContext(runCtx, true), apr.TargetAgent),
+					sdk.HandoffRequest{
+						RequestID:  dispReq.RequestID,
+						TaskID:     dispReq.Metadata[sdk.MetaKeyTaskID],
+						ExternalID: extID,
+						FromAgent:  guard.NonEmpty(dispReq.Metadata[metaKeySourceAgent], apr.TargetAgent),
+						ToAgent:    apr.TargetAgent,
+						Role:       handoffRole,
+						Summary:    dispReq.UntrustedContent,
+						Wake:       true,
+						Metadata:   dispReq.Metadata,
+					},
+				)
+				if err != nil {
+					return sdk.DispatchResult{}, err
+				}
+				resMeta := cloneMap(handoffRes.Metadata)
+				if resMeta == nil {
+					resMeta = map[string]string{}
+				}
+				if taskID := strings.TrimSpace(dispReq.Metadata[sdk.MetaKeyTaskID]); taskID != "" && resMeta[sdk.MetaKeyTaskID] == "" {
+					resMeta[sdk.MetaKeyTaskID] = taskID
+				}
+				finalExtID := guard.NonEmpty(handoffRes.ExternalID, extID)
+				if finalExtID != "" && resMeta[sdk.MetaKeyExternalID] == "" {
+					resMeta[sdk.MetaKeyExternalID] = finalExtID
+				}
+				return sdk.DispatchResult{
+					Executor:     execImpl.Name(),
+					AgentName:    apr.TargetAgent,
+					Output:       handoffRes.Output,
+					ExternalID:   finalExtID,
+					AsyncPending: true,
+					Metadata:     resMeta,
+					DurationMS:   handoffRes.DurationMS,
+				}, nil
+			}
+		}
+	}
+	return e.executeWithSubprocessBudget(runCtx, execImpl, dispReq, true)
 }
 
 func (e *Engine) finalizeApprovedDispatchOutcome(

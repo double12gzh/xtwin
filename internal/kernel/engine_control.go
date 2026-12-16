@@ -575,9 +575,9 @@ func (e *Engine) matchPendingDecisionGateReply(ctx context.Context, ev sdk.Event
 	}, true
 }
 
-func classifyDecisionGateReplyAction(body string, hasDraft bool) string {
+func classifyDecisionGateReplyAction(body string, hasDraft bool, defaultAction string) string {
 	lower := strings.ToLower(strings.TrimSpace(body))
-	for _, kw := range []string{"忽略", "我来处理", "我自己来", "不用管", "dismiss", "ignore"} {
+	for _, kw := range []string{"忽略", "我来处理", "我自己来", "不用管", "取消", "拒绝", "dismiss", "ignore", "reject", "cancel"} {
 		if strings.Contains(lower, kw) {
 			return sdk.ApprovalActionDecisionDismiss
 		}
@@ -593,6 +593,14 @@ func classifyDecisionGateReplyAction(body string, hasDraft bool) string {
 		if strings.Contains(lower, kw) {
 			return sdk.ApprovalActionDecisionCode
 		}
+	}
+	for _, kw := range []string{"排障", "排查", "先查", "查日志", "只读", guard.IntentTriage} {
+		if strings.Contains(lower, kw) {
+			return sdk.ApprovalActionDecisionTriage
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(defaultAction), sdk.ApprovalActionDecisionCode) {
+		return sdk.ApprovalActionDecisionCode
 	}
 	return sdk.ApprovalActionDecisionTriage
 }
@@ -617,7 +625,7 @@ func (e *Engine) handleControlDecisionReply(ctx context.Context, ev sdk.Event, r
 		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 	}
 	note := strings.TrimSpace(route.Body)
-	actName := classifyDecisionGateReplyAction(note, strings.TrimSpace(payload.DraftReply) != "")
+	actName := classifyDecisionGateReplyAction(note, strings.TrimSpace(payload.DraftReply) != "", payload.Metadata[metaKeyDecisionDefaultAction])
 	meta := trustedControlMeta(ctx, ev)
 	if note != "" {
 		if meta == nil {
