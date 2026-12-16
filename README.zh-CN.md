@@ -110,7 +110,7 @@
 ```bash
 make build
 
-# 可选：将内置 xtwin-setup / xtwin-ops skills 安装到 ~/.agents/skills
+# 可选：将内置 xtwin-setup / xtwin-ops / xtwin-workflow skills 安装到 ~/.agents/skills
 ./bin/xtwin skill install
 ```
 
@@ -176,7 +176,7 @@ XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_
 | `xtwin security scan` | 对插件、技能包或代码目录执行三阶段安全审计（支持 `--with-llm` 复核） |
 | `xtwin workspace` / `hub` | 发现本机全部工作区（`list`）、校验/发布快照，或启动只读聚合控制台（`hub serve`） |
 
-完整 **29** 个顶层命令、子命令与参数说明请参阅 [CLI 完整命令手册](docs/CLI_REFERENCE.md)（含 `why`、`kb`、`effect`、`deferred`、`admission`、`route`、`service`、`skill`、`forge`、`task`、`mcp`、`node`、`store` 等）。
+完整 **30** 个顶层命令、子命令与参数说明请参阅 [CLI 完整命令手册](docs/CLI_REFERENCE.md)（含 `why`、`kb`、`effect`、`deferred`、`admission`、`route`、`service`、`skill`、`forge`、`task`、`mcp`、`node`、`store` 等）。
 
 ## 非侵入式插件示例
 
@@ -190,9 +190,9 @@ XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_
 ## 相关文档
 
 - [快速入门指南（QUICKSTART）](docs/QUICKSTART.md)
-- [CLI 完整命令手册（全部 29 个命令）](docs/CLI_REFERENCE.md)
+- [CLI 完整命令手册（全部 30 个命令）](docs/CLI_REFERENCE.md)
 - [非侵入式插件开发指南（L1 / L2 / L3）](docs/PLUGIN_GUIDE.md)
-- 内置 Agent 技能：[`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md)
+- 内置 Agent 技能：[`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md) · [`xtwin-workflow`](.agents/skills/xtwin-workflow/SKILL.md)
 - [RFC-001：微内核与三层非侵入式插件架构](docs/architecture/RFC-001-microkernel-and-plugins.md)
 - [RFC-002：运行时控制闭环、渠道无关审批与 OS 守护](docs/architecture/RFC-002-runtime-control-loop.md)
 - [RFC-003：Pi / Oh-My-Pi（`omp`）直连执行器与逐 Agent 混合路由](docs/architecture/RFC-003-pi-executor.md)

@@ -7,7 +7,7 @@ Use Step 1 probe results to recommend the simplest executor that actually works 
 | Executor `type` | External CLI Needed | Best For | Fallback When Missing |
 | :--- | :--- | :--- | :--- |
 | `openai` | None | `solo` personal assistant, OpenAI / DeepSeek / Ollama / vLLM / LiteLLM gateways, MCP tool calling | Works locally with Ollama (`http://localhost:11434/v1`) or any API key |
-| `acp` | `claude` / `codex` / `gemini` (only if `internal/adapters/acp` exists in repo) | `rd-team` or `solo` coding workflows using standard ACP CLIs | Fall back to `pi`, `cli`, or `openai` |
+| `acp` | `claude` / `codex` / `gemini` | `rd-team` or `solo` coding workflows using standard ACP CLIs | Fall back to `pi`, `cli`, or `openai` |
 | `pi` | `omp` or `pi` | `rd-team` long coding sessions with SQLite session resume & cost metrics | Fall back to `acp`, `cli`, or `openai` |
 | `cli` | Any local CLI command | Custom script or single-turn CLI invocation via stdin prompt | Fall back to `openai` or `echo` |
 | `multica` / `orca` | `multica` or `orca` | Users already running Multica or Orca orchestrators | Keep `enabled: false`; do not require unless user asks |
@@ -42,7 +42,7 @@ executor:
   timeout: 120s
 ```
 
-### 2. Generic `acp` (Verify `internal/adapters/acp` Exists First)
+### 2. Generic `acp`
 
 ```yaml
 executor:
@@ -58,8 +58,6 @@ executors:
     timeout: 10m
     approval_mode: read_only # auto | read_only | deny_all | interactive | write
 ```
-
-If `internal/adapters/acp` does not exist in the checked-out branch/commit, do not configure `type: acp`; use `pi` or `cli` instead.
 
 ### 3. Headless `pi` / `omp` Coding Executor
 
@@ -103,3 +101,22 @@ executors:
 
 If enabling `multica`, verify `multica --version` succeeds first, then ask for `workspace_slug` (and `profile` if needed).
 If enabling `orca`, verify `orca --version` succeeds first, then configure `executors.orca.cli_bin` and `sender`.
+
+---
+
+## Model Runtime, Catalog & Cost Probes
+
+After configuring an `openai` or `pi`/`omp` executor, verify model health, pricing, and capability tiers:
+
+```bash
+# Inspect Pi/OMP runtime model configs, fallback cycles, and high-error telemetry
+xtwin doctor models --workspace <dir>
+
+# Reconcile upstream /v1/models or pricing feed against local budget.pricing
+xtwin usage catalog --workspace <dir>
+
+# Estimate capability probe cost first, then run live T0-T4 probes and Pareto recommendations
+xtwin usage probe --workspace <dir> --dry-run
+xtwin usage probe --workspace <dir> > /tmp/probe.json
+xtwin usage recommend --workspace <dir> --probe-report /tmp/probe.json
+```

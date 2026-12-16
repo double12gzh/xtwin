@@ -2,21 +2,22 @@
 name: xtwin-ops
 description: >-
   Day-2 operations guide for XTwin (`xtwin`): upgrade SSOT workspaces and
-  non-TCC runtime snapshots, upgrade the `xtwin` binary and installed skills,
-  manage launchd/systemd daemons, open or inspect the Web Console, sync and
-  govern knowledge vaults, inspect approvals/gates/tasks/usage, and diagnose
-  or back up SQLite state.
+  non-TCC runtime snapshots, run cold recovery, upgrade the `xtwin` binary and
+  installed/workspace skills, manage launchd/systemd workspace and Hub daemons,
+  open the Web/Hub Console, sync and govern knowledge vaults/skill-drafts,
+  lock/verify plugins, audit model catalogs/costs, and diagnose or back up
+  SQLite state.
 ---
 
 # XTwin Day-2 Operations Guide
 
-Use this skill whenever the user wants to **operate, upgrade, inspect, or troubleshoot** an existing XTwin workspace or daemon rather than create a brand-new workspace from scratch (for initial setup, load `xtwin-setup`).
+Use this skill whenever the user wants to **operate, upgrade, recover, inspect, or troubleshoot** an existing XTwin workspace or daemon rather than create a brand-new workspace from scratch (for initial setup, load `xtwin-setup`; for R&D/automation workflows such as `forge`, `task`, `job schedule`, `channel card/broadcast`, `sync`, `node`, and `mcp`, load `xtwin-workflow`).
 
 ## Hard Guardrails
 
-1. **Never reveal secrets**: Never print raw values from `<ws>/.env`, API keys, bot tokens, or `xtwin web token --reveal` unless the user explicitly asks to inspect their own token; prefer `xtwin web login-url` (30s single-use ticket).
+1. **Never reveal secrets**: Never print raw values from `<ws>/.env`, API keys, bot tokens, or `xtwin web token --reveal` / `xtwin hub token --reveal` unless the user explicitly asks to inspect their own token; prefer `xtwin web login-url` / `xtwin hub login-url` (30s single-use ticket).
 2. **Operate on the right directory (SSOT vs Runtime Snapshot)**:
-   - When a workspace uses a Git SSOT source repo + non-TCC runtime snapshot (e.g. `~/.xtwin/xtwin-workspace-<name>`), edit tracked prompts/config in the **SSOT source repo**, then run `workspace verify` -> `workspace publish` -> `kb sync` -> `service stop` + `service start` -> `doctor`.
+   - When a workspace uses a Git SSOT source repo + non-TCC runtime snapshot (e.g. `~/.xtwin/xtwin-workspace-<name>`), edit tracked prompts/config in the **SSOT source repo**, then run `workspace verify` -> `workspace publish` -> `skill sync` -> `kb sync` -> `service restart` -> `doctor`.
    - Store machine-local runtime overrides (`web`, `channels.<name>.enabled`, `executor.type`, local `knowledge.vaults`) in `<runtime>/config.local.yaml` (`chmod 600`) or `<runtime>/.env` (`chmod 600`) so `workspace publish` preserves them.
 3. **Never copy/move `data/xtwin.db` while a daemon is running**: Always stop the workspace daemon cleanly (`xtwin service stop --workspace <ws>`) before copying, moving, or restoring SQLite files, or use online `xtwin store backup`.
 4. **Always verify with live commands**: Do not claim a service or upgrade succeeded until `xtwin service status` and `xtwin doctor` confirm health.
@@ -29,10 +30,10 @@ Read **only** the reference file matching the user's task:
 
 | Scenario / User Intent | Primary Commands | Reference |
 | :--- | :--- | :--- |
-| Upgrade SSOT workspace -> runtime snapshot, relocate out of macOS TCC, rename/migrate runtime/vault, upgrade `xtwin` binary & skills | `workspace list`, `workspace upgrade`, `workspace verify/publish`, `skill install` | [`references/upgrade-and-tcc.md`](references/upgrade-and-tcc.md) |
-| Start/stop/restart/install/status OS daemon, multi-workspace fleet & Hub overview, Web Console login link or Bearer token | `service ps/restart/install/start/stop/status`, `web login-url/token`, `hub serve/login-url/token`, `-w @<alias>` | [`references/service-and-web.md`](references/service-and-web.md) |
-| Knowledge base indexing, wikilink lint, search, drafts/promotion, human approvals, gate switches, tasks, jobs, security/usage | `kb sync/lint/search/drafts/promote`, `gate`, `approval`, `task`, `job`, `usage`, `security` | [`references/kb-and-governance.md`](references/kb-and-governance.md) |
-| Health diagnostics, tracing causal chains, inspecting uncertain outbox effects/deferred events/routes, logs, SQLite backup & restore | `doctor`, `why`, `audit`, `effect`, `deferred`, `route`, `admission`, `store backup/restore` | [`references/troubleshoot-and-store.md`](references/troubleshoot-and-store.md) |
+| Upgrade SSOT workspace -> runtime snapshot, cold recovery, relocate out of macOS TCC, upgrade `xtwin` binary & skills, PATH/LaunchAgent refresh | `workspace list/upgrade/verify/publish`, `skill install/status/sync`, `sync verify-drift/plan/apply` | [`references/upgrade-and-tcc.md`](references/upgrade-and-tcc.md) |
+| Start/stop/restart/install/status workspace & Hub OS daemons, multi-workspace fleet & Hub overview, Web Console login link or Bearer token | `service ps/restart/install/start/stop/status`, `hub serve/login-url/token/service`, `web login-url/token`, `-w @<alias>` | [`references/service-and-web.md`](references/service-and-web.md) |
+| Knowledge base sync/lint/drafts/graduation/skill-drafts, human approvals, gate switches, plugin locks, skill pack sync, usage catalog/probes/recommendations, model telemetry, security scans | `kb sync/lint/search/drafts/promote/draft-from-task/graduate/skill-drafts`, `gate`, `approval`, `plugin lock/verify/rollback`, `skill`, `usage`, `doctor models`, `security` | [`references/kb-and-governance.md`](references/kb-and-governance.md) |
+| Health diagnostics, tracing causal chains, reconciling uncertain outbox effects, replaying deferred events, route eval/capture, logs, SQLite backup & restore | `doctor`, `doctor models`, `why`, `audit`, `effect`, `deferred`, `admission`, `route eval`, `store backup/restore` | [`references/troubleshoot-and-store.md`](references/troubleshoot-and-store.md) |
 
 ---
 
@@ -43,7 +44,7 @@ When the user does not specify `--workspace`, discover active workspaces and ins
 ```bash
 which xtwin
 xtwin version
-xtwin skill status
+xtwin skill status --target agents
 xtwin workspace list --deep
 xtwin service ps
 ```

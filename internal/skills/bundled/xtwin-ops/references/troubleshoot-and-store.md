@@ -8,6 +8,9 @@ WS=~/.xtwin/xtwin-workspace-<name>
 # Full health check (config, souls, prompt budget, SQLite, sync cursors, outbox, channels, KB, TCC paths, fallbacks)
 xtwin doctor --workspace "$WS"
 
+# Inspect Pi/OMP runtime model configs, fallback cycles, and high-error telemetry
+xtwin doctor models --workspace "$WS"
+
 # Trace full chronological causal chain for any request_id, task_id, approval_id, or effect_id
 xtwin why --workspace "$WS" <id>
 
@@ -33,15 +36,18 @@ tail -n 50 "$WS/logs/xtwin-error.log"
 ```bash
 # Reconcile uncertain external side effects (doctor exits 2 when uncertain effects exist)
 xtwin effect list --workspace "$WS" --status uncertain
-xtwin effect reconcile --workspace "$WS" <effect_id> --status succeeded   # or failed
+xtwin effect reconcile --workspace "$WS" <effect_id> --to succeeded --evidence "<reason>"   # --to: succeeded | dropped
 
 # Inspect or replay deferred inbound events buffered during pause/backlog
 xtwin deferred list --workspace "$WS"
 xtwin deferred replay --workspace "$WS"
 
-# Offline zero-side-effect admission & routing checks
+# Offline zero-side-effect single-message admission & routing check
 xtwin admission test --workspace "$WS" "<message>"
-xtwin route eval --workspace "$WS" "<message>"
+
+# Offline routing benchmark suite & redacted golden fixture capture
+xtwin route eval --workspace "$WS" --cases <fixture.json>
+xtwin route eval capture --workspace "$WS" --source all --out <fixture.json>
 ```
 
 ---

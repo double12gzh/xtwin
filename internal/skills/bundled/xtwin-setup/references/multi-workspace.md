@@ -34,6 +34,7 @@ Inspect any discovered `.plist` / `.service` files for `--workspace <path>` and 
      - Snapshot: `~/.xtwin/xtwin-workspace-<name>` (published via `xtwin workspace publish --workspace <src> --target ~/.xtwin/xtwin-workspace-<name>`)
      - Vault: `~/.xtwin/xtwin-vault-<name>` (referenced via `XTWIN_KB_VAULT_PATH` in `.env` or `config.local.yaml`)
      - Put machine-local runtime switches (`executor.type`, `channels.<name>.enabled`, `web.addr`, `knowledge.vaults`) in `<runtime>/config.local.yaml` (`chmod 600`) so future `xtwin workspace publish` upgrades preserve them.
+   - Modular YAML `includes:` referenced by `config.yaml` (confined inside the workspace root) are verified and published automatically by `xtwin workspace verify` and `xtwin workspace publish`.
 
 ## 3. Incremental Update Rules for Existing Workspaces
 
@@ -42,3 +43,8 @@ When `<target>/config.yaml` already exists:
 2. Merge only the requested fields (`executor`, `channels.<name>`, `web`, `gate.owner_ids`, `budget`) instead of regenerating `config.yaml`.
 3. Keep `agents/*/SOUL.md`, `agents/*/MEMORY.md`, `plugins/`, `data/`, and existing `.env` keys intact.
 4. Re-run `xtwin doctor --workspace <target>` and `xtwin chat --workspace <target> "..."` after every modification.
+
+## 4. Hub Daemon & Containerized Deployment Options
+
+- **Persistent Read-Only Hub**: When managing multiple local workspaces, install the background Hub OS daemon (`io.xtwin.hub`, default `127.0.0.1:8070`) via `xtwin hub service install --load` and open it with `xtwin hub login-url`.
+- **Docker / Compose (Solo SQLite or HA Postgres)**: Run `docker compose run --rm xtwin init --preset solo`, pass `XTWIN_WEB_TOKEN` and LLM env vars (`XTWIN_EXECUTOR_TYPE=openai`, `OPENAI_API_KEY`), and start with `docker compose up -d` (or add `--profile postgres` for multi-instance shared PostgreSQL storage). In containers without systemd as PID 1, run `xtwin serve` directly instead of `xtwin service`.

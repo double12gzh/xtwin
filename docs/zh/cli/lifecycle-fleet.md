@@ -206,24 +206,30 @@ xtwin service restart -w @rd
 
 ## `xtwin skill`
 
-检查与管理内嵌于 `xtwin` 二进制文件中的内置 XTwin Agent 技能（`xtwin-setup`、`xtwin-ops`）。
+检查、安装与同步内嵌于 `xtwin` 二进制文件中的内置 XTwin Agent 技能（`xtwin-setup`、`xtwin-ops`、`xtwin-workflow`），以及工作区本地 L1 技能包。
 
 ### 子命令与参数
 
 - `xtwin skill list`：列出当前二进制文件中内嵌的内置技能。
 - `xtwin skill status [--target <t>] [--dir <d>] [--skill <names>]`：检查已安装的技能是否与当前二进制版本一致。
 - `xtwin skill install`：安装或更新内置技能。
-  - `--target string`（`"agents"`）：预设目录（`agents` `~/.agents/skills`、`claude` `~/.claude/skills`、`codex` `~/.codex/skills`、`cursor` `~/.cursor/skills`）
+  - `--target strings`（`"agents"`）：预设目录或逗号分隔列表（`agents` `~/.agents/skills`、`claude` `~/.claude/skills`、`pi` `~/.pi/agent/skills`、`codex` `~/.codex/skills`、`cursor` `~/.cursor/skills`，或 `all`）
   - `--dir string`：显式覆盖目标目录（优先级高于 `--target`）
   - `--skill strings`：指定要安装的技能名称（默认安装所有内置技能）
   - `--dry-run`：预览变更但不写入文件
   - `--force`：覆盖内容一致或符号链接形式的目标目录
 - `xtwin skill uninstall [--target <t>] [--dir <d>] [--skill <names>] [--dry-run]`：移除已安装的内置技能。
+- `xtwin skill sync`：校验并原子同步工作区 L1 技能包（`plugins/*/SKILL.md`）到本机 Agent 技能目录。
+  - `--target strings`（`"agents"`）：预设目录列表（`agents`、`claude`、`pi`、`codex`、`cursor` 或 `all`）
+  - `--dir string`：显式覆盖目标目录（优先级高于 `--target`）
+  - `--dry-run`：预览文件同步而不写入
+  - `--verify`：只校验目标技能目录是否与工作区技能包一致，不写入文件
 
 ```bash
 xtwin skill list
-xtwin skill install --target agents
-xtwin skill status --target claude
+xtwin skill install --target agents,claude
+xtwin skill status --target pi
+xtwin skill sync -w @rd --verify
 ```
 
 ---

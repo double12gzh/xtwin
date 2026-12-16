@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,8 +25,8 @@ func TestCLISkillListInstallStatusUninstall(t *testing.T) {
 	if ok, _ := listObj["ok"].(bool); !ok {
 		t.Fatalf("expected ok=true in skill list: %v", listObj)
 	}
-	if !strings.Contains(outList, "xtwin-setup") || !strings.Contains(outList, "xtwin-ops") {
-		t.Fatalf("expected both xtwin-setup and xtwin-ops in skill list, got: %s", outList)
+	if !strings.Contains(outList, "xtwin-setup") || !strings.Contains(outList, "xtwin-ops") || !strings.Contains(outList, "xtwin-workflow") {
+		t.Fatalf("expected xtwin-setup, xtwin-ops, and xtwin-workflow in skill list, got: %s", outList)
 	}
 
 	targetDir := filepath.Join(t.TempDir(), "agent-skills")
@@ -111,6 +113,54 @@ func TestCLISkillSyncCommand(t *testing.T) {
 	}
 	if !strings.Contains(verOut, `"drift_count": 0`) {
 		t.Fatalf("expected drift_count=0: %s", verOut)
+	}
+}
+
+func TestBundledSkillsCoverAllTopLevelCommandsAndRejectBrokenExamples(t *testing.T) {
+	bundledDir := filepath.Join("..", "..", "internal", "skills", "bundled")
+	var corpusBuilder strings.Builder
+	err := filepath.WalkDir(bundledDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+			return nil
+		}
+		data, readErr := os.ReadFile(p) // #nosec G304 -- test reads bundled markdown skills
+		if readErr != nil {
+			return readErr
+		}
+		corpusBuilder.WriteString("\n--- " + p + " ---\n")
+		corpusBuilder.Write(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("failed reading bundled skills: %v", err)
+	}
+	corpus := corpusBuilder.String()
+
+	root := NewRootCmd()
+	for _, sub := range root.Commands() {
+		name := sub.Name()
+		if name == "help" || name == "completion" {
+			continue
+		}
+		needle := "xtwin " + name
+		if !strings.Contains(corpus, needle) {
+			t.Errorf("top-level command %q not referenced in bundled skills", needle)
+		}
+	}
+
+	if strings.Contains(corpus, "xtwin task show") {
+		t.Errorf("bundled skills still contain removed command 'xtwin task show'")
+	}
+	if strings.Contains(corpus, `route eval --workspace "$WS" "<message>"`) {
+		t.Errorf("bundled skills still contain invalid positional 'route eval' example")
+	}
+	for _, line := range strings.Split(corpus, "\n") {
+		if strings.Contains(line, "effect reconcile") && strings.Contains(line, "--status") {
+			t.Errorf("bundled skills contain invalid 'effect reconcile --status' flag on line: %s", line)
+		}
 	}
 }
 

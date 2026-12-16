@@ -113,7 +113,7 @@ Read .agents/skills/xtwin-setup/SKILL.md in this repository.
 ```bash
 make build
 
-# Optional: install built-in xtwin-setup & xtwin-ops skills into ~/.agents/skills
+# Optional: install built-in xtwin-setup, xtwin-ops & xtwin-workflow skills into ~/.agents/skills
 ./bin/xtwin skill install
 ```
 
@@ -179,7 +179,7 @@ All subcommands use TTY-aware output via global flags (`-o auto|pretty|json`, `-
 | `xtwin security scan` | Run the 3-stage static + contextual denoiser + optional `--with-llm` audit on plugins/skills |
 | `xtwin workspace` / `hub` | Discover all host workspaces (`list`), verify/publish snapshots, or launch read-only `hub serve` |
 
-See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **29** top-level commands, subcommands, and flags (`why`, `kb`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `task`, `mcp`, `node`, `store`, etc.).
+See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **30** top-level commands, subcommands, and flags (`why`, `kb`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `task`, `mcp`, `node`, `store`, etc.).
 
 ## Non-Invasive Plugin Examples
 
@@ -193,9 +193,9 @@ Read the complete extension tutorial in [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE
 ## Documentation
 
 - [Quickstart Guide](docs/QUICKSTART.md)
-- [CLI Command Reference (All 29 Commands)](docs/CLI_REFERENCE.md)
+- [CLI Command Reference (All 30 Commands)](docs/CLI_REFERENCE.md)
 - [Non-Invasive Plugin Guide (L1 / L2 / L3)](docs/PLUGIN_GUIDE.md)
-- Built-in Agent Skills: [`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md)
+- Built-in Agent Skills: [`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md) · [`xtwin-workflow`](.agents/skills/xtwin-workflow/SKILL.md)
 - [RFC-001: Microkernel & Non-Invasive Plugin Architecture](docs/architecture/RFC-001-microkernel-and-plugins.md)
 - [RFC-002: Runtime Control Loop, Channel-Agnostic Approvals & OS Supervision](docs/architecture/RFC-002-runtime-control-loop.md)
 - [RFC-003: Direct Pi & Oh-My-Pi (`omp`) Executor & Per-Agent Routing](docs/architecture/RFC-003-pi-executor.md)

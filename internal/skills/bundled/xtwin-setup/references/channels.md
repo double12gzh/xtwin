@@ -76,8 +76,30 @@ channels:
 
 When `dws` is missing or unauthenticated, offer the same two-path choice: install + pause for human authentication, or defer DingTalk and boot the workspace on Web Console / Telegram first.
 
+Optional DingTalk multi-group broadcast & mutable status cards:
+```yaml
+channels:
+  dingtalk_broadcast:
+    enabled: true
+    targets:
+      grp_ops:
+        group_name: "Ops Room"
+        conversation_id: cid_1
+        services: [sample-service]
+        tags: [release]
+        delivery_mode: card # webhook | card
+```
+
+To sync workspace slash commands to Feishu's native `/` menu after setup:
+```bash
+xtwin channel sync-commands --workspace <dir> --channel feishu --dry-run
+xtwin channel sync-commands --workspace <dir> --channel feishu
+```
+
 ---
 
-## Enterprise Gate Reminder (`team` / `rd-team`)
+## Enterprise Gate & DM Routing Reminders (`team` / `rd-team`)
 
-With `gate.mode: ALL_MANUAL`, leaving `gate.owner_ids: []` blocks channel card approvals by design and restricts approvals to Web Console / CLI. If the user connects Feishu, DingTalk, or Telegram and wants card buttons to approve tasks, populate `gate.owner_ids` with the operator's channel actor IDs.
+- With `gate.mode: ALL_MANUAL`, leaving `gate.owner_ids: []` blocks channel card approvals by design and restricts approvals to Web Console / CLI. If the user connects Feishu, DingTalk, or Telegram and wants card buttons to approve tasks, populate `gate.owner_ids` with the operator's channel actor IDs.
+- For DingTalk owner DM notifications, set `gate.owner_dm_thread_id` to `dm:<openDingTalkId>` (not a group `cid_*`; `xtwin doctor` warns on mismatches).
+- Set `router.drop_unmatched_dm_events: true` when you want unaddressed DMs that do not match an agent route or owner workflow command to be ignored cleanly.

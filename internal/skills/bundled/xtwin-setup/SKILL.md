@@ -27,8 +27,7 @@ Before asking any configuration questions, run a single read-only probe in the r
 
 ```bash
 OS="$(uname -s)"
-REPO_HAS_ACP=false; [ -d internal/adapters/acp ] && REPO_HAS_ACP=true
-which go make xtwin ollama claude codex gemini omp pi multica orca dws lark-cli 2>/dev/null || true
+which go make xtwin ollama claude codex gemini omp pi multica orca dws lark-cli docker 2>/dev/null || true
 ls -1 ~/Library/LaunchAgents/io.xtwin.*.plist ~/.config/systemd/user/io.xtwin.*.service 2>/dev/null || true
 lsof -iTCP:8080 -sTCP:LISTEN 2>/dev/null || ss -tlnp 2>/dev/null | grep ':8080 ' || true
 env | awk -F= '/^(OPENAI|DEEPSEEK|ANTHROPIC|GEMINI|TELEGRAM|FEISHU|DINGTALK|GITHUB|GITLAB|XTWIN).*=/ {print $1}'
@@ -48,9 +47,10 @@ Ask one compact round of questions tailored to the user's goal and Step 1 findin
 | :--- | :--- | :--- |
 | **Workspace path** | Default outside repo (e.g. `~/my-twin`); confirm whether creating new or updating existing | Default outside repo (e.g. `~/xtwin-team`); confirm new vs incremental update |
 | **Preset** | `solo` (`AUTO` gate, direct chat, lightweight) | `team` (general agents) or `rd-team` (with Forge/tracker/scheduler layout; default `ALL_MANUAL`) |
-| **Executor** | Recommend built-in zero-CLI `openai` (OpenAI / DeepSeek / Ollama / vLLM / LiteLLM) or detected local `acp`/`cli`; offer `echo` only for dry smoke tests | Recommend detected local backend first (`acp` if repo supports it and `claude`/`codex`/`gemini` is installed, `pi` if `omp`/`pi` is installed, or `openai` / `cli`); keep `multica`/`orca` disabled unless installed or requested |
+| **Executor** | Recommend built-in zero-CLI `openai` (OpenAI / DeepSeek / Ollama / vLLM / LiteLLM) or detected local `acp`/`cli`; offer `echo` only for dry smoke tests | Recommend detected local backend first (`acp` if `claude`/`codex`/`gemini` is installed, `pi` if `omp`/`pi` is installed, or `openai` / `cli`); keep `multica`/`orca` disabled unless installed or requested |
 | **Channel** | Recommend zero-dependency **CLI + embedded Web Console**, or zero-CLI **Telegram Bot** (`TELEGRAM_BOT_TOKEN`); enable Feishu/DingTalk only if requested | Recommend starting with **embedded Web Console** (Phase 1 loop) first, then adding **one** target IM channel (Telegram, Feishu via `lark-cli`, or DingTalk via `dws`) |
-| **Governance** | Optional monthly `budget.monthly_limit_usd` | Confirm `gate.owner_ids` (required for channel approvals under `ALL_MANUAL`) and whether to enable repos/knowledge now or later |
+| **Deployment** | Local binary (`make build`), OS daemon (`service install`), or `docker compose` (SQLite) | Local SSOT + non-TCC snapshot (`workspace publish`), OS daemon, or `docker compose --profile postgres` (HA) |
+| **Governance** | Optional monthly `budget.monthly_limit_usd` | Confirm `gate.owner_ids` (required for channel approvals under `ALL_MANUAL`) and whether to split config via YAML `includes:` / enable repos or knowledge now or later |
 
 When selecting or troubleshooting specific subsystems, load only the relevant reference file:
 - Executor selection, YAML schemas, or missing `multica`/`orca`/`omp`/`pi` -> read [`references/executors.md`](references/executors.md)
@@ -121,4 +121,4 @@ Present a concise handover summary:
 1. Binary & workspace paths (`<target>/config.yaml`, `<target>/.env`).
 2. Active preset, executor/model, enabled channels, and safety gate (`mode`, `owner_ids`).
 3. Ready-to-run commands for daily use (`chat`, `serve --web`, `web login-url`, `doctor`, `usage summary`, `why`), plus any deferred optional adapters and how to enable them later.
-4. Recommend running `"$BIN" skill install` (if not already installed globally) so `xtwin-setup` and `xtwin-ops` are available across sessions for upgrades, service control, KB governance, and troubleshooting.
+4. Recommend running `"$BIN" skill install` (supports `--target agents,claude,pi,codex,cursor` or `--target all`) so `xtwin-setup`, `xtwin-ops`, and `xtwin-workflow` are available across sessions for upgrades, service control, KB governance, Forge/task workflows, and troubleshooting.

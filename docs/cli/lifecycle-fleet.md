@@ -206,24 +206,30 @@ xtwin service restart -w @rd
 
 ## `xtwin skill`
 
-Inspect and manage built-in XTwin agent skills (`xtwin-setup`, `xtwin-ops`) embedded in the `xtwin` binary.
+Inspect, install, and sync built-in XTwin agent skills (`xtwin-setup`, `xtwin-ops`, `xtwin-workflow`) embedded in the `xtwin` binary as well as workspace L1 skill packs.
 
 ### Subcommands & Flags
 
 - `xtwin skill list`: List built-in skills embedded in this binary.
 - `xtwin skill status [--target <t>] [--dir <d>] [--skill <names>]`: Check whether installed skills match the binary.
 - `xtwin skill install`: Install or update built-in skills.
-  - `--target string` (`"agents"`): Preset directory (`agents` `~/.agents/skills`, `claude` `~/.claude/skills`, `codex` `~/.codex/skills`, `cursor` `~/.cursor/skills`)
+  - `--target strings` (`"agents"`): Preset directory or comma-separated list (`agents` `~/.agents/skills`, `claude` `~/.claude/skills`, `pi` `~/.pi/agent/skills`, `codex` `~/.codex/skills`, `cursor` `~/.cursor/skills`, or `all`)
   - `--dir string`: Explicit target directory override (overrides `--target`)
   - `--skill strings`: Specific skill name(s) to install (defaults to all bundled skills)
   - `--dry-run`: Preview changes without writing files
   - `--force`: Overwrite matching or symlinked destination directories
 - `xtwin skill uninstall [--target <t>] [--dir <d>] [--skill <names>] [--dry-run]`: Remove installed built-in skills.
+- `xtwin skill sync`: Validate and atomically sync workspace L1 skill packs (`plugins/*/SKILL.md`) into local agent skill directories.
+  - `--target strings` (`"agents"`): Preset directories (`agents`, `claude`, `pi`, `codex`, `cursor`, or `all`)
+  - `--dir string`: Explicit target directory override (overrides `--target`)
+  - `--dry-run`: Preview file sync without writing
+  - `--verify`: Verify destination skill directories match workspace packs without writing
 
 ```bash
 xtwin skill list
-xtwin skill install --target agents
-xtwin skill status --target claude
+xtwin skill install --target agents,claude
+xtwin skill status --target pi
+xtwin skill sync -w @rd --verify
 ```
 
 ---

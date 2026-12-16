@@ -78,6 +78,11 @@ xtwin web token --reveal --workspace "$WS"
 xtwin hub serve                  # Starts read-only Hub on 127.0.0.1:8070
 xtwin hub login-url              # Mint 30s single-use Hub login ticket
 xtwin hub token                  # Inspect Hub token (pass --reveal for raw secret)
+
+# Manage background OS daemon for Hub Console (io.xtwin.hub)
+xtwin hub service install --load # Install & start Hub launchd/systemd unit (--addr, --allow-non-loopback, --dry-run, --os)
+xtwin hub service status         # Inspect Hub daemon PID and state
+xtwin hub service restart        # Cleanly restart Hub daemon (also: start, stop, uninstall)
 ```
 
 ### Remote Control via `--server-url`

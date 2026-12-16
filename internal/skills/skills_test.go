@@ -1,6 +1,8 @@
 package skills
 
 import (
+	"bytes"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,6 +33,9 @@ func TestListIncludesSetupAndOps(t *testing.T) {
 	}
 	if !slices.Contains(names, "xtwin-ops") {
 		t.Errorf("expected xtwin-ops in bundled list, got %v", names)
+	}
+	if !slices.Contains(names, "xtwin-workflow") {
+		t.Errorf("expected xtwin-workflow in bundled list, got %v", names)
 	}
 }
 
@@ -123,8 +128,8 @@ func TestInstallStatusUpdateAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run Install failed: %v", err)
 	}
-	if len(dryRep.Items) != 2 {
-		t.Fatalf("expected 2 items in dry-run, got %d", len(dryRep.Items))
+	if len(dryRep.Items) != 3 {
+		t.Fatalf("expected 3 items in dry-run, got %d", len(dryRep.Items))
 	}
 	if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
 		t.Fatalf("expected target dir not created during dry-run, got err=%v", statErr)
@@ -307,5 +312,85 @@ func TestValidateSkillFrontmatterAndSyncWorkspacePacks(t *testing.T) {
 	verDrift, err := SyncWorkspacePacks(PackSyncOptions{PluginsDir: pluginsDir, CustomDir: targetDir, VerifyOnly: true})
 	if err != nil || verDrift.OK || verDrift.DriftCount == 0 {
 		t.Fatalf("expected drift detected in verify mode, got %+v err=%v", verDrift, err)
+	}
+}
+
+func TestBundledSkillsMatchRepoDotAgentsSkills(t *testing.T) {
+	dotAgentsRoot := filepath.Join("..", "..", ".agents", "skills")
+	entries, err := os.ReadDir(dotAgentsRoot)
+	if err != nil {
+		t.Fatalf("failed reading %s: %v", dotAgentsRoot, err)
+	}
+
+	diskFiles := make(map[string][]byte)
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		skillEntry := filepath.Join(dotAgentsRoot, ent.Name())
+		resolved, resErr := filepath.EvalSymlinks(skillEntry)
+		if resErr != nil {
+			t.Fatalf("failed resolving %s: %v", skillEntry, resErr)
+		}
+		info, statErr := os.Stat(resolved)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		walkErr := filepath.WalkDir(resolved, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, relErr := filepath.Rel(resolved, p)
+			if relErr != nil {
+				return relErr
+			}
+			data, readErr := os.ReadFile(p) // #nosec G304 -- test reads repo skill files
+			if readErr != nil {
+				return readErr
+			}
+			diskFiles[ent.Name()+"/"+filepath.ToSlash(rel)] = data
+			return nil
+		})
+		if walkErr != nil {
+			t.Fatalf("walking %s failed: %v", resolved, walkErr)
+		}
+	}
+
+	embeddedFiles := make(map[string][]byte)
+	if walkErr := fs.WalkDir(bundledFS, bundledRootDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel := strings.TrimPrefix(p, bundledRootDir+"/")
+		data, readErr := fs.ReadFile(bundledFS, p)
+		if readErr != nil {
+			return readErr
+		}
+		embeddedFiles[rel] = data
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("walking bundledFS failed: %v", walkErr)
+	}
+
+	for rel, want := range embeddedFiles {
+		got, ok := diskFiles[rel]
+		if !ok {
+			t.Errorf("bundled skill file %q missing from %s", rel, dotAgentsRoot)
+			continue
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("bundled skill file %q differs from %s", rel, dotAgentsRoot)
+		}
+	}
+	for rel := range diskFiles {
+		if _, ok := embeddedFiles[rel]; !ok {
+			t.Errorf("repo skill file %q in %s missing from internal/skills/bundled", rel, dotAgentsRoot)
+		}
 	}
 }
