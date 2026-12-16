@@ -1000,3 +1000,81 @@ func TestMulticaFingerprintCacheStaleDoneAndNotFoundVsTransientError(t *testing.
 		t.Fatalf("expected cached fingerprint skip on tick 2, got recs=%+v commentCalls=%+v", recs2, commentCalls)
 	}
 }
+
+func TestMulticaCreateDraftTicketAndHandoffFallback(t *testing.T) {
+	ctx := context.Background()
+	var calls [][]string
+
+	ex := New(config.MulticaExecutorConfig{
+		CLIBin:        "multica",
+		WorkspaceID:   "ws-1",
+		WorkspaceSlug: "acme",
+		ProjectID:     "project-default",
+	})
+	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		calls = append(calls, append([]string(nil), args...))
+		if len(args) >= 2 && args[0] == "agent" && args[1] == "list" {
+			return testAgentListJSON(), "", nil
+		}
+		if len(args) >= 2 && args[0] == "project" && args[1] == "list" {
+			return `{"projects":[{"id":"11111111-1111-4111-8111-111111111111","title":"Demo Project"}]}`, "", nil
+		}
+		if len(args) >= 2 && args[0] == "issue" && args[1] == "create" {
+			return `{"id":"99999999-9999-4999-8999-999999999999","identifier":"ACME-99"}`, "", nil
+		}
+		return `{"ok":true}`, "", nil
+	}
+
+	var _ sdk.DraftTicketOrchestrator = ex
+	draftRes, err := ex.CreateDraftTicket(ctx, sdk.DraftTicketRequest{
+		AgentName:        "triage",
+		Title:            "[Feature] Add coupon batch export",
+		UntrustedContent: "Please add CSV export for coupons",
+		RenderedPrompt:   "Please add CSV export for coupons",
+		Metadata: map[string]string{
+			sdk.MetaKeyOrchestratorTargetPrefix + "project": "Demo Project",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraftTicket failed: %v", err)
+	}
+	if draftRes.ExternalID != "ACME-99" || draftRes.Status != statusBacklog ||
+		!strings.Contains(draftRes.URL, "/acme/issues/99999999-9999-4999-8999-999999999999") {
+		t.Fatalf("unexpected DraftTicketResult: %+v", draftRes)
+	}
+	var createArgs []string
+	for _, c := range calls {
+		if len(c) >= 2 && c[0] == "issue" && c[1] == "create" {
+			createArgs = c
+			break
+		}
+	}
+	joinedCreate := strings.Join(createArgs, " ")
+	if strings.Contains(joinedCreate, "--assignee-id") {
+		t.Fatalf("CreateDraftTicket must not pass --assignee-id, got: %s", joinedCreate)
+	}
+	if !strings.Contains(joinedCreate, "--status backlog") || !strings.Contains(joinedCreate, "--project 11111111-1111-4111-8111-111111111111") {
+		t.Fatalf("expected --status backlog and resolved project in create args, got: %s", joinedCreate)
+	}
+
+	// Verify HandoffTask falls back to orchestrator_target.agent when ToAgent differs from directory name.
+	calls = nil
+	hRes, err := ex.HandoffTask(ctx, sdk.HandoffRequest{
+		TaskID:     "T-99",
+		ExternalID: "ACME-99",
+		FromAgent:  "triage",
+		ToAgent:    "dev-alias-not-in-dir",
+		Role:       "implement",
+		Summary:    "Owner approved feature ticket",
+		Wake:       true,
+		Metadata: map[string]string{
+			sdk.MetaKeyOrchestratorTargetPrefix + "agent": "coder-bot",
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandoffTask with orchestrator_target fallback failed: %v", err)
+	}
+	if hRes.ToAgent != "dev-alias-not-in-dir" || hRes.Metadata["assignee_id"] != testCoderUUID {
+		t.Fatalf("unexpected HandoffResult with fallback: %+v", hRes)
+	}
+}

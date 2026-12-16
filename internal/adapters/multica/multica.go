@@ -34,6 +34,7 @@ const (
 	cmdComment            = "comment"
 	cmdStatus             = "status"
 	statusTodo            = "todo"
+	statusBacklog         = "backlog"
 	statusInReview        = "in_review"
 	statusDone            = "done"
 	statusCompleted       = "completed"
@@ -65,6 +66,7 @@ var (
 	_ sdk.Executor                 = (*Executor)(nil)
 	_ sdk.CapabilityExecutor       = (*Executor)(nil)
 	_ sdk.SessionOrchestrator      = (*Executor)(nil)
+	_ sdk.DraftTicketOrchestrator  = (*Executor)(nil)
 	_ sdk.WatchableTracker         = (*Executor)(nil)
 	_ sdk.TargetedWatchableTracker = (*Executor)(nil)
 )
@@ -186,21 +188,9 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 			Wrap(err)
 	}
 
-	var parsed map[string]any
-	if jErr := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &parsed); jErr != nil {
-		return sdk.DispatchResult{}, errcode.ErrExecutorFailed.WithMsg("failed parsing multica JSON output").Wrap(jErr)
-	}
-	if inner, ok := parsed["issue"].(map[string]any); ok {
-		parsed = inner
-	}
-	issueID := mapString(parsed, "id")
-	identifier := mapString(parsed, "identifier")
-	if identifier == "" {
-		identifier = issueID
-	}
-	issueURL := mapString(parsed, "url", "issue_url")
-	if issueURL == "" && e.cfg.WorkspaceSlug != "" && issueID != "" {
-		issueURL = fmt.Sprintf("https://multica.ai/%s/issues/%s", e.cfg.WorkspaceSlug, issueID)
+	issueID, identifier, issueURL, parseErr := e.parseCreatedIssueOutput(stdout)
+	if parseErr != nil {
+		return sdk.DispatchResult{}, parseErr
 	}
 
 	meta := map[string]string{
@@ -227,6 +217,110 @@ func (e *Executor) Execute(ctx context.Context, req sdk.DispatchRequest) (sdk.Di
 		Metadata:     meta,
 		DurationMS:   time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// CreateDraftTicket creates an unassigned Multica issue (default status `backlog`) without
+// waking an agent yet, returning the created issue identifier and URL for later handoff.
+func (e *Executor) CreateDraftTicket(ctx context.Context, req sdk.DraftTicketRequest) (sdk.DraftTicketResult, error) {
+	start := time.Now()
+	projectRef, _, _ := resolveOrchestratorTarget(sdk.DispatchRequest{
+		AgentName: req.AgentName,
+		Metadata:  req.Metadata,
+	}, e.cfg.ProjectID)
+	projectID := ""
+	if projectRef != "" {
+		resolvedProj, projErr := e.ResolveProjectID(ctx, projectRef)
+		if projErr != nil {
+			return sdk.DraftTicketResult{}, projErr
+		}
+		projectID = resolvedProj
+	}
+
+	title := strings.TrimSpace(firstNonEmpty(req.Title, req.Metadata["title"]))
+	if title == "" {
+		title = fmt.Sprintf("[%s] %s", firstNonEmpty(req.AgentName, "draft"), TruncateTitle(req.UntrustedContent, 72))
+	}
+	status := strings.TrimSpace(req.Status)
+	if !isValidMulticaStatus(status) {
+		status = statusBacklog
+	}
+	body := req.RenderedPrompt
+	if strings.TrimSpace(body) == "" {
+		body = req.UntrustedContent
+	}
+
+	tmpPath, tmpErr := writeTempMarkdown("xtwin-multica-draft-*.md", body)
+	if tmpErr != nil {
+		return sdk.DraftTicketResult{}, tmpErr
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	args := []string{
+		cmdIssue, "create",
+		"--title", title,
+		"--description-file", tmpPath,
+		flagAllowExternalFile,
+		"--status", status,
+	}
+	if projectID != "" {
+		args = append(args, "--project", projectID)
+	}
+	args = e.appendScopeFlags(args)
+	args = append(args, flagOutput, outputJSON)
+
+	stdout, stderr, err := e.runCLI(ctx, args)
+	if err != nil {
+		detail := cliErrorDetail(stdout, stderr, err)
+		return sdk.DraftTicketResult{}, errcode.ErrExecutorFailed.
+			WithMsg(fmt.Sprintf("multica draft issue create failed: %s", detail)).
+			WithHint("verify multica daemon is running and executors.multica workspace_id/profile are valid").
+			Wrap(err)
+	}
+
+	issueID, identifier, issueURL, parseErr := e.parseCreatedIssueOutput(stdout)
+	if parseErr != nil {
+		return sdk.DraftTicketResult{}, parseErr
+	}
+
+	meta := map[string]string{
+		"issue_id":   issueID,
+		"identifier": identifier,
+	}
+	if projectID != "" {
+		meta["project_id"] = projectID
+	}
+	if issueURL != "" {
+		meta["issue_url"] = issueURL
+	}
+
+	return sdk.DraftTicketResult{
+		Executor:   e.Name(),
+		ExternalID: identifier,
+		URL:        issueURL,
+		Status:     status,
+		Metadata:   meta,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (e *Executor) parseCreatedIssueOutput(stdout string) (issueID, identifier, issueURL string, err error) {
+	var parsed map[string]any
+	if jErr := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &parsed); jErr != nil {
+		return "", "", "", errcode.ErrExecutorFailed.WithMsg("failed parsing multica JSON output").Wrap(jErr)
+	}
+	if inner, ok := parsed["issue"].(map[string]any); ok {
+		parsed = inner
+	}
+	issueID = mapString(parsed, "id")
+	identifier = mapString(parsed, "identifier")
+	if identifier == "" {
+		identifier = issueID
+	}
+	issueURL = mapString(parsed, "url", "issue_url")
+	if issueURL == "" && e.cfg.WorkspaceSlug != "" && issueID != "" {
+		issueURL = fmt.Sprintf("https://multica.ai/%s/issues/%s", e.cfg.WorkspaceSlug, issueID)
+	}
+	return issueID, identifier, issueURL, nil
 }
 
 // AppendFollowup posts fenced follow-up context as a Multica issue comment via
@@ -323,7 +417,19 @@ func (e *Executor) HandoffTask(ctx context.Context, req sdk.HandoffRequest) (sdk
 
 	targetUUID, dirErr := e.ResolveAgentID(ctx, toAgent)
 	if dirErr != nil {
-		return sdk.HandoffResult{}, dirErr
+		_, fallbackRef, _ := resolveOrchestratorTarget(sdk.DispatchRequest{
+			AgentName: toAgent,
+			Metadata:  req.Metadata,
+		}, e.cfg.ProjectID)
+		if fallbackRef != "" && !strings.EqualFold(fallbackRef, toAgent) {
+			if resolvedID, fbErr := e.ResolveAgentID(ctx, fallbackRef); fbErr == nil {
+				targetUUID = resolvedID
+				dirErr = nil
+			}
+		}
+		if dirErr != nil {
+			return sdk.HandoffResult{}, dirErr
+		}
 	}
 
 	assignArgs := []string{cmdIssue, "assign", extID, "--to-id", targetUUID}
