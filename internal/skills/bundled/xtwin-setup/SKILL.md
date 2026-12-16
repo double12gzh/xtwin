@@ -1,11 +1,6 @@
 ---
 name: xtwin-setup
-description: >-
-  Guided end-to-end setup for XTwin (`xtwin`): build or locate the binary,
-  probe installed CLIs and existing workspaces, configure a new or existing
-  `solo`, `team`, or `rd-team` workspace, resolve missing optional tools
-  (`multica`, `orca`, `omp`, `pi`, `dws`, `lark-cli`), keep multi-workspace
-  deployments isolated, and verify readiness with `xtwin doctor` and live smoke checks.
+description: Use when setting up XTwin (`xtwin`) from scratch, configuring a `solo`, `team`, or `rd-team` workspace, resolving optional CLI adapters (`multica`, `orca`, `omp`, `pi`, `dws`, `lark-cli`), isolating multi-workspace hosts, or running `xtwin doctor` readiness checks.
 ---
 
 # XTwin Interactive Setup Guide

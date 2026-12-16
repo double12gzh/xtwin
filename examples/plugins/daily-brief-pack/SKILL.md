@@ -1,3 +1,8 @@
+---
+name: daily-brief-pack
+description: Structured executive briefing format for the daily-brief-pack L1 plugin. Use when generating daily summaries or concise priority briefings.
+---
+
 # Structured Briefing Skill
 
 When producing a summary or briefing:

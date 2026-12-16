@@ -1,13 +1,6 @@
 ---
 name: xtwin-workflow
-description: >-
-  Workflow and automation execution guide for XTwin (`xtwin`): operate Git Forge
-  PRs/issues/diffs (`forge`), manage SQLite tasks/reviews/resource slots
-  (`task`), create/decide structured approvals (`approval`), drive mutable
-  channel status cards and multi-group broadcasts (`channel`), schedule/execute
-  frozen-payload one-shot actions (`job`), synchronize declarative manifests to
-  external orchestrators (`sync`), run confined remote-node operations (`node`),
-  and invoke/serve MCP tools (`mcp`).
+description: Use when executing R&D, channel, or cross-node workflows via XTwin (`xtwin`), including Git Forge PRs/issues/diffs (`forge`), local tasks/reviews/slots (`task`), approvals (`approval`), channel cards/broadcasts (`channel`), one-shot jobs (`job`), orchestrator sync (`sync`), remote nodes (`node`), or MCP tools (`mcp`).
 ---
 
 # XTwin Workflow & Automation Execution Guide

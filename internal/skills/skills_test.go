@@ -394,3 +394,84 @@ func TestBundledSkillsMatchRepoDotAgentsSkills(t *testing.T) {
 		}
 	}
 }
+
+func TestAllRepoSkillMDHaveStandardFrontmatter(t *testing.T) {
+	checked := 0
+	if err := fs.WalkDir(bundledFS, bundledRootDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || d.IsDir() || d.Name() != skillEntryFile {
+			return wErr
+		}
+		data, readErr := fs.ReadFile(bundledFS, p)
+		if readErr != nil {
+			return readErr
+		}
+		assertStandardSkillFrontmatter(t, p, filepath.Base(filepath.Dir(p)), data)
+		checked++
+		return nil
+	}); err != nil {
+		t.Fatalf("walking bundledFS failed: %v", err)
+	}
+
+	examplesRoot := filepath.Join("..", "..", "examples", "plugins")
+	if err := filepath.WalkDir(examplesRoot, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || d.IsDir() || d.Name() != skillEntryFile {
+			return wErr
+		}
+		data, readErr := os.ReadFile(p) // #nosec G304 -- test reads repo example skill files
+		if readErr != nil {
+			return readErr
+		}
+		assertStandardSkillFrontmatter(t, p, filepath.Base(filepath.Dir(p)), data)
+		checked++
+		return nil
+	}); err != nil {
+		t.Fatalf("walking %s failed: %v", examplesRoot, err)
+	}
+
+	if checked < 4 {
+		t.Fatalf("expected at least 4 SKILL.md files checked, got %d", checked)
+	}
+}
+
+func assertStandardSkillFrontmatter(t *testing.T, label, expectedName string, data []byte) {
+	t.Helper()
+	fm, err := ValidateSkillFrontmatter(data)
+	if err != nil {
+		t.Fatalf("%s failed ValidateSkillFrontmatter: %v", label, err)
+	}
+	if fm.Name != expectedName {
+		t.Errorf("%s frontmatter name = %q, want %q", label, fm.Name, expectedName)
+	}
+	if len(fm.Description) > 1024 {
+		t.Errorf("%s description length = %d, want <= 1024", label, len(fm.Description))
+	}
+
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	rest := strings.TrimPrefix(normalized, "---\n")
+	endIdx := strings.Index(rest, "\n---\n")
+	if endIdx < 0 {
+		t.Fatalf("%s missing closing frontmatter delimiter", label)
+	}
+	headerLines := strings.Split(rest[:endIdx], "\n")
+	var hasNameLine, hasSingleDescLine bool
+	for _, line := range headerLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "name: "+expectedName {
+			hasNameLine = true
+		}
+		if strings.HasPrefix(trimmed, "description:") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "description:"))
+			if val == "" || val == ">" || val == ">-" || val == "|" || val == "|-" {
+				t.Errorf("%s description must be single-line YAML string, got %q", label, trimmed)
+			} else {
+				hasSingleDescLine = true
+			}
+		}
+	}
+	if !hasNameLine {
+		t.Errorf("%s missing single-line 'name: %s' in frontmatter", label, expectedName)
+	}
+	if !hasSingleDescLine {
+		t.Errorf("%s missing single-line 'description:' in frontmatter", label)
+	}
+}

@@ -1,12 +1,6 @@
 ---
 name: xtwin-ops
-description: >-
-  Day-2 operations guide for XTwin (`xtwin`): upgrade SSOT workspaces and
-  non-TCC runtime snapshots, run cold recovery, upgrade the `xtwin` binary and
-  installed/workspace skills, manage launchd/systemd workspace and Hub daemons,
-  open the Web/Hub Console, sync and govern knowledge vaults/skill-drafts,
-  lock/verify plugins, audit model catalogs/costs, and diagnose or back up
-  SQLite state.
+description: Use when operating, upgrading, recovering, or troubleshooting an existing XTwin (`xtwin`) workspace or daemon, managing `launchd`/`systemd` or Hub services, accessing Web/Hub Consoles, governing knowledge vaults/plugins/skills, auditing model costs, or backing up SQLite state.
 ---
 
 # XTwin Day-2 Operations Guide

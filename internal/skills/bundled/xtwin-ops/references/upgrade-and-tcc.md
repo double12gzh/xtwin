@@ -26,20 +26,28 @@ Use this step-by-step sequence when upgrading the `xtwin` binary alongside a wor
 
 ### Step 1: Upgrade the `xtwin` Binary & Built-In Skills
 
-```bash
-# Option A: Build from source repo
-cd <xtwin-repo>
-git pull --ff-only origin main
-make fmt && make check
-install -m 0755 ./bin/xtwin "$(which xtwin || echo ~/.local/bin/xtwin)"
+#### Binary Install & No-Downgrade Policy
 
-# Option B: Or verify a downloaded release binary
-xtwin version
-
-# Sync built-in skills (xtwin-setup, xtwin-ops, xtwin-workflow) into local agent directories
-xtwin skill install --target agents   # or --target agents,claude,pi,codex,cursor / --target all
-xtwin skill status --target agents
-```
+- **Primary (GitHub Release prebuilt archive — zero Go toolchain required)**:
+  1. Query the latest release tag via `https://api.github.com/repos/double12gzh/xtwin/releases/latest`.
+  2. Download `xtwin_<ver>_<os>_<arch>.tar.gz` (`darwin`/`linux`, `amd64`/`arm64`) and `checksums.txt` from `https://github.com/double12gzh/xtwin/releases/download/<tag>/` into a temporary directory.
+  3. Verify SHA-256 against `checksums.txt` (`shasum -a 256` on macOS or `sha256sum` on Linux) before extracting.
+  4. Install to `~/.local/bin/xtwin` (`install -m 0755 xtwin ~/.local/bin/xtwin`), then run `xtwin version` and `xtwin skill install`.
+- **Fallback (source build)**:
+  ```bash
+  cd <xtwin-repo>
+  git pull --ff-only origin main
+  make fmt && make check
+  install -m 0755 ./bin/xtwin "$(which xtwin || echo ~/.local/bin/xtwin)"
+  ```
+- **No silent downgrade**: Before replacing an existing `xtwin`, check `which xtwin && xtwin version`. If the installed binary is a local `git describe` dev build whose base semver is `>=` the latest release, reuse it as-is and never overwrite/downgrade it with a release tarball.
+- **Post-upgrade alignment**:
+  ```bash
+  # Sync built-in skills (xtwin-setup, xtwin-ops, xtwin-workflow) into local agent directories
+  xtwin skill install --target agents   # or --target agents,claude,pi,codex,cursor / --target all
+  xtwin skill status --target agents
+  ```
+  If `which xtwin` changed, re-run `xtwin service install --workspace "$RUNTIME"` before restarting the target daemon, and check `xtwin service ps` so any other running workspaces are restarted onto the new binary.
 
 ### Step 2: Pull & Verify the SSOT Workspace Source
 
@@ -53,6 +61,8 @@ xtwin workspace verify --workspace "$SRC"
 # If the workspace defines declarative orchestrator sync manifests:
 xtwin sync verify-drift --workspace "$SRC"
 ```
+
+- **Template Key Diffing**: If `.env.example` or `config.local.yaml.example` changed in `<src>`, compare only key names against `<runtime>/.env` and `<runtime>/config.local.yaml` to surface new required keys—never overwrite existing local override files or print secret values.
 
 ### Step 3: Publish Runtime Snapshot & Sync Local Assets
 
@@ -144,6 +154,28 @@ Use `<runtime>/config.local.yaml` (`chmod 600`) for host-specific overrides such
 - `knowledge.lint.code_drift_severity: info` (when runbook `code_refs` point to remote hosts not mounted locally)
 
 > Note: When overriding a YAML list such as `knowledge.vaults` in `config.local.yaml`, specify the complete list item fields (`id`, `mode`, `root_path`, `drafts_dir`, `published_dir`) because YAML sequences are replaced as a whole rather than merged element-by-element.
+
+### Pause / Stop Without Deleting Data
+
+To temporarily pause a workspace daemon without deleting `.env`, `config.local.yaml`, `data/`, or vaults:
+
+```bash
+RUNTIME=~/.xtwin/xtwin-workspace-<name>
+
+# Unload and remove only the OS service unit
+xtwin service uninstall --workspace "$RUNTIME"
+# Check for any orphaned channel stream child processes started by this workspace before switching hosts
+```
+
+To resume later using existing local state:
+
+```bash
+xtwin service install --workspace "$RUNTIME"
+xtwin service start --workspace "$RUNTIME"
+xtwin service status --workspace "$RUNTIME"
+xtwin doctor --workspace "$RUNTIME"
+xtwin web login-url --workspace "$RUNTIME"
+```
 
 ---
 
