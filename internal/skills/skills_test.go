@@ -66,6 +66,55 @@ func TestResolveTargetDir(t *testing.T) {
 	}
 }
 
+func TestResolveTargetDirs(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDefault, err := ResolveTargetDirs(nil, "")
+	if err != nil {
+		t.Fatalf("ResolveTargetDirs(nil) failed: %v", err)
+	}
+	wantDefault := []string{filepath.Join(home, ".agents", "skills")}
+	if !slices.Equal(gotDefault, wantDefault) {
+		t.Fatalf("ResolveTargetDirs(nil) = %v, want %v", gotDefault, wantDefault)
+	}
+
+	gotMulti, err := ResolveTargetDirs([]string{"agents,claude", "agents", "pi"}, "")
+	if err != nil {
+		t.Fatalf("ResolveTargetDirs(multi) failed: %v", err)
+	}
+	wantMulti := []string{
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+		filepath.Join(home, ".pi", "agent", "skills"),
+	}
+	if !slices.Equal(gotMulti, wantMulti) {
+		t.Fatalf("ResolveTargetDirs(multi) = %v, want %v", gotMulti, wantMulti)
+	}
+
+	gotAll, err := ResolveTargetDirs([]string{"all"}, "")
+	if err != nil {
+		t.Fatalf("ResolveTargetDirs(all) failed: %v", err)
+	}
+	if len(gotAll) != len(AllTargetNames) {
+		t.Fatalf("ResolveTargetDirs(all) len = %d, want %d (%v)", len(gotAll), len(AllTargetNames), gotAll)
+	}
+
+	gotCustom, err := ResolveTargetDirs([]string{"all"}, "~/custom-override")
+	if err != nil {
+		t.Fatalf("ResolveTargetDirs(custom) failed: %v", err)
+	}
+	wantCustom := []string{filepath.Join(home, "custom-override")}
+	if !slices.Equal(gotCustom, wantCustom) {
+		t.Fatalf("ResolveTargetDirs(custom) = %v, want %v", gotCustom, wantCustom)
+	}
+
+	if _, err := ResolveTargetDirs([]string{"agents,bad-target"}, ""); err == nil {
+		t.Fatal("expected error when any target in list is unknown")
+	}
+}
+
 func TestInstallStatusUpdateAndUninstall(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "skills")
 

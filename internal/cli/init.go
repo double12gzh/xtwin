@@ -63,6 +63,7 @@ func (a *app) newInitCmd() *cobra.Command {
 				"next_steps": []string{
 					fmt.Sprintf("xtwin doctor --workspace %s", absDir),
 					fmt.Sprintf("xtwin chat --workspace %s \"Hello XTwin!\"", absDir),
+					"xtwin skill install",
 				},
 			})
 		},

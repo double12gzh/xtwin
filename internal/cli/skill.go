@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -11,10 +12,12 @@ import (
 	"github.com/double12gzh/xtwin/pkg/response"
 )
 
+const skillTargetFlagUsage = "Preset target directory: agents (~/.agents/skills), claude (~/.claude/skills), pi (~/.pi/agent/skills), codex (~/.codex/skills), cursor (~/.cursor/skills), or all"
+
 func (a *app) newSkillCmd() *cobra.Command {
 	skillCmd := &cobra.Command{
 		Use:   "skill",
-		Short: "Inspect and install built-in XTwin agent skills (xtwin-setup, xtwin-ops)",
+		Short: "Inspect, install, and sync built-in XTwin agent skills and workspace L1 skill packs",
 	}
 
 	listCmd := &cobra.Command{
@@ -33,98 +36,96 @@ func (a *app) newSkillCmd() *cobra.Command {
 	}
 
 	var (
-		installTarget string
-		installDir    string
-		installNames  []string
-		installForce  bool
-		installDryRun bool
+		installTargets []string
+		installDir     string
+		installNames   []string
+		installForce   bool
+		installDryRun  bool
 	)
 	installCmd := &cobra.Command{
 		Use:   "install",
-		Short: "Install or update built-in XTwin skills into an agent skills directory",
+		Short: "Install or update built-in XTwin skills into one or more agent skills directories",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			targetDir, err := skills.ResolveTargetDir(installTarget, installDir)
+			targetDirs, err := skills.ResolveTargetDirs(installTargets, installDir)
 			if err != nil {
 				return err
 			}
-			rep, err := skills.Install(skills.InstallOptions{
-				TargetDir: targetDir,
-				Names:     installNames,
-				DryRun:    installDryRun,
-				Force:     installForce,
-			})
-			if err != nil {
-				return err
+			var items []skills.SkillInstallItem
+			for _, targetDir := range targetDirs {
+				rep, instErr := skills.Install(skills.InstallOptions{
+					TargetDir: targetDir,
+					Names:     installNames,
+					DryRun:    installDryRun,
+					Force:     installForce,
+				})
+				if instErr != nil {
+					return instErr
+				}
+				items = append(items, rep.Items...)
 			}
-			return response.OK(cmd.Context(), map[string]any{
-				"target_dir": rep.TargetDir,
-				"dry_run":    rep.DryRun,
-				"count":      len(rep.Items),
-				"items":      rep.Items,
-			})
+			return response.OK(cmd.Context(), buildMultiTargetSkillPayload(targetDirs, items, &installDryRun))
 		},
 	}
-	installCmd.Flags().StringVar(&installTarget, "target", skills.DefaultTarget, "Preset target directory: agents (~/.agents/skills), claude (~/.claude/skills), pi (~/.pi/agent/skills), codex (~/.codex/skills), cursor (~/.cursor/skills)")
+	installCmd.Flags().StringSliceVar(&installTargets, "target", []string{skills.DefaultTarget}, skillTargetFlagUsage)
 	installCmd.Flags().StringVar(&installDir, "dir", "", "Explicit target directory override (overrides --target)")
 	installCmd.Flags().StringSliceVar(&installNames, "skill", nil, "Specific skill name(s) to install (defaults to all bundled skills)")
 	installCmd.Flags().BoolVar(&installForce, "force", false, "Overwrite matching or symlinked destination directories")
 	installCmd.Flags().BoolVar(&installDryRun, "dry-run", false, "Preview changes without writing files")
 
 	var (
-		statusTarget string
-		statusDir    string
-		statusNames  []string
+		statusTargets []string
+		statusDir     string
+		statusNames   []string
 	)
 	statusCmd := &cobra.Command{
 		Use:   "status",
 		Short: "Check whether installed skills match the built-in skills in this binary",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			targetDir, err := skills.ResolveTargetDir(statusTarget, statusDir)
+			targetDirs, err := skills.ResolveTargetDirs(statusTargets, statusDir)
 			if err != nil {
 				return err
 			}
-			rep, err := skills.Status(targetDir, statusNames)
-			if err != nil {
-				return err
+			var items []skills.SkillStatusItem
+			for _, targetDir := range targetDirs {
+				rep, stErr := skills.Status(targetDir, statusNames)
+				if stErr != nil {
+					return stErr
+				}
+				items = append(items, rep.Items...)
 			}
-			return response.OK(cmd.Context(), map[string]any{
-				"target_dir": rep.TargetDir,
-				"count":      len(rep.Items),
-				"items":      rep.Items,
-			})
+			return response.OK(cmd.Context(), buildMultiTargetSkillPayload(targetDirs, items, nil))
 		},
 	}
-	statusCmd.Flags().StringVar(&statusTarget, "target", skills.DefaultTarget, "Preset target directory: agents, claude, pi, codex, cursor")
+	statusCmd.Flags().StringSliceVar(&statusTargets, "target", []string{skills.DefaultTarget}, skillTargetFlagUsage)
 	statusCmd.Flags().StringVar(&statusDir, "dir", "", "Explicit target directory override (overrides --target)")
 	statusCmd.Flags().StringSliceVar(&statusNames, "skill", nil, "Specific skill name(s) to check (defaults to all bundled skills)")
 
 	var (
-		uninstallTarget string
-		uninstallDir    string
-		uninstallNames  []string
-		uninstallDryRun bool
+		uninstallTargets []string
+		uninstallDir     string
+		uninstallNames   []string
+		uninstallDryRun  bool
 	)
 	uninstallCmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Remove installed built-in XTwin skills from an agent skills directory",
+		Short: "Remove installed built-in XTwin skills from one or more agent skills directories",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			targetDir, err := skills.ResolveTargetDir(uninstallTarget, uninstallDir)
+			targetDirs, err := skills.ResolveTargetDirs(uninstallTargets, uninstallDir)
 			if err != nil {
 				return err
 			}
-			rep, err := skills.Uninstall(targetDir, uninstallNames, uninstallDryRun)
-			if err != nil {
-				return err
+			var items []skills.SkillUninstallItem
+			for _, targetDir := range targetDirs {
+				rep, unErr := skills.Uninstall(targetDir, uninstallNames, uninstallDryRun)
+				if unErr != nil {
+					return unErr
+				}
+				items = append(items, rep.Items...)
 			}
-			return response.OK(cmd.Context(), map[string]any{
-				"target_dir": rep.TargetDir,
-				"dry_run":    rep.DryRun,
-				"count":      len(rep.Items),
-				"items":      rep.Items,
-			})
+			return response.OK(cmd.Context(), buildMultiTargetSkillPayload(targetDirs, items, &uninstallDryRun))
 		},
 	}
-	uninstallCmd.Flags().StringVar(&uninstallTarget, "target", skills.DefaultTarget, "Preset target directory: agents, claude, pi, codex, cursor")
+	uninstallCmd.Flags().StringSliceVar(&uninstallTargets, "target", []string{skills.DefaultTarget}, skillTargetFlagUsage)
 	uninstallCmd.Flags().StringVar(&uninstallDir, "dir", "", "Explicit target directory override (overrides --target)")
 	uninstallCmd.Flags().StringSliceVar(&uninstallNames, "skill", nil, "Specific skill name(s) to uninstall (defaults to all bundled skills)")
 	uninstallCmd.Flags().BoolVar(&uninstallDryRun, "dry-run", false, "Preview removals without deleting directories")
@@ -177,11 +178,26 @@ func (a *app) newSkillCmd() *cobra.Command {
 			return response.OK(cmd.Context(), toPayload(rep))
 		},
 	}
-	syncCmd.Flags().StringSliceVar(&syncTargets, "target", []string{skills.DefaultTarget}, "Preset target directories: agents, claude, pi, codex, cursor")
+	syncCmd.Flags().StringSliceVar(&syncTargets, "target", []string{skills.DefaultTarget}, skillTargetFlagUsage)
 	syncCmd.Flags().StringVar(&syncDir, "dir", "", "Explicit target directory override (overrides --target)")
 	syncCmd.Flags().BoolVar(&syncDryRun, "dry-run", false, "Preview file sync without writing")
 	syncCmd.Flags().BoolVar(&syncVerify, "verify", false, "Verify destination skill directories match workspace packs without writing")
 
 	skillCmd.AddCommand(listCmd, installCmd, statusCmd, uninstallCmd, syncCmd)
 	return skillCmd
+}
+
+func buildMultiTargetSkillPayload[T any](targetDirs []string, items []T, dryRun *bool) map[string]any {
+	payload := map[string]any{
+		"target_dir": strings.Join(targetDirs, ", "),
+		"count":      len(items),
+		"items":      items,
+	}
+	if len(targetDirs) > 1 {
+		payload["targets"] = targetDirs
+	}
+	if dryRun != nil {
+		payload["dry_run"] = *dryRun
+	}
+	return payload
 }

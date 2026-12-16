@@ -127,43 +127,7 @@ func SyncWorkspacePacks(opts PackSyncOptions) (*PackSyncReport, error) {
 }
 
 func resolvePackSyncTargets(targets []string, customDir string) ([]string, error) {
-	if raw := strings.TrimSpace(customDir); raw != "" {
-		dir, err := ResolveTargetDir("", raw)
-		if err != nil {
-			return nil, err
-		}
-		return []string{dir}, nil
-	}
-	if len(targets) == 0 {
-		targets = []string{DefaultTarget}
-	}
-	seen := make(map[string]struct{}, len(targets))
-	out := make([]string, 0, len(targets))
-	for _, raw := range targets {
-		for _, part := range strings.Split(raw, ",") {
-			name := strings.TrimSpace(part)
-			if name == "" {
-				continue
-			}
-			dir, err := ResolveTargetDir(name, "")
-			if err != nil {
-				return nil, err
-			}
-			if _, dup := seen[dir]; dup {
-				continue
-			}
-			seen[dir] = struct{}{}
-			out = append(out, dir)
-		}
-	}
-	if len(out) == 0 {
-		dir, err := ResolveTargetDir(DefaultTarget, "")
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, dir)
-	}
-	return out, nil
+	return ResolveTargetDirs(targets, customDir)
 }
 
 func loadWorkspaceSkillPacks(pluginsDir string) ([]workspacePack, []string, error) {

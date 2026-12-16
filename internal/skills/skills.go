@@ -27,6 +27,8 @@ const (
 
 	// DefaultTarget is the cross-agent global skill directory target ("agents" -> ~/.agents/skills).
 	DefaultTarget = "agents"
+	// TargetAll expands to every supported preset agent skill directory target.
+	TargetAll = "all"
 
 	statusUpToDate  = "up_to_date"
 	statusOutdated  = "outdated"
@@ -153,6 +155,9 @@ func ValidateSkillFrontmatter(data []byte) (SkillFrontmatter, error) {
 	return fm, nil
 }
 
+// AllTargetNames lists all supported preset skill directory target names in canonical order.
+var AllTargetNames = []string{DefaultTarget, "claude", "pi", "codex", "cursor"}
+
 // ResolveTargetDir resolves either an explicit directory path (with ~/ expansion) or a named client target
 // ("agents", "claude", "pi", "codex", "cursor"). Defaults to ~/.agents/skills when both are empty.
 func ResolveTargetDir(target, customDir string) (string, error) {
@@ -177,6 +182,63 @@ func ResolveTargetDir(target, customDir string) (string, error) {
 	default:
 		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unknown skill target %q (supported: agents, claude, pi, codex, cursor)", target))
 	}
+}
+
+// ResolveTargetDirs resolves one or more target presets (supporting comma-separated values and "all")
+// or an explicit custom directory override, deduplicating resolved paths while preserving order.
+func ResolveTargetDirs(targets []string, customDir string) ([]string, error) {
+	if raw := strings.TrimSpace(customDir); raw != "" {
+		dir, err := ResolveTargetDir("", raw)
+		if err != nil {
+			return nil, err
+		}
+		return []string{dir}, nil
+	}
+	if len(targets) == 0 {
+		targets = []string{DefaultTarget}
+	}
+
+	seen := make(map[string]struct{}, len(AllTargetNames))
+	out := make([]string, 0, len(targets))
+	appendTarget := func(name string) error {
+		dir, err := ResolveTargetDir(name, "")
+		if err != nil {
+			return err
+		}
+		if _, dup := seen[dir]; dup {
+			return nil
+		}
+		seen[dir] = struct{}{}
+		out = append(out, dir)
+		return nil
+	}
+
+	for _, raw := range targets {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.TrimSpace(part)
+			if name == "" {
+				continue
+			}
+			if strings.EqualFold(name, TargetAll) {
+				for _, preset := range AllTargetNames {
+					if err := appendTarget(preset); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			if err := appendTarget(name); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		if err := appendTarget(DefaultTarget); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // List returns metadata for all built-in skills embedded in the XTwin binary, sorted by name.

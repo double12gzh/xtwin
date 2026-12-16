@@ -53,6 +53,43 @@ func TestCLISkillListInstallStatusUninstall(t *testing.T) {
 	}
 }
 
+func TestCLISkillMultiTargetInstallStatusUninstall(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	outInst, err := runCLIForTest(t, "skill", "install", "--target", "agents,claude")
+	if err != nil {
+		t.Fatalf("multi-target skill install failed: %v\nout=%s", err, outInst)
+	}
+	var instObj map[string]any
+	if err := json.Unmarshal([]byte(outInst), &instObj); err != nil {
+		t.Fatalf("invalid JSON from multi-target install: %v\nout=%s", err, outInst)
+	}
+	targets, ok := instObj["targets"].([]any)
+	if !ok || len(targets) != 2 {
+		t.Fatalf("expected 2 resolved targets in install output, got %v", instObj["targets"])
+	}
+	if !strings.Contains(outInst, filepath.Join(home, ".agents", "skills")) || !strings.Contains(outInst, filepath.Join(home, ".claude", "skills")) {
+		t.Fatalf("expected both target directories in install output: %s", outInst)
+	}
+
+	outStat, err := runCLIForTest(t, "skill", "status", "--target", "agents,claude")
+	if err != nil {
+		t.Fatalf("multi-target skill status failed: %v\nout=%s", err, outStat)
+	}
+	if !strings.Contains(outStat, `"up_to_date"`) {
+		t.Fatalf("expected up_to_date in multi-target status: %s", outStat)
+	}
+
+	outUninst, err := runCLIForTest(t, "skill", "uninstall", "--target", "agents,claude", "--skill", "xtwin-ops")
+	if err != nil {
+		t.Fatalf("multi-target skill uninstall failed: %v\nout=%s", err, outUninst)
+	}
+	if !strings.Contains(outUninst, `"removed"`) {
+		t.Fatalf("expected removed in multi-target uninstall: %s", outUninst)
+	}
+}
+
 func TestCLISkillSyncCommand(t *testing.T) {
 	ws := t.TempDir()
 	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), "version: \"1\"\npreset: solo\nroles:\n  default: assistant\nagents:\n  assistant:\n    soul_file: ./agents/assistant/SOUL.md\n")
