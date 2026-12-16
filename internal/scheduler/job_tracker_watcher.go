@@ -121,12 +121,15 @@ func (j *TrackerWatcherJob) Run(ctx context.Context, dryRun bool) (sdk.JobResult
 			}
 			cursorKey := fmt.Sprintf("tracker_row:%s:%s", tr.Name(), recKey)
 			cursorVal := nonEmptyStr(strings.TrimSpace(rec.Hash), fmt.Sprintf("%s:%s", rec.Status, recKey))
+			dedupKey := cursorKey + ":" + cursorVal
 			if dryRun {
 				res.Changed++
 				continue
 			}
 			if j.store != nil {
-				advanced, advErr := j.store.AdvanceCursor(ctx, cursorKey, cursorVal, recKey)
+				// Dedup key already embeds the state/content hash; keep a fixed cursorTime so unordered
+				// SHA-256 hashes never reject legitimate status transitions when sorting lower.
+				advanced, advErr := j.store.AdvanceCursor(ctx, dedupKey, "1", recKey)
 				if advErr != nil || !advanced {
 					continue
 				}

@@ -1157,3 +1157,66 @@ func TestRadarAutoResolveRespectsUnreadWatermarkAndSilentClosesTracker(t *testin
 		t.Fatalf("expected silent no_wake=true tracker sync for ISS-99, got %+v", tr.syncs)
 	}
 }
+
+func TestTrackerWatcherJobAdvancesWhenNewHashSortsLowerThanPrevious(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir(), "TW", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := &config.Config{Scheduler: config.SchedulerConfig{TrackerWatchInterval: "1m"}}
+	tr := &targetedStubTracker{
+		stubTracker: stubTracker{
+			records: []sdk.TrackerRecord{
+				{
+					RecordID:   "ext-order-1",
+					ExternalID: "EXT-ORD-1",
+					Title:      "In progress",
+					Status:     store.TaskStatusInProgress,
+					Fields: map[string]any{
+						"progress_only": true,
+					},
+					Hash: "ffff_in_progress",
+				},
+			},
+		},
+	}
+
+	var emitted []sdk.Event
+	job := NewTrackerWatcherJob(cfg, st, []sdk.WatchableTracker{tr}, func(_ context.Context, ev sdk.Event) error {
+		emitted = append(emitted, ev)
+		return nil
+	})
+
+	// Run 1: in_progress hash sorts high ("ffff_in_progress").
+	res1, err := job.Run(ctx, false)
+	if err != nil || res1.Changed != 1 || len(emitted) != 1 {
+		t.Fatalf("expected Run 1 Changed=1 emitted=1, got res=%+v emitted=%d err=%v", res1, len(emitted), err)
+	}
+
+	// Run 2: transition to done with hash that sorts lexicographically LOWER ("0000_done").
+	tr.records = []sdk.TrackerRecord{
+		{
+			RecordID:   "ext-order-1",
+			ExternalID: "EXT-ORD-1",
+			Title:      "Completed",
+			Status:     "done",
+			Hash:       "0000_done",
+		},
+	}
+	res2, err := job.Run(ctx, false)
+	if err != nil || res2.Changed != 1 || len(emitted) != 2 {
+		t.Fatalf("expected Run 2 Changed=1 emitted=2 when new hash sorts lower, got res=%+v emitted=%d err=%v", res2, len(emitted), err)
+	}
+	if emitted[1].Kind != sdk.EventKindTrackerReport {
+		t.Fatalf("expected Run 2 event kind %q, got %q", sdk.EventKindTrackerReport, emitted[1].Kind)
+	}
+
+	// Run 3: repeat same done hash must deduplicate cleanly (Changed=0).
+	res3, err := job.Run(ctx, false)
+	if err != nil || res3.Changed != 0 || len(emitted) != 2 {
+		t.Fatalf("expected Run 3 duplicate hash to be deduplicated, got res=%+v emitted=%d err=%v", res3, len(emitted), err)
+	}
+}
