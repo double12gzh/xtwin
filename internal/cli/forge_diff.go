@@ -74,6 +74,8 @@ type forgeDiffOptions struct {
 	SkipFetch     bool
 	AuthURL       string
 	WebURL        string
+	Summarize     bool
+	NoisePatterns []string
 }
 
 func (a *app) newForgeDiffCmd() *cobra.Command {
@@ -106,6 +108,8 @@ func (a *app) newForgeDiffCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.SkipFetch, "skip-fetch", false, "Skip remote git fetch and inspect existing cache/local repo only")
 	cmd.Flags().StringVar(&opts.AuthURL, "auth-url", "", "Optional authenticated git fetch URL (never persisted or printed)")
 	cmd.Flags().StringVar(&opts.WebURL, "web-url", "", "Optional override for HTTP(S) compare base URL")
+	cmd.Flags().BoolVar(&opts.Summarize, "summarize", false, "Include structured commit summary block grouped by conventional category")
+	cmd.Flags().StringArrayVar(&opts.NoisePatterns, "noise-pattern", nil, "Optional repeatable regex pattern(s) to exclude noisy commit subjects")
 	return cmd
 }
 
@@ -285,17 +289,22 @@ func executeForgeDiff(ctx context.Context, opts forgeDiffOptions) (map[string]an
 		commits = commits[:opts.MaxCommits]
 	}
 
-	meaningful := filterAndDedupForgeCommits(commits)
+	extraNoise, err := compileNoisePatterns(opts.NoisePatterns)
+	if err != nil {
+		return nil, err
+	}
+	meaningful := filterAndDedupForgeCommitsWithNoise(commits, extraNoise)
 	categories := classifyForgeCommits(meaningful)
 	oldShort := shortSHA(bestOldFull)
 	compareURL := buildForgeCompareURL(opts.WebURL, oldShort, newShort, status)
+	md := renderForgeDiffMarkdown(repoLabel, opts.ToRef, status, oldShort, newShort, compareURL, categories)
 
 	allOldShorts := make([]string, 0, len(resolvedOlds))
 	for _, c := range resolvedOlds {
 		allOldShorts = append(allOldShorts, shortSHA(c))
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"repo":               repoLabel,
 		"repo_web_url":       opts.WebURL,
 		"target_ref":         opts.ToRef,
@@ -311,8 +320,21 @@ func executeForgeDiff(ctx context.Context, opts forgeDiffOptions) (map[string]an
 		"commits":            commits,
 		"meaningful_commits": meaningful,
 		"categories":         categories,
-		"markdown":           renderForgeDiffMarkdown(repoLabel, opts.ToRef, status, oldShort, newShort, compareURL, categories),
-	}, nil
+		"markdown":           md,
+	}
+	if opts.Summarize {
+		out["summary"] = map[string]any{
+			"total_commits":    len(commits),
+			"meaningful_count": len(meaningful),
+			"filtered_noise":   len(commits) - len(meaningful),
+			"feat_count":       len(categories.Feat),
+			"fix_count":        len(categories.Fix),
+			"other_count":      len(categories.Other),
+			"categories":       categories,
+			"markdown":         md,
+		}
+	}
+	return out, nil
 }
 
 func buildUnknownOldResult(repoLabel, webURL, ref, oldShort, newShort, headSubject, headAuthor string, branchSHAs map[string]string) map[string]any {
@@ -634,7 +656,38 @@ func parseForgeGitLog(stdout string, includeTS bool) []forgeDiffCommit {
 	return out
 }
 
-func filterAndDedupForgeCommits(commits []forgeDiffCommit) []forgeDiffCommit {
+func compileNoisePatterns(patterns []string) ([]*regexp.Regexp, error) {
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	out := make([]*regexp.Regexp, 0, len(patterns))
+	for _, raw := range patterns {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		re, err := regexp.Compile(trimmed)
+		if err != nil {
+			return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid --noise-pattern %q: %v", trimmed, err))
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
+
+func matchesAnyNoisePattern(subj string, extra []*regexp.Regexp) bool {
+	if reForgeDiffNoiseSubj.MatchString(subj) {
+		return true
+	}
+	for _, re := range extra {
+		if re.MatchString(subj) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterAndDedupForgeCommitsWithNoise(commits []forgeDiffCommit, extraNoise []*regexp.Regexp) []forgeDiffCommit {
 	reverted := make(map[string]struct{})
 	for _, c := range commits {
 		if m := reForgeDiffRevert.FindStringSubmatch(strings.TrimSpace(c.Subject)); len(m) == 2 {
@@ -658,7 +711,7 @@ func filterAndDedupForgeCommits(commits []forgeDiffCommit) []forgeDiffCommit {
 			continue
 		}
 		seen[low] = struct{}{}
-		if reForgeDiffNoiseSubj.MatchString(subj) {
+		if matchesAnyNoisePattern(subj, extraNoise) {
 			continue
 		}
 		meaningful = append(meaningful, c)

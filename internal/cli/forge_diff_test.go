@@ -189,9 +189,26 @@ repos:
 		"--from", c1,
 		"--to", "main",
 		"--skip-fetch",
+		"--summarize",
+		"--noise-pattern", "(?i)handle nil payload",
 	)
 	if err != nil || !strings.Contains(outAlias, "github.com/acme/sample-service/compare/"+c1+"..."+c6) {
 		t.Fatalf("expected alias config resolution, got err=%v out=%s", err, outAlias)
+	}
+	var sumRes struct {
+		OK      bool `json:"ok"`
+		Summary *struct {
+			TotalCommits    int `json:"total_commits"`
+			MeaningfulCount int `json:"meaningful_count"`
+			FeatCount       int `json:"feat_count"`
+			FixCount        int `json:"fix_count"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(outAlias), &sumRes); err != nil || !sumRes.OK || sumRes.Summary == nil {
+		t.Fatalf("expected summary block with --summarize, got err=%v out=%s", err, outAlias)
+	}
+	if sumRes.Summary.FeatCount != 1 || sumRes.Summary.FixCount != 0 {
+		t.Fatalf("expected custom --noise-pattern to exclude nil-payload fix commit, got %+v", sumRes.Summary)
 	}
 }
 

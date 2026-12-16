@@ -71,6 +71,7 @@ func (a *app) newNodeCmd() *cobra.Command {
 		a.newNodePingCmd(),
 		a.newNodeLSCmd(),
 		a.newNodeReadCmd(),
+		a.newNodePullCmd(),
 		a.newNodeExecCmd(),
 	)
 	return cmd
