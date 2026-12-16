@@ -447,6 +447,30 @@ type HandoffResult struct {
 	DurationMS int64             `json:"duration_ms,omitempty"`
 }
 
+// DraftTicketRequest creates an unassigned/backlog external ticket without waking an agent yet.
+type DraftTicketRequest struct {
+	RequestID        string            `json:"request_id,omitempty"`
+	AgentName        string            `json:"agent_name,omitempty"`
+	Title            string            `json:"title,omitempty"`
+	Channel          string            `json:"channel,omitempty"`
+	ThreadID         string            `json:"thread_id,omitempty"`
+	ActorID          string            `json:"actor_id,omitempty"`
+	UntrustedContent string            `json:"untrusted_content,omitempty"`
+	RenderedPrompt   string            `json:"rendered_prompt,omitempty"`
+	Status           string            `json:"status,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
+}
+
+// DraftTicketResult summarizes an external draft ticket creation outcome.
+type DraftTicketResult struct {
+	Executor   string            `json:"executor"`
+	ExternalID string            `json:"external_id"`
+	URL        string            `json:"url,omitempty"`
+	Status     string            `json:"status,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	DurationMS int64             `json:"duration_ms,omitempty"`
+}
+
 // HookStage identifies when a governance Hook runs in the microkernel pipeline.
 type HookStage string
 

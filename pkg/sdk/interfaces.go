@@ -44,6 +44,13 @@ type SessionOrchestrator interface {
 	HandoffTask(ctx context.Context, req HandoffRequest) (HandoffResult, error)
 }
 
+// DraftTicketOrchestrator is an optional extension of SessionOrchestrator supporting
+// creating an unassigned/backlog external ticket prior to waking or assigning an agent.
+type DraftTicketOrchestrator interface {
+	SessionOrchestrator
+	CreateDraftTicket(ctx context.Context, req DraftTicketRequest) (DraftTicketResult, error)
+}
+
 // Hook intercepts microkernel pipeline stages for security, compliance, or telemetry.
 type Hook interface {
 	Name() string
