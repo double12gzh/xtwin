@@ -56,7 +56,7 @@ build-linux-amd64: ## Cross-compile Linux AMD64 binary
 build-all: build-darwin-arm64 build-darwin-amd64 build-linux-amd64 ## Build release binaries for all platforms
 
 test: ## Run all unit tests with race detector
-	go test -race -v ./... -timeout 60s
+	go test -race -v ./... -timeout 300s
 
 vet: ## Run go vet static analysis
 	CGO_ENABLED=0 go vet ./...

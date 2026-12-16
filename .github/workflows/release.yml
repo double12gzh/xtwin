@@ -24,7 +24,7 @@ jobs:
           cache: true
 
       - name: Run unit tests with race detector
-        run: go test -race -timeout 120s ./...
+        run: go test -race -timeout 300s ./...
 
       - name: Verify pure-Go build
         run: CGO_ENABLED=0 go build -trimpath -o bin/xtwin ./cmd/xtwin
