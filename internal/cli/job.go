@@ -272,6 +272,7 @@ func (a *app) newJobCmd() *cobra.Command {
 		a.newJobGetCmd(),
 		a.newJobExecuteCmd(),
 		a.newJobRecordResultCmd(),
+		a.newJobPostCheckCmd(),
 		cancelCmd,
 	)
 	return jobCmd
