@@ -535,12 +535,23 @@ type CardSession struct {
 	UpdatedAt      string `json:"updated_at"`
 }
 
+// CardSessionFilter defines structured query filters for card_sessions.
+type CardSessionFilter struct {
+	Channel    string
+	Status     string
+	Prefix     string
+	OpenOnly   bool
+	MetaEquals map[string]string
+	Limit      int
+}
+
 // CardSessionStore persists interactive/status card sessions and metadata by correlation_key.
 type CardSessionStore interface {
 	UpsertCardSession(ctx context.Context, sess CardSession) (CardSession, error)
 	GetCardSessionByCorrelation(ctx context.Context, channel, correlationKey string) (CardSession, bool, error)
 	GetCardSessionByCardID(ctx context.Context, channel, cardID string) (CardSession, bool, error)
 	ListCardSessions(ctx context.Context, channel, status, prefix string, limit int) ([]CardSession, error)
+	QueryCardSessions(ctx context.Context, filter CardSessionFilter) ([]CardSession, error)
 	UpdateCardSessionStatus(ctx context.Context, channel, keyOrCardID, status, title, metadataJSON string) (CardSession, bool, error)
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -164,12 +165,23 @@ func (s *Store) GetCardSessionByCardID(ctx context.Context, channel, cardID stri
 
 // ListCardSessions lists stored card sessions matching optional channel, status, and correlation_key prefix filters.
 func (s *Store) ListCardSessions(ctx context.Context, channel, status, prefix string, limit int) ([]store.CardSession, error) {
+	return s.QueryCardSessions(ctx, store.CardSessionFilter{
+		Channel: channel,
+		Status:  status,
+		Prefix:  prefix,
+		Limit:   limit,
+	})
+}
+
+// QueryCardSessions lists stored card sessions with channel, status, open-only, prefix, and metadata JSON filters.
+func (s *Store) QueryCardSessions(ctx context.Context, filter store.CardSessionFilter) ([]store.CardSession, error) {
+	limit := filter.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	ch := strings.ToLower(strings.TrimSpace(channel))
-	st := strings.ToLower(strings.TrimSpace(status))
-	pfx := strings.TrimSpace(prefix)
+	ch := strings.ToLower(strings.TrimSpace(filter.Channel))
+	st := strings.ToLower(strings.TrimSpace(filter.Status))
+	pfx := strings.TrimSpace(filter.Prefix)
 
 	var clauses []string
 	var args []any
@@ -183,8 +195,27 @@ func (s *Store) ListCardSessions(ctx context.Context, channel, status, prefix st
 	if st != "" {
 		clauses = append(clauses, "status = "+addParam(st))
 	}
+	if filter.OpenOnly {
+		clauses = append(clauses, "status NOT IN ('finish', 'error', 'cancelled', 'canceled')")
+	}
 	if pfx != "" {
 		clauses = append(clauses, "correlation_key LIKE "+addParam(escapePGLike(pfx)+"%"))
+	}
+	if len(filter.MetaEquals) > 0 {
+		keys := make([]string, 0, len(filter.MetaEquals))
+		for k := range filter.MetaEquals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, rawKey := range keys {
+			k, kErr := store.ValidateCardMetaKey(rawKey)
+			if kErr != nil {
+				return nil, kErr
+			}
+			keyParam := addParam(k)
+			valParam := addParam(filter.MetaEquals[rawKey])
+			clauses = append(clauses, fmt.Sprintf("(metadata_json::jsonb ->> %s) = %s", keyParam, valParam))
+		}
 	}
 	query := `SELECT id, channel, correlation_key, card_id, surface_id, target, status, title, metadata_json, created_at, updated_at
 		FROM card_sessions`

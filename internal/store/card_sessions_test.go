@@ -80,3 +80,67 @@ func TestCardSessionStoreLifecycle(t *testing.T) {
 		t.Fatalf("UpdateCardSessionStatus failed: found=%v err=%v closed=%+v", found, err, closed)
 	}
 }
+
+func TestQueryCardSessionsMetadataAndOpenOnly(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	_, err = st.UpsertCardSession(ctx, CardSession{
+		Channel:        "dingtalk",
+		CorrelationKey: "batch:R1",
+		Status:         "finish",
+		MetadataJSON:   `{"env_id":"test","service":"sample-service","final":true}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.UpsertCardSession(ctx, CardSession{
+		Channel:        "dingtalk",
+		CorrelationKey: "batch:R2",
+		Status:         "processing",
+		MetadataJSON:   `{"env_id":"test","service":"sample-service","final":false}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.UpsertCardSession(ctx, CardSession{
+		Channel:        "dingtalk",
+		CorrelationKey: "batch:R3",
+		Status:         "processing",
+		MetadataJSON:   `{"env_id":"dev","service":"sample-service","final":false}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	openTest, err := st.QueryCardSessions(ctx, CardSessionFilter{
+		Channel:    "dingtalk",
+		Prefix:     "batch:",
+		OpenOnly:   true,
+		MetaEquals: map[string]string{"env_id": "test", "service": "sample-service"},
+		Limit:      10,
+	})
+	if err != nil || len(openTest) != 1 || openTest[0].CorrelationKey != "batch:R2" {
+		t.Fatalf("expected only batch:R2 for open test query, got len=%d err=%v items=%+v", len(openTest), err, openTest)
+	}
+
+	boolQuery, err := st.QueryCardSessions(ctx, CardSessionFilter{
+		Channel:    "dingtalk",
+		MetaEquals: map[string]string{"final": "true"},
+		Limit:      10,
+	})
+	if err != nil || len(boolQuery) != 1 || boolQuery[0].CorrelationKey != "batch:R1" {
+		t.Fatalf("expected batch:R1 for final=true query, got len=%d err=%v items=%+v", len(boolQuery), err, boolQuery)
+	}
+
+	if _, err := st.QueryCardSessions(ctx, CardSessionFilter{
+		Channel:    "dingtalk",
+		MetaEquals: map[string]string{"bad key!": "x"},
+	}); err == nil {
+		t.Fatalf("expected invalid metadata key to fail validation")
+	}
+}

@@ -170,4 +170,41 @@ executor:
 	if !closeResp.OK || closeResp.Status != "finish" || !strings.Contains(closeResp.Session.MetadataJSON, `"final":true`) {
 		t.Fatalf("unexpected close response: %+v\nout=%s", closeResp, outClose)
 	}
+
+	// 5. Create another open session and verify --meta, --open-only, and --latest.
+	if out2, err := runCLIForTest(t, "channel", "card", "create",
+		"--workspace", ws,
+		"--state-only",
+		"--correlation-key", "batch:R200",
+		"--status", "processing",
+		"--title", "Deploy #R200",
+		"--body", "Running...",
+		"--metadata-json", `{"release_id":"R200","env_id":"test","service":"sample-service"}`,
+	); err != nil {
+		t.Fatalf("card create R200 failed: %v\nout=%s", err, out2)
+	}
+	outMeta, err := runCLIForTest(t, "channel", "card", "list",
+		"--workspace", ws,
+		"--prefix", "batch:",
+		"--meta", "env_id=test",
+		"--meta", "service=sample-service",
+		"--open-only",
+		"--latest",
+	)
+	if err != nil {
+		t.Fatalf("card list --meta/--open-only/--latest failed: %v\nout=%s", err, outMeta)
+	}
+	var metaResp struct {
+		OK     bool `json:"ok"`
+		Count  int  `json:"count"`
+		Latest *struct {
+			CorrelationKey string `json:"correlation_key"`
+		} `json:"latest"`
+	}
+	if err := json.Unmarshal([]byte(outMeta), &metaResp); err != nil {
+		t.Fatalf("invalid meta list JSON: %v\nout=%s", err, outMeta)
+	}
+	if !metaResp.OK || metaResp.Count != 1 || metaResp.Latest == nil || metaResp.Latest.CorrelationKey != "batch:R200" {
+		t.Fatalf("unexpected meta/open-only/latest response: %+v\nout=%s", metaResp, outMeta)
+	}
 }

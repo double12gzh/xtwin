@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -14,6 +16,17 @@ import (
 )
 
 const cardSessionsMigrationErrMsg = "sqlite card_sessions migration failed"
+
+var reSafeCardMetaKey = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// ValidateCardMetaKey verifies a top-level metadata key before building a JSON query expression.
+func ValidateCardMetaKey(key string) (string, error) {
+	trimmed := strings.TrimSpace(key)
+	if !reSafeCardMetaKey.MatchString(trimmed) {
+		return "", errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("invalid metadata key %q (expected [A-Za-z0-9_.-]+)", key))
+	}
+	return trimmed, nil
+}
 
 var _ CardSessionStore = (*Store)(nil)
 
@@ -181,16 +194,27 @@ func (s *Store) GetCardSessionByCardID(ctx context.Context, channel, cardID stri
 
 // ListCardSessions lists stored card sessions matching optional channel, status, and correlation_key prefix filters.
 func (s *Store) ListCardSessions(ctx context.Context, channel, status, prefix string, limit int) ([]CardSession, error) {
+	return s.QueryCardSessions(ctx, CardSessionFilter{
+		Channel: channel,
+		Status:  status,
+		Prefix:  prefix,
+		Limit:   limit,
+	})
+}
+
+// QueryCardSessions lists stored card sessions with channel, status, open-only, prefix, and metadata JSON filters.
+func (s *Store) QueryCardSessions(ctx context.Context, filter CardSessionFilter) ([]CardSession, error) {
 	db, err := s.openDB()
 	if err != nil {
 		return nil, err
 	}
+	limit := filter.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	ch := strings.ToLower(strings.TrimSpace(channel))
-	st := strings.ToLower(strings.TrimSpace(status))
-	pfx := strings.TrimSpace(prefix)
+	ch := strings.ToLower(strings.TrimSpace(filter.Channel))
+	st := strings.ToLower(strings.TrimSpace(filter.Status))
+	pfx := strings.TrimSpace(filter.Prefix)
 
 	var clauses []string
 	var args []any
@@ -202,9 +226,28 @@ func (s *Store) ListCardSessions(ctx context.Context, channel, status, prefix st
 		clauses = append(clauses, "status = ?")
 		args = append(args, st)
 	}
+	if filter.OpenOnly {
+		clauses = append(clauses, "status NOT IN ('finish', 'error', 'cancelled', 'canceled')")
+	}
 	if pfx != "" {
 		clauses = append(clauses, `correlation_key LIKE ? ESCAPE '\'`)
 		args = append(args, escapeSQLLike(pfx)+"%")
+	}
+	if len(filter.MetaEquals) > 0 {
+		keys := make([]string, 0, len(filter.MetaEquals))
+		for k := range filter.MetaEquals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, rawKey := range keys {
+			k, kErr := ValidateCardMetaKey(rawKey)
+			if kErr != nil {
+				return nil, kErr
+			}
+			jsonPath := fmt.Sprintf("$.%q", k)
+			clauses = append(clauses, `CASE json_type(metadata_json, ?) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract(metadata_json, ?) AS TEXT) END = ?`)
+			args = append(args, jsonPath, jsonPath, filter.MetaEquals[rawKey])
+		}
 	}
 	query := `SELECT id, channel, correlation_key, card_id, surface_id, target, status, title, metadata_json, created_at, updated_at
 		FROM card_sessions`

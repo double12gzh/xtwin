@@ -775,14 +775,17 @@ func (a *app) newChannelCardGetCmd() *cobra.Command {
 
 func (a *app) newChannelCardListCmd() *cobra.Command {
 	var (
-		channel string
-		status  string
-		prefix  string
-		limit   int
+		channel   string
+		status    string
+		prefix    string
+		metaFlags []string
+		openOnly  bool
+		latest    bool
+		limit     int
 	)
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List persisted card sessions",
+		Short: "List persisted card sessions with optional metadata and open-state filtering",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
@@ -791,25 +794,71 @@ func (a *app) newChannelCardListCmd() *cobra.Command {
 			}
 			defer deps.close()
 
+			metaEquals, err := parseKeyValueFlags(metaFlags, "--meta")
+			if err != nil {
+				return err
+			}
+
 			csStore, ok := deps.store.(store.CardSessionStore)
 			if !ok || store.IsNil(csStore) {
 				return errcode.ErrInternal.WithMsg("store does not support card_sessions")
 			}
-			items, err := csStore.ListCardSessions(ctx, channel, status, prefix, limit)
+			effLimit := limit
+			if latest {
+				effLimit = 1
+			}
+			items, err := csStore.QueryCardSessions(ctx, store.CardSessionFilter{
+				Channel:    channel,
+				Status:     status,
+				Prefix:     prefix,
+				OpenOnly:   openOnly,
+				MetaEquals: metaEquals,
+				Limit:      effLimit,
+			})
 			if err != nil {
 				return err
 			}
-			return response.OK(ctx, map[string]any{
+			resp := map[string]any{
 				"count": len(items),
 				"items": items,
-			})
+			}
+			if latest {
+				if len(items) > 0 {
+					resp["latest"] = items[0]
+				} else {
+					resp["latest"] = nil
+				}
+			}
+			return response.OK(ctx, resp)
 		},
 	}
 	cmd.Flags().StringVar(&channel, "channel", "dingtalk", "Filter by channel name")
 	cmd.Flags().StringVar(&status, "status", "", "Filter by session status")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "Filter by correlation_key prefix")
+	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "Repeatable metadata filter in key=value form (AND-matched against top-level metadata_json)")
+	cmd.Flags().BoolVar(&openOnly, "open-only", false, "Exclude terminal card sessions (finish, error, cancelled)")
+	cmd.Flags().BoolVar(&latest, "latest", false, "Return at most the single most-recently-updated matching session")
 	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of sessions to return")
 	return cmd
+}
+
+func parseKeyValueFlags(raw []string, flagName string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for _, entry := range raw {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("%s entry %q must be in key=value format", flagName, entry))
+		}
+		k, err := store.ValidateCardMetaKey(entry[:idx])
+		if err != nil {
+			return nil, err
+		}
+		out[k] = entry[idx+1:]
+	}
+	return out, nil
 }
 
 func (a *app) newChannelCardCloseCmd() *cobra.Command {
