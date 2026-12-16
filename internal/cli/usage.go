@@ -53,7 +53,7 @@ func (a *app) newUsageCmd() *cobra.Command {
 	}
 	summaryCmd.Flags().StringVar(&month, "month", "", "Target UTC month in YYYY-MM format (defaults to current month)")
 
-	usageCmd.AddCommand(summaryCmd, a.newUsageRecommendCmd(), a.newUsageCatalogCmd(), a.newUsageProbeCmd())
+	usageCmd.AddCommand(summaryCmd, a.newUsageTelemetryCmd(), a.newUsageRecommendCmd(), a.newUsageCatalogCmd(), a.newUsageProbeCmd())
 	return usageCmd
 }
 

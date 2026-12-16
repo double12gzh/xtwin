@@ -9,7 +9,9 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,12 +65,37 @@ func firstNonNilFloat(vals ...*float64) (float64, bool) {
 }
 
 type remoteCatalogModel struct {
-	ID             string               `json:"id"`
-	OwnedBy        string               `json:"owned_by,omitempty"`
-	EndpointTypes  []string             `json:"supported_endpoint_types,omitempty"`
-	HasRemotePrice bool                 `json:"has_remote_pricing"`
-	RemotePricing  *config.ModelPricing `json:"remote_pricing,omitempty"`
+	ID             string                         `json:"id"`
+	OwnedBy        string                         `json:"owned_by,omitempty"`
+	EndpointTypes  []string                       `json:"supported_endpoint_types,omitempty"`
+	HasRemotePrice bool                           `json:"has_remote_pricing"`
+	RemotePricing  *config.ModelPricing           `json:"remote_pricing,omitempty"`
+	BillingMode    string                         `json:"billing_mode,omitempty"`
+	PerRequestUSD  *float64                       `json:"per_request_usd,omitempty"`
+	TieredRates    map[string]config.ModelPricing `json:"tiered_rates,omitempty"`
+	EnableGroups   []string                       `json:"enable_groups,omitempty"`
 }
+
+type parsedPricingEntry struct {
+	Pricing       config.ModelPricing
+	BillingMode   string
+	PerRequestUSD *float64
+	TieredRates   map[string]config.ModelPricing
+	EnableGroups  []string
+}
+
+const (
+	billingModePerToken   = "per_token"
+	billingModeTieredExpr = "tiered_expr"
+	billingModePerRequest = "per_request"
+)
+
+var (
+	tieredExprCallRe = regexp.MustCompile(`tier\(\s*"([^"]+)"\s*,\s*([^)]+)\)`)
+	tieredExprTermRe = regexp.MustCompile(`\b(p|c|cr|cc)\s*\*\s*(\d+(?:\.\d+)?)`)
+)
+
+var preferredTierOrder = []string{"standard", "le_256k", "peak", "128k", "32k", "base"}
 
 type pricingDiffEntry struct {
 	Model         string              `json:"model"`
@@ -99,6 +126,7 @@ func (a *app) newUsageCatalogCmd() *cobra.Command {
 		apiKeyEnv    string
 		pricingURL   string
 		pricingFile  string
+		pricingGroup string
 		quotaUnitUSD float64
 		timeout      time.Duration
 		offline      bool
@@ -136,13 +164,13 @@ func (a *app) newUsageCatalogCmd() *cobra.Command {
 				}
 			}
 
-			var extraPricing map[string]config.ModelPricing
+			var extraPricing map[string]parsedPricingEntry
 			if pf := strings.TrimSpace(pricingFile); pf != "" {
 				rawPF, readErr := os.ReadFile(pf)
 				if readErr != nil {
 					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("failed reading --pricing-file %q: %v", pf, readErr))
 				}
-				extraPricing, err = parseGenericPricingPayload(rawPF, quotaUnitUSD)
+				extraPricing, err = parseGenericPricingPayloadDetailed(rawPF, quotaUnitUSD, pricingGroup)
 				if err != nil {
 					return err
 				}
@@ -151,13 +179,13 @@ func (a *app) newUsageCatalogCmd() *cobra.Command {
 				if fetchErr != nil {
 					return fetchErr
 				}
-				extraPricing, err = parseGenericPricingPayload(rawPU, quotaUnitUSD)
+				extraPricing, err = parseGenericPricingPayloadDetailed(rawPU, quotaUnitUSD, pricingGroup)
 				if err != nil {
 					return err
 				}
 			}
 			if len(extraPricing) > 0 {
-				remoteModels = mergePricingIntoCatalog(remoteModels, extraPricing)
+				remoteModels = mergePricingEntriesIntoCatalog(remoteModels, extraPricing)
 			}
 
 			report := reconcilePricingCatalog(rt.cfg, endpoint, offline && len(extraPricing) == 0, remoteModels)
@@ -181,8 +209,9 @@ func (a *app) newUsageCatalogCmd() *cobra.Command {
 	cmd.Flags().StringVar(&baseURL, "base-url", "", "OpenAI-compatible base URL (defaults to executor.base_url or OPENAI_BASE_URL)")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "Explicit API key override (prefer --api-key-env or workspace .env)")
 	cmd.Flags().StringVar(&apiKeyEnv, "api-key-env", "", "Env var name holding API key (defaults to executor.api_key_env or OPENAI_API_KEY)")
-	cmd.Flags().StringVar(&pricingURL, "pricing-url", "", "Optional upstream pricing JSON URL supporting direct or ratio-based items")
-	cmd.Flags().StringVar(&pricingFile, "pricing-file", "", "Optional local pricing JSON file supporting direct or ratio-based items")
+	cmd.Flags().StringVar(&pricingURL, "pricing-url", "", "Optional upstream pricing JSON URL supporting direct, ratio-based, or tiered expression items")
+	cmd.Flags().StringVar(&pricingFile, "pricing-file", "", "Optional local pricing JSON file supporting direct, ratio-based, or tiered expression items")
+	cmd.Flags().StringVar(&pricingGroup, "group", "default", "Billing group name for group_ratio lookup in pricing payloads")
 	cmd.Flags().Float64Var(&quotaUnitUSD, "quota-unit-usd", 2.0, "USD per 1M input tokens at model_ratio=1.0 for ratio-based pricing items")
 	cmd.Flags().DurationVar(&timeout, "timeout", 15*time.Second, "HTTP request timeout for /v1/models")
 	cmd.Flags().BoolVar(&offline, "offline", false, "Skip online /v1/models fetch and inspect local budget.pricing (or --pricing-file) only")
@@ -474,21 +503,99 @@ func fetchRemotePricingBytes(ctx context.Context, endpoint, apiKey string, timeo
 	return raw, nil
 }
 
-// parseGenericPricingPayload normalizes both direct per-1M pricing objects and ratio-based pricing arrays.
-func parseGenericPricingPayload(raw []byte, quotaUnitUSD float64) (map[string]config.ModelPricing, error) {
+// parseTieredExprRates parses tiered expression pricing strings such as
+// `tier("standard", p*2 + c*8 + cr*0.2 + cc*2.5)` into primary rates and per-tier rates.
+func parseTieredExprRates(expr string, groupRatio float64) (config.ModelPricing, map[string]config.ModelPricing, bool) {
+	if strings.TrimSpace(expr) == "" {
+		return config.ModelPricing{}, nil, false
+	}
+	if groupRatio <= 0 {
+		groupRatio = 1.0
+	}
+	matches := tieredExprCallRe.FindAllStringSubmatch(expr, -1)
+	if len(matches) == 0 {
+		return config.ModelPricing{}, nil, false
+	}
+
+	tiers := make(map[string]config.ModelPricing, len(matches))
+	order := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		tierName := strings.TrimSpace(m[1])
+		body := m[2]
+		if tierName == "" {
+			continue
+		}
+		termMatches := tieredExprTermRe.FindAllStringSubmatch(body, -1)
+		coeffs := make(map[string]float64, len(termMatches))
+		for _, tm := range termMatches {
+			if len(tm) < 3 {
+				continue
+			}
+			val, err := strconv.ParseFloat(tm[2], 64)
+			if err != nil {
+				continue
+			}
+			coeffs[tm[1]] = val * groupRatio
+		}
+		_, hasP := coeffs["p"]
+		_, hasC := coeffs["c"]
+		if !hasP && !hasC {
+			continue
+		}
+		inPrice := coeffs["p"]
+		outPrice := coeffs["c"]
+		cacheRead := inPrice
+		if cr, ok := coeffs["cr"]; ok {
+			cacheRead = cr
+		}
+		cacheWrite := coeffs["cc"]
+		if _, exists := tiers[tierName]; !exists {
+			order = append(order, tierName)
+		}
+		tiers[tierName] = config.ModelPricing{
+			InputPer1M:      roundCost6(inPrice),
+			OutputPer1M:     roundCost6(outPrice),
+			CacheReadPer1M:  roundCost6(cacheRead),
+			CacheWritePer1M: roundCost6(cacheWrite),
+		}
+	}
+	if len(tiers) == 0 {
+		return config.ModelPricing{}, nil, false
+	}
+	for _, preferred := range preferredTierOrder {
+		if p, ok := tiers[preferred]; ok {
+			return p, tiers, true
+		}
+	}
+	return tiers[order[0]], tiers, true
+}
+
+// parseGenericPricingPayloadDetailed parses direct per-1M, ratio-based (with group/cache ratios),
+// per-request, and tiered expression pricing payloads with billing metadata.
+func parseGenericPricingPayloadDetailed(raw []byte, quotaUnitUSD float64, groupName string) (map[string]parsedPricingEntry, error) {
 	type pricingItem struct {
-		ID              string             `json:"id"`
-		ModelName       string             `json:"model_name"`
-		Model           string             `json:"model"`
-		QuotaType       *int               `json:"quota_type"`
-		ModelRatio      *float64           `json:"model_ratio"`
-		CompletionRatio *float64           `json:"completion_ratio"`
-		Pricing         *remotePricingWire `json:"pricing"`
-		Cost            *remotePricingWire `json:"cost"`
-		InputPer1M      *float64           `json:"input_per_1m"`
-		OutputPer1M     *float64           `json:"output_per_1m"`
-		CacheReadPer1M  *float64           `json:"cache_read_per_1m"`
-		CacheWritePer1M *float64           `json:"cache_write_per_1m"`
+		ID                 string             `json:"id"`
+		ModelName          string             `json:"model_name"`
+		Model              string             `json:"model"`
+		QuotaType          *int               `json:"quota_type"`
+		BillingMode        string             `json:"billing_mode"`
+		BillingExpr        string             `json:"billing_expr"`
+		ModelPrice         *float64           `json:"model_price"`
+		ModelRatio         *float64           `json:"model_ratio"`
+		CompletionRatio    *float64           `json:"completion_ratio"`
+		CacheRatio         *float64           `json:"cache_ratio"`
+		CreateCacheRatio   *float64           `json:"create_cache_ratio"`
+		CacheCreationRatio *float64           `json:"cache_creation_ratio"`
+		EnableGroups       []string           `json:"enable_groups"`
+		Pricing            *remotePricingWire `json:"pricing"`
+		Cost               *remotePricingWire `json:"cost"`
+		InputPer1M         *float64           `json:"input_per_1m"`
+		OutputPer1M        *float64           `json:"output_per_1m"`
+		CacheReadPer1M     *float64           `json:"cache_read_per_1m"`
+		CacheWritePer1M    *float64           `json:"cache_write_per_1m"`
 	}
 
 	trimmed := bytes.TrimSpace(raw)
@@ -496,6 +603,7 @@ func parseGenericPricingPayload(raw []byte, quotaUnitUSD float64) (map[string]co
 		return nil, errcode.ErrParamInvalid.WithMsg("empty pricing payload")
 	}
 
+	groupRatio := 1.0
 	var items []pricingItem
 	if trimmed[0] == '[' {
 		if err := json.Unmarshal(trimmed, &items); err != nil {
@@ -503,15 +611,23 @@ func parseGenericPricingPayload(raw []byte, quotaUnitUSD float64) (map[string]co
 		}
 	} else {
 		var wrapper struct {
-			Data []pricingItem `json:"data"`
+			Data       []pricingItem      `json:"data"`
+			GroupRatio map[string]float64 `json:"group_ratio"`
 		}
 		if err := json.Unmarshal(trimmed, &wrapper); err != nil || wrapper.Data == nil {
 			return nil, errcode.ErrParamInvalid.WithMsg("invalid pricing payload (expected JSON array or {data: [...]})")
 		}
 		items = wrapper.Data
+		grp := strings.TrimSpace(groupName)
+		if grp == "" {
+			grp = "default"
+		}
+		if r, ok := wrapper.GroupRatio[grp]; ok && r > 0 {
+			groupRatio = r
+		}
 	}
 
-	out := make(map[string]config.ModelPricing, len(items))
+	out := make(map[string]parsedPricingEntry, len(items))
 	for _, it := range items {
 		name := strings.TrimSpace(it.ID)
 		if name == "" {
@@ -526,13 +642,13 @@ func parseGenericPricingPayload(raw []byte, quotaUnitUSD float64) (map[string]co
 
 		if it.Pricing != nil {
 			if p, ok := it.Pricing.toModelPricing(); ok {
-				out[name] = p
+				out[name] = parsedPricingEntry{Pricing: p, BillingMode: billingModePerToken, EnableGroups: it.EnableGroups}
 				continue
 			}
 		}
 		if it.Cost != nil {
 			if p, ok := it.Cost.toModelPricing(); ok {
-				out[name] = p
+				out[name] = parsedPricingEntry{Pricing: p, BillingMode: billingModePerToken, EnableGroups: it.EnableGroups}
 				continue
 			}
 		}
@@ -550,31 +666,71 @@ func parseGenericPricingPayload(raw []byte, quotaUnitUSD float64) (map[string]co
 			if it.CacheWritePer1M != nil {
 				p.CacheWritePer1M = *it.CacheWritePer1M
 			}
-			out[name] = p
+			out[name] = parsedPricingEntry{Pricing: p, BillingMode: billingModePerToken, EnableGroups: it.EnableGroups}
 			continue
+		}
+
+		if strings.TrimSpace(it.BillingMode) == billingModeTieredExpr && strings.TrimSpace(it.BillingExpr) != "" {
+			if primary, tiers, ok := parseTieredExprRates(it.BillingExpr, groupRatio); ok {
+				out[name] = parsedPricingEntry{
+					Pricing:      primary,
+					BillingMode:  billingModeTieredExpr,
+					TieredRates:  tiers,
+					EnableGroups: it.EnableGroups,
+				}
+				continue
+			}
 		}
 
 		quotaType := 0
 		if it.QuotaType != nil {
 			quotaType = *it.QuotaType
 		}
+		if quotaType == 1 {
+			perReq := 0.0
+			if it.ModelPrice != nil {
+				perReq = roundCost6((*it.ModelPrice) * groupRatio)
+			}
+			out[name] = parsedPricingEntry{
+				Pricing:       config.ModelPricing{},
+				BillingMode:   billingModePerRequest,
+				PerRequestUSD: &perReq,
+				EnableGroups:  it.EnableGroups,
+			}
+			continue
+		}
+
 		if quotaType == 0 && it.ModelRatio != nil && *it.ModelRatio > 0 && quotaUnitUSD > 0 {
-			inPer1M := math.Round((*it.ModelRatio)*quotaUnitUSD*1_000_000) / 1_000_000
+			inPer1M := roundCost6((*it.ModelRatio) * quotaUnitUSD * groupRatio)
 			compRatio := 1.0
 			if it.CompletionRatio != nil && *it.CompletionRatio > 0 {
 				compRatio = *it.CompletionRatio
 			}
-			outPer1M := math.Round(inPer1M*compRatio*1_000_000) / 1_000_000
-			out[name] = config.ModelPricing{
-				InputPer1M:  inPer1M,
-				OutputPer1M: outPer1M,
+			outPer1M := roundCost6(inPer1M * compRatio)
+			cacheReadPer1M := 0.0
+			if it.CacheRatio != nil {
+				cacheReadPer1M = roundCost6(inPer1M * (*it.CacheRatio))
+			}
+			cacheWritePer1M := 0.0
+			if createRatio, ok := firstNonNilFloat(it.CreateCacheRatio, it.CacheCreationRatio); ok {
+				cacheWritePer1M = roundCost6(inPer1M * createRatio)
+			}
+			out[name] = parsedPricingEntry{
+				Pricing: config.ModelPricing{
+					InputPer1M:      inPer1M,
+					OutputPer1M:     outPer1M,
+					CacheReadPer1M:  cacheReadPer1M,
+					CacheWritePer1M: cacheWritePer1M,
+				},
+				BillingMode:  billingModePerToken,
+				EnableGroups: it.EnableGroups,
 			}
 		}
 	}
 	return out, nil
 }
 
-func mergePricingIntoCatalog(base []remoteCatalogModel, extra map[string]config.ModelPricing) []remoteCatalogModel {
+func mergePricingEntriesIntoCatalog(base []remoteCatalogModel, extra map[string]parsedPricingEntry) []remoteCatalogModel {
 	byLower := make(map[string]int, len(base))
 	out := append([]remoteCatalogModel(nil), base...)
 	for i, m := range out {
@@ -586,16 +742,29 @@ func mergePricingIntoCatalog(base []remoteCatalogModel, extra map[string]config.
 	}
 	sort.Strings(extraKeys)
 	for _, k := range extraKeys {
-		p := extra[k]
-		pCopy := p
+		entry := extra[k]
+		pCopy := entry.Pricing
+		var perReqCopy *float64
+		if entry.PerRequestUSD != nil {
+			v := *entry.PerRequestUSD
+			perReqCopy = &v
+		}
 		if idx, ok := byLower[strings.ToLower(k)]; ok {
 			out[idx].HasRemotePrice = true
 			out[idx].RemotePricing = &pCopy
+			out[idx].BillingMode = entry.BillingMode
+			out[idx].PerRequestUSD = perReqCopy
+			out[idx].TieredRates = entry.TieredRates
+			out[idx].EnableGroups = entry.EnableGroups
 		} else {
 			out = append(out, remoteCatalogModel{
 				ID:             k,
 				HasRemotePrice: true,
 				RemotePricing:  &pCopy,
+				BillingMode:    entry.BillingMode,
+				PerRequestUSD:  perReqCopy,
+				TieredRates:    entry.TieredRates,
+				EnableGroups:   entry.EnableGroups,
 			})
 		}
 	}
