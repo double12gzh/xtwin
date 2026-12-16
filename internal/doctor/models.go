@@ -31,28 +31,55 @@ const (
 
 // ModelRuntimeReport describes structured findings from Pi/OMP runtime model configs and telemetry.
 type ModelRuntimeReport struct {
-	HasCatalog         bool     `json:"has_catalog"`
-	Sources            []string `json:"sources"`
-	KnownModelCount    int      `json:"known_model_count"`
-	KnownModels        []string `json:"known_models,omitempty"`
-	FallbackChainCount int      `json:"fallback_chain_count"`
-	BrokenReferences   []string `json:"broken_references"`
-	Cycles             []string `json:"cycles"`
-	HighErrorModels    []string `json:"high_error_models"`
-	Issues             []string `json:"issues"`
+	HasCatalog         bool                  `json:"has_catalog"`
+	Sources            []string              `json:"sources"`
+	KnownModelCount    int                   `json:"known_model_count"`
+	KnownModels        []string              `json:"known_models,omitempty"`
+	FallbackChainCount int                   `json:"fallback_chain_count"`
+	BrokenReferences   []string              `json:"broken_references"`
+	Cycles             []string              `json:"cycles"`
+	HighErrorModels    []string              `json:"high_error_models"`
+	Issues             []string              `json:"issues"`
+	PolicyFindings     []ModelRuntimeFinding `json:"policy_findings,omitempty"`
+	OMPProviders       []string              `json:"omp_providers,omitempty"`
+	PiProviders        []string              `json:"pi_providers,omitempty"`
+	OMPModelCount      int                   `json:"omp_model_count,omitempty"`
+	OMPRoleCount       int                   `json:"omp_role_count,omitempty"`
+	PiModelCount       int                   `json:"pi_model_count,omitempty"`
+	PiDefaultModel     string                `json:"pi_default_model,omitempty"`
+}
+
+type runtimeModelMeta struct {
+	efforts       []string
+	hasEfforts    bool
+	reasoning     bool
+	contextWindow int
+	maxTokens     int
 }
 
 type runtimeModelCatalogState struct {
-	knownModels      map[string]struct{}
-	modelRoles       map[string]string
-	fallbackChains   map[string][]string
-	telemetry        map[string]*modelTelemetryCounters
-	sources          []string
-	brokenReferences []string
-	cycles           []string
-	highErrorModels  []string
-	issues           []string
-	hasCatalog       bool
+	knownModels       map[string]struct{}
+	modelRoles        map[string]string
+	fallbackChains    map[string][]string
+	telemetry         map[string]*modelTelemetryCounters
+	sources           []string
+	brokenReferences  []string
+	cycles            []string
+	highErrorModels   []string
+	issues            []string
+	hasCatalog        bool
+	ompModelsExists   bool
+	piModelsExists    bool
+	ompProviders      []string
+	piProviders       []string
+	ompModelsByKey    map[string]runtimeModelMeta
+	piModelsByKey     map[string]runtimeModelMeta
+	piModelsByID      map[string]runtimeModelMeta
+	piDefaultProvider string
+	piDefaultModel    string
+	piSettingsLoaded  bool
+	piAuthKeys        []string
+	policyFindings    []ModelRuntimeFinding
 }
 
 type modelTelemetryCounters struct {
@@ -91,13 +118,18 @@ type ompConfigFile struct {
 
 // InspectModelRuntime evaluates Pi/OMP runtime model configs and telemetry into a structured JSON report.
 func InspectModelRuntime(cfg *config.Config) ModelRuntimeReport {
+	return InspectModelRuntimeWithPolicy(cfg, nil)
+}
+
+// InspectModelRuntimeWithPolicy evaluates Pi/OMP runtime model configs, telemetry, and optional declarative policy rules.
+func InspectModelRuntimeWithPolicy(cfg *config.Config, policy *ModelRuntimePolicy) ModelRuntimeReport {
 	piModelsPath, ompConfigPath, ompModelsPath, telemetryPath := resolveRuntimeConfigPaths(cfg)
 	piExists := isRegularFile(piModelsPath)
 	ompCfgExists := isRegularFile(ompConfigPath)
 	ompModelsExists := isRegularFile(ompModelsPath)
 	telExists := isRegularFile(telemetryPath)
 
-	if !piExists && !ompCfgExists && !ompModelsExists && !telExists {
+	if !piExists && !ompCfgExists && !ompModelsExists && !telExists && policy == nil {
 		return ModelRuntimeReport{
 			Sources:          []string{},
 			BrokenReferences: []string{},
@@ -108,10 +140,15 @@ func InspectModelRuntime(cfg *config.Config) ModelRuntimeReport {
 	}
 
 	state := &runtimeModelCatalogState{
-		knownModels:    make(map[string]struct{}),
-		modelRoles:     make(map[string]string),
-		fallbackChains: make(map[string][]string),
-		telemetry:      make(map[string]*modelTelemetryCounters),
+		knownModels:     make(map[string]struct{}),
+		modelRoles:      make(map[string]string),
+		fallbackChains:  make(map[string][]string),
+		telemetry:       make(map[string]*modelTelemetryCounters),
+		ompModelsExists: ompModelsExists,
+		piModelsExists:  piExists,
+		ompModelsByKey:  make(map[string]runtimeModelMeta),
+		piModelsByKey:   make(map[string]runtimeModelMeta),
+		piModelsByID:    make(map[string]runtimeModelMeta),
 	}
 
 	if piExists {
@@ -123,15 +160,28 @@ func InspectModelRuntime(cfg *config.Config) ModelRuntimeReport {
 	if ompCfgExists {
 		state.loadOMPConfigYAML(ompConfigPath)
 	}
+	if policy != nil {
+		state.loadPiSettingsAndAuth(cfg, piModelsPath)
+	}
 	state.inspectRuntimeTelemetry(piModelsPath, ompConfigPath, telemetryPath)
 	state.validateFallbackChains()
 	state.evaluateTelemetryRates()
+	if policy != nil {
+		state.evaluatePolicy(policy)
+	}
 
 	knownList := make([]string, 0, len(state.knownModels))
 	for k := range state.knownModels {
 		knownList = append(knownList, k)
 	}
 	sort.Strings(knownList)
+	sort.Strings(state.ompProviders)
+	sort.Strings(state.piProviders)
+
+	piDef := state.piDefaultModel
+	if state.piDefaultProvider != "" && state.piDefaultModel != "" {
+		piDef = state.piDefaultProvider + "/" + state.piDefaultModel
+	}
 
 	return ModelRuntimeReport{
 		HasCatalog:         state.hasCatalog,
@@ -143,6 +193,13 @@ func InspectModelRuntime(cfg *config.Config) ModelRuntimeReport {
 		Cycles:             nonNilSlice(state.cycles),
 		HighErrorModels:    nonNilSlice(state.highErrorModels),
 		Issues:             nonNilSlice(state.issues),
+		PolicyFindings:     state.policyFindings,
+		OMPProviders:       state.ompProviders,
+		PiProviders:        state.piProviders,
+		OMPModelCount:      len(state.ompModelsByKey),
+		OMPRoleCount:       len(state.modelRoles),
+		PiModelCount:       len(state.piModelsByID),
+		PiDefaultModel:     piDef,
 	}
 }
 
@@ -284,17 +341,39 @@ func (s *runtimeModelCatalogState) loadPiModelsJSON(path string) {
 		s.hasCatalog = true
 	}
 	for prov, pcfg := range parsed.Providers {
+		s.piProviders = appendUniqueString(s.piProviders, prov)
 		for _, item := range pcfg.Models {
 			var strID string
 			if err := json.Unmarshal(item, &strID); err == nil {
 				s.registerModel(prov, strID)
+				s.recordPiModelMeta(prov, strID, runtimeModelMeta{})
 				continue
 			}
 			var obj struct {
-				ID string `json:"id"`
+				ID               string   `json:"id"`
+				Reasoning        bool     `json:"reasoning"`
+				ContextWindow    int      `json:"contextWindow"`
+				MaxTokens        int      `json:"maxTokens"`
+				ReasoningEfforts []string `json:"reasoningEfforts"`
+				SupportedEfforts []string `json:"supportedEfforts"`
+				Thinking         *struct {
+					Levels []string `json:"levels"`
+				} `json:"thinking"`
 			}
 			if err := json.Unmarshal(item, &obj); err == nil {
 				s.registerModel(prov, obj.ID)
+				var thinkingLevels []string
+				if obj.Thinking != nil {
+					thinkingLevels = obj.Thinking.Levels
+				}
+				effs, hasEffs := extractEffortsSlice(thinkingLevels, obj.ReasoningEfforts, obj.SupportedEfforts)
+				s.recordPiModelMeta(prov, obj.ID, runtimeModelMeta{
+					efforts:       effs,
+					hasEfforts:    hasEffs,
+					reasoning:     obj.Reasoning,
+					contextWindow: obj.ContextWindow,
+					maxTokens:     obj.MaxTokens,
+				})
 			}
 		}
 		s.mergeFallbackChains(pcfg.FallbackChains)
@@ -322,16 +401,32 @@ func (s *runtimeModelCatalogState) loadOMPModelsYAML(path string) {
 		s.hasCatalog = true
 	}
 	for prov, pcfg := range parsed.Providers {
+		s.ompProviders = appendUniqueString(s.ompProviders, prov)
 		for _, node := range pcfg.Models {
 			switch node.Kind {
 			case yaml.ScalarNode:
 				s.registerModel(prov, node.Value)
+				s.recordOMPModelMeta(prov, node.Value, runtimeModelMeta{})
 			case yaml.MappingNode:
 				var obj struct {
-					ID string `yaml:"id"`
+					ID               string   `yaml:"id"`
+					ReasoningEfforts []string `yaml:"reasoningEfforts"`
+					SupportedEfforts []string `yaml:"supportedEfforts"`
+					Thinking         *struct {
+						Levels []string `yaml:"levels"`
+					} `yaml:"thinking"`
 				}
 				if decErr := node.Decode(&obj); decErr == nil {
 					s.registerModel(prov, obj.ID)
+					var thinkingLevels []string
+					if obj.Thinking != nil {
+						thinkingLevels = obj.Thinking.Levels
+					}
+					effs, hasEffs := extractEffortsSlice(thinkingLevels, obj.ReasoningEfforts, obj.SupportedEfforts)
+					s.recordOMPModelMeta(prov, obj.ID, runtimeModelMeta{
+						efforts:    effs,
+						hasEfforts: hasEffs,
+					})
 				}
 			}
 		}

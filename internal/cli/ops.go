@@ -42,15 +42,24 @@ func (a *app) newDoctorCmd() *cobra.Command {
 		},
 	}
 
-	doctorCmd.AddCommand(&cobra.Command{
+	var policyPath string
+	modelsCmd := &cobra.Command{
 		Use:   "models",
-		Short: "Inspect Pi/OMP runtime model configs, fallback cycles, and high-error telemetry as JSON",
+		Short: "Inspect Pi/OMP runtime model configs, fallback cycles, telemetry, and optional policy compliance as JSON",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var loadedCfg *config.Config
 			if cfg, err := config.Load(a.workspaceDir, a.configPath); err == nil && cfg != nil {
 				loadedCfg = cfg
 			}
-			rep := doctor.InspectModelRuntime(loadedCfg)
+			var policy *doctor.ModelRuntimePolicy
+			if p := strings.TrimSpace(policyPath); p != "" {
+				var err error
+				policy, err = doctor.LoadModelRuntimePolicy(p)
+				if err != nil {
+					return errcode.ErrParamInvalid.WithMsg(err.Error())
+				}
+			}
+			rep := doctor.InspectModelRuntimeWithPolicy(loadedCfg, policy)
 			return response.OK(cmd.Context(), map[string]any{
 				"has_catalog":          rep.HasCatalog,
 				"sources":              rep.Sources,
@@ -61,10 +70,19 @@ func (a *app) newDoctorCmd() *cobra.Command {
 				"cycles":               rep.Cycles,
 				"high_error_models":    rep.HighErrorModels,
 				"issues":               rep.Issues,
-				"healthy":              len(rep.Issues) == 0,
+				"policy_findings":      rep.PolicyFindings,
+				"omp_providers":        rep.OMPProviders,
+				"pi_providers":         rep.PiProviders,
+				"omp_model_count":      rep.OMPModelCount,
+				"omp_role_count":       rep.OMPRoleCount,
+				"pi_model_count":       rep.PiModelCount,
+				"pi_default_model":     rep.PiDefaultModel,
+				"healthy":              len(rep.Issues) == 0 && len(rep.PolicyFindings) == 0,
 			})
 		},
-	})
+	}
+	modelsCmd.Flags().StringVar(&policyPath, "policy", "", "Optional YAML/JSON runtime model compliance policy file")
+	doctorCmd.AddCommand(modelsCmd)
 	return doctorCmd
 }
 
