@@ -284,14 +284,19 @@ func loadSyncBundle(workspaceRoot, manifestPath string) (*loadedSyncBundle, erro
 	if err != nil {
 		return nil, errcode.ErrConfigInvalid.WithMsg("invalid workspace root").Wrap(err)
 	}
-	cfgPath := filepath.Join(wsAbs, "config.yaml")
-	cfgRaw, err := os.ReadFile(cfgPath) // #nosec G304 -- bounded inside verified workspace root
+	loadedCfg, err := config.LoadIsolated(wsAbs, "")
 	if err != nil {
-		return nil, errcode.ErrConfigInvalid.WithMsg("failed reading workspace config.yaml").Wrap(err)
+		return nil, errcode.ErrConfigInvalid.WithMsg("failed loading workspace config.yaml").Wrap(err)
 	}
 	var cfgView syncWorkspaceConfigView
-	if err := yaml.Unmarshal(cfgRaw, &cfgView); err != nil {
-		return nil, errcode.ErrConfigInvalid.WithMsg("invalid workspace config.yaml").Wrap(err)
+	cfgView.Workspace.Name = loadedCfg.Workspace.Name
+	cfgView.Agents = make(map[string]struct {
+		SoulFile string `yaml:"soul_file"`
+	}, len(loadedCfg.Agents))
+	for name, ag := range loadedCfg.Agents {
+		cfgView.Agents[name] = struct {
+			SoulFile string `yaml:"soul_file"`
+		}{SoulFile: ag.SoulFile}
 	}
 
 	manifestRel := strings.TrimSpace(manifestPath)

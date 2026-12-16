@@ -79,8 +79,7 @@ func (a *app) newSyncCmd() *cobra.Command {
 				"result":       res,
 			}
 			if !res.OK {
-				_ = response.OK(ctx, payload)
-				return &ExitError{Code: 1, Printed: true, Err: errcode.ErrConfigInvalid.WithMsg("orchestrator sync failed")}
+				return emitPartialFailure(ctx, payload, "", errcode.ErrConfigInvalid.WithMsg("orchestrator sync failed"))
 			}
 			return response.OK(ctx, payload)
 		},
@@ -124,8 +123,7 @@ func (a *app) newSyncCmd() *cobra.Command {
 				"report":       rep,
 			}
 			if !rep.OK {
-				_ = response.OK(ctx, payload)
-				return &ExitError{Code: 1, Printed: true, Err: errcode.ErrConfigInvalid.WithMsg("orchestrator SSOT drift detected")}
+				return emitPartialFailure(ctx, payload, "", errcode.ErrConfigInvalid.WithMsg("orchestrator SSOT drift detected"))
 			}
 			return response.OK(ctx, payload)
 		},

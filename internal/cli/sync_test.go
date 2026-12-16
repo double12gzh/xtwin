@@ -52,12 +52,54 @@ autopilots: []
 		t.Fatalf("xtwin sync verify-drift failed: err=%v out=%s", err, vdOut)
 	}
 
-	// Drifted SSOT exits non-zero while printing structured report.
+	// Drifted SSOT exits non-zero while printing structured report with ok=false.
 	if err := os.WriteFile(filepath.Join(ws, "agents", "triage", "SOUL.md"), []byte("Bad {{UNRESOLVED}}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runCLIForTest(t, "sync", "verify-drift", "--workspace", ws); err == nil {
+	failOut, err := runCLIForTest(t, "sync", "verify-drift", "--workspace", ws)
+	if err == nil {
 		t.Fatal("expected verify-drift to fail when SSOT has unexpanded placeholder")
+	}
+	if !strings.Contains(failOut, `"ok": false`) || !strings.Contains(failOut, `"drift_count"`) {
+		t.Fatalf("expected structured ok=false JSON with drift_count on failure, got: %s", failOut)
+	}
+}
+
+func TestCLISyncVerifyDriftWithConfigIncludes(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), `version: "1"
+preset: team
+includes:
+  - config.d/agents.yaml
+roles:
+  default: triage
+executor:
+  type: echo
+`)
+	mustWriteWSFile(t, filepath.Join(ws, "config.d", "agents.yaml"), `agents:
+  triage:
+    soul_file: ./agents/triage/SOUL.md
+`)
+	mustWriteWSFile(t, filepath.Join(ws, "agents", "triage", "SOUL.md"), "You are Triage.\n{{fragment:rule}}")
+	mustWriteWSFile(t, filepath.Join(ws, "agents", "fragments", "rule.md"), "Always cite logs.")
+	mustWriteWSFile(t, filepath.Join(ws, "sync", "orchestrator-sync.yaml"), `version: "1"
+target_plugin: multica
+projects:
+  - key: ops
+    display_name: Ops Project
+agents:
+  - role_key: triage
+    display_name: Ops Triage
+    skills: []
+autopilots: []
+`)
+
+	vdOut, err := runCLIForTest(t, "sync", "verify-drift", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("xtwin sync verify-drift with includes failed: err=%v out=%s", err, vdOut)
+	}
+	if !strings.Contains(vdOut, `"ok": true`) || !strings.Contains(vdOut, `"drift_count": 0`) {
+		t.Fatalf("expected ok=true and drift_count=0 in output: %s", vdOut)
 	}
 }
 

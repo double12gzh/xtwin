@@ -193,3 +193,101 @@ func TestMulticaSyncPlanVerifyDriftAndApply(t *testing.T) {
 		t.Fatalf("expected fail-closed SSOT failure, got res=%+v err=%v", failRes, err)
 	}
 }
+
+func TestSyncBundleLoadsIncludedConfigFiles(t *testing.T) {
+	ws := t.TempDir()
+	files := map[string]string{
+		"config.yaml": `version: "1"
+preset: team
+includes:
+  - config.d/agents.yaml
+workspace:
+  name: demo-includes-ws
+roles:
+  default: triage
+executor:
+  type: echo
+`,
+		"config.d/agents.yaml": `agents:
+  triage:
+    soul_file: ./agents/triage/SOUL.md
+`,
+		"agents/fragments/shared.md": "Always redact secrets.",
+		"agents/triage/SOUL.md":      "You are Triage.\n{{fragment:shared}}",
+		"sync/orchestrator-sync.yaml": `version: "1"
+target_plugin: multica
+projects:
+  - key: ops
+    display_name: Operations
+    lead: triage
+    agents: [triage]
+agents:
+  - role_key: triage
+    display_name: "Ops · Triage"
+    team: ops
+    skills: []
+autopilots: []
+`,
+	}
+	for rel, content := range files {
+		abs := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx := context.Background()
+	ex := New(config.MulticaExecutorConfig{CLIBin: "multica"})
+
+	plan, err := ex.Plan(ctx, ws, "")
+	if err != nil {
+		t.Fatalf("Plan with includes failed: %v", err)
+	}
+	if plan.WorkspaceName != "demo-includes-ws" || len(plan.Agents) != 1 || plan.Agents[0].RoleKey != "triage" {
+		t.Fatalf("unexpected plan from included config: %+v", plan)
+	}
+	if plan.Agents[0].InstructionsSHA256 == "" || plan.Agents[0].InstructionsChars <= len("You are Triage.") {
+		t.Fatalf("expected fragment-expanded instructions in SyncPlan, got %+v", plan.Agents[0])
+	}
+
+	rep, err := ex.VerifyDrift(ctx, ws, "", false, nil)
+	if err != nil {
+		t.Fatalf("VerifyDrift with includes failed: %v", err)
+	}
+	if !rep.OK || rep.DriftCount != 0 {
+		t.Fatalf("expected clean drift report with includes, got %+v", rep)
+	}
+
+	// Adding an extra agent in config.d/agents.yaml without adding it to orchestrator-sync.yaml triggers drift.
+	if err := os.WriteFile(filepath.Join(ws, "agents", "coder.md"), []byte("Coder."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "config.d", "agents.yaml"), []byte(`agents:
+  triage:
+    soul_file: ./agents/triage/SOUL.md
+  coder:
+    soul_file: ./agents/coder.md
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repDrift, err := ex.VerifyDrift(ctx, ws, "", false, nil)
+	if err != nil {
+		t.Fatalf("VerifyDrift after adding unreferenced included agent failed: %v", err)
+	}
+	if repDrift.OK || repDrift.DriftCount == 0 {
+		t.Fatalf("expected missing_in_manifest drift for unreferenced included agent, got %+v", repDrift)
+	}
+	foundMissing := false
+	for _, d := range repDrift.Drifts {
+		if d.Kind == "missing_in_sync_manifest" && d.Target == "coder" {
+			foundMissing = true
+			break
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("expected missing_in_sync_manifest drift for coder, got %+v", repDrift.Drifts)
+	}
+}
