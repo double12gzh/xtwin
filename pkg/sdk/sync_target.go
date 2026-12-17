@@ -10,39 +10,45 @@ import (
 const (
 	SyncFieldWorkspaceSettings = "workspace_settings"
 
-	SyncFieldSkills            = "skills"
-	SyncFieldSkillContent      = "skills.content"
-	SyncFieldSkillDescription  = "skills.description"
-	SyncFieldSkillFiles        = "skills.files"
-	SyncFieldAgents            = "agents"
-	SyncFieldAgentInstructions = "agents.instructions"
-	SyncFieldAgentDisplayName  = "agents.display_name"
-	SyncFieldAgentModel        = "agents.model"
-	SyncFieldAgentThinking     = "agents.thinking_level"
-	SyncFieldAgentMaxTasks     = "agents.max_concurrent_tasks"
-	SyncFieldAgentSkills       = "agents.skills"
-	SyncFieldAgentCustomArgs   = "agents.custom_args"
-	SyncFieldAgentStarters     = "agents.conversation_starters"
-	SyncFieldProjects          = "projects"
-	SyncFieldProjectIcon       = "projects.icon"
-	SyncFieldProjectLead       = "projects.lead"
-	SyncFieldSquads            = "squads"
-	SyncFieldSquadLeader       = "squads.leader"
-	SyncFieldSquadHandoffMode  = "squads.handoff_mode"
-	SyncFieldSquadPlaybook     = "squads.playbook_file"
-	SyncFieldSquadMembers      = "squads.members"
-	SyncFieldSquadMemberRoles  = "squads.member_roles"
-	SyncFieldLabels            = "labels"
-	SyncFieldLabelColor        = "labels.color"
-	SyncFieldLabelDescription  = "labels.description"
-	SyncFieldAutopilots        = "autopilots"
-	SyncFieldAutopilotTitle    = "autopilots.title"
-	SyncFieldAutopilotCron     = "autopilots.cron"
-	SyncFieldAutopilotTimezone = "autopilots.timezone"
-	SyncFieldAutopilotAgent    = "autopilots.agent"
-	SyncFieldAutopilotProject  = "autopilots.project"
-	SyncFieldAutopilotStatus   = "autopilots.status"
-	SyncFieldAutopilotPrompt   = "autopilots.description"
+	SyncFieldSkills                 = "skills"
+	SyncFieldSkillContent           = "skills.content"
+	SyncFieldSkillDescription       = "skills.description"
+	SyncFieldSkillFiles             = "skills.files"
+	SyncFieldAgents                 = "agents"
+	SyncFieldAgentInstructions      = "agents.instructions"
+	SyncFieldAgentDisplayName       = "agents.display_name"
+	SyncFieldAgentDescription       = "agents.description"
+	SyncFieldAgentVisibility        = "agents.visibility"
+	SyncFieldAgentModel             = "agents.model"
+	SyncFieldAgentThinking          = "agents.thinking_level"
+	SyncFieldAgentMaxTasks          = "agents.max_concurrent_tasks"
+	SyncFieldAgentSkills            = "agents.skills"
+	SyncFieldAgentCustomArgs        = "agents.custom_args"
+	SyncFieldAgentStarters          = "agents.conversation_starters"
+	SyncFieldProjects               = "projects"
+	SyncFieldProjectDescription     = "projects.description"
+	SyncFieldProjectIcon            = "projects.icon"
+	SyncFieldProjectStatus          = "projects.status"
+	SyncFieldProjectLead            = "projects.lead"
+	SyncFieldSquads                 = "squads"
+	SyncFieldSquadDescription       = "squads.description"
+	SyncFieldSquadLeader            = "squads.leader"
+	SyncFieldSquadHandoffMode       = "squads.handoff_mode"
+	SyncFieldSquadPlaybook          = "squads.playbook_file"
+	SyncFieldSquadMembers           = "squads.members"
+	SyncFieldSquadMemberRoles       = "squads.member_roles"
+	SyncFieldLabels                 = "labels"
+	SyncFieldLabelColor             = "labels.color"
+	SyncFieldLabelDescription       = "labels.description"
+	SyncFieldAutopilots             = "autopilots"
+	SyncFieldAutopilotTitle         = "autopilots.title"
+	SyncFieldAutopilotTitleTemplate = "autopilots.issue_title_template"
+	SyncFieldAutopilotCron          = "autopilots.cron"
+	SyncFieldAutopilotTimezone      = "autopilots.timezone"
+	SyncFieldAutopilotAgent         = "autopilots.agent"
+	SyncFieldAutopilotProject       = "autopilots.project"
+	SyncFieldAutopilotStatus        = "autopilots.status"
+	SyncFieldAutopilotPrompt        = "autopilots.description"
 )
 
 // Sync resource kinds carried by SyncOp.Kind.
@@ -122,23 +128,27 @@ type SyncDesiredSkill struct {
 // SyncDesiredAgent is the rendered desired state of an agent. Skills holds skill names; when
 // SkillsExact is false Skills lists only the names to add (additive mode).
 type SyncDesiredAgent struct {
-	RoleKey              string   `json:"role_key"`
-	Name                 string   `json:"name"`
-	Instructions         string   `json:"instructions"`
-	Model                string   `json:"model,omitempty"`
-	ThinkingLevel        string   `json:"thinking_level,omitempty"`
-	MaxConcurrentTasks   int      `json:"max_concurrent_tasks,omitempty"`
-	Skills               []string `json:"skills,omitempty"`
-	SkillsExact          bool     `json:"skills_exact,omitempty"`
-	CustomArgs           []string `json:"custom_args,omitempty"`
-	ConversationStarters []string `json:"conversation_starters,omitempty"`
+	RoleKey              string                    `json:"role_key"`
+	Name                 string                    `json:"name"`
+	Description          string                    `json:"description,omitempty"`
+	Visibility           string                    `json:"visibility,omitempty"`
+	Instructions         string                    `json:"instructions"`
+	Model                string                    `json:"model,omitempty"`
+	ThinkingLevel        string                    `json:"thinking_level,omitempty"`
+	MaxConcurrentTasks   int                       `json:"max_concurrent_tasks,omitempty"`
+	Skills               []string                  `json:"skills,omitempty"`
+	SkillsExact          bool                      `json:"skills_exact,omitempty"`
+	CustomArgs           []string                  `json:"custom_args,omitempty"`
+	ConversationStarters []SyncConversationStarter `json:"conversation_starters,omitempty"`
 }
 
 // SyncDesiredProject is the desired state of a project. Lead is the lead agent's remote name.
 type SyncDesiredProject struct {
-	Title string `json:"title"`
-	Icon  string `json:"icon,omitempty"`
-	Lead  string `json:"lead,omitempty"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	Icon        string `json:"icon,omitempty"`
+	Status      string `json:"status,omitempty"`
+	Lead        string `json:"lead,omitempty"`
 }
 
 // SyncSquadMemberChange describes one squad membership addition or role change.
@@ -152,6 +162,7 @@ type SyncSquadMemberChange struct {
 // SyncDesiredSquad is the desired state of a squad. Leader is the leader agent role key.
 type SyncDesiredSquad struct {
 	Name          string                  `json:"name"`
+	Description   string                  `json:"description,omitempty"`
 	Leader        string                  `json:"leader,omitempty"`
 	HandoffMode   string                  `json:"handoff_mode,omitempty"`
 	Instructions  string                  `json:"instructions,omitempty"`
@@ -170,13 +181,14 @@ type SyncDesiredLabel struct {
 // SyncDesiredAutopilot is the desired state of an autopilot. Agent is a role key and Project
 // a project title; Description is the run prompt.
 type SyncDesiredAutopilot struct {
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
-	Agent       string `json:"agent,omitempty"`
-	Project     string `json:"project,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Cron        string `json:"cron,omitempty"`
-	Timezone    string `json:"timezone,omitempty"`
+	Title              string `json:"title"`
+	IssueTitleTemplate string `json:"issue_title_template,omitempty"`
+	Description        string `json:"description,omitempty"`
+	Agent              string `json:"agent,omitempty"`
+	Project            string `json:"project,omitempty"`
+	Status             string `json:"status,omitempty"`
+	Cron               string `json:"cron,omitempty"`
+	Timezone           string `json:"timezone,omitempty"`
 }
 
 // SyncOp is one ordered write operation. Targets must only write the listed Fields; omitted

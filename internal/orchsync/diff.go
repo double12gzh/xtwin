@@ -212,6 +212,21 @@ func stringSlicesEqual(a, b []string) bool {
 	return true
 }
 
+func startersEqual(declared, remote []sdk.SyncConversationStarter) bool {
+	if len(declared) != len(remote) {
+		return false
+	}
+	for i := range declared {
+		if strings.TrimSpace(declared[i].Prompt) != strings.TrimSpace(remote[i].Prompt) {
+			return false
+		}
+		if lbl := strings.TrimSpace(declared[i].Label); lbl != "" && lbl != strings.TrimSpace(remote[i].Label) {
+			return false
+		}
+	}
+	return true
+}
+
 func jsonEqual(a, b any) bool {
 	ra, errA := json.Marshal(a)
 	rb, errB := json.Marshal(b)
@@ -356,6 +371,8 @@ func (d *differ) diffAgents() {
 		desired := &sdk.SyncDesiredAgent{
 			RoleKey:              rk,
 			Name:                 ag.rendered.DisplayName,
+			Description:          ag.rendered.Description,
+			Visibility:           ag.rendered.Visibility,
 			Instructions:         ag.persona,
 			Model:                ag.rendered.Model,
 			ThinkingLevel:        ag.rendered.ThinkingLevel,
@@ -394,6 +411,12 @@ func (d *differ) diffAgents() {
 		})
 		if strings.TrimSpace(ag.spec.DisplayName) != "" {
 			want(sdk.SyncFieldAgentDisplayName, strings.TrimSpace(ra.Name) == desired.Name, expectedGot(desired.Name, ra.Name))
+		}
+		if desired.Description != "" {
+			want(sdk.SyncFieldAgentDescription, strings.TrimSpace(ra.Description) == desired.Description, expectedGot(desired.Description, ra.Description))
+		}
+		if desired.Visibility != "" {
+			want(sdk.SyncFieldAgentVisibility, strings.TrimSpace(ra.Visibility) == desired.Visibility, expectedGot(desired.Visibility, ra.Visibility))
 		}
 		if desired.Model != "" {
 			want(sdk.SyncFieldAgentModel, strings.TrimSpace(ra.Model) == desired.Model, expectedGot(desired.Model, ra.Model))
@@ -436,7 +459,7 @@ func (d *differ) diffAgents() {
 			want(sdk.SyncFieldAgentCustomArgs, stringSlicesEqual(ag.spec.CustomArgs, ra.CustomArgs), expectedGot(ag.spec.CustomArgs, ra.CustomArgs))
 		}
 		if ag.spec.ConversationStarters != nil {
-			want(sdk.SyncFieldAgentStarters, stringSlicesEqual(ag.spec.ConversationStarters, ra.ConversationStarters), expectedGot(ag.spec.ConversationStarters, ra.ConversationStarters))
+			want(sdk.SyncFieldAgentStarters, startersEqual(ag.spec.ConversationStarters, ra.ConversationStarters), expectedGot(ag.spec.ConversationStarters, ra.ConversationStarters))
 		}
 		d.addOp(op)
 	}
@@ -488,7 +511,12 @@ func (d *differ) diffProjects() {
 		title := projectTitle(p)
 		managed[title] = struct{}{}
 		lead := strings.TrimSpace(p.Lead)
-		desired := &sdk.SyncDesiredProject{Title: title, Icon: strings.TrimSpace(p.Icon)}
+		desired := &sdk.SyncDesiredProject{
+			Title:       title,
+			Description: strings.TrimSpace(p.Description),
+			Icon:        strings.TrimSpace(p.Icon),
+			Status:      strings.TrimSpace(p.Status),
+		}
 		if lead != "" {
 			desired.Lead = d.b.displayNameOf(lead)
 		}
@@ -506,8 +534,14 @@ func (d *differ) diffProjects() {
 			continue
 		}
 		op := sdk.SyncOp{Kind: sdk.SyncKindProject, Action: sdk.SyncActionUpdate, Target: title, RemoteID: rp.ID, Project: desired}
+		if desired.Description != "" && d.check(sdk.SyncKindProject, title, sdk.SyncFieldProjectDescription, strings.TrimSpace(rp.Description) == desired.Description, true, expectedGot(desired.Description, rp.Description)) {
+			op.Fields = append(op.Fields, sdk.SyncFieldProjectDescription)
+		}
 		if desired.Icon != "" && d.check(sdk.SyncKindProject, title, sdk.SyncFieldProjectIcon, strings.TrimSpace(rp.Icon) == desired.Icon, true, expectedGot(desired.Icon, rp.Icon)) {
 			op.Fields = append(op.Fields, sdk.SyncFieldProjectIcon)
+		}
+		if desired.Status != "" && d.check(sdk.SyncKindProject, title, sdk.SyncFieldProjectStatus, strings.TrimSpace(rp.Status) == desired.Status, true, expectedGot(desired.Status, rp.Status)) {
+			op.Fields = append(op.Fields, sdk.SyncFieldProjectStatus)
 		}
 		if lead != "" && d.check(sdk.SyncKindProject, title, sdk.SyncFieldProjectLead, d.agentRefEqual(rp.Lead, lead), true, expectedGot(desired.Lead, rp.Lead)) {
 			op.Fields = append(op.Fields, sdk.SyncFieldProjectLead)
@@ -556,7 +590,13 @@ func (d *differ) diffSquads() {
 			}
 		}
 		instructions, hasInstructions := d.b.squadInstructions[name]
-		desired := &sdk.SyncDesiredSquad{Name: name, Leader: leader, HandoffMode: strings.TrimSpace(sq.HandoffMode), Instructions: instructions}
+		desired := &sdk.SyncDesiredSquad{
+			Name:         name,
+			Description:  strings.TrimSpace(sq.Description),
+			Leader:       leader,
+			HandoffMode:  strings.TrimSpace(sq.HandoffMode),
+			Instructions: instructions,
+		}
 
 		rs, found := remote[name]
 		if !found {
@@ -579,6 +619,9 @@ func (d *differ) diffSquads() {
 			if d.check(sdk.SyncKindSquad, name, field, equal, true, detail) {
 				op.Fields = append(op.Fields, field)
 			}
+		}
+		if desired.Description != "" {
+			want(sdk.SyncFieldSquadDescription, strings.TrimSpace(rs.Description) == desired.Description, expectedGot(desired.Description, rs.Description))
 		}
 		if leader != "" {
 			want(sdk.SyncFieldSquadLeader, d.agentRefEqual(rs.Leader, leader) || (rs.LeaderID != "" && rs.LeaderID == d.res.bindings.Agents[leader]),
@@ -745,13 +788,14 @@ func (d *differ) diffAutopilots() {
 		}
 		prompt, hasPrompt := d.b.autopilotPrompts[title]
 		desired := &sdk.SyncDesiredAutopilot{
-			Title:       title,
-			Description: prompt,
-			Agent:       strings.TrimSpace(ap.Agent),
-			Project:     strings.TrimSpace(ap.Project),
-			Status:      strings.TrimSpace(ap.Status),
-			Cron:        strings.TrimSpace(ap.Cron),
-			Timezone:    firstNonEmpty(ap.Timezone, DefaultAutopilotTimezone),
+			Title:              title,
+			IssueTitleTemplate: strings.TrimSpace(ap.IssueTitleTemplate),
+			Description:        prompt,
+			Agent:              strings.TrimSpace(ap.Agent),
+			Project:            strings.TrimSpace(ap.Project),
+			Status:             strings.TrimSpace(ap.Status),
+			Cron:               strings.TrimSpace(ap.Cron),
+			Timezone:           firstNonEmpty(ap.Timezone, DefaultAutopilotTimezone),
 		}
 		rap, found := remote[title]
 		if !found && name != "" {
@@ -777,6 +821,9 @@ func (d *differ) diffAutopilots() {
 		}
 		if strings.TrimSpace(ap.Title) != "" && name != "" && strings.TrimSpace(ap.Title) != name {
 			want(sdk.SyncFieldAutopilotTitle, strings.TrimSpace(rap.Title) == title, expectedGot(title, rap.Title))
+		}
+		if desired.IssueTitleTemplate != "" {
+			want(sdk.SyncFieldAutopilotTitleTemplate, strings.TrimSpace(rap.IssueTitleTemplate) == desired.IssueTitleTemplate, expectedGot(desired.IssueTitleTemplate, rap.IssueTitleTemplate))
 		}
 		if desired.Cron != "" {
 			want(sdk.SyncFieldAutopilotCron, strings.TrimSpace(rap.Cron) == desired.Cron, func() string {

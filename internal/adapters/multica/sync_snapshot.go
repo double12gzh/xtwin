@@ -191,13 +191,15 @@ func (e *Executor) collectAgents(ctx context.Context, skillNames map[string]stri
 			ID:                   mapString(a, "id"),
 			RoleKey:              mapString(a, "role_key", "name"),
 			Name:                 mapString(a, "name"),
+			Description:          mapString(a, "description"),
+			Visibility:           mapString(a, "visibility"),
 			InstructionsSHA256:   sha,
 			Model:                mapString(a, "model"),
 			ThinkingLevel:        mapString(a, "thinking_level"),
 			MaxConcurrentTasks:   int(mapInt64(a, "max_concurrent_tasks")),
 			Skills:               skills,
 			CustomArgs:           jsonStringList(a["custom_args"]),
-			ConversationStarters: starterPrompts(a["conversation_starters"]),
+			ConversationStarters: parseConversationStarters(a["conversation_starters"]),
 			Archived:             isArchivedEntry(a),
 		})
 	}
@@ -226,7 +228,9 @@ func (e *Executor) collectProjects(ctx context.Context, agentNames map[string]st
 			ID:          mapString(p, "id"),
 			Title:       title,
 			DisplayName: title,
+			Description: mapString(p, "description"),
 			Icon:        mapString(p, "icon"),
+			Status:      mapString(p, "status"),
 			Lead:        lead,
 			Archived:    isArchived || isArchivedEntry(p),
 		})
@@ -256,6 +260,7 @@ func (e *Executor) collectSquads(ctx context.Context, agentNames map[string]stri
 		if dErr != nil {
 			return nil, dErr
 		}
+		rs.Description = mapString(detail, "description")
 		rs.LeaderID = refID(detail, "leader")
 		rs.Leader = firstNonEmpty(agentNames[rs.LeaderID], refName(detail, "leader"))
 		rs.HandoffMode = mapString(detail, "handoff_mode")
@@ -303,14 +308,15 @@ func (e *Executor) collectAutopilots(ctx context.Context, agentNames, projectTit
 	out := make([]sdk.RemoteSyncAutopilot, 0, len(raw))
 	for _, ap := range raw {
 		rap := sdk.RemoteSyncAutopilot{
-			ID:          mapString(ap, "id"),
-			Title:       mapString(ap, "title", "name"),
-			Name:        mapString(ap, "name", "title"),
-			Cron:        mapString(ap, "cron", "schedule"),
-			Timezone:    mapString(ap, "timezone"),
-			Description: rawString(ap, "description"),
-			Status:      mapString(ap, "status"),
-			Archived:    isArchivedEntry(ap),
+			ID:                 mapString(ap, "id"),
+			Title:              mapString(ap, "title", "name"),
+			Name:               mapString(ap, "name", "title"),
+			IssueTitleTemplate: mapString(ap, "issue_title_template"),
+			Cron:               mapString(ap, "cron", "schedule"),
+			Timezone:           mapString(ap, "timezone"),
+			Description:        rawString(ap, "description"),
+			Status:             mapString(ap, "status"),
+			Archived:           isArchivedEntry(ap),
 		}
 		if id := refID(ap, "agent", "assignee"); id != "" {
 			rap.Agent = firstNonEmpty(agentNames[id], refName(ap, "agent", "assignee"), id)
@@ -441,8 +447,8 @@ func jsonStringList(v any) []string {
 	return nil
 }
 
-// starterPrompts reads conversation starters as prompt strings from [{label,prompt}] or [string].
-func starterPrompts(v any) []string {
+// parseConversationStarters reads conversation starters as {label,prompt} from [{label,prompt}] or [string].
+func parseConversationStarters(v any) []sdk.SyncConversationStarter {
 	if s, ok := v.(string); ok {
 		var decoded any
 		if json.Unmarshal([]byte(s), &decoded) != nil {
@@ -454,13 +460,18 @@ func starterPrompts(v any) []string {
 	if !ok {
 		return nil
 	}
-	out := make([]string, 0, len(arr))
+	out := make([]sdk.SyncConversationStarter, 0, len(arr))
 	for _, el := range arr {
 		switch t := el.(type) {
 		case string:
-			out = append(out, t)
+			out = append(out, sdk.SyncConversationStarter{Prompt: t})
 		case map[string]any:
-			out = append(out, firstNonEmpty(rawString(t, "prompt"), rawString(t, "label")))
+			label := rawString(t, "label")
+			prompt := rawString(t, "prompt")
+			if prompt == "" {
+				prompt = label
+			}
+			out = append(out, sdk.SyncConversationStarter{Label: label, Prompt: prompt})
 		}
 	}
 	return out

@@ -216,6 +216,8 @@ func (b *Bundle) renderAgents(cfg *config.Config, fragmentDirs []string) {
 			rendered: sdk.SyncRenderedAgent{
 				RoleKey:              rk,
 				DisplayName:          firstNonEmpty(ag.DisplayName, rk),
+				Description:          strings.TrimSpace(ag.Description),
+				Visibility:           strings.TrimSpace(ag.Visibility),
 				Team:                 strings.TrimSpace(ag.Team),
 				Model:                strings.TrimSpace(ag.Model),
 				ThinkingLevel:        strings.TrimSpace(ag.ThinkingLevel),

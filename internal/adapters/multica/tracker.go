@@ -945,7 +945,7 @@ func mapKernelToMulticaStatus(status string) string {
 	case statusTodo, store.TaskStatusOpen, store.ApprovalPending:
 		return statusTodo
 	case store.TaskStatusInProgress, "running":
-		return "in_progress"
+		return store.TaskStatusInProgress
 	case statusInReview:
 		return statusInReview
 	case "blocked":

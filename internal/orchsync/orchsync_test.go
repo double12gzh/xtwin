@@ -2,6 +2,7 @@ package orchsync
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -568,5 +569,134 @@ func TestVerifyDriftLiveAndSnapshot(t *testing.T) {
 	rep, err = VerifyDrift(ctx, b, target, false, &drifted)
 	if err != nil || rep.OK || rep.Drifts[0].Kind != "remote_autopilot_agent_drift" {
 		t.Fatalf("expected autopilot agent drift, got %+v err=%v", rep, err)
+	}
+}
+
+func TestMetadataFieldsAndConversationStarters(t *testing.T) {
+	// Verify JSON unmarshaling of SyncConversationStarter accepts both plain string and object.
+	var jsonStarters []sdk.SyncConversationStarter
+	if err := json.Unmarshal([]byte(`["Quick check",{"label":"Status","prompt":"Report status"}]`), &jsonStarters); err != nil {
+		t.Fatalf("json unmarshal starters failed: %v", err)
+	}
+	if len(jsonStarters) != 2 ||
+		jsonStarters[0].Label != "" || jsonStarters[0].Prompt != "Quick check" ||
+		jsonStarters[1].Label != "Status" || jsonStarters[1].Prompt != "Report status" {
+		t.Fatalf("unexpected json starters: %+v", jsonStarters)
+	}
+
+	manifest := `version: "1"
+target_plugin: fake
+skills_dir: ./plugins
+projects:
+  - key: ops
+    display_name: Operations
+    description: Core operations project
+    icon: "🔧"
+    status: in_progress
+    lead: triage
+squads:
+  - name: Core Squad
+    description: Primary delivery squad
+    leader: triage
+    handoff_mode: leader
+    playbook_file: ./agents/squads/core.md
+    members: [triage, coder]
+agents:
+  - role_key: triage
+    display_name: "Ops Triage"
+    description: First responder agent
+    visibility: workspace
+    model: sample-model
+    conversation_starters:
+      - "Check status\nmore"
+      - label: "Daily brief"
+        prompt: "Summarize open incidents"
+  - role_key: coder
+autopilots:
+  - name: nightly-probe
+    title: Nightly Probe
+    issue_title_template: "[Nightly] {{date}}"
+    cron: "0 2 * * *"
+    agent: triage
+    project: Operations
+    playbook_file: ./agents/autopilots/nightly.md
+labels:
+  - name: incident
+    color: "#2F80ED"
+unmanaged_allowlist:
+  projects: [Sandbox]
+  agents: [ops-bot]
+  autopilot_title_prefixes: ["[Scheduled]"]
+`
+	b := loadBundle(t, manifest)
+	if drifts := b.LocalDrifts(); len(drifts) != 0 {
+		t.Fatalf("expected valid local SSOT, got %+v", drifts)
+	}
+	if got := b.Plan.Agents[0]; got.Description != "First responder agent" || got.Visibility != "workspace" || len(got.ConversationStarters) != 2 ||
+		got.ConversationStarters[0].Label != "" || got.ConversationStarters[0].Prompt != "Check status\nmore" ||
+		got.ConversationStarters[1].Label != "Daily brief" || got.ConversationStarters[1].Prompt != "Summarize open incidents" {
+		t.Fatalf("unexpected rendered agent metadata: %+v", got)
+	}
+
+	// Clean snapshot matches: plain-string starter matches remote derived label; omitted fields on coder stay untouched.
+	snap := matchingSnapshot(b)
+	snap.Agents[0].Description = "First responder agent"
+	snap.Agents[0].Visibility = "workspace"
+	snap.Agents[0].ConversationStarters = []sdk.SyncConversationStarter{
+		{Label: "Check status", Prompt: "Check status\nmore"},
+		{Label: "Daily brief", Prompt: "Summarize open incidents"},
+	}
+	snap.Agents[1].Description = "ui-only description"
+	snap.Agents[1].Visibility = "private"
+	snap.Projects[0].Description = "Core operations project"
+	snap.Projects[0].Status = "in_progress"
+	snap.Squads[0].Description = "Primary delivery squad"
+	snap.Autopilots[0].IssueTitleTemplate = "[Nightly] {{date}}"
+	if diff := computeDiff(b, snap, allWritable()); len(diff.ops) != 0 || len(diff.drifts) != 0 {
+		t.Fatalf("expected clean diff, got ops=%+v drifts=%+v", diff.ops, diff.drifts)
+	}
+
+	// Drift each new field (including starter label mismatch) and verify exact ops.
+	snap.Agents[0].Description = "Old desc"
+	snap.Agents[0].Visibility = "private"
+	snap.Agents[0].ConversationStarters[1].Label = "Wrong label"
+	snap.Projects[0].Description = "Old project desc"
+	snap.Projects[0].Status = "backlog"
+	snap.Squads[0].Description = "Old squad desc"
+	snap.Autopilots[0].IssueTitleTemplate = "[Old] {{date}}"
+
+	diff := computeDiff(b, snap, allWritable())
+	triage := opFor(diff.ops, sdk.SyncKindAgent, "triage")
+	if triage == nil || strings.Join(triage.Fields, ",") != "agents.description,agents.visibility,agents.conversation_starters" {
+		t.Fatalf("unexpected triage op: %+v", triage)
+	}
+	if opFor(diff.ops, sdk.SyncKindAgent, "coder") != nil {
+		t.Fatalf("omitted metadata fields on coder must never trigger an op: %+v", diff.ops)
+	}
+	proj := opFor(diff.ops, sdk.SyncKindProject, "Operations")
+	if proj == nil || strings.Join(proj.Fields, ",") != "projects.description,projects.status" ||
+		proj.Project.Description != "Core operations project" || proj.Project.Status != "in_progress" {
+		t.Fatalf("unexpected project op: %+v", proj)
+	}
+	sq := opFor(diff.ops, sdk.SyncKindSquad, "Core Squad")
+	if sq == nil || strings.Join(sq.Fields, ",") != "squads.description" || sq.Squad.Description != "Primary delivery squad" {
+		t.Fatalf("unexpected squad op: %+v", sq)
+	}
+	ap := opFor(diff.ops, sdk.SyncKindAutopilot, "Nightly Probe")
+	if ap == nil || strings.Join(ap.Fields, ",") != "autopilots.issue_title_template" || ap.Autopilot.IssueTitleTemplate != "[Nightly] {{date}}" {
+		t.Fatalf("unexpected autopilot op: %+v", ap)
+	}
+
+	// Invalid agent visibility is caught by local validation.
+	badVis := strings.Replace(manifest, "visibility: workspace", "visibility: public", 1)
+	bBad := loadBundle(t, badVis)
+	foundBadVis := false
+	for _, d := range bBad.LocalDrifts() {
+		if d.Kind == "invalid_agent_visibility" && d.Target == "triage" {
+			foundBadVis = true
+		}
+	}
+	if !foundBadVis {
+		t.Fatalf("expected invalid_agent_visibility drift, got %+v", bBad.LocalDrifts())
 	}
 }

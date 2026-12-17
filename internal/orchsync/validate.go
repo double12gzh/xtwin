@@ -15,10 +15,12 @@ var (
 )
 
 const (
-	handoffModeLeader = "leader"
-	handoffModeDirect = "direct"
-	autopilotActive   = "active"
-	autopilotPaused   = "paused"
+	handoffModeLeader   = "leader"
+	handoffModeDirect   = "direct"
+	autopilotActive     = "active"
+	autopilotPaused     = "paused"
+	visibilityPrivate   = "private"
+	visibilityWorkspace = "workspace"
 )
 
 // LocalDrifts validates local SSOT invariants (config <-> manifest consistency, persona
@@ -101,6 +103,13 @@ func (b *Bundle) agentDrifts() []sdk.DriftItem {
 				Kind:   "invalid_agent_max_concurrent_tasks",
 				Target: rk,
 				Detail: fmt.Sprintf("max_concurrent_tasks must be positive, got %d", ag.spec.MaxConcurrentTasks),
+			})
+		}
+		if vis := strings.TrimSpace(ag.spec.Visibility); vis != "" && vis != visibilityPrivate && vis != visibilityWorkspace {
+			drifts = append(drifts, sdk.DriftItem{
+				Kind:   "invalid_agent_visibility",
+				Target: rk,
+				Detail: fmt.Sprintf("visibility must be %q or %q, got %q", visibilityPrivate, visibilityWorkspace, vis),
 			})
 		}
 		for _, sk := range ag.spec.Skills {

@@ -47,6 +47,12 @@ func (b *Bundle) declaredFields() []fieldRef {
 		if strings.TrimSpace(ag.spec.DisplayName) != "" {
 			add(sdk.SyncFieldAgentDisplayName, rk)
 		}
+		if ag.rendered.Description != "" {
+			add(sdk.SyncFieldAgentDescription, rk)
+		}
+		if ag.rendered.Visibility != "" {
+			add(sdk.SyncFieldAgentVisibility, rk)
+		}
 		if ag.rendered.Model != "" {
 			add(sdk.SyncFieldAgentModel, rk)
 		}
@@ -70,8 +76,14 @@ func (b *Bundle) declaredFields() []fieldRef {
 	for _, p := range b.Spec.Projects {
 		title := projectTitle(p)
 		add(sdk.SyncFieldProjects, title)
+		if strings.TrimSpace(p.Description) != "" {
+			add(sdk.SyncFieldProjectDescription, title)
+		}
 		if strings.TrimSpace(p.Icon) != "" {
 			add(sdk.SyncFieldProjectIcon, title)
+		}
+		if strings.TrimSpace(p.Status) != "" {
+			add(sdk.SyncFieldProjectStatus, title)
 		}
 		if strings.TrimSpace(p.Lead) != "" {
 			add(sdk.SyncFieldProjectLead, title)
@@ -81,6 +93,9 @@ func (b *Bundle) declaredFields() []fieldRef {
 	for _, sq := range b.Spec.Squads {
 		name := strings.TrimSpace(sq.Name)
 		add(sdk.SyncFieldSquads, name)
+		if strings.TrimSpace(sq.Description) != "" {
+			add(sdk.SyncFieldSquadDescription, name)
+		}
 		if strings.TrimSpace(sq.Leader) != "" {
 			add(sdk.SyncFieldSquadLeader, name)
 		}
@@ -114,6 +129,9 @@ func (b *Bundle) declaredFields() []fieldRef {
 		add(sdk.SyncFieldAutopilots, title)
 		if strings.TrimSpace(ap.Title) != "" && strings.TrimSpace(ap.Name) != "" && strings.TrimSpace(ap.Title) != strings.TrimSpace(ap.Name) {
 			add(sdk.SyncFieldAutopilotTitle, title)
+		}
+		if strings.TrimSpace(ap.IssueTitleTemplate) != "" {
+			add(sdk.SyncFieldAutopilotTitleTemplate, title)
 		}
 		if strings.TrimSpace(ap.Cron) != "" {
 			add(sdk.SyncFieldAutopilotCron, title)

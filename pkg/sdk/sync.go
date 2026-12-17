@@ -1,6 +1,11 @@
 package sdk
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+
+	"gopkg.in/yaml.v3"
+)
 
 // Sync reconcile modes for list-valued manifest fields (agent skills, squad members).
 const (
@@ -15,7 +20,9 @@ const (
 type SyncProjectSpec struct {
 	Key         string   `json:"key,omitempty" yaml:"key,omitempty"`
 	DisplayName string   `json:"display_name,omitempty" yaml:"display_name,omitempty"`
+	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
 	Icon        string   `json:"icon,omitempty" yaml:"icon,omitempty"`
+	Status      string   `json:"status,omitempty" yaml:"status,omitempty"`
 	Lead        string   `json:"lead,omitempty" yaml:"lead,omitempty"`
 	Agents      []string `json:"agents,omitempty" yaml:"agents,omitempty"`
 }
@@ -32,6 +39,7 @@ type SyncLabelSpec struct {
 // becomes the squad instructions. MemberRoles optionally pins a role per member role key.
 type SyncSquadSpec struct {
 	Name         string            `json:"name" yaml:"name"`
+	Description  string            `json:"description,omitempty" yaml:"description,omitempty"`
 	Team         string            `json:"team,omitempty" yaml:"team,omitempty"`
 	Leader       string            `json:"leader,omitempty" yaml:"leader,omitempty"`
 	HandoffMode  string            `json:"handoff_mode,omitempty" yaml:"handoff_mode,omitempty"`
@@ -40,32 +48,78 @@ type SyncSquadSpec struct {
 	MemberRoles  map[string]string `json:"member_roles,omitempty" yaml:"member_roles,omitempty"`
 }
 
+// SyncConversationStarter declares one conversation starter entry (optional label + prompt).
+// Accepts either a plain string ("Prompt") or an object ({label: "...", prompt: "..."})
+// in YAML and JSON.
+type SyncConversationStarter struct {
+	Label  string `json:"label,omitempty" yaml:"label,omitempty"`
+	Prompt string `json:"prompt" yaml:"prompt"`
+}
+
+// UnmarshalYAML accepts either a scalar string or a {label, prompt} mapping.
+func (s *SyncConversationStarter) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		var prompt string
+		if err := value.Decode(&prompt); err != nil {
+			return err
+		}
+		*s = SyncConversationStarter{Prompt: prompt}
+		return nil
+	}
+	type rawStarter SyncConversationStarter
+	var raw rawStarter
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*s = SyncConversationStarter(raw)
+	return nil
+}
+
+// UnmarshalJSON accepts either a JSON string or a {label, prompt} object.
+func (s *SyncConversationStarter) UnmarshalJSON(data []byte) error {
+	var prompt string
+	if err := json.Unmarshal(data, &prompt); err == nil {
+		*s = SyncConversationStarter{Prompt: prompt}
+		return nil
+	}
+	type rawStarter SyncConversationStarter
+	var raw rawStarter
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*s = SyncConversationStarter(raw)
+	return nil
+}
+
 // SyncAgentSpec declares a single orchestrator agent synced from an XTwin workspace.
 // Team is local grouping metadata and is not synced by design.
 type SyncAgentSpec struct {
-	RoleKey              string   `json:"role_key" yaml:"role_key"`
-	DisplayName          string   `json:"display_name,omitempty" yaml:"display_name,omitempty"`
-	Team                 string   `json:"team,omitempty" yaml:"team,omitempty"`
-	Model                string   `json:"model,omitempty" yaml:"model,omitempty"`
-	ThinkingLevel        string   `json:"thinking_level,omitempty" yaml:"thinking_level,omitempty"`
-	MaxConcurrentTasks   int      `json:"max_concurrent_tasks,omitempty" yaml:"max_concurrent_tasks,omitempty"`
-	Skills               []string `json:"skills,omitempty" yaml:"skills,omitempty"`
-	CustomArgs           []string `json:"custom_args,omitempty" yaml:"custom_args,omitempty"`
-	ConversationStarters []string `json:"conversation_starters,omitempty" yaml:"conversation_starters,omitempty"`
+	RoleKey              string                    `json:"role_key" yaml:"role_key"`
+	DisplayName          string                    `json:"display_name,omitempty" yaml:"display_name,omitempty"`
+	Description          string                    `json:"description,omitempty" yaml:"description,omitempty"`
+	Visibility           string                    `json:"visibility,omitempty" yaml:"visibility,omitempty"`
+	Team                 string                    `json:"team,omitempty" yaml:"team,omitempty"`
+	Model                string                    `json:"model,omitempty" yaml:"model,omitempty"`
+	ThinkingLevel        string                    `json:"thinking_level,omitempty" yaml:"thinking_level,omitempty"`
+	MaxConcurrentTasks   int                       `json:"max_concurrent_tasks,omitempty" yaml:"max_concurrent_tasks,omitempty"`
+	Skills               []string                  `json:"skills,omitempty" yaml:"skills,omitempty"`
+	CustomArgs           []string                  `json:"custom_args,omitempty" yaml:"custom_args,omitempty"`
+	ConversationStarters []SyncConversationStarter `json:"conversation_starters,omitempty" yaml:"conversation_starters,omitempty"`
 }
 
 // SyncAutopilotSpec declares a scheduled autopilot entry in an SSOT sync manifest.
 // When PlaybookFile is set its content is the run prompt and Description is local documentation.
 type SyncAutopilotSpec struct {
-	Name         string `json:"name,omitempty" yaml:"name,omitempty"`
-	Title        string `json:"title,omitempty" yaml:"title,omitempty"`
-	Cron         string `json:"cron,omitempty" yaml:"cron,omitempty"`
-	Timezone     string `json:"timezone,omitempty" yaml:"timezone,omitempty"`
-	Agent        string `json:"agent,omitempty" yaml:"agent,omitempty"`
-	Project      string `json:"project,omitempty" yaml:"project,omitempty"`
-	Status       string `json:"status,omitempty" yaml:"status,omitempty"`
-	PlaybookFile string `json:"playbook_file,omitempty" yaml:"playbook_file,omitempty"`
-	Description  string `json:"description,omitempty" yaml:"description,omitempty"`
+	Name               string `json:"name,omitempty" yaml:"name,omitempty"`
+	Title              string `json:"title,omitempty" yaml:"title,omitempty"`
+	IssueTitleTemplate string `json:"issue_title_template,omitempty" yaml:"issue_title_template,omitempty"`
+	Cron               string `json:"cron,omitempty" yaml:"cron,omitempty"`
+	Timezone           string `json:"timezone,omitempty" yaml:"timezone,omitempty"`
+	Agent              string `json:"agent,omitempty" yaml:"agent,omitempty"`
+	Project            string `json:"project,omitempty" yaml:"project,omitempty"`
+	Status             string `json:"status,omitempty" yaml:"status,omitempty"`
+	PlaybookFile       string `json:"playbook_file,omitempty" yaml:"playbook_file,omitempty"`
+	Description        string `json:"description,omitempty" yaml:"description,omitempty"`
 }
 
 // SyncUnmanagedAllowlist lists remote items intentionally exempt from unmanaged drift alarms.
@@ -97,19 +151,21 @@ type OrchestratorSyncSpec struct {
 // SyncRenderedAgent summarizes one agent's resolved SSOT sync specification.
 // Instructions are SOUL (fragment-expanded) plus optional MEMORY joined by a `---` separator.
 type SyncRenderedAgent struct {
-	RoleKey              string   `json:"role_key"`
-	DisplayName          string   `json:"display_name"`
-	Team                 string   `json:"team,omitempty"`
-	Model                string   `json:"model,omitempty"`
-	ThinkingLevel        string   `json:"thinking_level,omitempty"`
-	MaxConcurrentTasks   int      `json:"max_concurrent_tasks,omitempty"`
-	Skills               []string `json:"skills"`
-	CustomArgs           []string `json:"custom_args,omitempty"`
-	ConversationStarters []string `json:"conversation_starters,omitempty"`
-	SoulFile             string   `json:"soul_file"`
-	MemoryFile           string   `json:"memory_file,omitempty"`
-	InstructionsChars    int      `json:"instructions_chars"`
-	InstructionsSHA256   string   `json:"instructions_sha256"`
+	RoleKey              string                    `json:"role_key"`
+	DisplayName          string                    `json:"display_name"`
+	Description          string                    `json:"description,omitempty"`
+	Visibility           string                    `json:"visibility,omitempty"`
+	Team                 string                    `json:"team,omitempty"`
+	Model                string                    `json:"model,omitempty"`
+	ThinkingLevel        string                    `json:"thinking_level,omitempty"`
+	MaxConcurrentTasks   int                       `json:"max_concurrent_tasks,omitempty"`
+	Skills               []string                  `json:"skills"`
+	CustomArgs           []string                  `json:"custom_args,omitempty"`
+	ConversationStarters []SyncConversationStarter `json:"conversation_starters,omitempty"`
+	SoulFile             string                    `json:"soul_file"`
+	MemoryFile           string                    `json:"memory_file,omitempty"`
+	InstructionsChars    int                       `json:"instructions_chars"`
+	InstructionsSHA256   string                    `json:"instructions_sha256"`
 }
 
 // SyncRenderedSkill summarizes one skill pack (directory with SKILL.md) present in the workspace.
@@ -198,7 +254,9 @@ type RemoteSyncProject struct {
 	ID          string `json:"id,omitempty"`
 	Title       string `json:"title,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
+	Description string `json:"description,omitempty"`
 	Icon        string `json:"icon,omitempty"`
+	Status      string `json:"status,omitempty"`
 	Lead        string `json:"lead,omitempty"`
 	Archived    bool   `json:"archived,omitempty"`
 }
@@ -206,33 +264,36 @@ type RemoteSyncProject struct {
 // RemoteSyncAgent describes one remote orchestrator agent in a drift snapshot.
 // Skills lists assigned skill names (or IDs when a name cannot be resolved).
 type RemoteSyncAgent struct {
-	ID                   string   `json:"id,omitempty"`
-	RoleKey              string   `json:"role_key,omitempty"`
-	Name                 string   `json:"name,omitempty"`
-	InstructionsSHA256   string   `json:"instructions_sha256,omitempty"`
-	Model                string   `json:"model,omitempty"`
-	ThinkingLevel        string   `json:"thinking_level,omitempty"`
-	MaxConcurrentTasks   int      `json:"max_concurrent_tasks,omitempty"`
-	Skills               []string `json:"skills,omitempty"`
-	CustomArgs           []string `json:"custom_args,omitempty"`
-	ConversationStarters []string `json:"conversation_starters,omitempty"`
-	Archived             bool     `json:"archived,omitempty"`
+	ID                   string                    `json:"id,omitempty"`
+	RoleKey              string                    `json:"role_key,omitempty"`
+	Name                 string                    `json:"name,omitempty"`
+	Description          string                    `json:"description,omitempty"`
+	Visibility           string                    `json:"visibility,omitempty"`
+	InstructionsSHA256   string                    `json:"instructions_sha256,omitempty"`
+	Model                string                    `json:"model,omitempty"`
+	ThinkingLevel        string                    `json:"thinking_level,omitempty"`
+	MaxConcurrentTasks   int                       `json:"max_concurrent_tasks,omitempty"`
+	Skills               []string                  `json:"skills,omitempty"`
+	CustomArgs           []string                  `json:"custom_args,omitempty"`
+	ConversationStarters []SyncConversationStarter `json:"conversation_starters,omitempty"`
+	Archived             bool                      `json:"archived,omitempty"`
 }
 
 // RemoteSyncAutopilot describes one remote orchestrator autopilot in a drift snapshot.
 // Agent is the assignee agent name and Project the project title.
 type RemoteSyncAutopilot struct {
-	ID          string `json:"id,omitempty"`
-	Title       string `json:"title,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Cron        string `json:"cron,omitempty"`
-	Timezone    string `json:"timezone,omitempty"`
-	TriggerID   string `json:"trigger_id,omitempty"`
-	Description string `json:"description,omitempty"`
-	Agent       string `json:"agent,omitempty"`
-	Project     string `json:"project,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Archived    bool   `json:"archived,omitempty"`
+	ID                 string `json:"id,omitempty"`
+	Title              string `json:"title,omitempty"`
+	Name               string `json:"name,omitempty"`
+	IssueTitleTemplate string `json:"issue_title_template,omitempty"`
+	Cron               string `json:"cron,omitempty"`
+	Timezone           string `json:"timezone,omitempty"`
+	TriggerID          string `json:"trigger_id,omitempty"`
+	Description        string `json:"description,omitempty"`
+	Agent              string `json:"agent,omitempty"`
+	Project            string `json:"project,omitempty"`
+	Status             string `json:"status,omitempty"`
+	Archived           bool   `json:"archived,omitempty"`
 }
 
 // RemoteSyncSkillFile describes one auxiliary file stored with a remote skill. ContentSHA256 is
@@ -267,6 +328,7 @@ type RemoteSyncSquadMember struct {
 type RemoteSyncSquad struct {
 	ID                 string                  `json:"id,omitempty"`
 	Name               string                  `json:"name,omitempty"`
+	Description        string                  `json:"description,omitempty"`
 	Leader             string                  `json:"leader,omitempty"`
 	LeaderID           string                  `json:"leader_id,omitempty"`
 	HandoffMode        string                  `json:"handoff_mode,omitempty"`

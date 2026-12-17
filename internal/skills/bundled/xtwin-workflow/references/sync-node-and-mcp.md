@@ -25,10 +25,12 @@ Optional overrides: `--file <path/to/orchestrator-sync.yaml>`, `--workspace-id <
 
 Rules agents must respect:
 - Only declared fields are written. Omitted fields (for example a model chosen in the orchestrator UI) are never cleared.
+- Agents support optional `description`, `visibility` (`private|workspace`), and `conversation_starters` (plain string or `{label, prompt}`).
 - The agent persona is SOUL (fragments expanded) + `---` + MEMORY, the same as the runtime persona.
 - `skill_assignment` / `member_reconcile` default to `additive`: missing entries are attached and nothing is removed. Use `exact` to replace with the declared set.
-- Squads need `leader`. `playbook_file` becomes the squad instructions. `member_roles` only changes roles that are explicitly declared.
-- An autopilot `playbook_file` supersedes `description` as the run prompt.
+- Projects support optional `description`, `icon`, `status`, and `lead`.
+- Squads need `leader` and support optional `description`. `playbook_file` becomes the squad instructions. `member_roles` only changes roles that are explicitly declared.
+- An autopilot `playbook_file` supersedes `description` as the run prompt; `issue_title_template` optionally sets the generated issue title template.
 - Remote objects are never deleted. Extras are reported as `remote_unmanaged_*` (allowlist via `unmanaged_allowlist`). Archived matches are reported as `remote_archived_*` and are never recreated.
 - `apply` fails closed (`ok:false`, no writes) on declared fields the target cannot write, unless the remote value is readable and equal or `--skip-unsupported` is passed. Report skipped fields to the operator.
 

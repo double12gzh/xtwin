@@ -257,18 +257,22 @@ func appendRevision(args []string, revision int64) []string {
 	return args
 }
 
-func conversationStartersJSON(prompts []string) (string, error) {
-	if len(prompts) > maxConversationStarters {
-		return "", fmt.Errorf("multica supports at most %d conversation_starters, got %d", maxConversationStarters, len(prompts))
+func conversationStartersJSON(starters []sdk.SyncConversationStarter) (string, error) {
+	if len(starters) > maxConversationStarters {
+		return "", fmt.Errorf("multica supports at most %d conversation_starters, got %d", maxConversationStarters, len(starters))
 	}
 	type starter struct {
 		Label  string `json:"label"`
 		Prompt string `json:"prompt"`
 	}
-	items := make([]starter, 0, len(prompts))
-	for _, p := range prompts {
-		first := strings.SplitN(strings.TrimSpace(p), "\n", 2)[0]
-		items = append(items, starter{Label: TruncateTitle(first, maxStarterLabelRunes), Prompt: p})
+	items := make([]starter, 0, len(starters))
+	for _, s := range starters {
+		label := strings.TrimSpace(s.Label)
+		if label == "" {
+			first := strings.SplitN(strings.TrimSpace(s.Prompt), "\n", 2)[0]
+			label = TruncateTitle(first, maxStarterLabelRunes)
+		}
+		items = append(items, starter{Label: label, Prompt: s.Prompt})
 	}
 	raw, err := json.Marshal(items)
 	return string(raw), err
@@ -284,6 +288,12 @@ func (e *Executor) agentFieldArgs(op sdk.SyncOp) ([]string, error) {
 		if op.HasField(sdk.SyncFieldAgentInstructions) {
 			args = append(args, flagInstructions, ag.Instructions)
 		}
+	}
+	if op.HasField(sdk.SyncFieldAgentDescription) {
+		args = append(args, flagDescription, ag.Description)
+	}
+	if op.HasField(sdk.SyncFieldAgentVisibility) {
+		args = append(args, "--visibility", ag.Visibility)
 	}
 	if op.HasField(sdk.SyncFieldAgentModel) {
 		args = append(args, "--model", ag.Model)
@@ -373,8 +383,14 @@ func (e *Executor) applyProjectOp(ctx context.Context, st *syncApplyState, op sd
 		return "", fmt.Errorf("project op missing desired state")
 	}
 	var fieldArgs []string
+	if op.HasField(sdk.SyncFieldProjectDescription) {
+		fieldArgs = append(fieldArgs, flagDescription, p.Description)
+	}
 	if op.HasField(sdk.SyncFieldProjectIcon) {
 		fieldArgs = append(fieldArgs, "--icon", p.Icon)
+	}
+	if op.HasField(sdk.SyncFieldProjectStatus) {
+		fieldArgs = append(fieldArgs, "--status", p.Status)
 	}
 	if op.HasField(sdk.SyncFieldProjectLead) {
 		fieldArgs = append(fieldArgs, "--lead", p.Lead)
@@ -413,18 +429,27 @@ func (e *Executor) applySquadOp(ctx context.Context, st *syncApplyState, op sdk.
 		if err != nil {
 			return "", err
 		}
-		created, cErr := e.runSyncCreate(ctx, []string{cmdSquad, syncVerbCreate, "--name", sq.Name, "--leader", leaderID})
+		createArgs := []string{cmdSquad, syncVerbCreate, "--name", sq.Name, "--leader", leaderID}
+		if op.HasField(sdk.SyncFieldSquadDescription) {
+			createArgs = append(createArgs, flagDescription, sq.Description)
+		}
+		created, cErr := e.runSyncCreate(ctx, createArgs)
 		if cErr != nil {
 			return "", cErr
 		}
 		id = created
 		st.bindings.Squads[sq.Name] = id
-	} else if op.HasField(sdk.SyncFieldSquadLeader) {
-		leaderID, err := st.agentID(sq.Leader)
-		if err != nil {
-			return id, err
+	} else {
+		if op.HasField(sdk.SyncFieldSquadDescription) {
+			updArgs = append(updArgs, flagDescription, sq.Description)
 		}
-		updArgs = append(updArgs, "--leader", leaderID)
+		if op.HasField(sdk.SyncFieldSquadLeader) {
+			leaderID, err := st.agentID(sq.Leader)
+			if err != nil {
+				return id, err
+			}
+			updArgs = append(updArgs, "--leader", leaderID)
+		}
 	}
 	if op.HasField(sdk.SyncFieldSquadHandoffMode) {
 		updArgs = append(updArgs, "--handoff-mode", sq.HandoffMode)
@@ -504,6 +529,9 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 	var fieldArgs []string
 	if op.HasField(sdk.SyncFieldAutopilotPrompt) {
 		fieldArgs = append(fieldArgs, flagDescription, ap.Description)
+	}
+	if op.HasField(sdk.SyncFieldAutopilotTitleTemplate) {
+		fieldArgs = append(fieldArgs, "--issue-title-template", ap.IssueTitleTemplate)
 	}
 	if op.HasField(sdk.SyncFieldAutopilotAgent) {
 		agentID, err := st.agentID(ap.Agent)
