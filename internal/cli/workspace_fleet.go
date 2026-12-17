@@ -54,6 +54,135 @@ func (a *app) newWorkspaceListCmd() *cobra.Command {
 	return cmd
 }
 
+func (a *app) newWorkspaceUseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "use <alias|path>",
+		Short: "Set the default active XTwin workspace persisted in ~/.xtwin/workspaces.yaml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			resolvedDir, alias, err := discovery.ResolveWorkspaceSelector(ctx, args[0], discovery.Options{ProbeWeb: false})
+			if err != nil {
+				return err
+			}
+			if err := discovery.WriteDefaultWorkspace("", resolvedDir); err != nil {
+				return err
+			}
+			regPath, _ := discovery.RegistryPath("")
+			out := map[string]any{
+				"default_workspace": resolvedDir,
+				"workspace":         resolvedDir,
+				"registry_file":     regPath,
+			}
+			if alias != "" {
+				out["alias"] = alias
+			}
+			return response.OK(ctx, out)
+		},
+	}
+}
+
+func (a *app) newWorkspaceCurrentCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "current",
+		Short: "Show the currently active XTwin workspace and its resolution source",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			home, _ := os.UserHomeDir()
+			home = strings.TrimSpace(home)
+			regPath := ""
+			if home != "" {
+				regPath, _ = discovery.RegistryPath(home)
+			}
+
+			rawDefault, defDir, defAlias, defErr := "", "", "", error(nil)
+			if home != "" {
+				rawDefault, defDir, defAlias, defErr = discovery.ResolveDefaultWorkspace(ctx, discovery.Options{
+					HomeDir:  home,
+					ProbeWeb: false,
+				})
+			}
+
+			var (
+				activeDir  string
+				source     string
+				alias      string
+				configPath string
+			)
+			switch a.workspaceSource {
+			case workspaceSourceFlag:
+				source = workspaceSourceFlag
+				activeDir = normalizeWorkspacePath(a.workspaceDir, home)
+			case workspaceSourceConfig:
+				source = workspaceSourceConfig
+				if absCfg, err := filepath.Abs(strings.TrimSpace(a.configPath)); err == nil {
+					configPath = absCfg
+					activeDir = filepath.Dir(absCfg)
+				}
+			case workspaceSourceEnv:
+				source = workspaceSourceEnv
+				if strings.TrimSpace(a.workspaceDir) != "" {
+					activeDir = normalizeWorkspacePath(a.workspaceDir, home)
+				} else {
+					activeDir = normalizeWorkspacePath(os.Getenv("XTWIN_WORKSPACE"), home)
+				}
+			default:
+				if defErr == nil && defDir != "" {
+					source = workspaceSourceDefault
+					activeDir = defDir
+					alias = defAlias
+				} else if wd, wdErr := os.Getwd(); wdErr == nil && discovery.HasWorkspaceConfig(wd) {
+					source = workspaceSourceCWD
+					activeDir = wd
+				} else {
+					source = workspaceSourceNone
+				}
+			}
+
+			if alias == "" && activeDir != "" && home != "" {
+				alias = discovery.LookupAliasByDir(ctx, activeDir, discovery.Options{
+					HomeDir:  home,
+					ProbeWeb: false,
+				})
+			}
+
+			out := map[string]any{
+				"workspace":         activeDir,
+				"source":            source,
+				"configured":        activeDir != "",
+				"exists":            activeDir != "" && discovery.HasWorkspaceConfig(activeDir),
+				"default_workspace": rawDefault,
+				"registry_file":     regPath,
+			}
+			if alias != "" {
+				out["alias"] = alias
+			}
+			if configPath != "" {
+				out["config_path"] = configPath
+			}
+			if defErr != nil {
+				out["default_workspace_error"] = defErr.Error()
+			}
+			return response.OK(ctx, out)
+		},
+	}
+}
+
+func normalizeWorkspacePath(raw, home string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if expanded, err := expandUserPath(trimmed, home); err == nil {
+		trimmed = expanded
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(trimmed)
+}
+
 type upgradeTarget struct {
 	Alias       string
 	RuntimeDir  string

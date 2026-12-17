@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/discovery"
 	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
@@ -89,10 +90,18 @@ func (a *app) newInitCmd() *cobra.Command {
 				return err
 			}
 
+			defaultSet := false
+			if shouldPersistDefaultWorkspace(absDir, homeDir) {
+				if written, defErr := discovery.SetDefaultWorkspaceIfUnset(homeDir, absDir); defErr == nil && written {
+					defaultSet = true
+				}
+			}
+
 			payload := map[string]any{
-				"preset":    preset,
-				"workspace": absDir,
-				"files":     created,
+				"preset":                preset,
+				"workspace":             absDir,
+				"default_workspace_set": defaultSet,
+				"files":                 created,
 				"next_steps": []string{
 					fmt.Sprintf("xtwin doctor --workspace %s", absDir),
 					fmt.Sprintf("xtwin chat --workspace %s \"Hello XTwin!\"", absDir),
@@ -157,6 +166,64 @@ func expandUserPath(rawPath, homeDir string) (string, error) {
 		return filepath.Join(homeDir, rest), nil
 	}
 	return trimmed, nil
+}
+
+func shouldPersistDefaultWorkspace(absDir, homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	if isWithinOSTempDir(absDir) && !isWithinOSTempDir(homeDir) {
+		return false
+	}
+	return true
+}
+
+func isWithinOSTempDir(targetPath string) bool {
+	cleanTarget := canonicalizeForTempCheck(targetPath)
+	if cleanTarget == "" {
+		return false
+	}
+	candidates := []string{os.TempDir(), "/tmp"}
+	for _, base := range candidates {
+		cleanBase := canonicalizeForTempCheck(base)
+		if cleanBase == "" {
+			continue
+		}
+		rel, err := filepath.Rel(cleanBase, cleanTarget)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalizeForTempCheck(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		abs = filepath.Clean(trimmed)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return filepath.Clean(resolved)
+	}
+	// Resolve existing ancestor symlinks (e.g. /var -> /private/var on macOS for not-yet-created dirs).
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
 }
 
 func scaffoldWorkspace(root, preset, explicitName string) ([]string, error) {

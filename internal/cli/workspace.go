@@ -164,7 +164,7 @@ func (a *app) newWorkspaceCmd() *cobra.Command {
 	publishCmd.Flags().StringVar(&publishTarget, "target", "", "Target runtime directory outside macOS TCC paths (defaults to ~/.xtwin/<workspace>)")
 	publishCmd.Flags().IntVar(&publishMaxChars, "max-prompt-chars", defaultWorkspacePromptBudget, "Maximum expanded SOUL/prompt character budget per agent")
 
-	wsCmd.AddCommand(verifyCmd, publishCmd, a.newWorkspaceListCmd(), a.newWorkspaceUpgradeCmd())
+	wsCmd.AddCommand(verifyCmd, publishCmd, a.newWorkspaceListCmd(), a.newWorkspaceUpgradeCmd(), a.newWorkspaceUseCmd(), a.newWorkspaceCurrentCmd())
 	return wsCmd
 }
 

@@ -124,13 +124,14 @@ type Report struct {
 }
 
 type registryFile struct {
-	Workspaces []registryEntry `yaml:"workspaces"`
+	DefaultWorkspace string          `yaml:"default_workspace,omitempty"`
+	Workspaces       []registryEntry `yaml:"workspaces,omitempty"`
 }
 
 type registryEntry struct {
-	Alias      string `yaml:"alias"`
-	RuntimeDir string `yaml:"runtime_dir"`
-	SourceDir  string `yaml:"source_dir"`
+	Alias      string `yaml:"alias,omitempty"`
+	RuntimeDir string `yaml:"runtime_dir,omitempty"`
+	SourceDir  string `yaml:"source_dir,omitempty"`
 }
 
 type candidateSeed struct {

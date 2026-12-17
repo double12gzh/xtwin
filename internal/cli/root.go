@@ -59,14 +59,15 @@ func (e *ExitError) Unwrap() error {
 }
 
 type app struct {
-	workspaceDir string
-	configPath   string
-	requestID    string
-	logLevel     string
-	serverURL    string
-	format       string
-	detail       bool
-	noColor      bool
+	workspaceDir    string
+	workspaceSource string
+	configPath      string
+	requestID       string
+	logLevel        string
+	serverURL       string
+	format          string
+	detail          bool
+	noColor         bool
 }
 
 type runtimeDeps struct {
@@ -183,18 +184,7 @@ func NewRootCmd() *cobra.Command {
 				cmd.Root().SetContext(ctx)
 			}
 
-			wsRef := strings.TrimSpace(a.workspaceDir)
-			if wsRef == "" {
-				wsRef = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
-			}
-			if strings.HasPrefix(wsRef, "@") {
-				wsInfo, err := discovery.ResolveAlias(ctx, wsRef, discovery.Options{})
-				if err != nil {
-					return err
-				}
-				a.workspaceDir = wsInfo.RuntimeDir
-			}
-			return nil
+			return a.resolveWorkspaceSelection(ctx, cmd)
 		},
 	}
 
@@ -283,6 +273,81 @@ func NewRootCmd() *cobra.Command {
 	root.InitDefaultHelpFlag()
 	a.installServerURLForwarder(root)
 	return root
+}
+
+const (
+	workspaceSourceFlag    = "flag"
+	workspaceSourceConfig  = "config"
+	workspaceSourceEnv     = "env"
+	workspaceSourceDefault = "default_workspace"
+	workspaceSourceCWD     = "cwd"
+	workspaceSourceNone    = "none"
+)
+
+func (a *app) resolveWorkspaceSelection(ctx context.Context, cmd *cobra.Command) error {
+	if wsRef := strings.TrimSpace(a.workspaceDir); wsRef != "" {
+		a.workspaceSource = workspaceSourceFlag
+		if strings.HasPrefix(wsRef, "@") {
+			wsInfo, err := discovery.ResolveAlias(ctx, wsRef, discovery.Options{})
+			if err != nil {
+				return err
+			}
+			a.workspaceDir = wsInfo.RuntimeDir
+		}
+		return nil
+	}
+	if strings.TrimSpace(a.configPath) != "" {
+		a.workspaceSource = workspaceSourceConfig
+		return nil
+	}
+	if envWS := strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE")); envWS != "" {
+		a.workspaceSource = workspaceSourceEnv
+		if strings.HasPrefix(envWS, "@") {
+			wsInfo, err := discovery.ResolveAlias(ctx, envWS, discovery.Options{})
+			if err != nil {
+				return err
+			}
+			a.workspaceDir = wsInfo.RuntimeDir
+		}
+		return nil
+	}
+	if skipDefaultWorkspaceResolution(cmd) {
+		return nil
+	}
+	home, _ := os.UserHomeDir()
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return nil
+	}
+	_, resolvedDir, _, err := discovery.ResolveDefaultWorkspace(ctx, discovery.Options{
+		HomeDir:  home,
+		ProbeWeb: false,
+	})
+	if err != nil {
+		return err
+	}
+	if resolvedDir != "" {
+		a.workspaceDir = resolvedDir
+		a.workspaceSource = workspaceSourceDefault
+	}
+	return nil
+}
+
+func skipDefaultWorkspaceResolution(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	path := cmd.CommandPath()
+	switch path {
+	case "xtwin init",
+		"xtwin version",
+		"xtwin workspace use",
+		"xtwin workspace current",
+		"xtwin workspace list",
+		"xtwin service ps":
+		return true
+	}
+	return path == "xtwin hub" || strings.HasPrefix(path, "xtwin hub ")
 }
 
 func addGroupedCommands(parent *cobra.Command, groupID string, cmds ...*cobra.Command) {
