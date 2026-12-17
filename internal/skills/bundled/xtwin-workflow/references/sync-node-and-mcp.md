@@ -2,25 +2,35 @@
 
 ## 1. Declarative SSOT External Orchestrator Sync (`xtwin sync`)
 
-Synchronize `sync/orchestrator-sync.yaml` (agents, autopilots, schedules) to a configured `SyncableOrchestrator` (such as Multica):
+Reconcile `sync/orchestrator-sync.yaml` (skills, agents, projects, squads, labels, autopilots) one-way to the orchestrator named by the manifest's **required** `target_plugin`. That plugin must be mounted on the plugin host and implement `sdk.SyncTarget`. There is no implicit fallback, and the sync target is independent of `executor.type`.
 
 ```bash
 WS=~/.xtwin/xtwin-workspace-<name>
 
-# Check SSOT consistency against a local snapshot file or live remote orchestrator
+# Local SSOT checks, then compare every declared field against live remote state or a snapshot file
 xtwin sync verify-drift --workspace "$WS"
 xtwin sync verify-drift --workspace "$WS" --live
 xtwin sync verify-drift --workspace "$WS" --snapshot /tmp/remote-snapshot.json
 
-# Render declarative sync plan with zero remote mutations
+# Render the plan (includes `unsupported` declared fields the target cannot write)
 xtwin sync plan --workspace "$WS"
 
-# Apply sync (`apply` defaults to --dry-run=true; pass --apply to mutate remote orchestrator)
+# `apply` defaults to --dry-run=true; pass --apply to mutate the remote orchestrator
 xtwin sync apply --workspace "$WS" --dry-run
 xtwin sync apply --workspace "$WS" --apply
+xtwin sync apply --workspace "$WS" --apply --skip-unsupported
 ```
 
 Optional overrides: `--file <path/to/orchestrator-sync.yaml>`, `--workspace-id <id>`, `--profile <name>`.
+
+Rules agents must respect:
+- Only declared fields are written. Omitted fields (for example a model chosen in the orchestrator UI) are never cleared.
+- The agent persona is SOUL (fragments expanded) + `---` + MEMORY, the same as the runtime persona.
+- `skill_assignment` / `member_reconcile` default to `additive`: missing entries are attached and nothing is removed. Use `exact` to replace with the declared set.
+- Squads need `leader`. `playbook_file` becomes the squad instructions. `member_roles` only changes roles that are explicitly declared.
+- An autopilot `playbook_file` supersedes `description` as the run prompt.
+- Remote objects are never deleted. Extras are reported as `remote_unmanaged_*` (allowlist via `unmanaged_allowlist`). Archived matches are reported as `remote_archived_*` and are never recreated.
+- `apply` fails closed (`ok:false`, no writes) on declared fields the target cannot write, unless the remote value is readable and equal or `--skip-unsupported` is passed. Report skipped fields to the operator.
 
 ---
 

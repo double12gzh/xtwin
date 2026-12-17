@@ -112,4 +112,5 @@
 | :--- | :--- | :--- |
 | [`xtwin plugin`](cli/extensions-node.md#xtwin-plugin) | `list`, `check`, `lock`, `verify`, `rollback` | 查看、健康检查、完整性锁定并回滚插件 |
 | [`xtwin mcp`](cli/extensions-node.md#xtwin-mcp) | `list`, `call`, `serve` | 列出、测试调用并提供内置与工作区 MCP 工具服务 |
+| [`xtwin sync`](cli/extensions-node.md#xtwin-sync) | `plan`, `apply`, `verify-drift` | 将清单声明字段同步到 `target_plugin` 编排器并校验漂移 |
 | [`xtwin node`](cli/extensions-node.md#xtwin-node) | — | 运行受限的 `stdio` 或 Unix Socket 远端节点 RPC 宿主 |

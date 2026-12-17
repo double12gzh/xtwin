@@ -111,7 +111,7 @@ xtwin workspace verify --workspace "$RUNTIME"
 
 ### Step 5: Optional External Orchestrator Sync (`xtwin sync`)
 
-If the workspace syncs declarative agent/autopilot manifests to an external orchestrator:
+If the workspace syncs a declarative manifest to an external orchestrator (resolved by the manifest's required `target_plugin`, which must be mounted, e.g. `executors.<name>.enabled: true`):
 
 ```bash
 xtwin sync verify-drift --workspace "$RUNTIME" --live
@@ -119,6 +119,8 @@ xtwin sync plan --workspace "$RUNTIME"
 # Review diff, then apply (apply defaults to --dry-run=true unless --apply is passed):
 xtwin sync apply --workspace "$RUNTIME" --apply
 ```
+
+`apply` writes only declared fields and fails closed on declared fields the target cannot write. Review the `unsupported` list, then fix the manifest or re-run with `--skip-unsupported`.
 
 ---
 

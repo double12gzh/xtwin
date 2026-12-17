@@ -8,6 +8,7 @@ Commands for inspecting, health-checking, and integrity-locking L1/L2/L3 plugins
 | :--- | :--- |
 | [`xtwin plugin`](#xtwin-plugin) | List, probe, integrity-lock, verify, and roll back L1/L2/L3 plugins |
 | [`xtwin mcp`](#xtwin-mcp) | List, test-invoke, and serve built-in & workspace MCP tools |
+| [`xtwin sync`](#xtwin-sync) | Reconcile declared manifest fields to an external orchestrator and verify drift |
 | [`xtwin node`](#xtwin-node) | Run confined `stdio` or Unix-socket remote-node RPC host |
 
 ---
@@ -85,6 +86,45 @@ xtwin mcp serve [flags]
 ```bash
 xtwin mcp list -w @solo
 xtwin mcp call --tool kb__search --args '{"query":"WAL"}' -w @solo
+```
+
+---
+
+## `xtwin sync`
+
+One-way sync of `sync/orchestrator-sync.yaml` to the orchestrator named by the manifest's **required** `target_plugin`. The target is resolved through the plugin host. It must be mounted (for example `executors.multica.enabled: true`) and implement `sdk.SyncTarget`, otherwise the command fails with a clear error. There is no implicit fallback target. The sync target is independent of `executor.type`.
+
+```text
+xtwin sync plan          [--file <manifest>] [--workspace-id <id>] [--profile <name>]
+xtwin sync apply         [--apply] [--dry-run] [--skip-unsupported] [--file ...] [--workspace-id ...] [--profile ...]
+xtwin sync verify-drift  [--live] [--snapshot <file.json>] [--file ...] [--workspace-id ...] [--profile ...]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--apply` | `false` | Mutate the remote orchestrator (`apply` is a dry run unless this is set) |
+| `--dry-run` | `true` | Local preflight + plan only; no remote reads or writes |
+| `--skip-unsupported` | `false` | Apply supported fields and list unsupported declared fields under `skipped` instead of failing |
+| `--live` | `false` | `verify-drift`: collect a live remote snapshot and compare every declared field |
+| `--snapshot` | — | `verify-drift`: compare against a JSON `RemoteSyncSnapshot` file |
+| `--workspace-id`, `--profile` | — | Remote scope overrides (target must implement `sdk.SyncScopeOverrider`) |
+
+**Semantics**
+
+- **Declared-only writes:** only fields present in the manifest are written. An omitted field (for example an agent `model` set in the orchestrator UI) is never cleared or overwritten.
+- **Persona:** agent instructions are SOUL (with `{{fragment:...}}` expanded) + `\n\n---\n\n` + MEMORY (when `memory_file` exists and is non-empty), identical to the runtime persona.
+- **Skills:** only directories under `skills_dir` that contain `SKILL.md` are synced, and only if they have no `plugin.yaml` or a `plugin.yaml` with `kind` `pack`/`skill`. Hook and executor plugins are skipped. Auxiliary files under `references/`, `scripts/`, `assets/` and `config/` are uploaded. Remote skills missing from `skills_dir` are treated as a shared library and never reported.
+- **Squads:** `leader` (required agent role key), `handoff_mode` (`leader|direct`), `playbook_file` (its content becomes the squad instructions), `members`, `member_roles` (`{role_key: role}`). A member's role is only changed when `member_roles` declares one.
+- **Autopilots:** when `playbook_file` is set, its content is the run prompt and `description` is kept as local documentation. `timezone` defaults to `UTC`.
+- **Modes:** `skill_assignment` and `member_reconcile` are `additive` (default: attach missing entries, never remove) or `exact` (replace with the declared set).
+- **Never deletes:** remote agents, projects, squads, labels and autopilots that are not in the manifest are reported as `remote_unmanaged_*` unless they appear in `unmanaged_allowlist` (`agents`, `projects`, `squads`, `labels`, `autopilot_title_prefixes`). A matching archived remote object is reported as `remote_archived_*` and is never recreated.
+- **Unsupported fields:** each target declares the fields it can write and read. `plan` lists declared fields the target cannot write. `apply` fails closed on them (`ok:false`, no writes) unless the remote value is readable and already equal, or `--skip-unsupported` is passed. For Multica, `workspace_settings.*` is readable but not writable.
+- **Metadata:** `agents[].team`, `squads[].team` and `projects[].agents` are local grouping and validation metadata. They are not synced, by design.
+
+```bash
+xtwin sync verify-drift --workspace "$WS" --live
+xtwin sync plan --workspace "$WS"
+xtwin sync apply --workspace "$WS" --apply
 ```
 
 ---

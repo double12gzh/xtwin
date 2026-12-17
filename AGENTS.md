@@ -9,7 +9,7 @@
 ## Directory Layout
 
 - `cmd/xtwin/` — Minimal binary entrypoint (~15 lines)
-- `pkg/sdk/` — Public, stable, non-invasive plugin SDK interfaces (`Channel`, `ServeableChannel`, `InteractiveChannel`, `MenuCardContextChannel`, `OwnerDMChannel`, `CardRefChannel`, `ProgressChannel`, `Executor`, `Tracker`, `WatchableTracker`, `Forge`, `Job`, `Hook`, `ToolProvider`), `ApprovalCardView` / `BuildApprovalCardView`, & L3 compile-time registry
+- `pkg/sdk/` — Public, stable, non-invasive plugin SDK interfaces (`Channel`, `ServeableChannel`, `InteractiveChannel`, `MenuCardContextChannel`, `OwnerDMChannel`, `CardRefChannel`, `ProgressChannel`, `Executor`, `Tracker`, `WatchableTracker`, `Forge`, `Job`, `Hook`, `ToolProvider`, `SyncTarget`), `ApprovalCardView` / `BuildApprovalCardView`, & L3 compile-time registry
 - `pkg/app/` — Public CLI launcher (`app.Run()`) for external L3 Go SDK custom distributions
 - `pkg/{errcode,logger,response,version}/` — Shared error codes, structured `X-Request-Id` logging, JSON response contract, build metadata
 - `internal/config/` — Layered `config.yaml` + `.env` loader including cache-aware `BudgetConfig` pricing (zero company/personal hardcoding)
@@ -22,6 +22,7 @@
 - `internal/hub/` — Embedded read-only multi-workspace Hub Console (`xtwin hub serve` + 30s HMAC login tickets + peer console ticket minting)
 - `internal/mcp/` — Pure-Go MCP Client runtime (`stdio` & Streamable HTTP / SSE) wired into `OpenAIExecutor` multi-turn tool calling
 - `internal/store/` — Pure-Go SQLite + optional PostgreSQL (`internal/store/postgres`) state store (`tasks`, `slots`, `gate_state`, `approvals`, `effects`, `deferred_events`, `inbound_dedup`, `kb_notes`/`kb_drafts`, `agent_sessions`, `scheduled_actions`, `alert_cooldowns`, `audit_logs`, `sync_cursors`, `usage_logs`)
+- `internal/orchsync/` — Orchestrator-neutral `xtwin sync` layer (manifest validation, SOUL+MEMORY persona rendering, skill-pack discovery, declared-field diff, unsupported-field and drift reporting) driving `sdk.SyncTarget` adapters
 - `internal/pluginhost/` — L1 declarative pack loader (with path-traversal guard + hot route/`SOUL.md`/`SKILL.md` injection), L2 `stdio` JSON-RPC / HTTP Webhook host, L3 `pkg/sdk` bridge
 - `internal/knowledge/` — Knowledge vault subsystem (local & git-backed vaults, incremental sync, graduated drafts, hybrid search, embedder, lint/govern)
 - `internal/node/` — Confined remote-node agent (NDJSON-RPC over SSH, allowlisted FS/git operations with symlink containment)

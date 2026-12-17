@@ -112,4 +112,5 @@ Full flags & workflows: [extensions-node.md](cli/extensions-node.md)
 | :--- | :--- | :--- |
 | [`xtwin plugin`](cli/extensions-node.md#xtwin-plugin) | `list`, `check`, `lock`, `verify`, `rollback` | Inspect, health-check, integrity-lock, and roll back plugins |
 | [`xtwin mcp`](cli/extensions-node.md#xtwin-mcp) | `list`, `call`, `serve` | List, test-invoke, and serve built-in and workspace MCP tools |
+| [`xtwin sync`](cli/extensions-node.md#xtwin-sync) | `plan`, `apply`, `verify-drift` | Reconcile declared manifest fields to the `target_plugin` orchestrator and verify drift |
 | [`xtwin node`](cli/extensions-node.md#xtwin-node) | — | Run confined `stdio` or Unix-socket remote-node RPC host |

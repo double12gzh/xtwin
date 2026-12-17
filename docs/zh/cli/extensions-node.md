@@ -8,6 +8,7 @@
 | :--- | :--- |
 | [`xtwin plugin`](#xtwin-plugin) | 列出、探测、完整性锁定、校验并回滚 L1/L2/L3 插件 |
 | [`xtwin mcp`](#xtwin-mcp) | 列出、测试调用及桥接内置与工作区 MCP 工具 |
+| [`xtwin sync`](#xtwin-sync) | 将声明字段同步到外部编排器并校验漂移 |
 | [`xtwin node`](#xtwin-node) | 运行受限的 `stdio` 或 Unix Socket 远程节点 RPC 宿主 |
 
 ---
@@ -85,6 +86,45 @@ xtwin mcp serve [flags]
 ```bash
 xtwin mcp list -w @solo
 xtwin mcp call --tool kb__search --args '{"query":"WAL"}' -w @solo
+```
+
+---
+
+## `xtwin sync`
+
+将 `sync/orchestrator-sync.yaml` 单向同步到清单中**必填**的 `target_plugin` 所指的编排器。目标通过插件宿主解析，必须已挂载（如 `executors.multica.enabled: true`）且实现 `sdk.SyncTarget`，否则命令以明确错误退出。不存在隐式回退目标。同步目标与 `executor.type` 相互独立。
+
+```text
+xtwin sync plan          [--file <manifest>] [--workspace-id <id>] [--profile <name>]
+xtwin sync apply         [--apply] [--dry-run] [--skip-unsupported] [--file ...] [--workspace-id ...] [--profile ...]
+xtwin sync verify-drift  [--live] [--snapshot <file.json>] [--file ...] [--workspace-id ...] [--profile ...]
+```
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--apply` | `false` | 真正写入远端编排器（未指定时 `apply` 只做预演） |
+| `--dry-run` | `true` | 仅做本地预检与计划，不读写远端 |
+| `--skip-unsupported` | `false` | 只写入受支持字段，不支持的声明字段列入 `skipped`，不判失败 |
+| `--live` | `false` | `verify-drift`：采集远端实时快照并逐字段比对所有声明字段 |
+| `--snapshot` | — | `verify-drift`：与 JSON 格式的 `RemoteSyncSnapshot` 文件比对 |
+| `--workspace-id`、`--profile` | — | 远端作用域覆盖（目标需实现 `sdk.SyncScopeOverrider`） |
+
+**语义**
+
+- **只写声明字段**：只写清单中出现的字段，未声明的字段（例如在编排器 UI 中设置的 agent `model`）不会被清空或覆盖。
+- **人设**：agent 指令 = SOUL（展开 `{{fragment:...}}`）+ `\n\n---\n\n` + MEMORY（`memory_file` 存在且非空时），与运行时人设完全一致。
+- **技能**：只同步 `skills_dir` 下含 `SKILL.md` 的目录，且该目录没有 `plugin.yaml`，或其 `kind` 为 `pack`/`skill`。hook 与 executor 插件会被跳过。会上传 `references/`、`scripts/`、`assets/`、`config/` 下的附属文件。远端存在但不在 `skills_dir` 中的技能视为共享库，不会上报。
+- **小队**：`leader`（必填，agent role key）、`handoff_mode`（`leader|direct`）、`playbook_file`（其内容即小队指令）、`members`、`member_roles`（`{role_key: role}`）。只有 `member_roles` 显式声明时才修改成员角色。
+- **Autopilot**：声明 `playbook_file` 时，其内容即运行提示词，`description` 仅作为本地文档保留。`timezone` 默认为 `UTC`。
+- **模式**：`skill_assignment` 与 `member_reconcile` 取值为 `additive`（默认：只补齐缺失项，从不移除）或 `exact`（替换为声明集合）。
+- **从不删除**：清单之外的远端 agent、项目、小队、标签与 autopilot 会以 `remote_unmanaged_*` 上报，除非列入 `unmanaged_allowlist`（`agents`、`projects`、`squads`、`labels`、`autopilot_title_prefixes`）。匹配到的远端对象若已归档，则上报 `remote_archived_*`，且不会重新创建。
+- **不支持的字段**：每个目标都声明自己可写、可读的字段。`plan` 会列出目标无法写入的声明字段。`apply` 遇到这些字段时失败关闭（`ok:false`，不做任何写入），除非远端值可读且已相等，或传入了 `--skip-unsupported`。Multica 的 `workspace_settings.*` 可读但不可写。
+- **元数据**：`agents[].team`、`squads[].team` 与 `projects[].agents` 是本地分组与校验用的元数据，按设计不参与同步。
+
+```bash
+xtwin sync verify-drift --workspace "$WS" --live
+xtwin sync plan --workspace "$WS"
+xtwin sync apply --workspace "$WS" --apply
 ```
 
 ---
