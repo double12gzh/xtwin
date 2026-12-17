@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -9,14 +10,17 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.uber.org/zap"
 
 	"github.com/double12gzh/xtwin/internal/cli/render"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/kernel"
 	"github.com/double12gzh/xtwin/internal/kernel/execrt"
 	"github.com/double12gzh/xtwin/internal/runtime"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
+	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 	"github.com/double12gzh/xtwin/pkg/version"
 )
@@ -27,6 +31,7 @@ func (a *app) newServeCmd() *cobra.Command {
 	var (
 		webFlag          bool
 		webAddr          string
+		openFlag         bool
 		drainTimeoutFlag time.Duration
 	)
 	cmd := &cobra.Command{
@@ -35,6 +40,9 @@ func (a *app) newServeCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if drainTimeoutFlag < 0 {
 				return errcode.ErrParamInvalid.WithMsg("--drain-timeout must be >= 0")
+			}
+			if openFlag {
+				webFlag = true
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -62,41 +70,70 @@ func (a *app) newServeCmd() *cobra.Command {
 				ReloadSigCh:      reloadSigCh,
 				OnStart: func(info runtime.ServeStartInfo) {
 					errOut := cmd.ErrOrStderr()
-					if !runtime.DaemonConsoleLogs() || !a.shouldShowBanner(cmd, errOut) {
-						return
-					}
-					webURL := ""
-					if info.WebEnabled && info.WebAddr != "" {
-						resolvedURL, urlErr := resolveWebLoginBaseURL("", info.WebAddr, web.DefaultAddr)
-						if urlErr != nil {
-							webURL = "http://" + info.WebAddr
-						} else {
-							webURL = resolvedURL
+					if runtime.DaemonConsoleLogs() && a.shouldShowBanner(cmd, errOut) {
+						webURL := ""
+						if info.WebEnabled && info.WebAddr != "" {
+							resolvedURL, urlErr := resolveWebLoginBaseURL("", info.WebAddr, web.DefaultAddr)
+							if urlErr != nil {
+								webURL = "http://" + info.WebAddr
+							} else {
+								webURL = resolvedURL
+							}
 						}
+						isTTY := isWriterTTY(errOut)
+						banner := render.ServeBanner(render.ServeBannerOptions{
+							Version:          version.Get(),
+							WorkspaceName:    info.WorkspaceName,
+							Preset:           info.Preset,
+							Executor:         info.Executor,
+							Channels:         info.Channels,
+							SchedulerEnabled: info.SchedulerEnabled,
+							SchedulerJobs:    info.SchedulerJobs,
+							WebEnabled:       info.WebEnabled,
+							WebURL:           webURL,
+							Color:            render.ShouldUseColor(a.noColor, isTTY),
+							TrueColor:        render.ShouldUseTrueColor(a.noColor, isTTY),
+						})
+						_, _ = io.WriteString(errOut, banner)
 					}
-					isTTY := isWriterTTY(errOut)
-					banner := render.ServeBanner(render.ServeBannerOptions{
-						Version:          version.Get(),
-						WorkspaceName:    info.WorkspaceName,
-						Preset:           info.Preset,
-						Executor:         info.Executor,
-						Channels:         info.Channels,
-						SchedulerEnabled: info.SchedulerEnabled,
-						SchedulerJobs:    info.SchedulerJobs,
-						WebEnabled:       info.WebEnabled,
-						WebURL:           webURL,
-						Color:            render.ShouldUseColor(a.noColor, isTTY),
-						TrueColor:        render.ShouldUseTrueColor(a.noColor, isTTY),
-					})
-					_, _ = io.WriteString(errOut, banner)
+					if openFlag && info.WebEnabled && info.WebAddr != "" {
+						openServeWebConsole(ctx, deps.Store, deps.cfg, info.WebAddr, errOut)
+					}
 				},
 			})
 		},
 	}
 	cmd.Flags().BoolVar(&webFlag, "web", false, "Enable the embedded single-binary Web Console (default 127.0.0.1:8080)")
 	cmd.Flags().StringVar(&webAddr, "web-addr", "", "Listen address for the embedded Web Console (implies --web, e.g. 127.0.0.1:8080)")
+	cmd.Flags().BoolVar(&openFlag, "open", false, "Open the embedded Web Console in the default browser with an auto-minted 30s login link (implies --web)")
 	cmd.Flags().DurationVar(&drainTimeoutFlag, "drain-timeout", 0, "Graceful maintenance/shutdown drain timeout (overrides serve.drain_timeout, default 20s)")
 	return cmd
+}
+
+func openServeWebConsole(ctx context.Context, st store.Repository, cfg *config.Config, webAddr string, errOut io.Writer) {
+	ticketRes, err := mintWebLoginURL(ctx, st, cfg, "", webAddr, "", defaultWebLoginTicketTTL)
+	if err != nil {
+		logger.Warn(ctx, "failed minting web console login url for browser auto-open",
+			zap.String("addr", webAddr),
+			zap.String("error", logger.RedactSecrets(err.Error())),
+		)
+		_, _ = fmt.Fprintf(errOut, "Failed to mint Web Console login URL: %s\n", logger.RedactSecrets(err.Error()))
+		return
+	}
+	openRes := openBrowserWithFallback(ctx, ticketRes.LoginURL)
+	if openRes.Opened {
+		logger.Info(ctx, "opened web console in default browser",
+			zap.String("addr", webAddr),
+			zap.Int("expires_in_seconds", ticketRes.ExpiresInSeconds),
+		)
+		_, _ = fmt.Fprintf(errOut, "Opened Web Console in default browser (valid %ds): %s\n", ticketRes.ExpiresInSeconds, ticketRes.LoginURL)
+		return
+	}
+	logger.Warn(ctx, "skipped or failed opening web console in default browser",
+		zap.String("addr", webAddr),
+		zap.String("notice", openRes.Notice),
+	)
+	_, _ = fmt.Fprintf(errOut, "%s\nOne-time Web Console login URL (valid %ds): %s\n", openRes.Notice, ticketRes.ExpiresInSeconds, ticketRes.LoginURL)
 }
 
 func resolveServeDrainTimeout(cfg *config.Config, flagOverride time.Duration) time.Duration {

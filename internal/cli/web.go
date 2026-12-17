@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"net"
 	"net/url"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/internal/web"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -17,12 +19,25 @@ import (
 
 const defaultWebLoginTicketTTL = 30 * time.Second
 
+type webLoginTicketResult struct {
+	LoginURL         string
+	Path             string
+	ExpiresAt        string
+	ExpiresInSeconds int
+	Tab              string
+}
+
 func (a *app) newWebCmd() *cobra.Command {
 	webCmd := &cobra.Command{
 		Use:   "web",
 		Short: "Manage embedded Web Console access and single-use login tickets",
 	}
 
+	webCmd.AddCommand(a.newWebLoginURLCmd(), a.newWebOpenCmd(), a.newWebTokenCmd())
+	return webCmd
+}
+
+func (a *app) newWebLoginURLCmd() *cobra.Command {
 	var (
 		ttl         time.Duration
 		addrFlag    string
@@ -43,14 +58,55 @@ func (a *app) newWebCmd() *cobra.Command {
 			}
 			_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
 
-			effectiveBase := baseURLFlag
-			if strings.TrimSpace(effectiveBase) == "" && strings.TrimSpace(addrFlag) == "" && strings.TrimSpace(cfg.Web.PublicURL) != "" {
-				effectiveBase = cfg.Web.PublicURL
-			}
-			baseURL, err := resolveWebLoginBaseURL(effectiveBase, addrFlag, cfg.Web.Addr)
+			st, err := openWorkspaceStore(ctx, cfg)
 			if err != nil {
 				return err
 			}
+			defer func() { _ = st.Close() }()
+
+			ticketRes, err := mintWebLoginURL(ctx, st, cfg, baseURLFlag, addrFlag, "", ttl)
+			if err != nil {
+				return err
+			}
+
+			return response.OK(ctx, map[string]any{
+				"login_url":   ticketRes.LoginURL,
+				"path":        ticketRes.Path,
+				"expires_at":  ticketRes.ExpiresAt,
+				"ttl_seconds": ticketRes.ExpiresInSeconds,
+			})
+		},
+	}
+	loginURLCmd.Flags().DurationVar(&ttl, "ttl", defaultWebLoginTicketTTL, "Single-use login ticket time-to-live")
+	loginURLCmd.Flags().StringVar(&addrFlag, "addr", "", "Web Console listen address override (defaults to config web.addr or 127.0.0.1:8080)")
+	loginURLCmd.Flags().StringVar(&baseURLFlag, "base-url", "", "Explicit http(s)://host:port base URL override")
+	return loginURLCmd
+}
+
+func (a *app) newWebOpenCmd() *cobra.Command {
+	var (
+		ttl         time.Duration
+		addrFlag    string
+		baseURLFlag string
+		tabFlag     string
+	)
+	openCmd := &cobra.Command{
+		Use:   "open",
+		Short: "Mint a 30s single-use Web Console login URL and open it in the default browser",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			if ttl <= 0 {
+				return errcode.ErrParamInvalid.WithMsg("--ttl must be positive")
+			}
+			if _, err := normalizeConsoleTabFlag(tabFlag); err != nil {
+				return err
+			}
+
+			cfg, err := config.Load(a.workspaceDir, a.configPath)
+			if err != nil {
+				return err
+			}
+			_ = logger.InitForRuntime(cfg.Workspace.LogDir, false, logger.LogLevel(strings.ToLower(a.logLevel)))
 
 			st, err := openWorkspaceStore(ctx, cfg)
 			if err != nil {
@@ -58,25 +114,36 @@ func (a *app) newWebCmd() *cobra.Command {
 			}
 			defer func() { _ = st.Close() }()
 
-			rawTicket, expiresAt, err := st.CreateWebLoginTicket(ctx, ttl)
+			ticketRes, err := mintWebLoginURL(ctx, st, cfg, baseURLFlag, addrFlag, tabFlag, ttl)
 			if err != nil {
 				return err
 			}
 
-			loginPath := "/console/login?ticket=" + url.QueryEscape(rawTicket)
-			loginURL := strings.TrimRight(baseURL, "/") + loginPath
-			return response.OK(ctx, map[string]any{
-				"login_url":   loginURL,
-				"path":        loginPath,
-				"expires_at":  expiresAt,
-				"ttl_seconds": int(ttl.Seconds()),
-			})
+			openRes := openBrowserWithFallback(ctx, ticketRes.LoginURL)
+			out := map[string]any{
+				"opened":             openRes.Opened,
+				"url":                ticketRes.LoginURL,
+				"path":               ticketRes.Path,
+				"expires_at":         ticketRes.ExpiresAt,
+				"expires_in_seconds": ticketRes.ExpiresInSeconds,
+			}
+			if ticketRes.Tab != "" {
+				out["tab"] = ticketRes.Tab
+			}
+			if openRes.Notice != "" {
+				out["notice"] = openRes.Notice
+			}
+			return response.OK(ctx, out)
 		},
 	}
-	loginURLCmd.Flags().DurationVar(&ttl, "ttl", defaultWebLoginTicketTTL, "Single-use login ticket time-to-live")
-	loginURLCmd.Flags().StringVar(&addrFlag, "addr", "", "Web Console listen address override (defaults to config web.addr or 127.0.0.1:8080)")
-	loginURLCmd.Flags().StringVar(&baseURLFlag, "base-url", "", "Explicit http(s)://host:port base URL override")
+	openCmd.Flags().DurationVar(&ttl, "ttl", defaultWebLoginTicketTTL, "Single-use login ticket time-to-live")
+	openCmd.Flags().StringVar(&addrFlag, "addr", "", "Web Console listen address override (defaults to config web.addr or 127.0.0.1:8080)")
+	openCmd.Flags().StringVar(&baseURLFlag, "base-url", "", "Explicit http(s)://host:port base URL override")
+	openCmd.Flags().StringVar(&tabFlag, "tab", "", "Initial Web Console tab to open (e.g. inbox, approvals, chat, tasks, knowledge, usage, doctor)")
+	return openCmd
+}
 
+func (a *app) newWebTokenCmd() *cobra.Command {
 	var revealToken bool
 	tokenCmd := &cobra.Command{
 		Use:   "token",
@@ -104,9 +171,69 @@ func (a *app) newWebCmd() *cobra.Command {
 		},
 	}
 	tokenCmd.Flags().BoolVar(&revealToken, "reveal", false, "Include the raw Bearer token in JSON output")
+	return tokenCmd
+}
 
-	webCmd.AddCommand(loginURLCmd, tokenCmd)
-	return webCmd
+func normalizeConsoleTabFlag(raw string) (string, error) {
+	tab := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
+	if tab == "" {
+		return "", nil
+	}
+	for _, r := range tab {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return "", errcode.ErrParamInvalid.WithMsg("invalid --tab value (expected alphanumeric tab identifier such as inbox, approvals, chat, tasks)")
+	}
+	return tab, nil
+}
+
+func mintWebLoginURL(
+	ctx context.Context,
+	st store.Repository,
+	cfg *config.Config,
+	baseURLFlag string,
+	addrFlag string,
+	tabFlag string,
+	ttl time.Duration,
+) (webLoginTicketResult, error) {
+	if ttl <= 0 {
+		return webLoginTicketResult{}, errcode.ErrParamInvalid.WithMsg("--ttl must be positive")
+	}
+	tab, err := normalizeConsoleTabFlag(tabFlag)
+	if err != nil {
+		return webLoginTicketResult{}, err
+	}
+
+	effectiveBase := strings.TrimSpace(baseURLFlag)
+	cfgAddr := ""
+	if cfg != nil {
+		cfgAddr = cfg.Web.Addr
+		if effectiveBase == "" && strings.TrimSpace(addrFlag) == "" && strings.TrimSpace(cfg.Web.PublicURL) != "" {
+			effectiveBase = cfg.Web.PublicURL
+		}
+	}
+	baseURL, err := resolveWebLoginBaseURL(effectiveBase, addrFlag, cfgAddr)
+	if err != nil {
+		return webLoginTicketResult{}, err
+	}
+
+	rawTicket, expiresAt, err := st.CreateWebLoginTicket(ctx, ttl)
+	if err != nil {
+		return webLoginTicketResult{}, err
+	}
+
+	loginPath := "/console/login?ticket=" + url.QueryEscape(rawTicket)
+	if tab != "" {
+		loginPath += "&tab=" + url.QueryEscape(tab)
+	}
+	return webLoginTicketResult{
+		LoginURL:         strings.TrimRight(baseURL, "/") + loginPath,
+		Path:             loginPath,
+		ExpiresAt:        expiresAt,
+		ExpiresInSeconds: int(ttl.Seconds()),
+		Tab:              tab,
+	}, nil
 }
 
 func maskWebToken(tok string) string {
@@ -120,7 +247,7 @@ func maskWebToken(tok string) string {
 func resolveWebLoginBaseURL(baseURLFlag, addrFlag, cfgAddr string) (string, error) {
 	if raw := strings.TrimSpace(baseURLFlag); raw != "" {
 		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		if err != nil || (u.Scheme != urlSchemeHTTP && u.Scheme != urlSchemeHTTPS) || strings.TrimSpace(u.Host) == "" {
 			return "", errcode.ErrParamInvalid.WithMsg("invalid --base-url (expected http(s)://host[:port])")
 		}
 		return strings.TrimRight(raw, "/"), nil
