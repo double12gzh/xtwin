@@ -251,6 +251,8 @@ func NewRootCmd() *cobra.Command {
 		a.newEffectCmd(),
 		a.newDeferredCmd(),
 		a.newStoreCmd(),
+		a.newExportCmd(),
+		a.newImportCmd(),
 		a.newVersionCmd(),
 	)
 
@@ -324,6 +326,7 @@ func skipDefaultWorkspaceResolution(cmd *cobra.Command) bool {
 	path := cmd.CommandPath()
 	switch path {
 	case "xtwin init",
+		"xtwin import",
 		"xtwin version",
 		"xtwin workspace use",
 		"xtwin workspace current",
