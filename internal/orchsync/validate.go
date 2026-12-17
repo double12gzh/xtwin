@@ -15,23 +15,81 @@ var (
 )
 
 const (
-	handoffModeLeader   = "leader"
-	handoffModeDirect   = "direct"
-	autopilotActive     = "active"
-	autopilotPaused     = "paused"
-	visibilityPrivate   = "private"
-	visibilityWorkspace = "workspace"
+	handoffModeLeader       = "leader"
+	handoffModeDirect       = "direct"
+	autopilotActive         = "active"
+	autopilotPaused         = "paused"
+	visibilityPrivate       = "private"
+	visibilityWorkspace     = "workspace"
+	subscriberPolicyCreator = "creator"
 )
 
 // LocalDrifts validates local SSOT invariants (config <-> manifest consistency, persona
 // rendering, skill packs, references, enums) without contacting any remote target.
 func (b *Bundle) LocalDrifts() []sdk.DriftItem {
 	drifts := append([]sdk.DriftItem(nil), b.issues...)
+	drifts = append(drifts, b.skillPolicyDrifts()...)
 	drifts = append(drifts, b.agentDrifts()...)
 	drifts = append(drifts, b.labelDrifts()...)
 	drifts = append(drifts, b.squadDrifts()...)
 	drifts = append(drifts, b.projectDrifts()...)
 	drifts = append(drifts, b.autopilotDrifts()...)
+	return drifts
+}
+
+func (b *Bundle) skillSets() (local, external map[string]struct{}) {
+	local = make(map[string]struct{}, len(b.skills))
+	for _, sk := range b.skills {
+		local[sk.rendered.Name] = struct{}{}
+	}
+	external = trimmedSet(b.Spec.ExternalSkills)
+	return local, external
+}
+
+func (b *Bundle) skillPolicyDrifts() []sdk.DriftItem {
+	localSkills, externalSkills := b.skillSets()
+	var drifts []sdk.DriftItem
+	drifts = append(drifts, duplicateDrifts("external_skill", b.Spec.ExternalSkills)...)
+	seenConflict := map[string]struct{}{}
+	for _, raw := range b.Spec.ExternalSkills {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := seenConflict[name]; dup {
+			continue
+		}
+		if _, inLocal := localSkills[name]; inLocal {
+			seenConflict[name] = struct{}{}
+			drifts = append(drifts, sdk.DriftItem{
+				Kind:   "conflicting_external_skill",
+				Target: name,
+				Detail: fmt.Sprintf("External skill %q conflicts with local skill pack in skills_dir", name),
+			})
+		}
+	}
+	drifts = append(drifts, duplicateDrifts("managed_only_skill", b.Spec.ManagedOnlySkills)...)
+	seenUnknown := map[string]struct{}{}
+	for _, raw := range b.Spec.ManagedOnlySkills {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := seenUnknown[name]; dup {
+			continue
+		}
+		_, inLocal := localSkills[name]
+		_, inExt := externalSkills[name]
+		if !inLocal && !inExt {
+			seenUnknown[name] = struct{}{}
+			drifts = append(drifts, sdk.DriftItem{
+				Kind:   "unknown_managed_only_skill",
+				Target: name,
+				Detail: fmt.Sprintf("managed_only_skills entry %q not found in skills_dir or external_skills", name),
+			})
+		}
+	}
+	drifts = append(drifts, duplicateDrifts("archived_agent", b.Spec.ArchivedAgents)...)
 	return drifts
 }
 
@@ -85,10 +143,7 @@ func (b *Bundle) agentDrifts() []sdk.DriftItem {
 		}
 	}
 
-	skillSet := make(map[string]struct{}, len(b.skills))
-	for _, sk := range b.skills {
-		skillSet[sk.rendered.Name] = struct{}{}
-	}
+	localSkills, externalSkills := b.skillSets()
 	for _, ag := range b.agents {
 		rk := ag.rendered.RoleKey
 		if !b.hasConfigAgent(rk) {
@@ -113,11 +168,14 @@ func (b *Bundle) agentDrifts() []sdk.DriftItem {
 			})
 		}
 		for _, sk := range ag.spec.Skills {
-			if _, ok := skillSet[strings.TrimSpace(sk)]; !ok {
+			sn := strings.TrimSpace(sk)
+			_, inLocal := localSkills[sn]
+			_, inExt := externalSkills[sn]
+			if !inLocal && !inExt {
 				drifts = append(drifts, sdk.DriftItem{
 					Kind:   "missing_plugin_skill",
 					Target: rk,
-					Detail: fmt.Sprintf("Referenced skill %s missing under skills_dir", sk),
+					Detail: fmt.Sprintf("Referenced skill %s missing under skills_dir and external_skills", sk),
 				})
 			}
 		}
@@ -270,6 +328,13 @@ func (b *Bundle) autopilotDrifts() []sdk.DriftItem {
 				Kind:   "invalid_autopilot_status",
 				Target: apTarget,
 				Detail: fmt.Sprintf("status must be %q or %q, got %q", autopilotActive, autopilotPaused, st),
+			})
+		}
+		if sp := strings.TrimSpace(ap.SubscriberPolicy); sp != "" && sp != subscriberPolicyCreator {
+			drifts = append(drifts, sdk.DriftItem{
+				Kind:   "invalid_autopilot_subscriber_policy",
+				Target: apTarget,
+				Detail: fmt.Sprintf("subscriber_policy must be empty or %q, got %q", subscriberPolicyCreator, sp),
 			})
 		}
 		if pb := strings.TrimSpace(ap.PlaybookFile); pb != "" {

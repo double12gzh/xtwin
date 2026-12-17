@@ -18,6 +18,7 @@ const (
 	cmdSkill     = "skill"
 	cmdSquad     = "squad"
 	cmdLabel     = "label"
+	cmdRuntime   = "runtime"
 	cmdWorkspace = "workspace"
 	verbList     = "list"
 	verbGet      = "get"
@@ -65,13 +66,16 @@ func (e *Executor) CollectSyncSnapshot(ctx context.Context, req sdk.SyncSnapshot
 	var snap sdk.RemoteSyncSnapshot
 	snap.WorkspaceSettings = e.collectWorkspaceSettings(ctx)
 
+	runtimes, runtimeProviders := e.collectRuntimes(ctx)
+	snap.Runtimes = runtimes
+
 	skills, skillNames, err := e.collectSkills(ctx, req.DeepSkills)
 	if err != nil {
 		return sdk.RemoteSyncSnapshot{}, err
 	}
 	snap.Skills = skills
 
-	agents, err := e.collectAgents(ctx, skillNames)
+	agents, err := e.collectAgents(ctx, skillNames, runtimeProviders)
 	if err != nil {
 		return sdk.RemoteSyncSnapshot{}, err
 	}
@@ -172,7 +176,32 @@ func (e *Executor) collectSkills(ctx context.Context, deep []string) ([]sdk.Remo
 	return out, names, nil
 }
 
-func (e *Executor) collectAgents(ctx context.Context, skillNames map[string]string) ([]sdk.RemoteSyncAgent, error) {
+// collectRuntimes lists workspace runtimes; best-effort (never fatal on older CLIs).
+func (e *Executor) collectRuntimes(ctx context.Context) ([]sdk.RemoteSyncRuntime, map[string]string) {
+	raw, err := e.syncQuery(ctx, []string{cmdRuntime, verbList}, "runtimes")
+	if err != nil || len(raw) == 0 {
+		return nil, map[string]string{}
+	}
+	out := make([]sdk.RemoteSyncRuntime, 0, len(raw))
+	providers := make(map[string]string, len(raw))
+	for _, r := range raw {
+		rt := sdk.RemoteSyncRuntime{
+			ID:       mapString(r, "id"),
+			Provider: strings.ToLower(mapString(r, "provider")),
+			Status:   strings.ToLower(mapString(r, "status")),
+		}
+		if rt.ID == "" {
+			continue
+		}
+		out = append(out, rt)
+		if rt.Provider != "" {
+			providers[rt.ID] = rt.Provider
+		}
+	}
+	return out, providers
+}
+
+func (e *Executor) collectAgents(ctx context.Context, skillNames, runtimeProviders map[string]string) ([]sdk.RemoteSyncAgent, error) {
 	raw, err := e.syncQuery(ctx, []string{cmdAgent, verbList, "--include-archived"}, "agents")
 	if err != nil {
 		return nil, err
@@ -187,12 +216,15 @@ func (e *Executor) collectAgents(ctx context.Context, skillNames map[string]stri
 		for _, ref := range objectRefs(a, "skills") {
 			skills = append(skills, firstNonEmpty(skillNames[ref.id], ref.name, ref.id))
 		}
+		runtimeID := refID(a, cmdRuntime)
+		runtimeProvider := strings.ToLower(firstNonEmpty(runtimeProviders[runtimeID], mapString(a, "runtime_provider")))
 		out = append(out, sdk.RemoteSyncAgent{
 			ID:                   mapString(a, "id"),
 			RoleKey:              mapString(a, "role_key", "name"),
 			Name:                 mapString(a, "name"),
 			Description:          mapString(a, "description"),
 			Visibility:           mapString(a, "visibility"),
+			RuntimeProvider:      runtimeProvider,
 			InstructionsSHA256:   sha,
 			Model:                mapString(a, "model"),
 			ThinkingLevel:        mapString(a, "thinking_level"),
@@ -316,6 +348,9 @@ func (e *Executor) collectAutopilots(ctx context.Context, agentNames, projectTit
 			Timezone:           mapString(ap, "timezone"),
 			Description:        rawString(ap, "description"),
 			Status:             mapString(ap, "status"),
+			CreatedByID:        mapString(ap, "created_by_id"),
+			CreatedByType:      mapString(ap, "created_by_type"),
+			Subscribers:        parseSubscribers(ap["subscribers"]),
 			Archived:           isArchivedEntry(ap),
 		}
 		if id := refID(ap, "agent", "assignee"); id != "" {
@@ -445,6 +480,28 @@ func jsonStringList(v any) []string {
 		}
 	}
 	return nil
+}
+
+// parseSubscribers reads autopilot subscribers from string IDs or {user_id|id} objects.
+func parseSubscribers(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, el := range arr {
+		switch t := el.(type) {
+		case string:
+			if s := strings.TrimSpace(t); s != "" {
+				out = append(out, s)
+			}
+		case map[string]any:
+			if id := mapString(t, "user_id", "id"); id != "" {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
 }
 
 // parseConversationStarters reads conversation starters as {label,prompt} from [{label,prompt}] or [string].

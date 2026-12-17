@@ -18,6 +18,8 @@ const (
 	syncVerbUpdate           = "update"
 	autopilotModeCreateIssue = "create_issue"
 	defaultSquadMemberRole   = "member"
+	runtimeStatusOnline      = "online"
+	subscriberPolicyCreator  = "creator"
 	maxConversationStarters  = 3
 	maxStarterLabelRunes     = 79
 	flagSkillIDs             = "--skill-ids"
@@ -26,6 +28,8 @@ const (
 	flagContent              = "--content"
 	flagDescription          = "--description"
 	flagInstructions         = "--instructions"
+	flagRuntimeID            = "--runtime-id"
+	flagSubscriber           = "--subscriber"
 	envMulticaRuntimeID      = "MULTICA_RUNTIME_ID"
 )
 
@@ -66,19 +70,25 @@ func (e *Executor) WithSyncScope(workspaceID, profile string) sdk.SyncTarget {
 
 // syncApplyState tracks logical-to-remote ID bindings while executing ordered ops.
 type syncApplyState struct {
-	bindings   sdk.SyncBindings
-	autopilots map[string]sdk.RemoteSyncAutopilot
-	skills     map[string]sdk.RemoteSyncSkill
-	runtimeID  string
+	bindings          sdk.SyncBindings
+	autopilots        map[string]sdk.RemoteSyncAutopilot
+	skills            map[string]sdk.RemoteSyncSkill
+	runtimes          []sdk.RemoteSyncRuntime
+	runtimesLoaded    bool
+	runtimeID         string
+	currentUserID     string
+	currentUserLoaded bool
 }
 
 // ApplySyncOps executes ordered declared-field write operations against the Multica CLI.
 // Only fields listed in each op are written; omitted manifest fields are never touched.
 func (e *Executor) ApplySyncOps(ctx context.Context, req sdk.SyncApplyRequest) (sdk.SyncApplyReport, error) {
 	st := &syncApplyState{
-		bindings:   cloneBindings(req.Bindings),
-		autopilots: make(map[string]sdk.RemoteSyncAutopilot, len(req.Snapshot.Autopilots)),
-		skills:     make(map[string]sdk.RemoteSyncSkill, len(req.Snapshot.Skills)),
+		bindings:       cloneBindings(req.Bindings),
+		autopilots:     make(map[string]sdk.RemoteSyncAutopilot, len(req.Snapshot.Autopilots)),
+		skills:         make(map[string]sdk.RemoteSyncSkill, len(req.Snapshot.Skills)),
+		runtimes:       req.Snapshot.Runtimes,
+		runtimesLoaded: len(req.Snapshot.Runtimes) > 0,
 	}
 	for _, ap := range req.Snapshot.Autopilots {
 		st.autopilots[ap.ID] = ap
@@ -183,8 +193,58 @@ func (e *Executor) resolveSyncRuntimeID(ctx context.Context, st *syncApplyState)
 	return st.runtimeID
 }
 
+func (e *Executor) resolveRuntimeIDByProvider(ctx context.Context, st *syncApplyState, provider string) (string, error) {
+	want := strings.TrimSpace(provider)
+	if !st.runtimesLoaded {
+		st.runtimes, _ = e.collectRuntimes(ctx)
+		st.runtimesLoaded = true
+	}
+	var fallback string
+	for _, rt := range st.runtimes {
+		if rt.ID == "" || !strings.EqualFold(rt.Provider, want) {
+			continue
+		}
+		if strings.EqualFold(rt.Status, runtimeStatusOnline) {
+			return rt.ID, nil
+		}
+		if fallback == "" {
+			fallback = rt.ID
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
+	}
+	return "", fmt.Errorf("no runtime found for provider %q", want)
+}
+
+func (e *Executor) resolveCurrentUserID(ctx context.Context, st *syncApplyState) string {
+	if st.currentUserLoaded {
+		return st.currentUserID
+	}
+	st.currentUserLoaded = true
+	args := e.appendScopeFlags([]string{"user", "profile", flagOutput, outputJSON})
+	stdout, _, err := e.runCLI(ctx, args)
+	if err != nil || strings.TrimSpace(stdout) == "" {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &obj) != nil {
+		return ""
+	}
+	for _, key := range []string{"user", "data"} {
+		if inner, ok := obj[key].(map[string]any); ok {
+			if id := mapString(inner, "id", "user_id"); id != "" {
+				st.currentUserID = id
+				return id
+			}
+		}
+	}
+	st.currentUserID = mapString(obj, "id", "user_id")
+	return st.currentUserID
+}
+
 func (e *Executor) resolveDefaultRuntimeID(ctx context.Context) string {
-	args := e.appendScopeFlags([]string{"runtime", verbList, flagOutput, outputJSON})
+	args := e.appendScopeFlags([]string{cmdRuntime, verbList, flagOutput, outputJSON})
 	stdout, _, err := e.runCLI(ctx, args)
 	if err != nil || strings.TrimSpace(stdout) == "" {
 		return ""
@@ -282,7 +342,7 @@ func (e *Executor) agentFieldArgs(op sdk.SyncOp) ([]string, error) {
 	ag := op.Agent
 	var args []string
 	if op.Action == sdk.SyncActionUpdate {
-		if op.HasField(sdk.SyncFieldAgentDisplayName) {
+		if op.HasField(sdk.SyncFieldAgentDisplayName) || op.HasField(sdk.SyncFieldAgentName) {
 			args = append(args, "--name", ag.Name)
 		}
 		if op.HasField(sdk.SyncFieldAgentInstructions) {
@@ -339,20 +399,38 @@ func (e *Executor) applyAgentOp(ctx context.Context, st *syncApplyState, op sdk.
 	}
 	id := op.RemoteID
 	if op.Action == sdk.SyncActionCreate {
-		runtimeID := e.resolveSyncRuntimeID(ctx, st)
-		if runtimeID == "" {
-			return "", fmt.Errorf("missing runtime id (set executors.multica.runtime_id, %s, or start a runtime)", envMulticaRuntimeID)
+		var runtimeID string
+		if strings.TrimSpace(ag.RuntimeProvider) != "" {
+			var rErr error
+			runtimeID, rErr = e.resolveRuntimeIDByProvider(ctx, st, ag.RuntimeProvider)
+			if rErr != nil {
+				return "", rErr
+			}
+		} else {
+			runtimeID = e.resolveSyncRuntimeID(ctx, st)
+			if runtimeID == "" {
+				return "", fmt.Errorf("missing runtime id (set executors.multica.runtime_id, %s, or start a runtime)", envMulticaRuntimeID)
+			}
 		}
-		args := append([]string{cmdAgent, syncVerbCreate, "--name", ag.Name, "--runtime-id", runtimeID, flagInstructions, ag.Instructions}, fieldArgs...)
+		args := append([]string{cmdAgent, syncVerbCreate, "--name", ag.Name, flagRuntimeID, runtimeID, flagInstructions, ag.Instructions}, fieldArgs...)
 		created, cErr := e.runSyncCreate(ctx, args)
 		if cErr != nil {
 			return "", cErr
 		}
 		id = created
 		st.bindings.Agents[ag.RoleKey] = id
-	} else if len(fieldArgs) > 0 {
-		if _, uErr := e.runSyncWrite(ctx, append([]string{cmdAgent, syncVerbUpdate, id}, fieldArgs...)); uErr != nil {
-			return id, uErr
+	} else {
+		if op.HasField(sdk.SyncFieldAgentRuntimeProvider) {
+			runtimeID, rErr := e.resolveRuntimeIDByProvider(ctx, st, ag.RuntimeProvider)
+			if rErr != nil {
+				return id, rErr
+			}
+			fieldArgs = append(fieldArgs, flagRuntimeID, runtimeID)
+		}
+		if len(fieldArgs) > 0 {
+			if _, uErr := e.runSyncWrite(ctx, append([]string{cmdAgent, syncVerbUpdate, id}, fieldArgs...)); uErr != nil {
+				return id, uErr
+			}
 		}
 	}
 	if op.HasField(sdk.SyncFieldAgentSkills) {
@@ -383,6 +461,9 @@ func (e *Executor) applyProjectOp(ctx context.Context, st *syncApplyState, op sd
 		return "", fmt.Errorf("project op missing desired state")
 	}
 	var fieldArgs []string
+	if op.Action == sdk.SyncActionUpdate && op.HasField(sdk.SyncFieldProjectTitle) {
+		fieldArgs = append(fieldArgs, "--title", p.Title)
+	}
 	if op.HasField(sdk.SyncFieldProjectDescription) {
 		fieldArgs = append(fieldArgs, flagDescription, p.Description)
 	}
@@ -440,6 +521,9 @@ func (e *Executor) applySquadOp(ctx context.Context, st *syncApplyState, op sdk.
 		id = created
 		st.bindings.Squads[sq.Name] = id
 	} else {
+		if op.HasField(sdk.SyncFieldSquadName) {
+			updArgs = append(updArgs, "--name", sq.Name)
+		}
 		if op.HasField(sdk.SyncFieldSquadDescription) {
 			updArgs = append(updArgs, flagDescription, sq.Description)
 		}
@@ -549,6 +633,26 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 	}
 
 	if op.Action == sdk.SyncActionCreate {
+		if strings.EqualFold(strings.TrimSpace(ap.SubscriberPolicy), subscriberPolicyCreator) || len(ap.Subscribers) > 0 {
+			seen := map[string]struct{}{}
+			addSub := func(subID string) {
+				subID = strings.TrimSpace(subID)
+				if subID == "" {
+					return
+				}
+				if _, ok := seen[subID]; ok {
+					return
+				}
+				seen[subID] = struct{}{}
+				fieldArgs = append(fieldArgs, flagSubscriber, subID)
+			}
+			if strings.EqualFold(strings.TrimSpace(ap.SubscriberPolicy), subscriberPolicyCreator) {
+				addSub(e.resolveCurrentUserID(ctx, st))
+			}
+			for _, subID := range ap.Subscribers {
+				addSub(subID)
+			}
+		}
 		id, err := e.runSyncCreate(ctx, append([]string{cmdAutopilot, syncVerbCreate, "--title", ap.Title, "--mode", autopilotModeCreateIssue}, fieldArgs...))
 		if err != nil {
 			return "", err
@@ -572,6 +676,20 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 	}
 	if op.HasField(sdk.SyncFieldAutopilotStatus) {
 		fieldArgs = append(fieldArgs, "--status", ap.Status)
+	}
+	if op.HasField(sdk.SyncFieldAutopilotSubscribers) {
+		seen := map[string]struct{}{}
+		for _, subID := range ap.Subscribers {
+			subID = strings.TrimSpace(subID)
+			if subID == "" {
+				continue
+			}
+			if _, ok := seen[subID]; ok {
+				continue
+			}
+			seen[subID] = struct{}{}
+			fieldArgs = append(fieldArgs, flagSubscriber, subID)
+		}
 	}
 	if len(fieldArgs) > 0 {
 		if _, err := e.runSyncWrite(ctx, append([]string{cmdAutopilot, syncVerbUpdate, op.RemoteID}, fieldArgs...)); err != nil {

@@ -19,9 +19,10 @@ const (
 	bucketAutopilots = "autopilots"
 	bucketWorkspace  = "workspace"
 
-	squadRoleLeader = "leader"
-	memberTypeAgent = "agent"
-	shaPreviewLen   = 12
+	squadRoleLeader     = "leader"
+	memberTypeAgent     = "agent"
+	createdByTypeMember = "member"
+	shaPreviewLen       = 12
 )
 
 var bucketByKind = map[string]string{
@@ -346,6 +347,39 @@ func (d *differ) diffSkills() {
 		}
 		d.addOp(op)
 	}
+	d.diffExternalSkills(remote)
+}
+
+func (d *differ) diffExternalSkills(remote map[string]sdk.RemoteSyncSkill) {
+	if len(d.b.Spec.ExternalSkills) == 0 {
+		return
+	}
+	referenced := map[string]struct{}{}
+	for _, ag := range d.b.agents {
+		for _, s := range ag.spec.Skills {
+			if s = strings.TrimSpace(s); s != "" {
+				referenced[s] = struct{}{}
+			}
+		}
+	}
+	seen := map[string]struct{}{}
+	for _, raw := range d.b.Spec.ExternalSkills {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		if rs, found := remote[name]; found && !rs.Archived {
+			d.res.bindings.Skills[name] = rs.ID
+			continue
+		}
+		if _, used := referenced[name]; used {
+			d.drift("remote_missing_external_skill", name, "Referenced external skill missing in orchestrator snapshot")
+		}
+	}
 }
 
 func (d *differ) diffAgents() {
@@ -362,17 +396,34 @@ func (d *differ) diffAgents() {
 		index(ra.Name, ra)
 	}
 	matchedIDs := map[string]struct{}{}
+	matchedRoleByID := map[string]string{}
+	declaredSkillsByRole := make(map[string]map[string]struct{}, len(d.b.agents))
 	for _, ag := range d.b.agents {
 		rk := ag.rendered.RoleKey
 		ra, found := remote[rk]
 		if !found {
 			ra, found = remote[ag.rendered.DisplayName]
 		}
+		matchedByPrevious := false
+		if !found {
+			for _, prev := range ag.spec.PreviousNames {
+				prev = strings.TrimSpace(prev)
+				if prev == "" {
+					continue
+				}
+				if cand, ok := remote[prev]; ok {
+					ra, found = cand, true
+					matchedByPrevious = true
+					break
+				}
+			}
+		}
 		desired := &sdk.SyncDesiredAgent{
 			RoleKey:              rk,
 			Name:                 ag.rendered.DisplayName,
 			Description:          ag.rendered.Description,
 			Visibility:           ag.rendered.Visibility,
+			RuntimeProvider:      ag.rendered.RuntimeProvider,
 			Instructions:         ag.persona,
 			Model:                ag.rendered.Model,
 			ThinkingLevel:        ag.rendered.ThinkingLevel,
@@ -385,6 +436,7 @@ func (d *differ) diffAgents() {
 		for _, s := range ag.spec.Skills {
 			declaredSkills = append(declaredSkills, strings.TrimSpace(s))
 		}
+		declaredSkillsByRole[rk] = trimmedSet(declaredSkills)
 		if !found {
 			d.drift("remote_missing_agent", rk, "Missing in external orchestrator snapshot")
 			fields, ok := d.createFields(rk, d.declaredFor(rk, sdk.SyncFieldAgents))
@@ -394,7 +446,18 @@ func (d *differ) diffAgents() {
 			}
 			continue
 		}
-		matchedIDs[ra.ID] = struct{}{}
+		if ra.ID != "" {
+			matchedIDs[ra.ID] = struct{}{}
+			matchedRoleByID[ra.ID] = rk
+		}
+		if matchedByPrevious {
+			if rn := strings.TrimSpace(ra.Name); rn != "" {
+				d.nameToRole[rn] = rk
+			}
+			if rrk := strings.TrimSpace(ra.RoleKey); rrk != "" {
+				d.nameToRole[rrk] = rk
+			}
+		}
 		d.res.bindings.Agents[rk] = ra.ID
 		if ra.Archived {
 			d.archivedObject(sdk.SyncKindAgent, rk)
@@ -409,7 +472,9 @@ func (d *differ) diffAgents() {
 		want(sdk.SyncFieldAgentInstructions, ra.InstructionsSHA256 == ag.rendered.InstructionsSHA256, func() string {
 			return fmt.Sprintf("Expected %s, got %s", shaPreview(ag.rendered.InstructionsSHA256), shaPreview(ra.InstructionsSHA256))
 		})
-		if strings.TrimSpace(ag.spec.DisplayName) != "" {
+		if matchedByPrevious {
+			want(sdk.SyncFieldAgentName, strings.TrimSpace(ra.Name) == desired.Name, expectedGot(desired.Name, ra.Name))
+		} else if strings.TrimSpace(ag.spec.DisplayName) != "" {
 			want(sdk.SyncFieldAgentDisplayName, strings.TrimSpace(ra.Name) == desired.Name, expectedGot(desired.Name, ra.Name))
 		}
 		if desired.Description != "" {
@@ -417,6 +482,9 @@ func (d *differ) diffAgents() {
 		}
 		if desired.Visibility != "" {
 			want(sdk.SyncFieldAgentVisibility, strings.TrimSpace(ra.Visibility) == desired.Visibility, expectedGot(desired.Visibility, ra.Visibility))
+		}
+		if desired.RuntimeProvider != "" {
+			want(sdk.SyncFieldAgentRuntimeProvider, strings.EqualFold(strings.TrimSpace(ra.RuntimeProvider), desired.RuntimeProvider), expectedGot(desired.RuntimeProvider, ra.RuntimeProvider))
 		}
 		if desired.Model != "" {
 			want(sdk.SyncFieldAgentModel, strings.TrimSpace(ra.Model) == desired.Model, expectedGot(desired.Model, ra.Model))
@@ -464,7 +532,11 @@ func (d *differ) diffAgents() {
 		d.addOp(op)
 	}
 
+	d.checkManagedOnlySkills(matchedRoleByID, declaredSkillsByRole)
+	d.checkArchivedAgents()
+
 	allow := trimmedSet(d.b.Spec.UnmanagedAllowlist.Agents)
+	archivedExpected := trimmedSet(d.b.Spec.ArchivedAgents)
 	for _, ra := range d.snap.Agents {
 		if ra.Archived {
 			continue
@@ -487,7 +559,90 @@ func (d *differ) diffAgents() {
 		if okKey || okName {
 			continue
 		}
+		_, okArchKey := archivedExpected[key]
+		_, okArchName := archivedExpected[strings.TrimSpace(ra.Name)]
+		if okArchKey || okArchName {
+			continue
+		}
 		d.drift("remote_unmanaged_agent", key, "Unmanaged agent present in orchestrator snapshot")
+	}
+}
+
+func (d *differ) checkManagedOnlySkills(matchedRoleByID map[string]string, declaredSkillsByRole map[string]map[string]struct{}) {
+	managedOnly := trimmedSet(d.b.Spec.ManagedOnlySkills)
+	if len(managedOnly) == 0 {
+		return
+	}
+	for _, ra := range d.snap.Agents {
+		if ra.Archived {
+			continue
+		}
+		rk, isManaged := "", false
+		if ra.ID != "" {
+			rk, isManaged = matchedRoleByID[ra.ID]
+		}
+		if !isManaged {
+			if r, ok := d.nameToRole[strings.TrimSpace(ra.RoleKey)]; ok {
+				rk, isManaged = r, true
+			} else if r, ok := d.nameToRole[strings.TrimSpace(ra.Name)]; ok {
+				rk, isManaged = r, true
+			}
+		}
+		var unauthorized []string
+		seen := map[string]struct{}{}
+		for _, s := range ra.Skills {
+			sn := strings.TrimSpace(s)
+			if _, restricted := managedOnly[sn]; !restricted {
+				continue
+			}
+			if isManaged {
+				if _, allowed := declaredSkillsByRole[rk][sn]; allowed {
+					continue
+				}
+			}
+			if _, dup := seen[sn]; !dup {
+				seen[sn] = struct{}{}
+				unauthorized = append(unauthorized, sn)
+			}
+		}
+		if len(unauthorized) > 0 {
+			sort.Strings(unauthorized)
+			target := firstNonEmpty(ra.Name, ra.RoleKey, ra.ID)
+			d.drift("remote_unauthorized_skill_binding", target,
+				fmt.Sprintf("Agent has unauthorized managed-only skill(s): [%s]", strings.Join(unauthorized, ", ")))
+		}
+	}
+}
+
+func (d *differ) checkArchivedAgents() {
+	if len(d.b.Spec.ArchivedAgents) == 0 {
+		return
+	}
+	active := make(map[string]struct{}, len(d.snap.Agents)*2)
+	for _, ra := range d.snap.Agents {
+		if ra.Archived {
+			continue
+		}
+		if k := strings.TrimSpace(ra.RoleKey); k != "" {
+			active[k] = struct{}{}
+		}
+		if n := strings.TrimSpace(ra.Name); n != "" {
+			active[n] = struct{}{}
+		}
+	}
+	seen := map[string]struct{}{}
+	for _, raw := range d.b.Spec.ArchivedAgents {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		if _, isActive := active[name]; isActive {
+			d.drift("remote_unarchived_agent", name, "Agent listed in archived_agents is still active (not archived) remotely")
+		}
 	}
 }
 
@@ -507,6 +662,7 @@ func (d *differ) diffProjects() {
 		remote[key] = rp
 	}
 	managed := map[string]struct{}{}
+	matchedIDs := map[string]struct{}{}
 	for _, p := range d.b.Spec.Projects {
 		title := projectTitle(p)
 		managed[title] = struct{}{}
@@ -521,6 +677,20 @@ func (d *differ) diffProjects() {
 			desired.Lead = d.b.displayNameOf(lead)
 		}
 		rp, found := remote[title]
+		matchedByPrevious := false
+		if !found {
+			for _, prev := range p.PreviousTitles {
+				prev = strings.TrimSpace(prev)
+				if prev == "" {
+					continue
+				}
+				if cand, ok := remote[prev]; ok {
+					rp, found = cand, true
+					matchedByPrevious = true
+					break
+				}
+			}
+		}
 		if !found {
 			d.drift("remote_missing_project", title, "Missing project in orchestrator snapshot")
 			if fields, ok := d.createFields(title, d.declaredFor(title, sdk.SyncFieldProjects)); ok {
@@ -528,12 +698,24 @@ func (d *differ) diffProjects() {
 			}
 			continue
 		}
+		if rp.ID != "" {
+			matchedIDs[rp.ID] = struct{}{}
+		}
+		if remoteTitle := firstNonEmpty(rp.Title, rp.DisplayName); remoteTitle != "" {
+			managed[remoteTitle] = struct{}{}
+		}
 		d.res.bindings.Projects[title] = rp.ID
 		if rp.Archived {
 			d.archivedObject(sdk.SyncKindProject, title)
 			continue
 		}
 		op := sdk.SyncOp{Kind: sdk.SyncKindProject, Action: sdk.SyncActionUpdate, Target: title, RemoteID: rp.ID, Project: desired}
+		if matchedByPrevious {
+			remoteTitle := firstNonEmpty(rp.Title, rp.DisplayName)
+			if d.check(sdk.SyncKindProject, title, sdk.SyncFieldProjectTitle, strings.TrimSpace(remoteTitle) == title, true, expectedGot(title, remoteTitle)) {
+				op.Fields = append(op.Fields, sdk.SyncFieldProjectTitle)
+			}
+		}
 		if desired.Description != "" && d.check(sdk.SyncKindProject, title, sdk.SyncFieldProjectDescription, strings.TrimSpace(rp.Description) == desired.Description, true, expectedGot(desired.Description, rp.Description)) {
 			op.Fields = append(op.Fields, sdk.SyncFieldProjectDescription)
 		}
@@ -552,6 +734,9 @@ func (d *differ) diffProjects() {
 	for _, rp := range d.snap.Projects {
 		title := firstNonEmpty(rp.Title, rp.DisplayName)
 		if title == "" || rp.Archived {
+			continue
+		}
+		if _, ok := matchedIDs[rp.ID]; ok && rp.ID != "" {
 			continue
 		}
 		if _, ok := managed[title]; ok {
@@ -575,6 +760,7 @@ func (d *differ) diffSquads() {
 	}
 	exact := d.b.Spec.MemberReconcile == sdk.SyncModeExact
 	managed := map[string]struct{}{}
+	matchedIDs := map[string]struct{}{}
 	for _, sq := range d.b.Spec.Squads {
 		name := strings.TrimSpace(sq.Name)
 		managed[name] = struct{}{}
@@ -599,6 +785,20 @@ func (d *differ) diffSquads() {
 		}
 
 		rs, found := remote[name]
+		matchedByPrevious := false
+		if !found {
+			for _, prev := range sq.PreviousNames {
+				prev = strings.TrimSpace(prev)
+				if prev == "" {
+					continue
+				}
+				if cand, ok := remote[prev]; ok {
+					rs, found = cand, true
+					matchedByPrevious = true
+					break
+				}
+			}
+		}
 		if !found {
 			d.drift("remote_missing_squad", name, "Missing squad in orchestrator snapshot")
 			if fields, ok := d.createFields(name, d.declaredFor(name, sdk.SyncFieldSquads)); ok {
@@ -608,6 +808,12 @@ func (d *differ) diffSquads() {
 				d.res.ops = append(d.res.ops, sdk.SyncOp{Kind: sdk.SyncKindSquad, Action: sdk.SyncActionCreate, Target: name, Fields: fields, Squad: desired})
 			}
 			continue
+		}
+		if rs.ID != "" {
+			matchedIDs[rs.ID] = struct{}{}
+		}
+		if rn := strings.TrimSpace(rs.Name); rn != "" {
+			managed[rn] = struct{}{}
 		}
 		d.res.bindings.Squads[name] = rs.ID
 		if rs.Archived {
@@ -619,6 +825,9 @@ func (d *differ) diffSquads() {
 			if d.check(sdk.SyncKindSquad, name, field, equal, true, detail) {
 				op.Fields = append(op.Fields, field)
 			}
+		}
+		if matchedByPrevious {
+			want(sdk.SyncFieldSquadName, strings.TrimSpace(rs.Name) == name, expectedGot(name, rs.Name))
 		}
 		if desired.Description != "" {
 			want(sdk.SyncFieldSquadDescription, strings.TrimSpace(rs.Description) == desired.Description, expectedGot(desired.Description, rs.Description))
@@ -709,6 +918,9 @@ func (d *differ) diffSquads() {
 		if name == "" || rs.Archived {
 			continue
 		}
+		if _, ok := matchedIDs[rs.ID]; ok && rs.ID != "" {
+			continue
+		}
 		if _, ok := managed[name]; ok {
 			continue
 		}
@@ -787,6 +999,7 @@ func (d *differ) diffAutopilots() {
 			expected[name] = struct{}{}
 		}
 		prompt, hasPrompt := d.b.autopilotPrompts[title]
+		declaredSubs := mergeUniqueStrings(ap.Subscribers)
 		desired := &sdk.SyncDesiredAutopilot{
 			Title:              title,
 			IssueTitleTemplate: strings.TrimSpace(ap.IssueTitleTemplate),
@@ -794,6 +1007,8 @@ func (d *differ) diffAutopilots() {
 			Agent:              strings.TrimSpace(ap.Agent),
 			Project:            strings.TrimSpace(ap.Project),
 			Status:             strings.TrimSpace(ap.Status),
+			SubscriberPolicy:   strings.TrimSpace(ap.SubscriberPolicy),
+			Subscribers:        declaredSubs,
 			Cron:               strings.TrimSpace(ap.Cron),
 			Timezone:           firstNonEmpty(ap.Timezone, DefaultAutopilotTimezone),
 		}
@@ -845,6 +1060,28 @@ func (d *differ) diffAutopilots() {
 		if hasPrompt {
 			want(sdk.SyncFieldAutopilotPrompt, strings.TrimSpace(rap.Description) == prompt, func() string {
 				return fmt.Sprintf("Expected description %s, got %s", shaPreview(SHA256Hex(prompt)), shaPreview(SHA256Hex(strings.TrimSpace(rap.Description))))
+			})
+		}
+		if desired.SubscriberPolicy == subscriberPolicyCreator || len(declaredSubs) > 0 {
+			var required []string
+			if desired.SubscriberPolicy == subscriberPolicyCreator &&
+				strings.EqualFold(strings.TrimSpace(rap.CreatedByType), createdByTypeMember) &&
+				strings.TrimSpace(rap.CreatedByID) != "" {
+				required = append(required, strings.TrimSpace(rap.CreatedByID))
+			}
+			required = mergeUniqueStrings(required, declaredSubs)
+			remoteSubs := trimmedSet(rap.Subscribers)
+			var missing []string
+			for _, sub := range required {
+				if _, ok := remoteSubs[sub]; !ok {
+					missing = append(missing, sub)
+				}
+			}
+			if len(missing) > 0 {
+				desired.Subscribers = mergeUniqueStrings(rap.Subscribers, missing)
+			}
+			want(sdk.SyncFieldAutopilotSubscribers, len(missing) == 0, func() string {
+				return fmt.Sprintf("Missing subscribers [%s]", strings.Join(missing, ", "))
 			})
 		}
 		d.addOp(op)

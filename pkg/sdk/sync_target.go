@@ -15,10 +15,12 @@ const (
 	SyncFieldSkillDescription       = "skills.description"
 	SyncFieldSkillFiles             = "skills.files"
 	SyncFieldAgents                 = "agents"
+	SyncFieldAgentName              = "agents.name"
 	SyncFieldAgentInstructions      = "agents.instructions"
 	SyncFieldAgentDisplayName       = "agents.display_name"
 	SyncFieldAgentDescription       = "agents.description"
 	SyncFieldAgentVisibility        = "agents.visibility"
+	SyncFieldAgentRuntimeProvider   = "agents.runtime_provider"
 	SyncFieldAgentModel             = "agents.model"
 	SyncFieldAgentThinking          = "agents.thinking_level"
 	SyncFieldAgentMaxTasks          = "agents.max_concurrent_tasks"
@@ -26,11 +28,13 @@ const (
 	SyncFieldAgentCustomArgs        = "agents.custom_args"
 	SyncFieldAgentStarters          = "agents.conversation_starters"
 	SyncFieldProjects               = "projects"
+	SyncFieldProjectTitle           = "projects.title"
 	SyncFieldProjectDescription     = "projects.description"
 	SyncFieldProjectIcon            = "projects.icon"
 	SyncFieldProjectStatus          = "projects.status"
 	SyncFieldProjectLead            = "projects.lead"
 	SyncFieldSquads                 = "squads"
+	SyncFieldSquadName              = "squads.name"
 	SyncFieldSquadDescription       = "squads.description"
 	SyncFieldSquadLeader            = "squads.leader"
 	SyncFieldSquadHandoffMode       = "squads.handoff_mode"
@@ -49,6 +53,7 @@ const (
 	SyncFieldAutopilotProject       = "autopilots.project"
 	SyncFieldAutopilotStatus        = "autopilots.status"
 	SyncFieldAutopilotPrompt        = "autopilots.description"
+	SyncFieldAutopilotSubscribers   = "autopilots.subscribers"
 )
 
 // Sync resource kinds carried by SyncOp.Kind.
@@ -132,6 +137,7 @@ type SyncDesiredAgent struct {
 	Name                 string                    `json:"name"`
 	Description          string                    `json:"description,omitempty"`
 	Visibility           string                    `json:"visibility,omitempty"`
+	RuntimeProvider      string                    `json:"runtime_provider,omitempty"`
 	Instructions         string                    `json:"instructions"`
 	Model                string                    `json:"model,omitempty"`
 	ThinkingLevel        string                    `json:"thinking_level,omitempty"`
@@ -181,14 +187,16 @@ type SyncDesiredLabel struct {
 // SyncDesiredAutopilot is the desired state of an autopilot. Agent is a role key and Project
 // a project title; Description is the run prompt.
 type SyncDesiredAutopilot struct {
-	Title              string `json:"title"`
-	IssueTitleTemplate string `json:"issue_title_template,omitempty"`
-	Description        string `json:"description,omitempty"`
-	Agent              string `json:"agent,omitempty"`
-	Project            string `json:"project,omitempty"`
-	Status             string `json:"status,omitempty"`
-	Cron               string `json:"cron,omitempty"`
-	Timezone           string `json:"timezone,omitempty"`
+	Title              string   `json:"title"`
+	IssueTitleTemplate string   `json:"issue_title_template,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	Agent              string   `json:"agent,omitempty"`
+	Project            string   `json:"project,omitempty"`
+	Status             string   `json:"status,omitempty"`
+	SubscriberPolicy   string   `json:"subscriber_policy,omitempty"`
+	Subscribers        []string `json:"subscribers,omitempty"`
+	Cron               string   `json:"cron,omitempty"`
+	Timezone           string   `json:"timezone,omitempty"`
 }
 
 // SyncOp is one ordered write operation. Targets must only write the listed Fields; omitted

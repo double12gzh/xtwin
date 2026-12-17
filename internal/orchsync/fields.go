@@ -53,6 +53,9 @@ func (b *Bundle) declaredFields() []fieldRef {
 		if ag.rendered.Visibility != "" {
 			add(sdk.SyncFieldAgentVisibility, rk)
 		}
+		if ag.rendered.RuntimeProvider != "" {
+			add(sdk.SyncFieldAgentRuntimeProvider, rk)
+		}
 		if ag.rendered.Model != "" {
 			add(sdk.SyncFieldAgentModel, rk)
 		}
@@ -150,6 +153,9 @@ func (b *Bundle) declaredFields() []fieldRef {
 		}
 		if _, ok := b.autopilotPrompts[title]; ok {
 			add(sdk.SyncFieldAutopilotPrompt, title)
+		}
+		if strings.TrimSpace(ap.SubscriberPolicy) != "" || len(ap.Subscribers) > 0 {
+			add(sdk.SyncFieldAutopilotSubscribers, title)
 		}
 	}
 	return out

@@ -126,3 +126,22 @@ func trimmedSet(items []string) map[string]struct{} {
 	}
 	return out
 }
+
+func mergeUniqueStrings(lists ...[]string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, list := range lists {
+		for _, item := range list {
+			clean := strings.TrimSpace(item)
+			if clean == "" {
+				continue
+			}
+			if _, ok := seen[clean]; ok {
+				continue
+			}
+			seen[clean] = struct{}{}
+			out = append(out, clean)
+		}
+	}
+	return out
+}
