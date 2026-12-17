@@ -31,7 +31,7 @@ func TestTopLevelCommandCountMatchesDocs(t *testing.T) {
 		}
 		count++
 	}
-	const expectedTopLevelCommands = 30
+	const expectedTopLevelCommands = 31
 	if count != expectedTopLevelCommands {
 		t.Fatalf("expected %d XTwin top-level commands, got %d", expectedTopLevelCommands, count)
 	}
@@ -98,7 +98,7 @@ func TestHelpAllDisplaysAllGroupsAndCommands(t *testing.T) {
 		"Storage & Recovery:",
 	}
 	allCommands := []string{
-		"init", "doctor", "chat", "serve", "web", "hub", "service", "workspace",
+		"init", "doctor", "chat", "serve", "web", "hub", "service", "workspace", "upgrade",
 		"task", "approval", "job", "kb", "forge", "sync", "node",
 		"channel", "plugin", "mcp", "skill",
 		"gate", "admission", "route", "security", "audit", "usage", "why",

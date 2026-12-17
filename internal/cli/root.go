@@ -221,6 +221,7 @@ func NewRootCmd() *cobra.Command {
 		a.newHubCmd(),
 		a.newServiceCmd(),
 		a.newWorkspaceCmd(),
+		a.newUpgradeCmd(),
 	)
 	addGroupedCommands(root, groupWorkflow,
 		a.newTaskCmd(),
@@ -327,7 +328,8 @@ func skipDefaultWorkspaceResolution(cmd *cobra.Command) bool {
 		"xtwin workspace use",
 		"xtwin workspace current",
 		"xtwin workspace list",
-		"xtwin service ps":
+		"xtwin service ps",
+		"xtwin upgrade":
 		return true
 	}
 	return path == "xtwin hub" || strings.HasPrefix(path, "xtwin hub ")

@@ -28,7 +28,18 @@ Use this step-by-step sequence when upgrading the `xtwin` binary alongside a wor
 
 #### Binary Install & No-Downgrade Policy
 
-- **Primary (GitHub Release prebuilt archive — zero Go toolchain required)**:
+- **Primary (built-in transactional self-upgrade — zero Go toolchain required)**:
+  ```bash
+  # Check latest release or preview transactional plan (SQLite backups, service stop/restart, skill refresh)
+  xtwin upgrade --check
+  xtwin upgrade --dry-run
+
+  # Upgrade to latest release (verifies SHA-256 checksum, backs up SQLite workspaces, swaps atomically, auto-rollbacks on failure)
+  xtwin upgrade
+  # Or pin a specific release:
+  xtwin upgrade --version v1.2.3
+  ```
+- **Manual release archive download**:
   1. Query the latest release tag via `https://api.github.com/repos/double12gzh/xtwin/releases/latest`.
   2. Download `xtwin_<ver>_<os>_<arch>.tar.gz` (`darwin`/`linux`, `amd64`/`arm64`) and `checksums.txt` from `https://github.com/double12gzh/xtwin/releases/download/<tag>/` into a temporary directory.
   3. Verify SHA-256 against `checksums.txt` (`shasum -a 256` on macOS or `sha256sum` on Linux) before extracting.
