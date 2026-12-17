@@ -71,7 +71,8 @@ If the user asks for an adapter whose external CLI is missing (`multica`, `orca`
      - **GitHub Releases**: download the matching `xtwin_<ver>_<os>_<arch>.tar.gz` archive and verify against `checksums.txt`.
    - Only fall back to building from source (`make build` -> `./bin/xtwin`) when developing inside the source repository or when the user explicitly requests a source build. Verify the selected binary with `"$BIN" version`.
 2. **Initialize or incrementally update workspace**:
-   - **New workspace**: Run `xtwin init --preset <solo|team|rd-team> --dir <target>` (or `"$BIN" init ...` if using a local build).
+   - **Interactive wizard (recommended on TTY)**: Run `xtwin onboard` (or `xtwin init -i`) to pick a scenario, inspect the 4-state capability readiness matrix, configure executor/channels into `config.local.yaml` (`0600`) and `.env` (`0600`), and verify via `xtwin doctor`.
+   - **New workspace (non-interactive)**: Run `xtwin init --preset <solo|team|rd-team> --dir <target>` (or `"$BIN" init ...` if using a local build).
    - **Existing workspace**: Read existing `<target>/config.yaml` and `<target>/.env` first; apply minimal targeted edits only.
 3. **Apply multi-workspace collision guards** (if other XTwin workspaces/services exist on this host, following [`references/multi-workspace.md`](references/multi-workspace.md)):
    - Ensure `workspace.name` and `workspace.service_label` (`io.xtwin.<name>`) are unique.

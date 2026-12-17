@@ -14,13 +14,14 @@ import (
 const (
 	helpCommandName   = "help"
 	helpAllFlagName   = "help-all"
-	helpAllFlagUsage  = "Show all 30 top-level commands including governance & maintenance commands"
+	helpAllFlagUsage  = "Show all top-level commands including governance & maintenance commands"
 	conciseHelpFooter = "Run 'xtwin --help-all' to see all commands across all groups."
 )
 
 // conciseHelpCommands lists the core and primary workflow commands shown by default on `xtwin --help`.
 var conciseHelpCommands = map[string]bool{
 	"init":      true,
+	"onboard":   true,
 	"doctor":    true,
 	"chat":      true,
 	"serve":     true,

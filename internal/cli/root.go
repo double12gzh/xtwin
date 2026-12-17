@@ -214,6 +214,7 @@ func NewRootCmd() *cobra.Command {
 
 	addGroupedCommands(root, groupCore,
 		a.newInitCmd(),
+		a.newOnboardCmd(),
 		a.newDoctorCmd(),
 		a.newChatCmd(),
 		a.newServeCmd(),
@@ -326,6 +327,7 @@ func skipDefaultWorkspaceResolution(cmd *cobra.Command) bool {
 	path := cmd.CommandPath()
 	switch path {
 	case "xtwin init",
+		"xtwin onboard",
 		"xtwin import",
 		"xtwin version",
 		"xtwin workspace use",

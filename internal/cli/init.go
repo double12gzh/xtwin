@@ -28,11 +28,27 @@ func (a *app) newInitCmd() *cobra.Command {
 		name           string
 		force          bool
 		allowTCCSource bool
+		interactive    bool
 	)
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Scaffold a ready-to-run XTwin workspace (solo, team, or rd-team preset)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if interactive {
+				onboardPreset := ""
+				if cmd.Flags().Changed("preset") {
+					onboardPreset = preset
+				}
+				return a.runOnboard(cmd, onboardOptions{
+					Preset:         onboardPreset,
+					PresetExplicit: cmd.Flags().Changed("preset"),
+					Dir:            dir,
+					Name:           name,
+					Force:          force,
+					AllowTCCSource: allowTCCSource,
+				})
+			}
+
 			preset = strings.ToLower(strings.TrimSpace(preset))
 			if preset != config.PresetSolo && preset != config.PresetTeam && preset != "rd-team" {
 				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported preset %q (expected solo, team, or rd-team)", preset))
@@ -121,6 +137,7 @@ func (a *app) newInitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "Workspace name under ~/.xtwin/<name> (defaults to preset name)")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing config.yaml if present")
 	cmd.Flags().BoolVar(&allowTCCSource, "allow-tcc-source", false, "Allow initializing inside a macOS TCC-protected directory as a Git SSOT source for 'xtwin workspace publish'")
+	cmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "Launch the interactive scenario-driven onboarding wizard (same as 'xtwin onboard')")
 	return cmd
 }
 
@@ -274,8 +291,8 @@ func scaffoldWorkspace(root, preset, explicitName string) ([]string, error) {
 	created := make([]string, 0, len(files))
 	for rel, content := range files {
 		full := filepath.Join(root, rel)
-		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-			return nil, errcode.ErrInternal.Wrap(err)
+		if err := atomicWriteFile(full, []byte(content), 0o600); err != nil {
+			return nil, err
 		}
 		created = append(created, full)
 	}
