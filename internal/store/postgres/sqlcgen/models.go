@@ -75,6 +75,19 @@ type Approval struct {
 	ExpiresAt          string
 }
 
+type ApprovalAllowRule struct {
+	ID               string
+	Agent            string
+	ActionKind       string
+	ToolPattern      string
+	MaxRisk          string
+	CreatedBy        string
+	SourceApprovalID string
+	ExpiresAt        string
+	RevokedAt        string
+	CreatedAt        string
+}
+
 type AuditLog struct {
 	ID         int64
 	RequestID  string
