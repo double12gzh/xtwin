@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -32,7 +33,13 @@ const (
 	ExitCodeReconcileNeed       = 2
 	ExitCodeConfigOrStore       = 3
 	DefaultMaxSystemPromptChars = 24000
+	doctorProgressTotalSteps    = 8
 )
+
+// RunOptions customizes optional execution hooks for doctor diagnostics.
+type RunOptions struct {
+	OnProgress func(done, total int, stage string)
+}
 
 // Summary is the full JSON health diagnosis returned by `xtwin doctor`.
 type Summary struct {
@@ -73,10 +80,22 @@ func Run(ctx context.Context, cfg *config.Config, st Store, host *pluginhost.Hos
 
 // RunWithTools evaluates all workspace components plus live MCP server probes when tools is non-nil.
 func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *pluginhost.Host, tools sdk.ToolProvider) Summary {
+	return RunWithOptions(ctx, cfg, st, host, tools, RunOptions{})
+}
+
+// RunWithOptions evaluates all workspace components with optional progress callbacks and parallelized external probes.
+func RunWithOptions(ctx context.Context, cfg *config.Config, st Store, host *pluginhost.Host, tools sdk.ToolProvider, opts RunOptions) Summary {
 	if store.IsNil(st) {
 		st = nil
 	}
-	checks := make([]sdk.HealthReport, 0, 8)
+	reportProgress := func(done int, stage string) {
+		if opts.OnProgress != nil {
+			opts.OnProgress(done, doctorProgressTotalSteps, stage)
+		}
+	}
+
+	checks := make([]sdk.HealthReport, 0, 12)
+	reportProgress(0, "checking workspace config & agent personas")
 
 	// 1. Workspace config check.
 	checks = append(checks, sdk.HealthReport{
@@ -124,6 +143,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 
 	// 2b. System prompt character budget check (SOUL.md + L1 SKILL.md).
 	checks = append(checks, checkPromptCharBudget(cfg, host))
+	reportProgress(1, "checking store, gate & queues")
 
 	// 3. Primary store & gate check.
 	gateMode := cfg.Gate.Mode
@@ -186,102 +206,98 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 			checks = append(checks, checkBudgetHealth(ctx, cfg, st))
 		}
 	}
+	reportProgress(2, "probing executors, plugins, remote nodes & capabilities")
 
-	// 4. Active workspace & per-agent executors + external hook plugins check.
+	// 4 & 5. Run external probes (executors, non-executor plugins, MCP/remote-node tools, capabilities) concurrently.
 	var (
 		execCaps    map[string]sdk.ExecutorCapabilities
 		channelCaps map[string]sdk.ChannelCapabilities
+		execChecks  []sdk.HealthReport
+		plugChecks  []sdk.HealthReport
+		toolChecks  []sdk.HealthReport
+		capReport   *capabilities.Report
 	)
-	if host != nil {
-		checkedExecutors := make(map[string]struct{}, len(cfg.Agents)+2)
-		executorNames := make([]string, 0, len(cfg.Agents)+2)
-		if defExec := strings.ToLower(strings.TrimSpace(cfg.Executor.Type)); defExec != "" {
-			checkedExecutors[defExec] = struct{}{}
-			executorNames = append(executorNames, defExec)
-		}
-		var extraExecs []string
-		if storeExec := strings.ToLower(strings.TrimSpace(storeExecType)); storeExec != "" {
-			if _, seen := checkedExecutors[storeExec]; !seen {
-				checkedExecutors[storeExec] = struct{}{}
-				extraExecs = append(extraExecs, storeExec)
-			}
-		}
-		for _, agent := range cfg.Agents {
-			if ae := strings.ToLower(strings.TrimSpace(agent.Executor)); ae != "" {
-				if _, seen := checkedExecutors[ae]; !seen {
-					checkedExecutors[ae] = struct{}{}
-					extraExecs = append(extraExecs, ae)
-				}
-			}
-		}
-		sort.Strings(extraExecs)
-		executorNames = append(executorNames, extraExecs...)
 
-		if len(executorNames) > 0 {
-			execCaps = make(map[string]sdk.ExecutorCapabilities, len(executorNames))
-		}
-		for _, execName := range executorNames {
-			if ex, ok := host.ResolveExecutor(execName); ok {
-				caps := sdk.ResolveExecutorCapabilities(ex)
-				execCaps[execName] = caps
-				rep := ex.Health(ctx)
-				rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
-				checks = append(checks, rep)
-			} else {
-				checks = append(checks, sdk.HealthReport{
-					Name:       "executor:" + execName,
-					Kind:       "executor",
-					State:      sdk.HealthDanger,
-					Detail:     fmt.Sprintf("configured executor %q is not registered", execName),
-					ActionHint: "set executor.type / agents.<name>.executor to a registered executor or install the matching plugin",
-				})
+	probeTasks := []struct {
+		label string
+		done  bool
+	}{
+		{label: "executors"},
+		{label: "plugins & channels"},
+		{label: "remote nodes & MCP"},
+		{label: "capabilities"},
+	}
+	var (
+		progMu    sync.Mutex
+		completed = 2
+	)
+	finishTask := func(idx int) {
+		progMu.Lock()
+		probeTasks[idx].done = true
+		completed++
+		doneCount := completed
+		remaining := make([]string, 0, len(probeTasks))
+		for _, pt := range probeTasks {
+			if !pt.done {
+				remaining = append(remaining, pt.label)
 			}
 		}
-		if channels := host.Channels(); len(channels) > 0 {
-			channelCaps = make(map[string]sdk.ChannelCapabilities, len(channels))
-			for _, ch := range channels {
-				if ch == nil {
-					continue
-				}
-				if key := strings.ToLower(strings.TrimSpace(ch.Name())); key != "" {
-					channelCaps[key] = sdk.ResolveChannelCapabilities(ch)
-				}
-			}
+		progMu.Unlock()
+
+		stage := "checking knowledge vaults & runtime models"
+		if len(remaining) > 0 {
+			stage = "waiting on " + strings.Join(remaining, ", ")
 		}
-		for _, rep := range host.HealthReports(ctx) {
-			if rep.Kind == string(sdk.PluginKindExecutor) {
-				continue // Active executors already checked above; avoid flagging unused built-ins.
-			}
-			if rep.Kind == string(sdk.PluginKindChannel) {
-				if caps, ok := channelCaps[strings.ToLower(strings.TrimSpace(rep.Name))]; ok {
-					rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
-				}
-			}
-			checks = append(checks, rep)
-		}
+		reportProgress(doneCount, stage)
 	}
 
-	// 5. MCP servers & configured remote nodes live health probes (falls back to declaration count if no ToolProvider wired).
-	if len(cfg.MCPServers) > 0 || len(cfg.RemoteNodes) > 0 {
-		if tools != nil {
-			for _, rep := range tools.Health(ctx) {
-				if rep.Kind == doctorKindKnowledge && cfg != nil && cfg.Knowledge.Enabled {
-					continue // Knowledge vaults are comprehensively probed in section 6 below.
-				}
-				if strings.TrimSpace(rep.Name) == "" {
-					continue
-				}
-				checks = append(checks, rep)
-			}
-		} else if len(cfg.MCPServers) > 0 {
-			checks = append(checks, sdk.HealthReport{
-				Name:   "mcp_servers",
-				Kind:   "mcp",
-				State:  sdk.HealthHealthy,
-				Detail: fmt.Sprintf("%d MCP server(s) declared in workspace config", len(cfg.MCPServers)),
-			})
+	var probeWG sync.WaitGroup
+	probeWG.Add(4)
+
+	go func() {
+		defer probeWG.Done()
+		defer finishTask(0)
+		if host == nil {
+			return
 		}
-	}
+		execChecks, execCaps = probeActiveExecutors(ctx, cfg, host, storeExecType)
+	}()
+
+	go func() {
+		defer probeWG.Done()
+		defer finishTask(1)
+		if host == nil {
+			return
+		}
+		plugChecks, channelCaps = probeNonExecutorPlugins(ctx, host)
+	}()
+
+	go func() {
+		defer probeWG.Done()
+		defer finishTask(2)
+		if cfg == nil || (len(cfg.MCPServers) == 0 && len(cfg.RemoteNodes) == 0) {
+			return
+		}
+		toolChecks = probeConfiguredTools(ctx, cfg, tools)
+	}()
+
+	go func() {
+		defer probeWG.Done()
+		defer finishTask(3)
+		if cfg == nil {
+			return
+		}
+		rep := capabilities.Probe(ctx, cfg, capabilities.ProbeOptions{
+			LookupEnv: workspaceEnvLookupForDoctor(cfg.WorkspaceRoot),
+		})
+		capReport = &rep
+	}()
+
+	probeWG.Wait()
+
+	checks = append(checks, execChecks...)
+	checks = append(checks, plugChecks...)
+	checks = append(checks, toolChecks...)
 
 	// 6. Knowledge engine probes (omitted cleanly when knowledge.enabled == false).
 	if cfg != nil && cfg.Knowledge.Enabled {
@@ -313,6 +329,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 			ActionHint: "set gate.owner_dm_thread_id to dm:<openDingTalkId> (from 'dws auth status' or 'dws contact')",
 		})
 	}
+	reportProgress(7, "finalizing diagnostics")
 
 	overall := aggregateState(checks)
 	exitCode := ClassifyExitCode(checks, uncertainEffectsCount, deadLetterDeferredCount)
@@ -321,15 +338,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		pluginCount = len(host.List())
 	}
 
-	var capReport *capabilities.Report
-	if cfg != nil {
-		rep := capabilities.Probe(ctx, cfg, capabilities.ProbeOptions{
-			LookupEnv: workspaceEnvLookupForDoctor(cfg.WorkspaceRoot),
-		})
-		capReport = &rep
-	}
-
-	return Summary{
+	summary := Summary{
 		OK:                   overall != sdk.HealthDanger,
 		ExitCode:             exitCode,
 		OverallState:         overall,
@@ -346,6 +355,126 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		MCPCount:             len(cfg.MCPServers),
 		CheckedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
+	reportProgress(8, "done")
+	return summary
+}
+
+func probeActiveExecutors(
+	ctx context.Context,
+	cfg *config.Config,
+	host *pluginhost.Host,
+	storeExecType string,
+) ([]sdk.HealthReport, map[string]sdk.ExecutorCapabilities) {
+	checkedExecutors := make(map[string]struct{}, len(cfg.Agents)+2)
+	executorNames := make([]string, 0, len(cfg.Agents)+2)
+	if defExec := strings.ToLower(strings.TrimSpace(cfg.Executor.Type)); defExec != "" {
+		checkedExecutors[defExec] = struct{}{}
+		executorNames = append(executorNames, defExec)
+	}
+	var extraExecs []string
+	if storeExec := strings.ToLower(strings.TrimSpace(storeExecType)); storeExec != "" {
+		if _, seen := checkedExecutors[storeExec]; !seen {
+			checkedExecutors[storeExec] = struct{}{}
+			extraExecs = append(extraExecs, storeExec)
+		}
+	}
+	for _, agent := range cfg.Agents {
+		if ae := strings.ToLower(strings.TrimSpace(agent.Executor)); ae != "" {
+			if _, seen := checkedExecutors[ae]; !seen {
+				checkedExecutors[ae] = struct{}{}
+				extraExecs = append(extraExecs, ae)
+			}
+		}
+	}
+	sort.Strings(extraExecs)
+	executorNames = append(executorNames, extraExecs...)
+	if len(executorNames) == 0 {
+		return nil, nil
+	}
+
+	checks := make([]sdk.HealthReport, len(executorNames))
+	capSlots := make([]*sdk.ExecutorCapabilities, len(executorNames))
+	var wg sync.WaitGroup
+	for i, execName := range executorNames {
+		if ex, ok := host.ResolveExecutor(execName); ok {
+			wg.Add(1)
+			go func(idx int, executor sdk.Executor) {
+				defer wg.Done()
+				caps := sdk.ResolveExecutorCapabilities(executor)
+				capSlots[idx] = &caps
+				rep := executor.Health(ctx)
+				rep.Detail = appendCapabilitiesDetail(rep.Detail, caps.EnabledNames())
+				checks[idx] = rep
+			}(i, ex)
+		} else {
+			checks[i] = sdk.HealthReport{
+				Name:       "executor:" + execName,
+				Kind:       "executor",
+				State:      sdk.HealthDanger,
+				Detail:     fmt.Sprintf("configured executor %q is not registered", execName),
+				ActionHint: "set executor.type / agents.<name>.executor to a registered executor or install the matching plugin",
+			}
+		}
+	}
+	wg.Wait()
+
+	execCaps := make(map[string]sdk.ExecutorCapabilities, len(executorNames))
+	for i, execName := range executorNames {
+		if capSlots[i] != nil {
+			execCaps[execName] = *capSlots[i]
+		}
+	}
+	return checks, execCaps
+}
+
+func probeNonExecutorPlugins(ctx context.Context, host *pluginhost.Host) ([]sdk.HealthReport, map[string]sdk.ChannelCapabilities) {
+	var channelCaps map[string]sdk.ChannelCapabilities
+	if channels := host.Channels(); len(channels) > 0 {
+		channelCaps = make(map[string]sdk.ChannelCapabilities, len(channels))
+		for _, ch := range channels {
+			if ch == nil {
+				continue
+			}
+			if key := strings.ToLower(strings.TrimSpace(ch.Name())); key != "" {
+				channelCaps[key] = sdk.ResolveChannelCapabilities(ch)
+			}
+		}
+	}
+	reports := host.HealthReportsExcludingKind(ctx, sdk.PluginKindExecutor)
+	for i := range reports {
+		if reports[i].Kind == string(sdk.PluginKindChannel) {
+			if caps, ok := channelCaps[strings.ToLower(strings.TrimSpace(reports[i].Name))]; ok {
+				reports[i].Detail = appendCapabilitiesDetail(reports[i].Detail, caps.EnabledNames())
+			}
+		}
+	}
+	return reports, channelCaps
+}
+
+func probeConfiguredTools(ctx context.Context, cfg *config.Config, tools sdk.ToolProvider) []sdk.HealthReport {
+	if tools == nil {
+		if len(cfg.MCPServers) > 0 {
+			return []sdk.HealthReport{{
+				Name:   "mcp_servers",
+				Kind:   "mcp",
+				State:  sdk.HealthHealthy,
+				Detail: fmt.Sprintf("%d MCP server(s) declared in workspace config", len(cfg.MCPServers)),
+			}}
+		}
+		return nil
+	}
+	raw := tools.Health(ctx)
+	checks := make([]sdk.HealthReport, 0, len(raw))
+	for _, rep := range raw {
+		if rep.Kind == doctorKindKnowledge && cfg != nil && cfg.Knowledge.Enabled {
+			continue // Knowledge vaults are comprehensively probed in section 6 below.
+		}
+		if strings.TrimSpace(rep.Name) == "" {
+			continue
+		}
+		checks = append(checks, rep)
+	}
+	return checks
 }
 
 func appendCapabilitiesDetail(detail string, enabled []string) string {

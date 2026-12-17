@@ -70,15 +70,40 @@ func (c *CompositeToolProvider) CallTool(ctx context.Context, qualifiedName, arg
 	return target.CallTool(ctx, qualifiedName, argsJSON)
 }
 
-// Health collects health reports from all sub-providers.
+// Health collects health reports concurrently from all sub-providers while preserving provider order.
 func (c *CompositeToolProvider) Health(ctx context.Context) []sdk.HealthReport {
-	if c == nil || len(c.providers) == 0 {
+	if c == nil {
 		return nil
 	}
-	var reports []sdk.HealthReport
-	for _, p := range c.providers {
-		if reps := p.Health(ctx); len(reps) > 0 {
-			reports = append(reports, reps...)
+	c.mu.RLock()
+	providers := append([]sdk.ToolProvider(nil), c.providers...)
+	c.mu.RUnlock()
+	if len(providers) == 0 {
+		return nil
+	}
+
+	buckets := make([][]sdk.HealthReport, len(providers))
+	var wg sync.WaitGroup
+	for i, p := range providers {
+		if p == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, prov sdk.ToolProvider) {
+			defer wg.Done()
+			buckets[idx] = prov.Health(ctx)
+		}(i, p)
+	}
+	wg.Wait()
+
+	var total int
+	for _, b := range buckets {
+		total += len(b)
+	}
+	reports := make([]sdk.HealthReport, 0, total)
+	for _, b := range buckets {
+		if len(b) > 0 {
+			reports = append(reports, b...)
 		}
 	}
 	return reports

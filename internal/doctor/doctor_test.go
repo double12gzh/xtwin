@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1332,5 +1334,137 @@ func TestDoctorSummaryIncludesCapabilitiesReport(t *testing.T) {
 	}
 	if _, hasCaps := decoded["capabilities"]; !hasCaps {
 		t.Fatalf("expected capabilities field in JSON summary: %s", string(raw))
+	}
+}
+
+type barrierDoctorHook struct {
+	name    string
+	entered *atomic.Int32
+	ready   chan struct{}
+}
+
+func (b barrierDoctorHook) Name() string            { return b.name }
+func (b barrierDoctorHook) Stages() []sdk.HookStage { return []sdk.HookStage{sdk.HookStageBeforeRoute} }
+func (b barrierDoctorHook) Evaluate(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+	return sdk.HookDecision{Allow: true}, nil
+}
+func (b barrierDoctorHook) Health(_ context.Context) sdk.HealthReport {
+	if b.entered.Add(1) == 2 {
+		close(b.ready)
+	}
+	select {
+	case <-b.ready:
+		return sdk.HealthReport{Name: b.name, Kind: string(sdk.PluginKindHook), State: sdk.HealthHealthy}
+	case <-time.After(2 * time.Second):
+		return sdk.HealthReport{Name: b.name, Kind: string(sdk.PluginKindHook), State: sdk.HealthDanger, Detail: "sequential execution"}
+	}
+}
+
+type barrierDoctorTools struct {
+	entered *atomic.Int32
+	ready   chan struct{}
+}
+
+func (b barrierDoctorTools) ListTools(_ context.Context) ([]sdk.ToolDefinition, error) {
+	return nil, nil
+}
+func (b barrierDoctorTools) CallTool(_ context.Context, _, _ string) (sdk.ToolCallResult, error) {
+	return sdk.ToolCallResult{}, nil
+}
+func (b barrierDoctorTools) Health(_ context.Context) []sdk.HealthReport {
+	if b.entered.Add(1) == 2 {
+		close(b.ready)
+	}
+	select {
+	case <-b.ready:
+		return []sdk.HealthReport{{Name: "node:demo-node", Kind: "remote_node", State: sdk.HealthHealthy}}
+	case <-time.After(2 * time.Second):
+		return []sdk.HealthReport{{Name: "node:demo-node", Kind: "remote_node", State: sdk.HealthDanger, Detail: "sequential execution"}}
+	}
+}
+func (b barrierDoctorTools) Close() error { return nil }
+
+func TestDoctorRunWithOptionsReportsProgressAndParallelizesProbes(t *testing.T) {
+	ws := t.TempDir()
+	var entered atomic.Int32
+	ready := make(chan struct{})
+
+	cfg := &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: ws,
+		ConfigPath:    filepath.Join(ws, "config.yaml"),
+		Workspace:     config.WorkspaceConfig{Name: "acme-progress"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Executor:      config.ExecutorConfig{Type: "echo"},
+		Roles:         config.RolesConfig{Default: "assistant"},
+		Agents:        map[string]config.AgentConfig{"assistant": {}},
+		RemoteNodes: map[string]config.RemoteNodeConfig{
+			"demo-node": {Host: "demo.example.com"},
+		},
+	}
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterHook(barrierDoctorHook{name: "demo-hook", entered: &entered, ready: ready})
+	_ = reg.RegisterExecutor(builtin.NewEchoExecutor(cfg))
+	host, err := pluginhost.Load(cfg, reg)
+	if err != nil {
+		t.Fatalf("pluginhost.Load failed: %v", err)
+	}
+
+	type progEvent struct {
+		done  int
+		total int
+		stage string
+	}
+	var (
+		progMu sync.Mutex
+		events []progEvent
+	)
+	summary := RunWithOptions(
+		context.Background(),
+		cfg,
+		nil,
+		host,
+		barrierDoctorTools{entered: &entered, ready: ready},
+		RunOptions{
+			OnProgress: func(done, total int, stage string) {
+				progMu.Lock()
+				events = append(events, progEvent{done: done, total: total, stage: stage})
+				progMu.Unlock()
+			},
+		},
+	)
+
+	if !summary.OK {
+		t.Fatalf("expected healthy parallel summary, got %+v", summary)
+	}
+	if len(events) < 4 {
+		t.Fatalf("expected multiple progress events, got %+v", events)
+	}
+	last := events[len(events)-1]
+	if last.done != last.total || last.total != doctorProgressTotalSteps || last.stage == "" {
+		t.Fatalf("expected final progress event (%d/%d), got %+v", doctorProgressTotalSteps, doctorProgressTotalSteps, last)
+	}
+	prevDone := -1
+	for _, ev := range events {
+		if ev.done < prevDone || ev.total != doctorProgressTotalSteps || strings.TrimSpace(ev.stage) == "" {
+			t.Fatalf("expected monotonic progress with non-empty stage, got %+v", events)
+		}
+		prevDone = ev.done
+	}
+
+	// Verify deterministic ordering: active executor check appears before non-executor hook and remote node check.
+	var echoIdx, hookIdx, nodeIdx = -1, -1, -1
+	for i, chk := range summary.Checks {
+		switch chk.Name {
+		case "echo":
+			echoIdx = i
+		case "demo-hook":
+			hookIdx = i
+		case "node:demo-node":
+			nodeIdx = i
+		}
+	}
+	if echoIdx < 0 || hookIdx < 0 || nodeIdx < 0 || !(echoIdx < hookIdx && hookIdx < nodeIdx) {
+		t.Fatalf("unexpected check ordering (echo=%d hook=%d node=%d): %+v", echoIdx, hookIdx, nodeIdx, summary.Checks)
 	}
 }

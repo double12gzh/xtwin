@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -249,5 +251,56 @@ func TestCompositeToolProvider_SortDedupPartialFailureAndConcurrency(t *testing.
 	}
 	if !p1.closed || !p2.closed {
 		t.Fatalf("expected all sub-providers closed, p1=%v p2=%v", p1.closed, p2.closed)
+	}
+}
+
+type slowHealthProvider struct {
+	stubToolProvider
+	entered *atomic.Int32
+	ready   chan struct{}
+}
+
+func (s *slowHealthProvider) Health(_ context.Context) []sdk.HealthReport {
+	if s.entered.Add(1) == 2 {
+		close(s.ready)
+	}
+	select {
+	case <-s.ready:
+		return s.health
+	case <-time.After(2 * time.Second):
+		return []sdk.HealthReport{{Name: s.name, Kind: "mcp", State: sdk.HealthDanger, Detail: "sequential execution"}}
+	}
+}
+
+func TestCompositeToolProviderHealthParallelPreservesOrder(t *testing.T) {
+	var entered atomic.Int32
+	ready := make(chan struct{})
+	p1 := &slowHealthProvider{
+		stubToolProvider: stubToolProvider{
+			name:   "p1",
+			health: []sdk.HealthReport{{Name: "first", Kind: "mcp", State: sdk.HealthHealthy}},
+		},
+		entered: &entered,
+		ready:   ready,
+	}
+	p2 := &slowHealthProvider{
+		stubToolProvider: stubToolProvider{
+			name:   "p2",
+			health: []sdk.HealthReport{{Name: "second", Kind: "remote_node", State: sdk.HealthHealthy}},
+		},
+		entered: &entered,
+		ready:   ready,
+	}
+
+	comp := NewCompositeToolProvider(nil, p1, p2)
+	reps := comp.Health(context.Background())
+	if len(reps) != 2 {
+		t.Fatalf("expected 2 reports, got %#v", reps)
+	}
+	if reps[0].Name != "first" || reps[1].Name != "second" {
+		t.Fatalf("expected preserved provider order, got %#v", reps)
+	}
+	if reps[0].State != sdk.HealthHealthy || reps[1].State != sdk.HealthHealthy {
+		t.Fatalf("expected concurrent health probes to succeed, got %#v", reps)
 	}
 }

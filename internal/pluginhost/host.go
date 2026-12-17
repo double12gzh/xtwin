@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -588,51 +589,93 @@ func (h *Host) List() []PluginInfo {
 	return out
 }
 
-// HealthReports probes health for all mounted hooks, channels, trackers, forges, and executors.
+// HealthReports probes health concurrently for all mounted hooks, channels, trackers, forges, executors, and jobs.
 func (h *Host) HealthReports(ctx context.Context) []sdk.HealthReport {
-	reports := make([]sdk.HealthReport, 0, len(h.hooks)+len(h.channels)+len(h.trackers)+len(h.forges)+len(h.executors))
-	for _, hk := range h.hooks {
-		reports = append(reports, hk.Health(ctx))
+	return h.healthReportsFiltered(ctx, "")
+}
+
+// HealthReportsExcludingKind probes health concurrently for all mounted plugins except those matching exclude.
+func (h *Host) HealthReportsExcludingKind(ctx context.Context, exclude sdk.PluginKind) []sdk.HealthReport {
+	return h.healthReportsFiltered(ctx, exclude)
+}
+
+func (h *Host) healthReportsFiltered(ctx context.Context, exclude sdk.PluginKind) []sdk.HealthReport {
+	if h == nil {
+		return nil
 	}
-	for _, ch := range h.Channels() {
-		reports = append(reports, ch.Health(ctx))
-	}
-	trNames := make([]string, 0, len(h.trackers))
-	for name := range h.trackers {
-		trNames = append(trNames, name)
-	}
-	sort.Strings(trNames)
-	for _, name := range trNames {
-		reports = append(reports, h.trackers[name].Health(ctx))
-	}
-	fgNames := make([]string, 0, len(h.forges))
-	for name := range h.forges {
-		fgNames = append(fgNames, name)
-	}
-	sort.Strings(fgNames)
-	for _, name := range fgNames {
-		reports = append(reports, h.forges[name].Health(ctx))
-	}
-	exNames := make([]string, 0, len(h.executors))
-	for name := range h.executors {
-		exNames = append(exNames, name)
-	}
-	sort.Strings(exNames)
-	for _, name := range exNames {
-		reports = append(reports, h.executors[name].Health(ctx))
-	}
-	jbNames := make([]string, 0, len(h.jobs))
-	for name := range h.jobs {
-		jbNames = append(jbNames, name)
-	}
-	sort.Strings(jbNames)
-	for _, name := range jbNames {
-		if hp, ok := h.jobs[name].(interface {
-			Health(context.Context) sdk.HealthReport
-		}); ok {
-			reports = append(reports, hp.Health(ctx))
+	probes := make([]func(context.Context) sdk.HealthReport, 0, len(h.hooks)+len(h.channels)+len(h.trackers)+len(h.forges)+len(h.executors)+len(h.jobs))
+
+	if exclude != sdk.PluginKindHook {
+		for _, hk := range h.hooks {
+			hook := hk
+			probes = append(probes, hook.Health)
 		}
 	}
+	if exclude != sdk.PluginKindChannel {
+		for _, ch := range h.Channels() {
+			channel := ch
+			probes = append(probes, channel.Health)
+		}
+	}
+	if exclude != sdk.PluginKindTracker {
+		trNames := make([]string, 0, len(h.trackers))
+		for name := range h.trackers {
+			trNames = append(trNames, name)
+		}
+		sort.Strings(trNames)
+		for _, name := range trNames {
+			tr := h.trackers[name]
+			probes = append(probes, tr.Health)
+		}
+	}
+	if exclude != sdk.PluginKindForge {
+		fgNames := make([]string, 0, len(h.forges))
+		for name := range h.forges {
+			fgNames = append(fgNames, name)
+		}
+		sort.Strings(fgNames)
+		for _, name := range fgNames {
+			fg := h.forges[name]
+			probes = append(probes, fg.Health)
+		}
+	}
+	if exclude != sdk.PluginKindExecutor {
+		exNames := make([]string, 0, len(h.executors))
+		for name := range h.executors {
+			exNames = append(exNames, name)
+		}
+		sort.Strings(exNames)
+		for _, name := range exNames {
+			ex := h.executors[name]
+			probes = append(probes, ex.Health)
+		}
+	}
+	if exclude != sdk.PluginKindJob {
+		jbNames := make([]string, 0, len(h.jobs))
+		for name := range h.jobs {
+			jbNames = append(jbNames, name)
+		}
+		sort.Strings(jbNames)
+		for _, name := range jbNames {
+			if hp, ok := h.jobs[name].(interface {
+				Health(context.Context) sdk.HealthReport
+			}); ok {
+				jobProbe := hp
+				probes = append(probes, jobProbe.Health)
+			}
+		}
+	}
+
+	reports := make([]sdk.HealthReport, len(probes))
+	var wg sync.WaitGroup
+	for i, fn := range probes {
+		wg.Add(1)
+		go func(idx int, probe func(context.Context) sdk.HealthReport) {
+			defer wg.Done()
+			reports[idx] = probe(ctx)
+		}(i, fn)
+	}
+	wg.Wait()
 	return reports
 }
 

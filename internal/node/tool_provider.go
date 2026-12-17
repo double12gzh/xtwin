@@ -311,7 +311,7 @@ func (p *ToolProvider) resolveClientAndConfig(requested string) (*Client, config
 	return cli, cfg, nil
 }
 
-// Health pings each configured remote node on demand for `xtwin doctor`.
+// Health pings each configured remote node concurrently for `xtwin doctor`.
 func (p *ToolProvider) Health(ctx context.Context) []sdk.HealthReport {
 	if p == nil || len(p.configs) == 0 {
 		return nil
@@ -321,68 +321,74 @@ func (p *ToolProvider) Health(ctx context.Context) []sdk.HealthReport {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	out := make([]sdk.HealthReport, 0, len(names))
-	for _, name := range names {
-		p.mu.Lock()
-		rawCfg := p.configs[name]
-		p.mu.Unlock()
-		if rawCfg.EffectiveTransport() == config.RemoteNodeTransportSSHExec {
-			res, pErr := PingSSHNode(ctx, rawCfg, 10*time.Second)
-			if pErr != nil {
-				out = append(out, sdk.HealthReport{
-					Name:       "node:" + name,
-					Kind:       "remote_node",
-					State:      sdk.HealthWarning,
-					Detail:     logger.RedactSecrets(pErr.Error()),
-					ActionHint: "verify SSH connectivity to ssh_exec remote host",
-				})
-				continue
-			}
-			out = append(out, sdk.HealthReport{
-				Name:   "node:" + name,
-				Kind:   "remote_node",
-				State:  sdk.HealthHealthy,
-				Detail: fmt.Sprintf("transport=ssh_exec host=%s allowed_commands=%v", res.Host, rawCfg.AllowedCommands),
-			})
-			continue
-		}
-		cli, _, err := p.resolveClientAndConfig(name)
-		if err != nil {
-			out = append(out, sdk.HealthReport{
-				Name:   "node:" + name,
-				Kind:   "remote_node",
-				State:  sdk.HealthDanger,
-				Detail: logger.RedactSecrets(err.Error()),
-			})
-			continue
-		}
-		ping, pErr := cli.Ping(ctx)
-		if pErr != nil || !ping.OK {
-			detail := "ping failed"
-			if pErr != nil {
-				detail = logger.RedactSecrets(pErr.Error())
-			}
-			out = append(out, sdk.HealthReport{
+	out := make([]sdk.HealthReport, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, nodeName string) {
+			defer wg.Done()
+			out[idx] = p.probeNodeHealth(ctx, nodeName)
+		}(i, name)
+	}
+	wg.Wait()
+	return out
+}
+
+func (p *ToolProvider) probeNodeHealth(ctx context.Context, name string) sdk.HealthReport {
+	p.mu.Lock()
+	rawCfg := p.configs[name]
+	p.mu.Unlock()
+	if rawCfg.EffectiveTransport() == config.RemoteNodeTransportSSHExec {
+		res, pErr := PingSSHNode(ctx, rawCfg, 10*time.Second)
+		if pErr != nil {
+			return sdk.HealthReport{
 				Name:       "node:" + name,
 				Kind:       "remote_node",
 				State:      sdk.HealthWarning,
-				Detail:     detail,
-				ActionHint: "verify SSH connectivity and 'xtwin' binary on remote host",
-			})
-			continue
+				Detail:     logger.RedactSecrets(pErr.Error()),
+				ActionHint: "verify SSH connectivity to ssh_exec remote host",
+			}
 		}
-		detail := fmt.Sprintf("allowed_root=%s readonly=%v", ping.AllowedRoot, ping.Readonly)
-		if ping.AllowedRoot == "" {
-			detail = fmt.Sprintf("repo_roots=%v worktree_roots=%v readonly=%v", ping.AllowedRepoRoots, ping.AllowedWorktreeRoots, ping.Readonly)
-		}
-		out = append(out, sdk.HealthReport{
+		return sdk.HealthReport{
 			Name:   "node:" + name,
 			Kind:   "remote_node",
 			State:  sdk.HealthHealthy,
-			Detail: detail,
-		})
+			Detail: fmt.Sprintf("transport=ssh_exec host=%s allowed_commands=%v", res.Host, rawCfg.AllowedCommands),
+		}
 	}
-	return out
+	cli, _, err := p.resolveClientAndConfig(name)
+	if err != nil {
+		return sdk.HealthReport{
+			Name:   "node:" + name,
+			Kind:   "remote_node",
+			State:  sdk.HealthDanger,
+			Detail: logger.RedactSecrets(err.Error()),
+		}
+	}
+	ping, pErr := cli.Ping(ctx)
+	if pErr != nil || !ping.OK {
+		detail := "ping failed"
+		if pErr != nil {
+			detail = logger.RedactSecrets(pErr.Error())
+		}
+		return sdk.HealthReport{
+			Name:       "node:" + name,
+			Kind:       "remote_node",
+			State:      sdk.HealthWarning,
+			Detail:     detail,
+			ActionHint: "verify SSH connectivity and 'xtwin' binary on remote host",
+		}
+	}
+	detail := fmt.Sprintf("allowed_root=%s readonly=%v", ping.AllowedRoot, ping.Readonly)
+	if ping.AllowedRoot == "" {
+		detail = fmt.Sprintf("repo_roots=%v worktree_roots=%v readonly=%v", ping.AllowedRepoRoots, ping.AllowedWorktreeRoots, ping.Readonly)
+	}
+	return sdk.HealthReport{
+		Name:   "node:" + name,
+		Kind:   "remote_node",
+		State:  sdk.HealthHealthy,
+		Detail: detail,
+	}
 }
 
 // Close closes all active remote node subprocesses.

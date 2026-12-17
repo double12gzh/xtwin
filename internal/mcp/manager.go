@@ -151,37 +151,52 @@ func (m *Manager) CallTool(ctx context.Context, qualifiedName, argsJSON string) 
 	return cli.CallTool(callCtx, binding.rawName, args)
 }
 
-// Health probes each configured MCP server and returns per-server HealthReports.
+// Health probes each configured MCP server concurrently and returns per-server HealthReports.
 func (m *Manager) Health(ctx context.Context) []sdk.HealthReport {
 	if len(m.configs) == 0 {
 		return nil
 	}
-	reports := make([]sdk.HealthReport, 0, len(m.configs))
-	for _, sc := range m.configs {
+	slots := make([]*sdk.HealthReport, len(m.configs))
+	var wg sync.WaitGroup
+	for i, sc := range m.configs {
 		name := strings.TrimSpace(sc.Name)
 		cli := m.client(name)
 		if cli == nil {
 			continue
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		tools, err := cli.ListTools(probeCtx)
-		cancel()
-		if err != nil {
-			reports = append(reports, sdk.HealthReport{
-				Name:       "mcp:" + name,
-				Kind:       "mcp",
-				State:      sdk.HealthWarning,
-				Detail:     logger.RedactSecrets(err.Error()),
-				ActionHint: fmt.Sprintf("verify mcp_servers[%s] command/url and runtime dependencies", name),
-			})
-			continue
+		wg.Add(1)
+		go func(idx int, serverName string, c serverClient) {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			tools, err := c.ListTools(probeCtx)
+			cancel()
+			if err != nil {
+				rep := sdk.HealthReport{
+					Name:       "mcp:" + serverName,
+					Kind:       "mcp",
+					State:      sdk.HealthWarning,
+					Detail:     logger.RedactSecrets(err.Error()),
+					ActionHint: fmt.Sprintf("verify mcp_servers[%s] command/url and runtime dependencies", serverName),
+				}
+				slots[idx] = &rep
+				return
+			}
+			rep := sdk.HealthReport{
+				Name:   "mcp:" + serverName,
+				Kind:   "mcp",
+				State:  sdk.HealthHealthy,
+				Detail: fmt.Sprintf("connected (%d tool(s) discovered)", len(tools)),
+			}
+			slots[idx] = &rep
+		}(i, name, cli)
+	}
+	wg.Wait()
+
+	reports := make([]sdk.HealthReport, 0, len(slots))
+	for _, rep := range slots {
+		if rep != nil {
+			reports = append(reports, *rep)
 		}
-		reports = append(reports, sdk.HealthReport{
-			Name:   "mcp:" + name,
-			Kind:   "mcp",
-			State:  sdk.HealthHealthy,
-			Detail: fmt.Sprintf("connected (%d tool(s) discovered)", len(tools)),
-		})
 	}
 	return reports
 }

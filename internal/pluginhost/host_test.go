@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/logger"
@@ -546,5 +547,63 @@ func TestHostExecutorsSortedDeterministically(t *testing.T) {
 		if gotNames[i] != wantNames[i] {
 			t.Fatalf("expected sorted executors %v, got %v", wantNames, gotNames)
 		}
+	}
+}
+
+type barrierHook struct {
+	name    string
+	entered *atomic.Int32
+	ready   chan struct{}
+}
+
+func (b barrierHook) Name() string            { return b.name }
+func (b barrierHook) Stages() []sdk.HookStage { return []sdk.HookStage{sdk.HookStageBeforeRoute} }
+func (b barrierHook) Evaluate(_ context.Context, _ sdk.HookStage, _ sdk.HookPayload) (sdk.HookDecision, error) {
+	return sdk.HookDecision{Allow: true}, nil
+}
+func (b barrierHook) Health(_ context.Context) sdk.HealthReport {
+	if b.entered.Add(1) == 2 {
+		close(b.ready)
+	}
+	select {
+	case <-b.ready:
+		return sdk.HealthReport{Name: b.name, Kind: string(sdk.PluginKindHook), State: sdk.HealthHealthy}
+	case <-time.After(2 * time.Second):
+		return sdk.HealthReport{Name: b.name, Kind: string(sdk.PluginKindHook), State: sdk.HealthDanger, Detail: "sequential execution"}
+	}
+}
+
+func TestHostHealthReportsParallelPreservesOrder(t *testing.T) {
+	var entered atomic.Int32
+	ready := make(chan struct{})
+
+	reg := sdk.NewRegistry()
+	_ = reg.RegisterHook(barrierHook{name: "hook-a", entered: &entered, ready: ready})
+	_ = reg.RegisterHook(barrierHook{name: "hook-b", entered: &entered, ready: ready})
+
+	host, err := Load(&config.Config{}, reg, capTestExecutor{name: "exec-only"})
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	allReports := host.HealthReports(context.Background())
+	if len(allReports) != 3 {
+		t.Fatalf("expected 3 reports (2 hooks + 1 executor), got %#v", allReports)
+	}
+	if allReports[0].Name != "hook-a" || allReports[1].Name != "hook-b" || allReports[2].Name != "exec-only" {
+		t.Fatalf("unexpected deterministic order: %#v", allReports)
+	}
+	for _, r := range allReports {
+		if r.State != sdk.HealthHealthy {
+			t.Fatalf("expected healthy parallel report, got %#v", r)
+		}
+	}
+
+	filtered := host.HealthReportsExcludingKind(context.Background(), sdk.PluginKindExecutor)
+	if len(filtered) != 2 {
+		t.Fatalf("expected 2 non-executor reports, got %#v", filtered)
+	}
+	if filtered[0].Name != "hook-a" || filtered[1].Name != "hook-b" {
+		t.Fatalf("unexpected filtered order: %#v", filtered)
 	}
 }
