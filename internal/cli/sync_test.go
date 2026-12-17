@@ -22,6 +22,10 @@ agents:
     soul_file: ./agents/triage/SOUL.md
 executor:
   type: echo
+executors:
+  multica:
+    enabled: true
+    cli_bin: /nonexistent/multica
 `)
 	mustWriteWSFile(t, filepath.Join(ws, "agents", "triage", "SOUL.md"), "You are Triage.\n{{fragment:rule}}")
 	mustWriteWSFile(t, filepath.Join(ws, "agents", "fragments", "rule.md"), "Always cite logs.")
@@ -75,6 +79,10 @@ roles:
   default: triage
 executor:
   type: echo
+executors:
+  multica:
+    enabled: true
+    cli_bin: /nonexistent/multica
 `)
 	mustWriteWSFile(t, filepath.Join(ws, "config.d", "agents.yaml"), `agents:
   triage:
@@ -100,6 +108,73 @@ autopilots: []
 	}
 	if !strings.Contains(vdOut, `"ok": true`) || !strings.Contains(vdOut, `"drift_count": 0`) {
 		t.Fatalf("expected ok=true and drift_count=0 in output: %s", vdOut)
+	}
+}
+
+func TestCLISyncResolvesTargetByManifestPlugin(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    soul_file: ./agents/triage/SOUL.md
+executor:
+  type: echo
+`)
+	mustWriteWSFile(t, filepath.Join(ws, "agents", "triage", "SOUL.md"), "You are Triage.")
+	manifest := func(target string) string {
+		return "version: \"1\"\n" + target + "agents:\n  - role_key: triage\n"
+	}
+
+	mustWriteWSFile(t, filepath.Join(ws, "sync", "orchestrator-sync.yaml"), manifest(""))
+	if out, err := runCLIForTest(t, "sync", "plan", "--workspace", ws); err == nil || !strings.Contains(err.Error()+out, "target_plugin") {
+		t.Fatalf("expected target_plugin required error, got err=%v out=%s", err, out)
+	}
+
+	mustWriteWSFile(t, filepath.Join(ws, "sync", "orchestrator-sync.yaml"), manifest("target_plugin: multica\n"))
+	if out, err := runCLIForTest(t, "sync", "plan", "--workspace", ws); err == nil || !strings.Contains(err.Error()+out, "not mounted") {
+		t.Fatalf("expected unmounted target error (no silent multica fallback), got err=%v out=%s", err, out)
+	}
+
+	mustWriteWSFile(t, filepath.Join(ws, "sync", "orchestrator-sync.yaml"), manifest("target_plugin: echo\n"))
+	if out, err := runCLIForTest(t, "sync", "verify-drift", "--workspace", ws); err == nil || !strings.Contains(err.Error()+out, "does not implement sdk.SyncTarget") {
+		t.Fatalf("expected non-sync plugin error, got err=%v out=%s", err, out)
+	}
+}
+
+func TestCLISyncApplyDryRunReportsUnsupported(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteWSFile(t, filepath.Join(ws, "config.yaml"), `version: "1"
+preset: team
+roles:
+  default: triage
+agents:
+  triage:
+    soul_file: ./agents/triage/SOUL.md
+executor:
+  type: echo
+executors:
+  multica:
+    enabled: true
+    cli_bin: /nonexistent/multica
+`)
+	mustWriteWSFile(t, filepath.Join(ws, "agents", "triage", "SOUL.md"), "You are Triage.")
+	mustWriteWSFile(t, filepath.Join(ws, "sync", "orchestrator-sync.yaml"), `version: "1"
+target_plugin: multica
+workspace_settings:
+  co_authored_by_enabled: true
+agents:
+  - role_key: triage
+`)
+	out, err := runCLIForTest(t, "sync", "apply", "--workspace", ws, "--skip-unsupported")
+	if err != nil || !strings.Contains(out, `"workspace_settings.co_authored_by_enabled"`) || !strings.Contains(out, `"dry-run"`) {
+		t.Fatalf("expected dry-run listing readable unsupported setting, got err=%v out=%s", err, out)
+	}
+	planOut, err := runCLIForTest(t, "sync", "plan", "--workspace", ws)
+	if err != nil || !strings.Contains(planOut, `"unsupported"`) || !strings.Contains(planOut, `"readable": true`) {
+		t.Fatalf("expected plan to list unsupported fields, got err=%v out=%s", err, planOut)
 	}
 }
 

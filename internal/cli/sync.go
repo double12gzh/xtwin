@@ -10,78 +10,91 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/double12gzh/xtwin/internal/adapters/multica"
-	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/orchsync"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
+// syncScopeFlags holds per-invocation remote scope overrides shared by sync subcommands.
+type syncScopeFlags struct {
+	filePath    string
+	workspaceID string
+	profile     string
+}
+
+func (f *syncScopeFlags) bind(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&f.filePath, "file", "", "Optional path to orchestrator-sync.yaml (defaults to sync/orchestrator-sync.yaml)")
+	cmd.Flags().StringVar(&f.workspaceID, "workspace-id", "", "Optional external orchestrator workspace ID override")
+	cmd.Flags().StringVar(&f.profile, "profile", "", "Optional external orchestrator profile override")
+}
+
+// syncContext is a loaded manifest bound to the sync target resolved from its target_plugin.
+type syncContext struct {
+	wsRoot string
+	bundle *orchsync.Bundle
+	target sdk.SyncTarget
+	close  func()
+}
+
 func (a *app) newSyncCmd() *cobra.Command {
 	syncCmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Synchronize declarative workspace manifests to an external orchestrator and verify drift",
 	}
+	syncCmd.AddCommand(a.newSyncPlanCmd(), a.newSyncApplyCmd(), a.newSyncVerifyCmd())
+	return syncCmd
+}
 
-	var (
-		filePath    string
-		workspaceID string
-		profile     string
-		dryRun      bool
-		applyFlag   bool
-		liveFlag    bool
-		snapshot    string
-	)
-
-	planCmd := &cobra.Command{
+func (a *app) newSyncPlanCmd() *cobra.Command {
+	var scope syncScopeFlags
+	cmd := &cobra.Command{
 		Use:   "plan",
 		Short: "Render a declarative SSOT orchestrator sync plan without remote side effects",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			wsRoot, orch, closeFn, err := a.resolveSyncContext(ctx, workspaceID, profile)
+			sc, err := a.resolveSyncContext(ctx, scope)
 			if err != nil {
 				return err
 			}
-			defer closeFn()
-
-			bundle, err := orchsync.Load(wsRoot, filePath)
-			if err != nil {
-				return err
-			}
-			plan := orchsync.Plan(bundle, orch.SyncCapabilities())
+			defer sc.close()
 			return response.OK(ctx, map[string]any{
-				"orchestrator": orch.Name(),
-				"workspace":    wsRoot,
-				"plan":         plan,
+				"orchestrator": sc.target.Name(),
+				"workspace":    sc.wsRoot,
+				"plan":         orchsync.Plan(sc.bundle, sc.target.SyncCapabilities()),
 			})
 		},
 	}
-	planCmd.Flags().StringVar(&filePath, "file", "", "Optional path to orchestrator-sync.yaml (defaults to sync/orchestrator-sync.yaml)")
+	scope.bind(cmd)
+	return cmd
+}
 
-	applyCmd := &cobra.Command{
+func (a *app) newSyncApplyCmd() *cobra.Command {
+	var (
+		scope           syncScopeFlags
+		dryRun          bool
+		applyFlag       bool
+		skipUnsupported bool
+	)
+	cmd := &cobra.Command{
 		Use:   "apply",
-		Short: "Run SSOT preflight and synchronize workspace definitions to the configured orchestrator",
+		Short: "Run SSOT preflight and synchronize declared fields to the manifest's target_plugin orchestrator",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			wsRoot, orch, closeFn, err := a.resolveSyncContext(ctx, workspaceID, profile)
+			sc, err := a.resolveSyncContext(ctx, scope)
 			if err != nil {
 				return err
 			}
-			defer closeFn()
+			defer sc.close()
 
 			effectiveDryRun := !applyFlag || (cmd.Flags().Changed("dry-run") && dryRun)
-			bundle, err := orchsync.Load(wsRoot, filePath)
-			if err != nil {
-				return err
-			}
-			res, err := orchsync.Apply(ctx, bundle, orch, orchsync.ApplyOptions{DryRun: effectiveDryRun})
+			res, err := orchsync.Apply(ctx, sc.bundle, sc.target, orchsync.ApplyOptions{DryRun: effectiveDryRun, SkipUnsupported: skipUnsupported})
 			if err != nil {
 				return err
 			}
 			payload := map[string]any{
-				"orchestrator": orch.Name(),
-				"workspace":    wsRoot,
+				"orchestrator": sc.target.Name(),
+				"workspace":    sc.wsRoot,
 				"result":       res,
 			}
 			if !res.OK {
@@ -90,46 +103,40 @@ func (a *app) newSyncCmd() *cobra.Command {
 			return response.OK(ctx, payload)
 		},
 	}
-	applyCmd.Flags().StringVar(&filePath, "file", "", "Optional path to orchestrator-sync.yaml")
-	applyCmd.Flags().BoolVar(&dryRun, "dry-run", true, "Preview sync plan without mutating remote orchestrator")
-	applyCmd.Flags().BoolVar(&applyFlag, "apply", false, "Apply changes to live orchestrator CLI")
-	applyCmd.Flags().StringVar(&workspaceID, "workspace-id", "", "Optional external orchestrator workspace ID override")
-	applyCmd.Flags().StringVar(&profile, "profile", "", "Optional external orchestrator profile override")
+	scope.bind(cmd)
+	cmd.Flags().BoolVar(&dryRun, "dry-run", true, "Preview sync plan without mutating remote orchestrator")
+	cmd.Flags().BoolVar(&applyFlag, "apply", false, "Apply changes to live orchestrator CLI")
+	cmd.Flags().BoolVar(&skipUnsupported, "skip-unsupported", false, "Apply supported fields and list declared fields the target cannot write as skipped instead of failing")
+	return cmd
+}
 
-	verifyCmd := &cobra.Command{
+func (a *app) newSyncVerifyCmd() *cobra.Command {
+	var (
+		scope    syncScopeFlags
+		liveFlag bool
+		snapshot string
+	)
+	cmd := &cobra.Command{
 		Use:   "verify-drift",
 		Short: "Verify SSOT consistency and optional remote snapshot/live orchestrator drift",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			wsRoot, orch, closeFn, err := a.resolveSyncContext(ctx, workspaceID, profile)
+			sc, err := a.resolveSyncContext(ctx, scope)
 			if err != nil {
 				return err
 			}
-			defer closeFn()
+			defer sc.close()
 
-			var snap *sdk.RemoteSyncSnapshot
-			if sPath := strings.TrimSpace(snapshot); sPath != "" {
-				raw, readErr := os.ReadFile(filepath.Clean(sPath)) // #nosec G304 -- operator-supplied local snapshot path
-				if readErr != nil {
-					return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed reading snapshot %q", sPath)).Wrap(readErr)
-				}
-				var parsed sdk.RemoteSyncSnapshot
-				if jErr := json.Unmarshal(raw, &parsed); jErr != nil {
-					return errcode.ErrParamInvalid.WithMsg("invalid snapshot JSON").Wrap(jErr)
-				}
-				snap = &parsed
-			}
-
-			bundle, err := orchsync.Load(wsRoot, filePath)
+			snap, err := readSyncSnapshot(snapshot)
 			if err != nil {
 				return err
 			}
-			rep, err := orchsync.VerifyDrift(ctx, bundle, orch, liveFlag, snap)
+			rep, err := orchsync.VerifyDrift(ctx, sc.bundle, sc.target, liveFlag, snap)
 			if err != nil {
 				return err
 			}
 			payload := map[string]any{
-				"orchestrator": orch.Name(),
+				"orchestrator": sc.target.Name(),
 				"report":       rep,
 			}
 			if !rep.OK {
@@ -138,72 +145,79 @@ func (a *app) newSyncCmd() *cobra.Command {
 			return response.OK(ctx, payload)
 		},
 	}
-	verifyCmd.Flags().StringVar(&filePath, "file", "", "Optional path to orchestrator-sync.yaml")
-	verifyCmd.Flags().StringVar(&snapshot, "snapshot", "", "Optional JSON snapshot file of observed remote state")
-	verifyCmd.Flags().BoolVar(&liveFlag, "live", false, "Collect live remote snapshot via external orchestrator CLI")
-	verifyCmd.Flags().StringVar(&workspaceID, "workspace-id", "", "Optional external orchestrator workspace ID override")
-	verifyCmd.Flags().StringVar(&profile, "profile", "", "Optional external orchestrator profile override")
-
-	syncCmd.AddCommand(planCmd, applyCmd, verifyCmd)
-	return syncCmd
+	scope.bind(cmd)
+	cmd.Flags().StringVar(&snapshot, "snapshot", "", "Optional JSON snapshot file of observed remote state")
+	cmd.Flags().BoolVar(&liveFlag, "live", false, "Collect live remote snapshot via external orchestrator CLI")
+	return cmd
 }
 
-func (a *app) resolveSyncContext(ctx context.Context, workspaceID, profile string) (wsRoot string, orch sdk.SyncTarget, closeFn func(), err error) {
-	deps, err := a.loadRuntime(ctx)
-	if err == nil && deps != nil {
-		wsRoot = strings.TrimSpace(deps.cfg.WorkspaceRoot)
-		if wsRoot == "" && a.workspaceDir != "" {
-			wsRoot = a.workspaceDir
-		}
-		if wsRoot == "" {
-			if wd, wdErr := os.Getwd(); wdErr == nil {
-				wsRoot = wd
-			}
-		}
-		wsID := strings.TrimSpace(workspaceID)
-		prof := strings.TrimSpace(profile)
-		if wsID == "" && prof == "" && deps.host != nil {
-			if ex, ok := deps.host.ResolveExecutor("multica"); ok {
-				if so, ok := ex.(sdk.SyncTarget); ok {
-					return wsRoot, so, deps.close, nil
-				}
-			}
-		}
-		var mcCfg config.MulticaExecutorConfig
-		if deps.cfg != nil && deps.cfg.Executors.Multica != nil {
-			mcCfg = *deps.cfg.Executors.Multica
-		}
-		if wsID != "" {
-			mcCfg.WorkspaceID = wsID
-		}
-		if prof != "" {
-			mcCfg.Profile = prof
-		}
-		return wsRoot, multica.New(mcCfg), deps.close, nil
+func readSyncSnapshot(path string) (*sdk.RemoteSyncSnapshot, error) {
+	sPath := strings.TrimSpace(path)
+	if sPath == "" {
+		return nil, nil
 	}
+	raw, err := os.ReadFile(filepath.Clean(sPath)) // #nosec G304 -- operator-supplied local snapshot path
+	if err != nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("failed reading snapshot %q", sPath)).Wrap(err)
+	}
+	var parsed sdk.RemoteSyncSnapshot
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, errcode.ErrParamInvalid.WithMsg("invalid snapshot JSON").Wrap(err)
+	}
+	return &parsed, nil
+}
 
-	wsRoot = strings.TrimSpace(a.workspaceDir)
+// resolveSyncContext loads the workspace runtime and sync manifest, then resolves the sync target
+// strictly by the manifest's target_plugin through the plugin host. The sync target is independent
+// of executor.type; there is no implicit fallback target.
+func (a *app) resolveSyncContext(ctx context.Context, scope syncScopeFlags) (*syncContext, error) {
+	deps, err := a.loadRuntime(ctx)
+	if err != nil {
+		return nil, err
+	}
+	closeFn := deps.close
+	wsRoot := strings.TrimSpace(deps.cfg.WorkspaceRoot)
+	if wsRoot == "" {
+		wsRoot = strings.TrimSpace(a.workspaceDir)
+	}
 	if wsRoot == "" {
 		if wd, wdErr := os.Getwd(); wdErr == nil {
 			wsRoot = wd
 		}
 	}
-	cfg, cfgErr := config.Load(wsRoot, a.configPath)
-	if cfgErr != nil {
-		return "", nil, func() {}, cfgErr
+	bundle, err := orchsync.Load(wsRoot, scope.filePath)
+	if err != nil {
+		closeFn()
+		return nil, err
 	}
-	if strings.TrimSpace(cfg.WorkspaceRoot) != "" {
-		wsRoot = cfg.WorkspaceRoot
+	target, err := resolveSyncTarget(deps, bundle.TargetPlugin(), scope)
+	if err != nil {
+		closeFn()
+		return nil, err
 	}
-	var mcCfg config.MulticaExecutorConfig
-	if cfg.Executors.Multica != nil {
-		mcCfg = *cfg.Executors.Multica
+	return &syncContext{wsRoot: wsRoot, bundle: bundle, target: target, close: closeFn}, nil
+}
+
+func resolveSyncTarget(deps *runtimeDeps, name string, scope syncScopeFlags) (sdk.SyncTarget, error) {
+	if deps.host == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("plugin host unavailable for sync target resolution")
 	}
-	if wsID := strings.TrimSpace(workspaceID); wsID != "" {
-		mcCfg.WorkspaceID = wsID
+	ex, ok := deps.host.ResolveExecutor(name)
+	if !ok {
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf(
+			"sync target_plugin %q is not mounted; enable executors.%s (or install a plugin named %q) in config.yaml", name, name, name))
 	}
-	if prof := strings.TrimSpace(profile); prof != "" {
-		mcCfg.Profile = prof
+	target, ok := ex.(sdk.SyncTarget)
+	if !ok {
+		return nil, errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("plugin %q does not implement sdk.SyncTarget and cannot be used as a sync target", name))
 	}
-	return wsRoot, multica.New(mcCfg), func() {}, nil
+	wsID, prof := strings.TrimSpace(scope.workspaceID), strings.TrimSpace(scope.profile)
+	if wsID == "" && prof == "" {
+		return target, nil
+	}
+	overrider, ok := target.(sdk.SyncScopeOverrider)
+	if !ok {
+		return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("sync target %q does not support --workspace-id/--profile overrides", name))
+	}
+	return overrider.WithSyncScope(wsID, prof), nil
 }
