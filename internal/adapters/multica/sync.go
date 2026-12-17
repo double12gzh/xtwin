@@ -77,6 +77,7 @@ type syncApplyState struct {
 	runtimesLoaded    bool
 	runtimeID         string
 	currentUserID     string
+	currentUserErr    error
 	currentUserLoaded bool
 }
 
@@ -217,30 +218,39 @@ func (e *Executor) resolveRuntimeIDByProvider(ctx context.Context, st *syncApply
 	return "", fmt.Errorf("no runtime found for provider %q", want)
 }
 
-func (e *Executor) resolveCurrentUserID(ctx context.Context, st *syncApplyState) string {
+func (e *Executor) resolveCurrentUserID(ctx context.Context, st *syncApplyState) (string, error) {
 	if st.currentUserLoaded {
-		return st.currentUserID
+		return st.currentUserID, st.currentUserErr
 	}
 	st.currentUserLoaded = true
-	args := e.appendScopeFlags([]string{"user", "profile", flagOutput, outputJSON})
-	stdout, _, err := e.runCLI(ctx, args)
-	if err != nil || strings.TrimSpace(stdout) == "" {
-		return ""
+	args := e.appendScopeFlags([]string{"user", "profile", verbGet, flagOutput, outputJSON})
+	stdout, stderr, err := e.runCLI(ctx, args)
+	if err != nil {
+		st.currentUserErr = fmt.Errorf("multica user profile get: %s", logger.RedactSecrets(firstNonEmpty(stderr, stdout, err.Error())))
+		return "", st.currentUserErr
 	}
 	var obj map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &obj) != nil {
-		return ""
+	if strings.TrimSpace(stdout) == "" || json.Unmarshal([]byte(strings.TrimSpace(stdout)), &obj) != nil {
+		st.currentUserErr = fmt.Errorf("multica user profile get returned invalid JSON")
+		return "", st.currentUserErr
 	}
+	var id string
 	for _, key := range []string{"user", "data"} {
 		if inner, ok := obj[key].(map[string]any); ok {
-			if id := mapString(inner, "id", "user_id"); id != "" {
-				st.currentUserID = id
-				return id
+			if id = mapString(inner, "id", "user_id"); id != "" {
+				break
 			}
 		}
 	}
-	st.currentUserID = mapString(obj, "id", "user_id")
-	return st.currentUserID
+	if id == "" {
+		id = mapString(obj, "id", "user_id")
+	}
+	if id == "" {
+		st.currentUserErr = fmt.Errorf("multica user profile get returned no user id")
+		return "", st.currentUserErr
+	}
+	st.currentUserID = id
+	return st.currentUserID, nil
 }
 
 func (e *Executor) resolveDefaultRuntimeID(ctx context.Context) string {
@@ -647,7 +657,11 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 				fieldArgs = append(fieldArgs, flagSubscriber, subID)
 			}
 			if strings.EqualFold(strings.TrimSpace(ap.SubscriberPolicy), subscriberPolicyCreator) {
-				addSub(e.resolveCurrentUserID(ctx, st))
+				creatorID, uErr := e.resolveCurrentUserID(ctx, st)
+				if uErr != nil {
+					return "", uErr
+				}
+				addSub(creatorID)
 			}
 			for _, subID := range ap.Subscribers {
 				addSub(subID)

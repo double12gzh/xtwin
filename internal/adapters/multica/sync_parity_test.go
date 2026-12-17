@@ -53,7 +53,7 @@ func TestMulticaApplyRuntimeProviderRenamesAndSubscribers(t *testing.T) {
 	ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
 		calls = append(calls, strings.Join(args, " "))
 		switch {
-		case args[0] == "user" && args[1] == "profile":
+		case len(args) >= 3 && args[0] == "user" && args[1] == "profile" && args[2] == "get":
 			return `{"id":"u-self"}`, "", nil
 		case args[0] == "agent" && args[1] == "create":
 			return `{"id":"a-new"}`, "", nil
@@ -141,12 +141,73 @@ func TestMulticaApplyRuntimeProviderRenamesAndSubscribers(t *testing.T) {
 		"agent update a1 --name Triage v2 --runtime-id rt-claude-off",
 		"project update p1 --title Operations v2",
 		"squad update q1 --name Core v2",
-		"user profile --output json --workspace-id ws-1",
+		"user profile get --output json --workspace-id ws-1",
 		"autopilot create --title New Watch --mode create_issue --subscriber u-self --subscriber u-extra",
 		"autopilot update ap1 --subscriber u-1 --subscriber u-2",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected CLI call %q in:\n%s", want, joined)
 		}
+	}
+}
+
+func TestMulticaApplyAutopilotCreatorSubscriberResolutionError(t *testing.T) {
+	cases := []struct {
+		name      string
+		stdout    string
+		stderr    string
+		wantError string
+	}{
+		{
+			name:      "cli error",
+			stderr:    "unknown command",
+			wantError: "multica user profile get: unknown command",
+		},
+		{
+			name:      "missing id",
+			stdout:    `{"email":"user@example.com"}`,
+			wantError: "multica user profile get returned no user id",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := New(config.MulticaExecutorConfig{CLIBin: "multica", WorkspaceID: "ws-1"})
+			var calledAutopilotCreate bool
+			ex.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+				if len(args) >= 3 && args[0] == "user" && args[1] == "profile" && args[2] == "get" {
+					if tc.stderr != "" {
+						return "", tc.stderr, context.DeadlineExceeded
+					}
+					return tc.stdout, "", nil
+				}
+				if len(args) >= 2 && args[0] == "autopilot" && args[1] == "create" {
+					calledAutopilotCreate = true
+				}
+				return `{"id":"ap-new"}`, "", nil
+			}
+			rep, err := ex.ApplySyncOps(context.Background(), sdk.SyncApplyRequest{
+				Ops: []sdk.SyncOp{
+					{
+						Kind:   sdk.SyncKindAutopilot,
+						Action: sdk.SyncActionCreate,
+						Target: "New Watch",
+						Fields: []string{sdk.SyncFieldAutopilots, sdk.SyncFieldAutopilotSubscribers},
+						Autopilot: &sdk.SyncDesiredAutopilot{
+							Title:            "New Watch",
+							SubscriberPolicy: "creator",
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calledAutopilotCreate {
+				t.Fatalf("autopilot create must not be invoked when creator resolution fails")
+			}
+			if len(rep.Results) != 1 || !strings.Contains(rep.Results[0].Error, tc.wantError) {
+				t.Fatalf("expected error containing %q, got %+v", tc.wantError, rep.Results)
+			}
+		})
 	}
 }
