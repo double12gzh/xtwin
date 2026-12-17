@@ -25,6 +25,116 @@
 
 ---
 
+## 5-Minute Quickstart
+
+### 1. Install
+
+```bash
+# macOS / Linux (Homebrew)
+brew install double12gzh/tap/xtwin
+
+# Linux / macOS (checksum-verified release binary)
+curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh
+```
+
+<details>
+<summary>Alternative install: Docker / Compose or build from source</summary>
+
+```bash
+# Prebuilt multi-arch GHCR image (linux/amd64 + linux/arm64, non-root 1000:1000)
+docker pull ghcr.io/double12gzh/xtwin:latest
+docker run --rm ghcr.io/double12gzh/xtwin:latest version
+
+# Or build from source (pure Go, CGO_ENABLED=0)
+make build
+```
+
+See [docs/QUICKSTART.md](docs/QUICKSTART.md) for Docker Compose (Solo SQLite & `--profile postgres` HA mode).
+
+</details>
+
+### 2. Initialize & Open Web Console
+
+`xtwin init` defaults to `~/.xtwin/<name>` (avoiding macOS TCC-protected folders) and remembers your active workspace automatically:
+
+```bash
+# 1. Scaffold ~/.xtwin/solo (or choose --preset team / rd-team)
+xtwin init --preset solo
+
+# 2. Verify config, SQLite store, budget, and channel readiness
+xtwin doctor
+
+# 3. Run the daemon + embedded Web Console and auto-open with a 30s login link
+xtwin serve --web --open
+```
+
+To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), set `executor.type: openai`, `executor.model`, and `executor.base_url` in `~/.xtwin/solo/config.yaml`, add your API key to `~/.xtwin/solo/.env`, and run:
+
+```bash
+xtwin chat "Summarize my top 3 priorities today"
+```
+
+<details>
+<summary>Optional: AI Agent guided setup (Antigravity, Claude Code, Codex, Cursor)</summary>
+
+Install the built-in skills (`xtwin skill install`) or clone the repository and paste this prompt to your AI coding agent:
+
+```text
+Read .agents/skills/xtwin-setup/SKILL.md.
+1. Probe my machine (read-only) for installed CLIs, env var names, and existing XTwin workspaces.
+2. Walk me through choosing solo vs team/rd-team, executor, and channels.
+3. Configure my workspace under ~/.xtwin/<name> and verify with `xtwin doctor` and a chat smoke test.
+```
+
+</details>
+
+> 📚 **Full Documentation**
+>
+> - [Quickstart Guide](docs/QUICKSTART.md) — Personal (`solo`) & enterprise (`team` / `rd-team`) setup, Docker Compose, channels & OS daemons
+> - [CLI Command Reference](docs/CLI_REFERENCE.md) — All 30 commands & 6 domain manuals
+> - [Non-Invasive Plugin Guide](docs/PLUGIN_GUIDE.md) — L1 Packs, L2 Protocol/MCP & L3 Go SDK
+
+---
+
+## 3 Ready-to-Use Recipes
+
+### 1. Personal Knowledge Twin (`solo`)
+
+Ground a 24/7 personal assistant in your local or Obsidian Markdown vault with Telegram Bot inline approvals and monthly budget caps:
+
+```bash
+xtwin init --preset solo --name personal
+# Configure `knowledge.vaults` and `channels.telegram` in ~/.xtwin/personal/config.yaml
+xtwin kb sync
+xtwin serve --web --open   # or `xtwin service install` for background launchd/systemd
+```
+
+### 2. R&D PR Triage (`rd-team`)
+
+Run multi-agent `/triage` and code review across GitHub, GitCode, or GitLab with isolated worktrees and `ALL_MANUAL` approval gates before posting comments or merging:
+
+```bash
+xtwin init --preset rd-team --name eng-team
+# Configure `forge` and `executor` in ~/.xtwin/eng-team/config.yaml & .env
+xtwin forge pr list --repo acme/order-api
+xtwin chat "/triage review PR #42 on acme/order-api"
+xtwin approval list
+```
+
+### 3. Team IM On-Call (`team`)
+
+Deploy a governed Feishu (`lark-cli`) or DingTalk (`dws`) team assistant with Stage-1 admission filtering, 0-Token background reconcilers, and end-to-end causal tracing (`xtwin why`):
+
+```bash
+xtwin init --preset team --name ops-team
+# Enable `channels.feishu` or `channels.dingtalk` + `admission` rules in ~/.xtwin/ops-team/config.yaml
+xtwin admission test --channel feishu --actor ops-bot "Investigate latency spike on sample-service"
+xtwin service install
+xtwin hub serve --open     # read-only fleet console across all local workspaces
+```
+
+---
+
 ## Quick Demos
 
 ### Personal AI Twin (`solo`)
@@ -43,29 +153,21 @@ Team diagnostics, multi-agent `/triage` routing, deterministic `ALL_MANUAL` appr
   <img alt="XTwin Governed AI Workforce Demo" src="docs/assets/demo-team.gif" width="100%">
 </p>
 
-> 📚 **Full Documentation**
->
-> - [Quickstart Guide](docs/QUICKSTART.md) — Personal (`solo`) & enterprise (`team` / `rd-team`) setup
-> - [CLI Command Reference](docs/CLI_REFERENCE.md) — All 29 commands & 6 domain manuals
-> - [Non-Invasive Plugin Guide](docs/PLUGIN_GUIDE.md) — L1 Packs, L2 Protocol/MCP & L3 Go SDK
+## Embedded Web Console
 
----
+Launch the single-binary Web UI with `xtwin serve --web --open` (or open anytime via `xtwin web open` / `xtwin web login-url`) to manage Attention Inbox, Approvals, Live Chat, Token Budget, and Why Causal Traces — or monitor all workspaces together via `xtwin hub serve --open`:
+
+<p align="center">
+  <img alt="XTwin Embedded Web Console Demo" src="docs/assets/demo-web.gif" width="100%">
+</p>
 
 ## Why XTwin?
 
-- **One Microkernel, Two Worlds**:
-  - **Personal (`solo` preset)**: Initialize a workspace and launch a 24/7 personal AI twin in 5 minutes — single static `CGO_ENABLED=0` binary, embedded SQLite, native pure-Go **Telegram Bot** (with inline approval buttons), zero external databases or queues.
-  - **Enterprise (`team` / `rd-team` presets)**: Multi-agent slash routing, built-in **Feishu (`lark-cli`)** & **DingTalk (`dws`)** Stream channels, **GitHub / GitCode / GitLab** Forge integration, human-in-the-loop approval gates (`ALL_MANUAL` / `AUTO_LOW_RISK` / `AUTO`), concurrency slot locks, 0-Token background reconcilers, and OS daemon supervision (`launchd` / `systemd`).
-- **Multi-Workspace Fleet & Embedded Web Console**:
-  - Manage multiple isolated workspaces via `@alias` (`xtwin workspace list`), inspect everything from the read-only `xtwin hub serve` dashboard, run the single-binary Web UI (`xtwin serve --web`) with 30s single-use login tickets (`xtwin web login-url`), and layer machine-local settings with `config.local.yaml`.
-- **Built-in Reliability, Security & Cost Guardrails**:
-  - Persistent inbound deduplication, 3-phase SQLite Outbox ledger (`xtwin effect reconcile`), deferred event replay, prompt fencing, 3-stage plugin/skill security auditing (`xtwin security scan`), and cache-aware token cost tracking with monthly hard-stop circuit breaking (`xtwin usage summary`).
-- **Universal Knowledge & Memory Flywheel**:
-  - Markdown files remain the single source of truth across local/Obsidian vaults and Git-backed team repositories (isolated worktree PR/MR writeback), powered by pure-Go CJK/ASCII SQLite FTS5 hybrid search, pre-dispatch fenced injection, `kb__*` tools, `xtwin kb lint`, and approval-gated `xtwin kb promote`.
-- **3-Tier Non-Invasive Plugin Architecture**:
-  - **L1 · Declarative Packs**: Drop `plugin.yaml`, `SOUL.md`, and `SKILL.md` into `plugins/` for hot route & prompt injection — zero code.
-  - **L2 · Protocol Plugins & Native MCP**: Extend Hooks, Executors, Channels, or Trackers in any language over HTTP Webhook or `stdio` JSON-RPC 2.0, and connect **MCP** servers with multi-turn Tool Calling.
-  - **L3 · Go SDK Composition (`xcaddy` style)**: Register custom `pkg/sdk` components and launch `pkg/app.Run()` to compile your own single binary without forking upstream XTwin.
+- **One Microkernel, Two Worlds**: Single static `CGO_ENABLED=0` binary with embedded SQLite and zero mandatory middleware — scales from a 5-minute `solo` personal twin (pure-Go **Telegram Bot**) to governed `team` / `rd-team` fleets (**Feishu**, **DingTalk**, **GitHub / GitCode / GitLab** Forge, approval gates, slot locks, and `launchd` / `systemd` supervision).
+- **Multi-Workspace Fleet & Embedded Web UI**: Switch active workspaces (`xtwin workspace use`), manage isolated instances via `@alias`, inspect everything in `xtwin hub serve`, and layer machine-local overrides in `config.local.yaml`.
+- **Reliability, Security & Cost Guardrails**: Inbound deduplication, 3-phase SQLite Outbox ledger (`xtwin effect`), deferred event replay, untrusted prompt fencing, 3-stage plugin/skill security scanning (`xtwin security scan`), and cache-aware monthly budget caps (`xtwin usage`).
+- **Universal Knowledge Flywheel**: Markdown files stay the single source of truth across local/Obsidian vaults and Git-backed team repos, indexed with pure-Go CJK/ASCII SQLite FTS5 hybrid search (`xtwin kb`).
+- **3-Tier Non-Invasive Plugins**: Extend with zero-code **L1** declarative packs, any-language **L2** HTTP/stdio protocol plugins & **MCP** servers, or **L3** compile-time `pkg/sdk` composition — see [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE.md).
 
 ## Architecture
 
@@ -77,109 +179,26 @@ Team diagnostics, multi-agent `/triage` routing, deterministic `ALL_MANUAL` appr
   </picture>
 </p>
 
+See the [Architecture RFCs](docs/architecture/RFC-001-microkernel-and-plugins.md) for microkernel invariants, control loops, executor routing, and reliability kernel internals.
+
 <!-- Source template: docs/assets/architecture.html (regenerate via ./docs/assets/render.sh) -->
-
-## Embedded Web Console
-
-Start the single-binary Web UI with `xtwin serve --web` and sign in via 30s single-use tickets (`xtwin web login-url`) to manage Attention Inbox, Approvals, Live Chat, Token Budget, and Why Causal Traces — or monitor all workspaces together via read-only `xtwin hub serve`:
-
-<p align="center">
-  <img alt="XTwin Embedded Web Console Demo" src="docs/assets/demo-web.gif" width="100%">
-</p>
-
-## 5-Minute Quickstart
-
-Choose **either** Option A (AI-guided end-to-end setup) **or** Option B (manual CLI / Docker setup).
-
-### Option A · AI Agent Guided Setup (Recommended)
-
-Clone the repository and paste this prompt to your AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.). It handles host probing, building, workspace setup, and end-to-end verification — skip Option B if you use this path:
-
-```text
-Read .agents/skills/xtwin-setup/SKILL.md in this repository.
-1. Probe my machine (read-only) for installed CLIs, env var names, and any
-   existing XTwin workspaces or ports.
-2. Walk me through choosing solo vs team/rd-team, executor, and channels
-   (keeping missing optional CLIs like multica/dws/lark-cli disabled unless
-   I ask to set them up).
-3. Build xtwin, create or incrementally update my target workspace, and verify
-   readiness with xtwin doctor and a live chat smoke test.
-```
-
-### Option B · Manual Setup (CLI / Docker)
-
-#### 1. Build (or run via Docker)
-
-```bash
-make build
-
-# Optional: install built-in xtwin-setup, xtwin-ops & xtwin-workflow skills into ~/.agents/skills
-./bin/xtwin skill install
-```
-
-Or run directly with the prebuilt multi-arch GHCR image (`ghcr.io/double12gzh/xtwin:latest` for `linux/amd64` + `linux/arm64`; non-root `1000:1000`, `XTWIN_WORKSPACE=/workspace`, `EXPOSE 8080`):
-
-```bash
-# Pull & run the prebuilt multi-arch image (or pin a release tag like :0.6.1)
-docker pull ghcr.io/double12gzh/xtwin:latest
-docker run --rm ghcr.io/double12gzh/xtwin:latest version
-# Optional: build locally from source instead -> docker build -t xtwin:local .
-
-# Quickstart with Compose (Solo SQLite or `--profile postgres` HA mode; see docs/QUICKSTART.md)
-docker compose run --rm xtwin init --preset solo
-XTWIN_WEB_TOKEN="$(openssl rand -hex 32)" XTWIN_EXECUTOR_TYPE=openai OPENAI_API_KEY="sk-..." docker compose up -d
-```
-
-#### 2. Initialize a Workspace
-
-Choose `solo` (personal twin), `team` (multi-agent team), or `rd-team` (R&D workflow with Forge/Feishu/Scheduler templates):
-
-```bash
-./bin/xtwin init --preset solo --dir ~/my-twin
-```
-
-#### 3. Run Actionable Diagnostics
-
-```bash
-./bin/xtwin doctor --workspace ~/my-twin
-```
-
-#### 4. Chat, Audit, Budget & Web Console
-
-```bash
-# Full microkernel pipeline smoke test
-./bin/xtwin chat -w ~/my-twin "Summarize my top 3 priorities today"
-
-# Audit any third-party skill pack or plugin before installing
-./bin/xtwin security scan ./examples/plugins/daily-brief-pack
-
-# Inspect monthly token spend, cache savings, and projected cost
-./bin/xtwin usage summary -w ~/my-twin
-
-# Run unified daemon with the embedded Web Console (http://127.0.0.1:8080)
-./bin/xtwin serve -w ~/my-twin --web
-```
-
-To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), set `executor.type: openai`, configure `executor.model` and `executor.base_url` in `~/my-twin/config.yaml`, and add your API key to `~/my-twin/.env`.
-
-See [docs/QUICKSTART.md](docs/QUICKSTART.md) for budget guardrails, Telegram/Feishu/DingTalk channels, Forge setup, and OS daemon supervision (`xtwin service install`).
 
 ## Core CLI Commands
 
-All subcommands use TTY-aware output via global flags (`-o auto|pretty|json`, `--detail`, `--no-color`, env `XTWIN_FORMAT` / `NO_COLOR`): interactive terminals render colorized Pretty tables and summary cards (use `--detail` for full paths and metadata), while non-TTY pipes automatically emit structured JSON.
+`xtwin --help` displays a concise view of Core & primary Workflow commands by default; pass `xtwin --help-all` (or `xtwin help --all`) to list all **30** top-level commands across all 5 groups. All subcommands support TTY-aware output (`-o auto|pretty|json`, `--detail`, `--no-color`).
 
 | Command | Purpose |
 | :--- | :--- |
-| `xtwin init` | Scaffold a `solo`, `team`, or `rd-team` workspace (`config.yaml`, `.env.example`, `SOUL.md`) |
+| `xtwin init` | Scaffold a `solo`, `team`, or `rd-team` workspace (defaults to `~/.xtwin/<name>`) |
 | `xtwin doctor` | Run health checks across config, SQLite, budget, outbox, deferred queue, KB, plugins, and MCP |
 | `xtwin chat` | Send a message through the full microkernel pipeline (`Hooks -> Router -> Gate -> Executor -> Audit`) |
-| `xtwin serve` | Run the unified daemon (interactive channels, 0-Token scheduler, and optional `--web` console) |
+| `xtwin serve` | Run the unified daemon (interactive channels, 0-Token scheduler, and `--web` / `--open` console) |
 | `xtwin approval` | Create, list, approve, defer, or reject human-in-the-loop approvals |
-| `xtwin usage` | Inspect monthly token spend/forecasts (`summary`) and simulate cheaper models (`recommend`) |
-| `xtwin security scan` | Run the 3-stage static + contextual denoiser + optional `--with-llm` audit on plugins/skills |
-| `xtwin workspace` / `hub` | Discover all host workspaces (`list`), verify/publish snapshots, or launch read-only `hub serve` |
+| `xtwin kb` | Synchronize, search, lint, and govern local/Obsidian or Git-backed Markdown knowledge vaults |
+| `xtwin task` | Manage local SQLite source-of-truth tasks and concurrency resource slots |
+| `xtwin workspace` / `hub` | Discover/switch host workspaces (`list`, `use`), verify/publish snapshots, or run `hub serve` |
 
-See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **30** top-level commands, subcommands, and flags (`why`, `kb`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `task`, `mcp`, `node`, `store`, etc.).
+See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **30** top-level commands (`usage`, `security`, `why`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `mcp`, `node`, `store`, etc.).
 
 ## Non-Invasive Plugin Examples
 

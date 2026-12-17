@@ -253,24 +253,7 @@ func NewRootCmd() *cobra.Command {
 		a.newVersionCmd(),
 	)
 
-	defaultHelp := root.HelpFunc()
-	root.SetHelpFunc(func(cmd *cobra.Command, args []string) {
-		if cmd == root {
-			out := cmd.OutOrStdout()
-			if a.shouldShowBanner(cmd, out) {
-				isTTY := isWriterTTY(out)
-				banner := render.WelcomeBanner(render.BannerOptions{
-					Version:   version.Get(),
-					Color:     render.ShouldUseColor(a.noColor, isTTY),
-					TrueColor: render.ShouldUseTrueColor(a.noColor, isTTY),
-					TipIndex:  -1,
-				})
-				_, _ = io.WriteString(out, banner)
-			}
-		}
-		defaultHelp(cmd, args)
-	})
-	root.InitDefaultHelpFlag()
+	a.configureRootHelp(root)
 	a.installServerURLForwarder(root)
 	return root
 }
