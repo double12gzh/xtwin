@@ -437,6 +437,23 @@ func (b BudgetConfig) CalculateCost(model string, u *sdk.UsageMetrics) float64 {
 	return cost
 }
 
+// CalculateCacheSavings computes USD saved by prompt cache reads relative to standard input token pricing.
+func (b BudgetConfig) CalculateCacheSavings(model string, cacheReadTokens int) float64 {
+	if cacheReadTokens <= 0 {
+		return 0
+	}
+	pricing, ok := b.lookupPricing(model)
+	if !ok {
+		return 0
+	}
+	delta := pricing.InputPer1M - pricing.CacheReadPer1M
+	if delta <= 0 {
+		return 0
+	}
+	const million = 1_000_000.0
+	return float64(cacheReadTokens) * delta / million
+}
+
 func (b BudgetConfig) lookupPricing(model string) (ModelPricing, bool) {
 	if len(b.Pricing) == 0 {
 		return ModelPricing{}, false
@@ -842,6 +859,7 @@ type Config struct {
 	Channels      ChannelsConfig              `json:"channels,omitempty" yaml:"channels,omitempty"`
 	Trackers      TrackersConfig              `json:"trackers,omitempty" yaml:"trackers,omitempty"`
 	Scheduler     SchedulerConfig             `json:"scheduler,omitempty" yaml:"scheduler,omitempty"`
+	Notifications NotificationsConfig         `json:"notifications,omitempty" yaml:"notifications,omitempty"`
 	Admission     AdmissionConfig             `json:"admission,omitempty" yaml:"admission,omitempty"`
 	Vision        VisionConfig                `json:"vision,omitempty" yaml:"vision,omitempty"`
 	Outbox        OutboxConfig                `json:"outbox,omitempty" yaml:"outbox,omitempty"`

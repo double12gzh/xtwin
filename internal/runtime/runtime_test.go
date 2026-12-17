@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/scheduler"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
@@ -512,5 +513,44 @@ func TestContainerServeOnStartCallback(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Serve to exit")
+	}
+}
+
+func TestBuildSchedulerValueDigestRegistration(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	writeTestWorkspaceConfig(t, ws, "")
+	rt, err := Bootstrap(ctx, Options{WorkspaceDir: ws, SkipLogger: true})
+	if err != nil {
+		t.Fatalf("Bootstrap failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	// Solo default: value_digest disabled -> NOT registered (zero noise).
+	runnerDefault := rt.BuildScheduler(nil)
+	for _, j := range runnerDefault.List() {
+		if j.Name == scheduler.JobValueDigest {
+			t.Fatalf("expected %q to be absent when notifications.value_digest.enabled=false", scheduler.JobValueDigest)
+		}
+	}
+
+	// Enabled: value_digest MUST be registered.
+	rt.Config.Notifications.ValueDigest.Enabled = true
+	rt.Config.Notifications.QuietHours = config.QuietHoursConfig{
+		Enabled:  true,
+		Start:    "23:00",
+		End:      "08:00",
+		Timezone: "UTC",
+	}
+	runnerEnabled := rt.BuildScheduler(nil)
+	found := false
+	for _, j := range runnerEnabled.List() {
+		if j.Name == scheduler.JobValueDigest {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected %q to be registered when notifications.value_digest.enabled=true", scheduler.JobValueDigest)
 	}
 }

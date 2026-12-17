@@ -170,6 +170,9 @@ func (c *Config) Validate() error {
 	if err := c.validateStore(); err != nil {
 		return err
 	}
+	if err := c.validateNotifications(); err != nil {
+		return err
+	}
 	return c.validateKnowledge()
 }
 
@@ -275,6 +278,70 @@ func (c *Config) validateStore() error {
 	}
 	if ch := strings.TrimSpace(c.Store.NotifyChannel); ch != "" && !reSQLIdent.MatchString(ch) {
 		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("store.notify_channel %q must be a valid SQL identifier", ch))
+	}
+	return nil
+}
+
+func (c *Config) validateNotifications() error {
+	qh := c.Notifications.QuietHours
+	startStr := strings.TrimSpace(qh.Start)
+	endStr := strings.TrimSpace(qh.End)
+
+	var (
+		startH, startM int
+		endH, endM     int
+		hasStart       bool
+		hasEnd         bool
+	)
+	if startStr != "" {
+		h, m, ok := ParseClockHHMM(startStr)
+		if !ok {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.quiet_hours.start %q must be in 24-hour HH:MM format (00:00..23:59)", qh.Start))
+		}
+		startH, startM, hasStart = h, m, true
+	}
+	if endStr != "" {
+		h, m, ok := ParseClockHHMM(endStr)
+		if !ok {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.quiet_hours.end %q must be in 24-hour HH:MM format (00:00..23:59)", qh.End))
+		}
+		endH, endM, hasEnd = h, m, true
+	}
+	if qh.Enabled {
+		if !hasStart {
+			return errcode.ErrConfigInvalid.WithMsg("notifications.quiet_hours.start is required when notifications.quiet_hours.enabled is true")
+		}
+		if !hasEnd {
+			return errcode.ErrConfigInvalid.WithMsg("notifications.quiet_hours.end is required when notifications.quiet_hours.enabled is true")
+		}
+		if startH == endH && startM == endM {
+			return errcode.ErrConfigInvalid.WithMsg("notifications.quiet_hours.start and end must not be equal")
+		}
+	}
+	if tz := strings.TrimSpace(qh.Timezone); tz != "" {
+		if _, err := LoadNotificationLocation(tz); err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.quiet_hours.timezone %q is invalid: %v", qh.Timezone, err)).Wrap(err)
+		}
+	}
+
+	vd := c.Notifications.ValueDigest
+	switch strings.ToLower(strings.TrimSpace(vd.Schedule)) {
+	case "", ValueDigestScheduleDaily, ValueDigestScheduleWeekly:
+	default:
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.value_digest.schedule %q is invalid (expected daily or weekly)", vd.Schedule))
+	}
+	if vd.Hour != nil && (*vd.Hour < 0 || *vd.Hour > 23) {
+		return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.value_digest.hour %d must be between 0 and 23", *vd.Hour))
+	}
+	if wd := strings.TrimSpace(vd.Weekday); wd != "" {
+		if _, ok := ParseWeekday(wd); !ok {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.value_digest.weekday %q is invalid (expected sunday..saturday)", vd.Weekday))
+		}
+	}
+	if tz := strings.TrimSpace(vd.Timezone); tz != "" {
+		if _, err := LoadNotificationLocation(tz); err != nil {
+			return errcode.ErrConfigInvalid.WithMsg(fmt.Sprintf("notifications.value_digest.timezone %q is invalid: %v", vd.Timezone, err)).Wrap(err)
+		}
 	}
 	return nil
 }

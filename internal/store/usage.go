@@ -366,6 +366,122 @@ func QueryAgentUsageProfiles(ctx context.Context, db *sql.DB, postgres bool, yea
 	return out, nil
 }
 
+// ModelUsageWindow captures aggregated token and USD spend metrics for one model within a time window.
+type ModelUsageWindow struct {
+	Model               string  `json:"model"`
+	Calls               int     `json:"calls"`
+	PromptTokens        int     `json:"prompt_tokens"`
+	CompletionTokens    int     `json:"completion_tokens"`
+	CacheReadTokens     int     `json:"cache_read_tokens"`
+	CacheCreationTokens int     `json:"cache_creation_tokens"`
+	TotalTokens         int     `json:"total_tokens"`
+	CostUSD             float64 `json:"cost_usd"`
+}
+
+// UsageWindowSummary summarizes token consumption and spend over an arbitrary [start, end] UTC window.
+type UsageWindowSummary struct {
+	StartTime           string             `json:"start_time"`
+	EndTime             string             `json:"end_time"`
+	Calls               int                `json:"calls"`
+	PromptTokens        int                `json:"prompt_tokens"`
+	CompletionTokens    int                `json:"completion_tokens"`
+	CacheReadTokens     int                `json:"cache_read_tokens"`
+	CacheCreationTokens int                `json:"cache_creation_tokens"`
+	TotalTokens         int                `json:"total_tokens"`
+	TotalCostUSD        float64            `json:"total_cost_usd"`
+	ByModel             []ModelUsageWindow `json:"by_model,omitempty"`
+}
+
+// UsageSummaryWindow aggregates usage_logs records within [start, end] UTC, grouped by model.
+func (s *Store) UsageSummaryWindow(ctx context.Context, start, end time.Time) (UsageWindowSummary, error) {
+	db, err := s.openDB()
+	if err != nil {
+		return UsageWindowSummary{}, err
+	}
+	res, err := QueryUsageSummaryWindow(ctx, db, false, start, end)
+	return res, s.wrapSQLiteErr(err)
+}
+
+// QueryUsageSummaryWindow aggregates usage_logs rows within [start, end] UTC across SQLite or PostgreSQL.
+func QueryUsageSummaryWindow(ctx context.Context, db *sql.DB, postgres bool, start, end time.Time) (UsageWindowSummary, error) {
+	startUTC := start.UTC()
+	endUTC := end.UTC()
+	if endUTC.Before(startUTC) {
+		return UsageWindowSummary{}, errcode.ErrParamInvalid.WithMsg("usage window end must not be before start")
+	}
+	startStr := startUTC.Format(time.RFC3339)
+	endStr := endUTC.Format(time.RFC3339)
+
+	q := `
+		SELECT COALESCE(model, '') AS model,
+		       COUNT(*) AS calls,
+		       COALESCE(SUM(prompt_tokens), 0),
+		       COALESCE(SUM(completion_tokens), 0),
+		       COALESCE(SUM(cache_read_tokens), 0),
+		       COALESCE(SUM(cache_creation_tokens), 0),
+		       COALESCE(SUM(total_tokens), 0),
+		       COALESCE(SUM(cost_usd), 0)
+		FROM usage_logs
+		WHERE created_at >= ? AND created_at <= ?
+		GROUP BY COALESCE(model, '')
+		ORDER BY SUM(cost_usd) DESC, model ASC`
+	if postgres {
+		q = `
+		SELECT COALESCE(model, '') AS model,
+		       COUNT(*) AS calls,
+		       COALESCE(SUM(prompt_tokens), 0),
+		       COALESCE(SUM(completion_tokens), 0),
+		       COALESCE(SUM(cache_read_tokens), 0),
+		       COALESCE(SUM(cache_creation_tokens), 0),
+		       COALESCE(SUM(total_tokens), 0),
+		       COALESCE(SUM(cost_usd), 0)
+		FROM usage_logs
+		WHERE created_at >= $1 AND created_at <= $2
+		GROUP BY COALESCE(model, '')
+		ORDER BY SUM(cost_usd) DESC, model ASC`
+	}
+
+	rows, err := db.QueryContext(ctx, q, startStr, endStr)
+	if err != nil {
+		return UsageWindowSummary{}, errcode.ErrInternal.Wrap(err)
+	}
+	defer rows.Close()
+
+	summary := UsageWindowSummary{
+		StartTime: startStr,
+		EndTime:   endStr,
+	}
+	for rows.Next() {
+		var m ModelUsageWindow
+		if scanErr := rows.Scan(
+			&m.Model,
+			&m.Calls,
+			&m.PromptTokens,
+			&m.CompletionTokens,
+			&m.CacheReadTokens,
+			&m.CacheCreationTokens,
+			&m.TotalTokens,
+			&m.CostUSD,
+		); scanErr != nil {
+			return UsageWindowSummary{}, errcode.ErrInternal.Wrap(scanErr)
+		}
+		m.CostUSD = round6(m.CostUSD)
+		summary.ByModel = append(summary.ByModel, m)
+		summary.Calls += m.Calls
+		summary.PromptTokens += m.PromptTokens
+		summary.CompletionTokens += m.CompletionTokens
+		summary.CacheReadTokens += m.CacheReadTokens
+		summary.CacheCreationTokens += m.CacheCreationTokens
+		summary.TotalTokens += m.TotalTokens
+		summary.TotalCostUSD += m.CostUSD
+	}
+	if err := rows.Err(); err != nil {
+		return UsageWindowSummary{}, errcode.ErrInternal.Wrap(err)
+	}
+	summary.TotalCostUSD = round6(summary.TotalCostUSD)
+	return summary, nil
+}
+
 func round6(v float64) float64 {
 	return math.Round(v*1_000_000) / 1_000_000
 }

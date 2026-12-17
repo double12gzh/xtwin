@@ -92,6 +92,7 @@ var (
 	_ store.PauseLifecycleStore            = (*Store)(nil)
 	_ store.DeadlineExpiryStore            = (*Store)(nil)
 	_ store.DeferredBackoffStore           = (*Store)(nil)
+	_ store.UsageWindowStore               = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL, configures the pool, applies embedded idempotent migrations,

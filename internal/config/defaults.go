@@ -289,4 +289,28 @@ func applyReliabilityAndKnowledgeDefaults(cfg *Config) {
 	if strings.TrimSpace(cfg.Store.NotifyChannel) == "" {
 		cfg.Store.NotifyChannel = DefaultPostgresNotifyChannel
 	}
+
+	applyNotificationDefaults(cfg)
+}
+
+func applyNotificationDefaults(cfg *Config) {
+	if strings.TrimSpace(cfg.Notifications.QuietHours.Timezone) == "" {
+		cfg.Notifications.QuietHours.Timezone = DefaultQuietHoursTimezone
+	}
+	if cfg.Notifications.QuietHours.BypassHighRisk == nil {
+		cfg.Notifications.QuietHours.BypassHighRisk = boolPtr(true)
+	}
+	if strings.TrimSpace(cfg.Notifications.ValueDigest.Schedule) == "" {
+		cfg.Notifications.ValueDigest.Schedule = ValueDigestScheduleWeekly
+	} else {
+		cfg.Notifications.ValueDigest.Schedule = strings.ToLower(strings.TrimSpace(cfg.Notifications.ValueDigest.Schedule))
+	}
+	if cfg.Notifications.ValueDigest.Hour == nil {
+		cfg.Notifications.ValueDigest.Hour = intPtr(DefaultValueDigestHour)
+	}
+	if strings.TrimSpace(cfg.Notifications.ValueDigest.Weekday) == "" {
+		cfg.Notifications.ValueDigest.Weekday = DefaultValueDigestWeekday
+	} else {
+		cfg.Notifications.ValueDigest.Weekday = strings.ToLower(strings.TrimSpace(cfg.Notifications.ValueDigest.Weekday))
+	}
 }

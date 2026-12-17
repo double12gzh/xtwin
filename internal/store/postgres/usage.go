@@ -133,6 +133,11 @@ func (s *Store) AgentUsageProfiles(ctx context.Context, yearMonth string) ([]sto
 	return store.QueryAgentUsageProfiles(ctx, s.db, true, yearMonth, time.Now().UTC())
 }
 
+// UsageSummaryWindow aggregates usage_logs records within [start, end] UTC, grouped by model.
+func (s *Store) UsageSummaryWindow(ctx context.Context, start, end time.Time) (store.UsageWindowSummary, error) {
+	return store.QueryUsageSummaryWindow(ctx, s.db, true, start, end)
+}
+
 func round6(v float64) float64 {
 	return math.Round(v*1_000_000) / 1_000_000
 }

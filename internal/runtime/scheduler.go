@@ -95,6 +95,14 @@ func (c *Container) BuildScheduler(eng *kernel.Engine) *scheduler.Runner {
 	slaJob := scheduler.NewTaskSLAReminderJob(c.Config, slaEval)
 	slaJob.SetGateStore(c.Store)
 	runner.Register(slaJob)
+	if c.Config.Notifications.QuietHours.Enabled {
+		if eval, err := scheduler.NewQuietHoursEvaluator(c.Config.Notifications.QuietHours); err == nil {
+			runner.SetQuietHours(eval, scheduler.NewQuietBatchQueue(0))
+		}
+	}
+	if c.Config.Notifications.ValueDigest.Enabled {
+		runner.Register(scheduler.NewValueDigestJob(c.Config, c.Store, channels, nil))
+	}
 	RegisterConfiguredCronJobs(runner, c.Config, sink)
 
 	if c.Host != nil {

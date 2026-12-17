@@ -114,6 +114,8 @@ type Runner struct {
 	cronJobs          map[string]*cronJobEntry
 	lastCronMinute    map[string]string
 	subprocessLimiter sdk.SubprocessAcquireFunc
+	quietEval         *QuietHoursEvaluator
+	quietQueue        *QuietBatchQueue
 	overlap           OverlapGuard
 	nowFunc           func() time.Time
 }
@@ -146,6 +148,54 @@ func (r *Runner) SetSubprocessLimiter(fn sdk.SubprocessAcquireFunc) {
 	r.mu.Lock()
 	r.subprocessLimiter = fn
 	r.mu.Unlock()
+}
+
+// SetQuietHours attaches a QuietHoursEvaluator and QuietBatchQueue so non-urgent operational
+// alerts arriving during quiet hours are deferred and flushed as a batched digest afterward.
+func (r *Runner) SetQuietHours(eval *QuietHoursEvaluator, queue *QuietBatchQueue) {
+	if r == nil {
+		return
+	}
+	if eval != nil && queue == nil {
+		queue = NewQuietBatchQueue(0)
+	}
+	r.mu.Lock()
+	r.quietEval = eval
+	r.quietQueue = queue
+	r.mu.Unlock()
+}
+
+// FlushQuietAlerts delivers any due deferred quiet-hours alerts to configured channels and owners.
+func (r *Runner) FlushQuietAlerts(ctx context.Context) (int, error) {
+	if r == nil || len(r.channels) == 0 || len(r.ownerIDs) == 0 {
+		return 0, nil
+	}
+	r.mu.RLock()
+	queue := r.quietQueue
+	r.mu.RUnlock()
+	if queue == nil || queue.Len() == 0 {
+		return 0, nil
+	}
+	return queue.FlushDue(ctx, r.now(), func(sendCtx context.Context, _ string, _ string, digest string, _ []DeferredNotification) error {
+		sent := false
+		var lastErr error
+		for _, ch := range r.channels {
+			for _, owner := range r.ownerIDs {
+				if sendErr := ch.Send(sendCtx, owner, digest, nil); sendErr == nil {
+					sent = true
+				} else {
+					lastErr = sendErr
+				}
+			}
+		}
+		if !sent {
+			if lastErr != nil {
+				return lastErr
+			}
+			return errcode.ErrExecutorFailed.WithMsg("no channel delivered quiet-hours batch digest")
+		}
+		return nil
+	})
 }
 
 func (r *Runner) backgroundJobContext(ctx context.Context) context.Context {
@@ -503,9 +553,26 @@ func (r *Runner) invokeJobTick(ctx context.Context, jobName string) {
 }
 
 func (r *Runner) dispatchAlerts(ctx context.Context, alerts []sdk.AlertNotice) {
-	if len(alerts) == 0 || len(r.channels) == 0 || len(r.ownerIDs) == 0 {
+	if len(r.channels) == 0 || len(r.ownerIDs) == 0 {
 		return
 	}
+	r.mu.RLock()
+	quietEval := r.quietEval
+	quietQueue := r.quietQueue
+	r.mu.RUnlock()
+
+	if quietQueue != nil && quietQueue.Len() > 0 {
+		if _, flushErr := r.FlushQuietAlerts(ctx); flushErr != nil {
+			logger.Warn(ctx, "failed flushing quiet-hours alert batch",
+				zap.String("error", logger.RedactSecrets(flushErr.Error())),
+			)
+		}
+	}
+	if len(alerts) == 0 {
+		return
+	}
+
+	now := r.now()
 	for _, alert := range alerts {
 		key := strings.TrimSpace(alert.Key)
 		if key == "" {
@@ -514,6 +581,21 @@ func (r *Runner) dispatchAlerts(ctx context.Context, alerts []sdk.AlertNotice) {
 		should, err := r.store.ShouldSendAlert(ctx, key, r.alertCooldown)
 		if err != nil || !should {
 			continue
+		}
+		if quietEval != nil && quietQueue != nil {
+			if deferAlert, releaseAt := quietEval.ShouldDefer(now, string(alert.Severity)); deferAlert {
+				quietQueue.Enqueue(DeferredNotification{
+					Key:        key,
+					RiskLevel:  string(alert.Severity),
+					Title:      alert.Title,
+					Body:       alert.Body,
+					ActionHint: alert.ActionHint,
+					QueuedAt:   now,
+					ReleaseAt:  releaseAt,
+				})
+				_ = r.store.MarkAlertSent(ctx, key, alert.Title)
+				continue
+			}
 		}
 		msg := fmt.Sprintf("[%s] %s\n%s", strings.ToUpper(string(alert.Severity)), alert.Title, alert.Body)
 		if alert.ActionHint != "" {

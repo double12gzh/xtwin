@@ -129,6 +129,12 @@ type UsageStore interface {
 	AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error)
 }
 
+// UsageWindowStore is an optional capability implemented by stores supporting
+// arbitrary UTC time-window aggregations over usage_logs (e.g. 24h daily or 7d weekly digests).
+type UsageWindowStore interface {
+	UsageSummaryWindow(ctx context.Context, start, end time.Time) (UsageWindowSummary, error)
+}
+
 // SessionStore persists conversation thread bindings, bounded multi-turn message history,
 // and rolling compaction summaries for stateful CLI/executor sessions.
 type SessionStore interface {
@@ -602,4 +608,5 @@ var (
 	_ PauseLifecycleStore  = (*Store)(nil)
 	_ DeadlineExpiryStore  = (*Store)(nil)
 	_ DeferredBackoffStore = (*Store)(nil)
+	_ UsageWindowStore     = (*Store)(nil)
 )
