@@ -234,23 +234,24 @@
           </summary>
           <div class="healthy-body">
             <div class="kpi-grid">
-              <div class="subcard kpi">
+              <button type="button" class="subcard kpi kpi-action-card" data-kpi-action="agents" aria-pressed="false">
                 <div class="kpi-label" data-i18n="kpi_agents">智能体角色</div>
                 <div class="kpi-value" id="kpi-agents">0</div>
-              </div>
-              <div class="subcard kpi">
+              </button>
+              <button type="button" class="subcard kpi kpi-action-card" data-kpi-action="approvals" aria-pressed="false">
                 <div class="kpi-label" data-i18n="kpi_pending">待处理审批</div>
                 <div class="kpi-value" id="kpi-pending">0</div>
-              </div>
-              <div class="subcard kpi">
+              </button>
+              <button type="button" class="subcard kpi kpi-action-card" data-kpi-action="plugins" aria-pressed="false">
                 <div class="kpi-label" data-i18n="kpi_plugins">插件 / MCP</div>
                 <div class="kpi-value" id="kpi-plugins">0 / 0</div>
-              </div>
-              <div class="subcard kpi">
+              </button>
+              <button type="button" class="subcard kpi kpi-action-card" data-kpi-action="usage" aria-pressed="false">
                 <div class="kpi-label" data-i18n="kpi_budget">本月已用 / 上限</div>
                 <div class="kpi-value" id="kpi-budget">$0.00</div>
-              </div>
+              </button>
             </div>
+            <div id="inbox-kpi-detail" class="kpi-detail hidden"></div>
           </div>
         </details>
 

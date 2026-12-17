@@ -128,6 +128,11 @@ func TestWebConsoleStaticAuthAndAPIEndpoints(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "XTwin Console") {
 		t.Fatalf("expected embedded index.html, got status=%d", rec.Code)
 	}
+	for _, needle := range []string{`data-kpi-action="agents"`, `data-kpi-action="approvals"`, `data-kpi-action="plugins"`, `data-kpi-action="usage"`, `id="inbox-kpi-detail"`} {
+		if !strings.Contains(rec.Body.String(), needle) {
+			t.Fatalf("expected embedded index.html to contain %q", needle)
+		}
+	}
 	if rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("X-Request-Id") == "" {
 		t.Fatalf("missing expected security or request-id headers: %#v", rec.Header())
 	}
@@ -156,7 +161,7 @@ func TestWebConsoleStaticAuthAndAPIEndpoints(t *testing.T) {
 	}
 
 	// 3. Overview & Doctor.
-	if rr := authReq(http.MethodGet, "/api/overview", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"test-web"`) {
+	if rr := authReq(http.MethodGet, "/api/overview", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"test-web"`) || !strings.Contains(rr.Body.String(), `"plugins"`) || !strings.Contains(rr.Body.String(), `"mcp_servers"`) {
 		t.Fatalf("unexpected overview response: %d %s", rr.Code, rr.Body.String())
 	}
 	if rr := authReq(http.MethodGet, "/api/doctor", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"healthy"`) {

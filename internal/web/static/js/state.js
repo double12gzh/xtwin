@@ -13,6 +13,7 @@ export const runtime = {
   realtimeEnabled: false,
   latestOverview: null,
   latestBudgetText: "$0.00",
+  activeKPIDetail: "",
   reconcilingEffectId: "",
   confirmCallback: null,
   isRefreshing: false,

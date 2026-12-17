@@ -35,6 +35,19 @@ type agentView struct {
 	IsDefault   bool   `json:"is_default"`
 }
 
+type pluginOverviewView struct {
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Transport   string `json:"transport"`
+	Version     string `json:"version,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type mcpOverviewView struct {
+	Name      string `json:"name"`
+	Transport string `json:"transport"`
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := s.currentConfig()
@@ -61,12 +74,20 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	channels := make([]string, 0, 3)
 	executors := make([]string, 0, 6)
+	plugins := make([]pluginOverviewView, 0)
 	pluginCount := 0
 	if host != nil {
 		list := host.List()
 		pluginCount = len(list)
 		seenExec := make(map[string]struct{}, len(list))
 		for _, p := range list {
+			plugins = append(plugins, pluginOverviewView{
+				Name:        p.Name,
+				Kind:        string(p.Kind),
+				Transport:   string(p.Transport),
+				Version:     p.Version,
+				Description: p.Description,
+			})
 			if p.Kind == sdk.PluginKindExecutor {
 				if _, ok := seenExec[p.Name]; !ok {
 					seenExec[p.Name] = struct{}{}
@@ -74,11 +95,28 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		sort.Slice(plugins, func(i, j int) bool {
+			if plugins[i].Name != plugins[j].Name {
+				return plugins[i].Name < plugins[j].Name
+			}
+			return plugins[i].Kind < plugins[j].Kind
+		})
 		sort.Strings(executors)
 		for _, ch := range host.Channels() {
 			channels = append(channels, ch.Name())
 		}
 	}
+
+	mcpServers := make([]mcpOverviewView, 0, len(cfg.MCPServers))
+	for _, srv := range cfg.MCPServers {
+		mcpServers = append(mcpServers, mcpOverviewView{
+			Name:      srv.Name,
+			Transport: srv.Transport,
+		})
+	}
+	sort.Slice(mcpServers, func(i, j int) bool {
+		return mcpServers[i].Name < mcpServers[j].Name
+	})
 
 	activeExec := cfg.Executor.Type
 	if strings.TrimSpace(gate.ExecutorType) != "" {
@@ -103,6 +141,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"gate":                         gate,
 		"agents":                       agents,
 		"channels":                     channels,
+		"plugins":                      plugins,
+		"mcp_servers":                  mcpServers,
 		"plugin_count":                 pluginCount,
 		"mcp_count":                    len(cfg.MCPServers),
 		"pending_approvals":            len(pending),

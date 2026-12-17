@@ -333,6 +333,118 @@ async function loadOverview() {
     });
   }
   updateHealthyFold(Number($("inbox-total-pill").textContent || 0));
+  renderOverviewKPIDetail();
+}
+
+function renderOverviewKPIDetail() {
+  const panel = $("inbox-kpi-detail");
+  const mode = runtime.activeKPIDetail || "";
+  document.querySelectorAll(".kpi-action-card[data-kpi-action]").forEach((card) => {
+    const isActive = mode !== "" && card.dataset.kpiAction === mode;
+    card.classList.toggle("active", isActive);
+    card.setAttribute("aria-pressed", isActive ? "true" : "false");
+  });
+  if (!panel) return;
+  clearEl(panel);
+  if (mode !== "agents" && mode !== "plugins") {
+    panel.classList.add("hidden");
+    return;
+  }
+
+  const data = runtime.latestOverview || {};
+  const head = el("div", "kpi-detail-head");
+  const titleKey = mode === "agents" ? "kpi_detail_agents" : "kpi_detail_plugins";
+  head.appendChild(el("div", "kpi-detail-title", t(titleKey)));
+
+  const actions = el("div", "row-gap");
+  if (mode === "plugins") {
+    const manageBtn = el("button", "btn btn-ghost btn-sm", t("kpi_detail_manage_caps"));
+    manageBtn.type = "button";
+    manageBtn.onclick = () => switchTab("capabilities");
+    actions.appendChild(manageBtn);
+  }
+  const closeBtn = el("button", "btn btn-ghost btn-sm", t("btn_close"));
+  closeBtn.type = "button";
+  closeBtn.onclick = () => {
+    runtime.activeKPIDetail = "";
+    renderOverviewKPIDetail();
+  };
+  actions.appendChild(closeBtn);
+  head.appendChild(actions);
+  panel.appendChild(head);
+
+  if (mode === "agents") {
+    const agents = Array.isArray(data.agents) ? data.agents : [];
+    if (agents.length === 0) {
+      panel.appendChild(el("div", "muted small", t("kpi_detail_empty")));
+    } else {
+      const list = el("div", "kpi-detail-list");
+      agents.forEach((a) => {
+        const item = el("div", "kpi-detail-item");
+        const itemHead = el("div", "kpi-detail-item-head");
+        itemHead.appendChild(el("span", "kpi-detail-name", a.name || "-"));
+        const badges = el("div", "row-gap");
+        if (a.is_default) {
+          badges.appendChild(el("span", "pill pill-accent", t("kpi_detail_default_agent")));
+        }
+        if (a.route_prefix) {
+          const chip = el("button", "chip", a.route_prefix);
+          chip.type = "button";
+          chip.onclick = () => {
+            switchTab("chat");
+            const ce = mountChatComposer();
+            if (ce) {
+              ce.setValue(`${a.route_prefix} `);
+              ce.focus();
+            }
+          };
+          badges.appendChild(chip);
+        }
+        itemHead.appendChild(badges);
+        item.appendChild(itemHead);
+        if (a.description) {
+          item.appendChild(el("div", "kpi-detail-desc", a.description));
+        }
+        list.appendChild(item);
+      });
+      panel.appendChild(list);
+    }
+  } else {
+    const plugins = Array.isArray(data.plugins) ? data.plugins : [];
+    const mcps = Array.isArray(data.mcp_servers) ? data.mcp_servers : [];
+    if (plugins.length === 0 && mcps.length === 0) {
+      panel.appendChild(el("div", "muted small", t("kpi_detail_empty")));
+    } else {
+      const list = el("div", "kpi-detail-list");
+      plugins.forEach((p) => {
+        const item = el("div", "kpi-detail-item");
+        const itemHead = el("div", "kpi-detail-item-head");
+        itemHead.appendChild(el("span", "kpi-detail-name", p.name || "-"));
+        const badges = el("div", "row-gap");
+        if (p.kind) badges.appendChild(el("span", "pill", p.kind));
+        if (p.transport) badges.appendChild(el("span", "pill", p.transport));
+        itemHead.appendChild(badges);
+        item.appendChild(itemHead);
+        if (p.description) {
+          item.appendChild(el("div", "kpi-detail-desc", p.description));
+        }
+        list.appendChild(item);
+      });
+      mcps.forEach((m) => {
+        const item = el("div", "kpi-detail-item");
+        const itemHead = el("div", "kpi-detail-item-head");
+        itemHead.appendChild(el("span", "kpi-detail-name", m.name || "-"));
+        const badges = el("div", "row-gap");
+        badges.appendChild(el("span", "pill pill-accent", "mcp"));
+        if (m.transport) badges.appendChild(el("span", "pill", m.transport));
+        itemHead.appendChild(badges);
+        item.appendChild(itemHead);
+        list.appendChild(item);
+      });
+      panel.appendChild(list);
+    }
+  }
+  panel.classList.remove("hidden");
 }
 
 async function refreshAll(manual = false) {
@@ -484,7 +596,26 @@ function initModalsAndChrome() {
     views.capabilities.renderCapabilitiesView();
     if (pwaController) pwaController.renderNotifyButton();
     views.incidents.renderIncidentsBanner();
+    renderOverviewKPIDetail();
   };
+
+  document.querySelectorAll(".kpi-action-card[data-kpi-action]").forEach((card) => {
+    card.onclick = () => {
+      const action = card.dataset.kpiAction || "";
+      if (action === "approvals") {
+        switchTab("approvals");
+        return;
+      }
+      if (action === "usage") {
+        switchTab("usage");
+        return;
+      }
+      if (action === "agents" || action === "plugins") {
+        runtime.activeKPIDetail = runtime.activeKPIDetail === action ? "" : action;
+        renderOverviewKPIDetail();
+      }
+    };
+  });
   $("btn-token").onclick = () => openTokenModal();
   $("token-cancel").onclick = () => closeTokenModal();
   $("token-save").onclick = submitTokenModal;
