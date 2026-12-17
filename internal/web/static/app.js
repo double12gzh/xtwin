@@ -15,6 +15,7 @@ import {
   showToast,
 } from "./js/core.js";
 import { createCapabilitiesView } from "./js/capabilities.js";
+import { createIncidentsBanner } from "./js/incidents.js";
 import { applyI18n, getLang, setLang, t } from "./js/i18n.js";
 import { createPWAController } from "./js/pwa.js";
 import { VALID_TABS, runtime } from "./js/state.js";
@@ -350,6 +351,7 @@ async function refreshAll(manual = false) {
       views.ops.loadUsage(),
       views.inbox.loadAttentionInbox(),
       views.capabilities.loadCapabilities(),
+      views.incidents.loadIncidents(),
     ]);
     const tab = runtime.activeTab;
     if (tab === "tasks") await views.tasks.loadTasksAndScheduled();
@@ -481,6 +483,7 @@ function initModalsAndChrome() {
     views.audit.renderAuditTable();
     views.capabilities.renderCapabilitiesView();
     if (pwaController) pwaController.renderNotifyButton();
+    views.incidents.renderIncidentsBanner();
   };
   $("btn-token").onclick = () => openTokenModal();
   $("token-cancel").onclick = () => closeTokenModal();
@@ -600,12 +603,17 @@ const capabilitiesView = createCapabilitiesView({
   switchTab,
   refreshAll,
 });
+const incidentsBanner = createIncidentsBanner({
+  switchTab,
+  refreshAll,
+});
 
 views = {
   inbox: inboxView,
   approvals: approvalsView,
   tasks: tasksView,
   capabilities: capabilitiesView,
+  incidents: incidentsBanner,
   knowledge: knowledgeView,
   reliability: reliabilityView,
   audit: auditView,

@@ -18,7 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -59,6 +59,7 @@ type Channel struct {
 	ownerSet          map[string]struct{}
 	limiterMu         sync.RWMutex
 	subprocessLimiter sdk.SubprocessAcquireFunc
+	stream            channelStreamState
 }
 
 // NewChannel creates a Feishu Channel bound to cfg.
@@ -249,9 +250,13 @@ func (c *Channel) consumeLoop(ctx context.Context, eventKey, identity string, on
 		if ctx.Err() != nil {
 			return
 		}
-		sawReady := c.runConsumerOnce(ctx, eventKey, identity, onEvent)
+		sawReady, rotated := c.runConsumerSession(ctx, eventKey, identity, onEvent)
 		if ctx.Err() != nil {
 			return
+		}
+		if rotated {
+			attempt = 0
+			continue
 		}
 		delay := 3 * time.Second
 		if sawReady {
@@ -278,41 +283,53 @@ func (c *Channel) consumeLoop(ctx context.Context, eventKey, identity string, on
 	}
 }
 
-func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string, onEvent func(context.Context, sdk.Event)) bool {
+func (c *Channel) runConsumerSession(ctx context.Context, eventKey, identity string, onEvent func(context.Context, sdk.Event)) (ready, rotated bool) {
 	cmd := exec.Command(c.bin, "event", "consume", eventKey, "--as", identity) // #nosec G204 -- configured lark-cli binary
 	cmd.Env = larkEnv()
 	// Keep stdin open so lark-cli does not interpret EOF as a shutdown signal.
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return false
+		return false, false
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdinPipe.Close()
-		return false
+		return false, false
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdinPipe.Close()
-		return false
+		return false, false
 	}
+	startedAt := time.Now().UTC()
 	if err := cmd.Start(); err != nil {
 		_ = stdinPipe.Close()
+		c.recordStreamExit(false, false, err, time.Now().UTC())
 		logger.Warn(ctx, "failed starting feishu event consumer", zap.String("event_key", eventKey), zap.Error(err))
-		return false
+		return false, false
 	}
+	childPID := 0
+	if cmd.Process != nil {
+		childPID = cmd.Process.Pid
+		c.registerActiveChild(eventKey, childPID)
+	}
+	defer c.unregisterActiveChild(eventKey, childPID)
+
+	var (
+		lastActivityNano atomic.Int64
+		wasRotated       atomic.Bool
+	)
+	lastActivityNano.Store(startedAt.UnixNano())
 
 	doneCh := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = stdinPipe.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
+			c.terminateOwnedChild(ctx, eventKey, cmd, childPID, stdinPipe, doneCh)
 		case <-doneCh:
 		}
 	}()
+	c.startLeaseMonitor(ctx, eventKey, cmd, childPID, startedAt, &lastActivityNano, stdinPipe, doneCh, &wasRotated)
 
 	var (
 		sawReady bool
@@ -328,10 +345,15 @@ func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string
 			if line == "" {
 				continue
 			}
+			now := time.Now().UTC()
 			if strings.Contains(line, "ready event_key=") || strings.Contains(line, `"type":"ready"`) {
+				lastActivityNano.Store(now.UnixNano())
+				c.recordStreamReady(eventKey, now)
 				readyMu.Lock()
 				sawReady = true
 				readyMu.Unlock()
+			} else {
+				c.recordStreamStderr(line, now)
 			}
 			logger.Info(ctx, "feishu event consumer status",
 				zap.String("event_key", eventKey),
@@ -347,12 +369,16 @@ func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string
 		if line == "" {
 			continue
 		}
+		now := time.Now().UTC()
+		lastActivityNano.Store(now.UnixNano())
 		if strings.Contains(line, `"type":"ready"`) {
+			c.recordStreamReady(eventKey, now)
 			readyMu.Lock()
 			sawReady = true
 			readyMu.Unlock()
 			continue
 		}
+		c.recordStreamActivity(now)
 		if ev, ok := ParseInboundEventWithBotAndOwners(eventKey, line, c.cfg.BotOpenID, c.ownerIDSet()); ok && onEvent != nil {
 			evCtx, _ := logger.EnsureRequestID(ctx, "feishu")
 			ev.RequestID = logger.RequestIDFromContext(evCtx)
@@ -360,13 +386,18 @@ func (c *Channel) runConsumerOnce(ctx context.Context, eventKey, identity string
 		}
 	}
 	<-errDone
-	_ = cmd.Wait()
+	waitErr := cmd.Wait()
 	close(doneCh)
 	_ = stdinPipe.Close()
 
 	readyMu.Lock()
-	defer readyMu.Unlock()
-	return sawReady
+	ready = sawReady
+	readyMu.Unlock()
+	rotated = wasRotated.Load()
+	if ctx.Err() == nil {
+		c.recordStreamExit(ready, rotated, waitErr, time.Now().UTC())
+	}
+	return ready, rotated
 }
 
 // Health inspects native lark-cli binary presence and Feishu auth/bus readiness.
@@ -384,19 +415,37 @@ func (c *Channel) Health(ctx context.Context) sdk.HealthReport {
 	}
 	authRes, err := c.runJSON(ctx, []string{"auth", "status", "--json"}, "")
 	if err != nil {
+		state := sdk.HealthWarning
+		if IsAuthExpiredError(err.Error()) {
+			state = sdk.HealthDanger
+		}
+		c.recordAuthCheckResult(state, err.Error(), time.Now().UTC())
 		return sdk.HealthReport{
 			Name:       c.Name(),
 			Kind:       string(sdk.PluginKindChannel),
-			State:      sdk.HealthWarning,
+			State:      state,
 			Detail:     logger.RedactSecrets(err.Error()),
-			ActionHint: "run 'lark-cli auth login --recommend' to refresh Feishu authorization",
+			ActionHint: feishuAuthRefreshHint,
 		}
 	}
 	mode := "wrapper"
 	if c.isNative {
 		mode = "native-go"
 	}
-	state, oauthDetail, hint := EvaluateOAuthHealth(authRes, c.cfg.WarnHours, time.Now().UTC())
+	now := time.Now().UTC()
+	state, oauthDetail, hint := EvaluateOAuthHealth(authRes, c.cfg.WarnHours, now)
+	c.recordAuthCheckResult(state, oauthDetail, now)
+	if state == sdk.HealthHealthy {
+		if snap := c.HealthSnapshot(); snap.AuthExpired {
+			return sdk.HealthReport{
+				Name:       c.Name(),
+				Kind:       string(sdk.PluginKindChannel),
+				State:      sdk.HealthDanger,
+				Detail:     snap.LastError,
+				ActionHint: snap.ActionHint,
+			}
+		}
+	}
 	return sdk.HealthReport{
 		Name:       c.Name(),
 		Kind:       string(sdk.PluginKindChannel),

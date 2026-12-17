@@ -69,6 +69,8 @@ const (
 	routeV1RuntimeReload    = "/api/v1/runtime/reload"
 	routeV1HostWorkspaces   = "/api/v1/host/workspaces"
 	routeV1Capabilities     = "/api/v1/capabilities"
+	routeV1Incidents        = "/api/v1/incidents"
+	routeV1IncidentActions  = "/api/v1/incidents/actions"
 	jsonKeyVaultID          = "vault_id"
 	queryParamVault         = "vault"
 
@@ -416,6 +418,8 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("GET "+routeV1Capabilities, s.handleCapabilitiesList)
 	apiMux.HandleFunc("POST /api/v1/capabilities/{id}/test", s.handleCapabilityTest)
 	apiMux.HandleFunc("POST /api/v1/capabilities/{id}/apply", s.handleCapabilityApply)
+	apiMux.HandleFunc("GET "+routeV1Incidents, s.handleIncidentsList)
+	apiMux.HandleFunc("POST "+routeV1IncidentActions, s.handleIncidentAction)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 
