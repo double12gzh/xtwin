@@ -591,3 +591,66 @@ func TestCapabilitiesConcurrentAccessRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCapabilitiesEmbeddedStaticAssetsAndTabRouting(t *testing.T) {
+	srv, _, _, _ := setupCapabilitiesTestServer(t, config.GateAllManual)
+	h := srv.Handler()
+
+	if got := sanitizeConsoleTab("capabilities"); got != "capabilities" {
+		t.Fatalf("expected sanitizeConsoleTab(capabilities)=capabilities, got %q", got)
+	}
+
+	checks := []struct {
+		path     string
+		contains []string
+	}{
+		{
+			path: "/",
+			contains: []string{
+				`data-tab="capabilities"`,
+				`id="tab-capabilities"`,
+				`id="cap-drawer-backdrop"`,
+				`id="onboarding-card"`,
+				`id="banner-cap-reload"`,
+			},
+		},
+		{
+			path: "/js/capabilities.js",
+			contains: []string{
+				"createCapabilitiesView",
+				"/api/v1/capabilities",
+				"/api/v1/runtime/reload",
+				"xtwin_onboarding_dismissed",
+			},
+		},
+		{
+			path: "/css/capabilities.css",
+			contains: []string{
+				".cap-drawer",
+				".onboarding-card",
+				".cap-grid",
+			},
+		},
+		{
+			path: "/js/i18n.js",
+			contains: []string{
+				`nav_capabilities: "能力中心"`,
+				`nav_capabilities: "Capabilities"`,
+			},
+		},
+	}
+
+	for _, tc := range checks {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+tc.path, http.NoBody))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d, want 200", tc.path, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, needle := range tc.contains {
+			if !strings.Contains(body, needle) {
+				t.Errorf("GET %s missing expected token %q", tc.path, needle)
+			}
+		}
+	}
+}

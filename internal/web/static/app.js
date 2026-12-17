@@ -14,6 +14,7 @@ import {
   showError,
   showToast,
 } from "./js/core.js";
+import { createCapabilitiesView } from "./js/capabilities.js";
 import { applyI18n, getLang, setLang, t } from "./js/i18n.js";
 import { VALID_TABS, runtime } from "./js/state.js";
 import { XTwinUI } from "./js/ui-editor.js";
@@ -339,7 +340,13 @@ async function refreshAll(manual = false) {
   }
   showError("");
   try {
-    await Promise.all([loadOverview(), loadHostWorkspaces(), views.ops.loadUsage(), views.inbox.loadAttentionInbox()]);
+    await Promise.all([
+      loadOverview(),
+      loadHostWorkspaces(),
+      views.ops.loadUsage(),
+      views.inbox.loadAttentionInbox(),
+      views.capabilities.loadCapabilities(),
+    ]);
     const tab = runtime.activeTab;
     if (tab === "tasks") await views.tasks.loadTasksAndScheduled();
     if (tab === "approvals") await views.approvals.loadApprovals();
@@ -377,6 +384,7 @@ function switchTab(tab, updateHash = true) {
   if (tab === "inbox") views.inbox.loadAttentionInbox().catch((e) => showError(e.message));
   if (tab === "chat") mountChatComposer();
   if (tab === "tasks") views.tasks.loadTasksAndScheduled().catch((e) => showError(e.message));
+  if (tab === "capabilities") views.capabilities.loadCapabilities().catch((e) => showError(e.message));
   if (tab === "approvals") views.approvals.loadApprovals().catch((e) => showError(e.message));
   if (tab === "why") views.audit.loadAudit().catch((e) => showError(e.message));
   if (tab === "reliability") views.reliability.loadReliability().catch((e) => showError(e.message));
@@ -402,6 +410,7 @@ function initModalsAndChrome() {
       else if (!$("confirm-modal").classList.contains("hidden")) closeConfirmModal();
       else if (!$("reconcile-modal").classList.contains("hidden")) closeReconcileModal();
       else if (!$("token-modal").classList.contains("hidden")) closeTokenModal();
+      else if ($("cap-drawer-backdrop") && !$("cap-drawer-backdrop").classList.contains("hidden")) views.capabilities.closeDrawer();
     }
   });
   ["detail-modal", "confirm-modal", "reconcile-modal", "token-modal"].forEach((id) => {
@@ -466,6 +475,7 @@ function initModalsAndChrome() {
     views.knowledge.renderKBDraftsTable();
     views.ops.renderDoctorAndJobs();
     views.audit.renderAuditTable();
+    views.capabilities.renderCapabilitiesView();
   };
   $("btn-token").onclick = () => openTokenModal();
   $("token-cancel").onclick = () => closeTokenModal();
@@ -581,11 +591,16 @@ const tasksView = createTasksView({
   inspectWhy: auditView.inspectWhy,
   loadAttentionInbox: inboxView.loadAttentionInbox,
 });
+const capabilitiesView = createCapabilitiesView({
+  switchTab,
+  refreshAll,
+});
 
 views = {
   inbox: inboxView,
   approvals: approvalsView,
   tasks: tasksView,
+  capabilities: capabilitiesView,
   knowledge: knowledgeView,
   reliability: reliabilityView,
   audit: auditView,

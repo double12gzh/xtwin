@@ -1,5 +1,5 @@
 export const VALID_TABS = new Set([
-  "inbox", "approvals", "chat", "tasks", "knowledge", "route",
+  "inbox", "approvals", "chat", "tasks", "capabilities", "knowledge", "route",
   "usage", "reliability", "why", "doctor", "security", "audit",
 ]);
 
@@ -30,6 +30,17 @@ export const state = {
   audit: { items: [], total: 0, page: 1, pageSize: DEFAULT_PAGE_SIZE },
   doctor: null,
   jobs: [],
+  capabilities: {
+    report: null,
+    stateFilter: "all",
+    query: "",
+    selectedId: "",
+    reloadRequired: false,
+    restartRequired: false,
+    reloadSupported: false,
+    lastAppliedFiles: [],
+    onboardingChecked: false,
+  },
 };
 
 // Preserved user edits across SSE background refreshes.

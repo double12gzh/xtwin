@@ -114,7 +114,10 @@ export async function api(path, opts = {}) {
     throw new Error(data.error || "Unauthorized (set XTWIN_WEB_TOKEN)");
   }
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    const err = new Error(data.error || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }

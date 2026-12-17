@@ -53,6 +53,10 @@
           <span class="nav-dot"></span>
           <span data-i18n="nav_tasks">任务与定时</span>
         </button>
+        <button class="nav-item" data-tab="capabilities">
+          <span class="nav-dot"></span>
+          <span data-i18n="nav_capabilities">能力中心</span>
+        </button>
 
         <div class="nav-group-label" data-i18n="nav_group_knowledge">知识与策略</div>
         <button class="nav-item" data-tab="knowledge">
@@ -137,6 +141,48 @@
 
       <div class="main-body">
       <div id="banner-error" class="banner banner-danger hidden"></div>
+      <div id="banner-cap-reload" class="banner banner-info hidden"></div>
+
+      <!-- First-Run 4-Step Onboarding Guide (shown when needs_onboarding=true and not dismissed) -->
+      <section id="onboarding-card" class="onboarding-card hidden">
+        <div class="card-header">
+          <div class="row-gap">
+            <span class="pill pill-accent" data-i18n="cap_onboarding_badge">首次配置引导</span>
+            <span class="card-title" data-i18n="cap_onboarding_title">欢迎使用 XTwin — 4 步完成个人 / 团队 AI 分身配置</span>
+          </div>
+          <div class="row-gap">
+            <button type="button" class="btn btn-primary btn-xs" id="onboarding-open-caps" data-i18n="cap_onboarding_open_caps">打开能力中心</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="onboarding-skip" data-i18n="cap_onboarding_skip">跳过引导</button>
+          </div>
+        </div>
+        <div class="muted small" data-i18n="cap_onboarding_desc">当前工作区仍使用默认 echo 回显模式。按以下步骤启用真实大模型、通信渠道与知识库，随时可跳过。</div>
+        <div class="onboarding-steps">
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">STEP 01</div>
+            <div class="onboarding-step-title" data-i18n="cap_ob_step1_title">1. 选择执行器 (Executor)</div>
+            <div class="onboarding-step-desc" data-i18n="cap_ob_step1_desc">配置 OpenAI 兼容大模型（支持本地 Ollama）或接入 Claude/Codex/Pi 编程智能体。</div>
+            <div><button type="button" class="btn btn-secondary btn-xs" id="onboarding-step-1-btn" data-i18n="cap_ob_step1_cta">配置 OpenAI LLM</button></div>
+          </div>
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">STEP 02</div>
+            <div class="onboarding-step-title" data-i18n="cap_ob_step2_title">2. 绑定通信渠道 (Channel)</div>
+            <div class="onboarding-step-desc" data-i18n="cap_ob_step2_desc">连接 Telegram、飞书或钉钉，在群聊或私聊中实时对话与审批敏感操作。</div>
+            <div><button type="button" class="btn btn-secondary btn-xs" id="onboarding-step-2-btn" data-i18n="cap_ob_step2_cta">浏览通信渠道</button></div>
+          </div>
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">STEP 03</div>
+            <div class="onboarding-step-title" data-i18n="cap_ob_step3_title">3. 可选：知识库 / Git Forge</div>
+            <div class="onboarding-step-desc" data-i18n="cap_ob_step3_desc">挂载本地 Obsidian / Markdown 知识库或 GitHub/GitLab 仓库代码审查能力。</div>
+            <div><button type="button" class="btn btn-secondary btn-xs" id="onboarding-step-3-btn" data-i18n="cap_ob_step3_cta">配置知识库</button></div>
+          </div>
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">STEP 04</div>
+            <div class="onboarding-step-title" data-i18n="cap_ob_step4_title">4. 体检并开始对话</div>
+            <div class="onboarding-step-desc" data-i18n="cap_ob_step4_desc">运行系统健康体检确认凭据与通道就绪，立即向你的 AI 分身发出第一条指令。</div>
+            <div><button type="button" class="btn btn-secondary btn-xs" id="onboarding-step-4-btn" data-i18n="cap_ob_step4_cta">前往体检 / 对话</button></div>
+          </div>
+        </div>
+      </section>
 
       <!-- Tab: Attention / Action Inbox (Master-Detail Split) -->
       <section class="panel panel-fill active" id="tab-inbox">
@@ -700,6 +746,47 @@
         </div>
       </section>
 
+      <!-- Tab: Capability Center (5-Group 4-State Matrix) -->
+      <section class="panel" id="tab-capabilities">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title" data-i18n="cap_title">能力中心 (Capability Matrix)</div>
+              <div class="muted small" data-i18n="cap_subtitle">统一管理执行器、通信渠道、知识库、集成扩展与安全治理；配置仅写入 config.local.yaml，凭据安全存入 .env。</div>
+            </div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-ghost btn-sm hidden" id="cap-reopen-onboarding" data-i18n="cap_onboarding_reopen">重新打开引导</button>
+            </div>
+          </div>
+
+          <div class="cap-summary-grid">
+            <div class="subcard kpi">
+              <div class="kpi-label" data-i18n="cap_kpi_enabled">已启用</div>
+              <div class="kpi-value" id="cap-kpi-enabled">0</div>
+            </div>
+            <div class="subcard kpi">
+              <div class="kpi-label" data-i18n="cap_kpi_ready">就绪可启</div>
+              <div class="kpi-value" id="cap-kpi-ready">0</div>
+            </div>
+            <div class="subcard kpi">
+              <div class="kpi-label" data-i18n="cap_kpi_missing">缺前置条件</div>
+              <div class="kpi-value" id="cap-kpi-missing">0</div>
+            </div>
+            <div class="subcard kpi">
+              <div class="kpi-label" data-i18n="cap_kpi_dismissed">已忽略</div>
+              <div class="kpi-value" id="cap-kpi-dismissed">0</div>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <input type="search" id="cap-search" class="input input-sm search-input" data-i18n-placeholder="cap_search_ph" placeholder="搜索能力名称 / ID / 简介..." />
+            <div id="cap-state-filters" class="chip-row"></div>
+          </div>
+        </div>
+
+        <div id="cap-groups-container" class="stack"></div>
+      </section>
+
       <!-- Tab: Audit Trail (Server-side Pagination & Filter) -->
       <section class="panel" id="tab-audit">
         <div class="card">
@@ -813,6 +900,24 @@
         <button type="button" class="btn btn-primary" id="token-save" data-i18n="btn_save">保存并刷新</button>
       </div>
     </div>
+  </div>
+
+  <!-- Capability Slide-Over Configuration Drawer -->
+  <div class="drawer-backdrop hidden" id="cap-drawer-backdrop">
+    <aside class="cap-drawer" role="dialog" aria-modal="true" aria-labelledby="cap-drawer-title">
+      <div class="cap-drawer-head">
+        <div>
+          <h3 id="cap-drawer-title"></h3>
+          <div class="muted mono small" id="cap-drawer-id"></div>
+        </div>
+        <div class="row-gap">
+          <span class="pill" id="cap-drawer-state"></span>
+          <button type="button" class="btn btn-ghost btn-xs" id="cap-drawer-close" data-i18n="btn_close">关闭</button>
+        </div>
+      </div>
+      <div class="cap-drawer-body" id="cap-drawer-body"></div>
+      <div class="cap-drawer-footer" id="cap-drawer-footer"></div>
+    </aside>
   </div>
 
   <!-- Detail Inspection Modal -->

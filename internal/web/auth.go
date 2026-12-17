@@ -16,18 +16,19 @@ import (
 )
 
 var validConsoleTabs = map[string]bool{
-	"inbox":       true,
-	"approvals":   true,
-	"chat":        true,
-	"tasks":       true,
-	"knowledge":   true,
-	"route":       true,
-	"usage":       true,
-	"reliability": true,
-	"why":         true,
-	"doctor":      true,
-	"security":    true,
-	"audit":       true,
+	"inbox":        true,
+	"approvals":    true,
+	"chat":         true,
+	"tasks":        true,
+	"capabilities": true,
+	"knowledge":    true,
+	"route":        true,
+	"usage":        true,
+	"reliability":  true,
+	"why":          true,
+	"doctor":       true,
+	"security":     true,
+	"audit":        true,
 }
 
 func sanitizeConsoleTab(raw string) string {
