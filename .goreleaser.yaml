@@ -80,3 +80,22 @@ release:
   draft: false
   prerelease: auto
   name_template: "XTwin {{ .Tag }}"
+
+homebrew_casks:
+  - name: xtwin
+    ids:
+      - default
+    binaries:
+      - xtwin
+    repository:
+      owner: double12gzh
+      name: homebrew-tap
+      token: '{{ envOrDefault "HOMEBREW_TAP_GITHUB_TOKEN" "" }}'
+    directory: Casks
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    commit_msg_template: "chore(homebrew): update {{ .ProjectName }} to {{ .Tag }}"
+    homepage: "https://github.com/double12gzh/xtwin"
+    description: "Lightweight pure-Go AI Twin and Digital Workforce Hub"
+    skip_upload: '{{ if envOrDefault "HOMEBREW_TAP_GITHUB_TOKEN" "" }}auto{{ else }}true{{ end }}'

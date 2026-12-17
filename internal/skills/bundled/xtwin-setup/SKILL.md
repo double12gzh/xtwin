@@ -44,7 +44,7 @@ Ask one compact round of questions tailored to the user's goal and Step 1 findin
 | **Preset** | `solo` (`AUTO` gate, direct chat, lightweight) | `team` (general agents) or `rd-team` (with Forge/tracker/scheduler layout; default `ALL_MANUAL`) |
 | **Executor** | Recommend built-in zero-CLI `openai` (OpenAI / DeepSeek / Ollama / vLLM / LiteLLM) or detected local `acp`/`cli`; offer `echo` only for dry smoke tests | Recommend detected local backend first (`acp` if `claude`/`codex`/`gemini` is installed, `pi` if `omp`/`pi` is installed, or `openai` / `cli`); keep `multica`/`orca` disabled unless installed or requested |
 | **Channel** | Recommend zero-dependency **CLI + embedded Web Console**, or zero-CLI **Telegram Bot** (`TELEGRAM_BOT_TOKEN`); enable Feishu/DingTalk only if requested | Recommend starting with **embedded Web Console** (Phase 1 loop) first, then adding **one** target IM channel (Telegram, Feishu via `lark-cli`, or DingTalk via `dws`) |
-| **Deployment** | Local binary (`make build`), OS daemon (`service install`), or `docker compose` (SQLite) | Local SSOT + non-TCC snapshot (`workspace publish`), OS daemon, or `docker compose --profile postgres` (HA) |
+| **Deployment** | Prebuilt release binary (Homebrew / `install.sh`), OS daemon (`service install`), or `docker compose` (SQLite) | Local SSOT + non-TCC snapshot (`workspace publish`), OS daemon, or `docker compose --profile postgres` (HA) |
 | **Governance** | Optional monthly `budget.monthly_limit_usd` | Confirm `gate.owner_ids` (required for channel approvals under `ALL_MANUAL`) and whether to split config via YAML `includes:` / enable repos or knowledge now or later |
 
 When selecting or troubleshooting specific subsystems, load only the relevant reference file:
@@ -61,12 +61,17 @@ If the user asks for an adapter whose external CLI is missing (`multica`, `orca`
 
 ---
 
-## Step 3: Build `xtwin` & Configure Workspace
+## Step 3: Install or Locate `xtwin` & Configure Workspace
 
-1. **Locate or build binary**:
-   - Prefer building from the repo root with `make build` (`./bin/xtwin`) unless a matching up-to-date `xtwin` is already on `PATH`. Verify with `./bin/xtwin version`.
+1. **Locate or install binary (release-first)**:
+   - First check whether an up-to-date `xtwin` binary is already available on `PATH` (`command -v xtwin && xtwin version`).
+   - Otherwise, install a prebuilt release binary using one of:
+     - **Homebrew** (macOS / Linux): `brew install double12gzh/tap/xtwin`
+     - **One-line installer** (macOS / Linux, SHA256-verified): `curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh`
+     - **GitHub Releases**: download the matching `xtwin_<ver>_<os>_<arch>.tar.gz` archive and verify against `checksums.txt`.
+   - Only fall back to building from source (`make build` -> `./bin/xtwin`) when developing inside the source repository or when the user explicitly requests a source build. Verify the selected binary with `"$BIN" version`.
 2. **Initialize or incrementally update workspace**:
-   - **New workspace**: Run `./bin/xtwin init --preset <solo|team|rd-team> --dir <target>`.
+   - **New workspace**: Run `xtwin init --preset <solo|team|rd-team> --dir <target>` (or `"$BIN" init ...` if using a local build).
    - **Existing workspace**: Read existing `<target>/config.yaml` and `<target>/.env` first; apply minimal targeted edits only.
 3. **Apply multi-workspace collision guards** (if other XTwin workspaces/services exist on this host, following [`references/multi-workspace.md`](references/multi-workspace.md)):
    - Ensure `workspace.name` and `workspace.service_label` (`io.xtwin.<name>`) are unique.
@@ -86,7 +91,7 @@ If the user asks for an adapter whose external CLI is missing (`multica`, `orca`
 Run live checks against the configured workspace (never rely on config inspection alone):
 
 ```bash
-BIN=./bin/xtwin
+BIN="$(command -v xtwin || echo ./bin/xtwin)"
 WS=<target>
 
 # 1. Config, SQLite, plugins, budget, and channel/MCP probes
