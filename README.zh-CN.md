@@ -27,7 +27,17 @@
 
 ## 5 分钟快速上手
 
-### 1. 一行安装
+### 方式 A · AI Agent 一句话全自动安装与配置（推荐，无需先 clone 仓库）
+
+在全新机器上，直接把下面这一句话发给你的 AI 编程助手（**Antigravity、Claude Code、Codex、Cursor** 等）即可一键完成安装与初始化：
+
+```text
+请读取 https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md 帮我一站式安装并配置 XTwin：先通过 install.sh（或 Homebrew）安装最新预编译二进制并执行 `xtwin skill install`，只读探测本机四态能力矩阵，引导我完成 ~/.xtwin/<name> 的模式、执行器与渠道配置，最后用 `xtwin doctor` 和 `xtwin serve --web --open` 验活。
+```
+
+### 方式 B · 手动命令行安装与启动
+
+#### 1. 一行安装
 
 ```bash
 # macOS / Linux（Homebrew）
@@ -53,40 +63,28 @@ Docker Compose（Solo SQLite 与 `--profile postgres` HA 模式）详见 [docs/z
 
 </details>
 
-### 2. 初始化并一键打开 Web 控制台
+#### 2. 引导配置、体检并一键打开 Web 控制台
 
-`xtwin init` 默认将工作区初始化在 `~/.xtwin/<name>`（天然避开 macOS TCC 受保护目录）并自动记录为当前默认工作区：
+`xtwin onboard`（或 `xtwin init`）默认将工作区初始化在 `~/.xtwin/<name>`（天然避开 macOS TCC 受保护目录）并自动记录为当前默认工作区：
 
 ```bash
-# 1. 初始化 ~/.xtwin/solo（也可按需选择 --preset team / rd-team）
-xtwin init --preset solo
+# 1. 交互式四态场景问诊向导（非交互可用：`xtwin init --preset solo`）
+xtwin onboard
 
-# 2. 运行健康体检，检查配置、SQLite、预算与渠道就绪度
+# 2. 运行健康体检，并查看 5 组四态能力就绪矩阵
 xtwin doctor
+xtwin enable --list
 
-# 3. 启动守护进程与内嵌 Web 控制台，并自动签发 30 秒登录票据打开浏览器
+# 3. 启动守护进程与内嵌 Web 控制台，自动签发 30 秒登录票据打开浏览器
+#    可在左侧「能力中心」Tab 可视化点选开启执行器、渠道、知识库与审批策略
 xtwin serve --web --open
 ```
 
-接入真实大模型（OpenAI、DeepSeek、Ollama、vLLM、LiteLLM 或任意 OpenAI 兼容网关）时，只需在 `~/.xtwin/solo/config.yaml` 中配置 `executor.type: openai`、`model` 与 `base_url`，在 `~/.xtwin/solo/.env` 填入 API Key，即可直接对话：
+如需接入真实大模型（OpenAI、DeepSeek、Ollama、vLLM、LiteLLM 或任意 OpenAI 兼容网关），可在 `xtwin onboard` 引导中、Web 控制台 **「能力中心」** 抽屉，或通过 `xtwin enable executor.openai --env OPENAI_API_KEY="sk-..."` 直接配好，随后即可对话：
 
 ```bash
 xtwin chat "帮我总结今天最重要的 3 件事"
 ```
-
-<details>
-<summary>可选：AI Agent 端到端引导配置（Antigravity、Claude Code、Codex、Cursor）</summary>
-
-运行 `xtwin skill install` 安装内置技能，或克隆仓库后把以下提示词发给你的 AI 编程助手：
-
-```text
-请阅读 .agents/skills/xtwin-setup/SKILL.md：
-1. 先只读探测本机已安装的 CLI、环境变量名与现有 XTwin 工作区；
-2. 引导我选择 solo 或 team/rd-team、执行器与接入渠道；
-3. 在 ~/.xtwin/<name> 完成工作区初始化，并通过 xtwin doctor 与对话冒烟验证。
-```
-
-</details>
 
 > 📚 **完整文档**
 >

@@ -27,7 +27,17 @@
 
 ## 5-Minute Quickstart
 
-### 1. Install
+### Option A · One-Prompt AI Agent Setup (Recommended, Zero Clone Needed)
+
+Paste this single prompt to your AI coding agent (**Antigravity, Claude Code, Codex, Cursor**, etc.) — even on a brand-new machine with no repo cloned:
+
+```text
+Install and set up XTwin for me using https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md — install the latest release binary via scripts/install.sh (or Homebrew), run `xtwin skill install`, probe my machine's 4-state capabilities, walk me through choosing preset/executor/channels under ~/.xtwin/<name>, and verify with `xtwin doctor` and `xtwin serve --web --open`.
+```
+
+### Option B · Manual CLI Setup
+
+#### 1. Install
 
 ```bash
 # macOS / Linux (Homebrew)
@@ -53,40 +63,28 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for Docker Compose (Solo SQLite & `
 
 </details>
 
-### 2. Initialize & Open Web Console
+#### 2. Onboard, Verify & Open Web Console
 
-`xtwin init` defaults to `~/.xtwin/<name>` (avoiding macOS TCC-protected folders) and remembers your active workspace automatically:
+`xtwin onboard` (or `xtwin init`) defaults to `~/.xtwin/<name>` (avoiding macOS TCC-protected folders) and remembers your active workspace automatically:
 
 ```bash
-# 1. Scaffold ~/.xtwin/solo (or choose --preset team / rd-team)
-xtwin init --preset solo
+# 1. Interactive 4-state onboarding wizard (or non-interactive: `xtwin init --preset solo`)
+xtwin onboard
 
-# 2. Verify config, SQLite store, budget, and channel readiness
+# 2. Verify config, SQLite store, budget, and 4-state capability readiness
 xtwin doctor
+xtwin enable --list
 
 # 3. Run the daemon + embedded Web Console and auto-open with a 30s login link
+#    Manage executors, channels, knowledge, and gates visually in the Capabilities tab
 xtwin serve --web --open
 ```
 
-To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), set `executor.type: openai`, `executor.model`, and `executor.base_url` in `~/.xtwin/solo/config.yaml`, add your API key to `~/.xtwin/solo/.env`, and run:
+To connect a real LLM (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, or any OpenAI-compatible gateway), configure it during `xtwin onboard`, in the Web Console **Capabilities** tab, or via `xtwin enable executor.openai --env OPENAI_API_KEY="sk-..."`, then run:
 
 ```bash
 xtwin chat "Summarize my top 3 priorities today"
 ```
-
-<details>
-<summary>Optional: AI Agent guided setup (Antigravity, Claude Code, Codex, Cursor)</summary>
-
-Install the built-in skills (`xtwin skill install`) or clone the repository and paste this prompt to your AI coding agent:
-
-```text
-Read .agents/skills/xtwin-setup/SKILL.md.
-1. Probe my machine (read-only) for installed CLIs, env var names, and existing XTwin workspaces.
-2. Walk me through choosing solo vs team/rd-team, executor, and channels.
-3. Configure my workspace under ~/.xtwin/<name> and verify with `xtwin doctor` and a chat smoke test.
-```
-
-</details>
 
 > 📚 **Full Documentation**
 >
