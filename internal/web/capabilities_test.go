@@ -634,6 +634,7 @@ func TestCapabilitiesEmbeddedStaticAssetsAndTabRouting(t *testing.T) {
 				".onboarding-card",
 				".cap-grid",
 				".cap-kpi-card",
+				".cap-card-meta .pill",
 			},
 		},
 		{

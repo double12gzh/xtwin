@@ -89,6 +89,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  overflow: hidden;
   cursor: pointer;
   transition: border-color 0.16s, background 0.16s, transform 0.12s;
 }
@@ -118,6 +120,10 @@
   gap: 8px;
 }
 
+.cap-card-head > div:first-child {
+  min-width: 0;
+}
+
 .cap-card-title {
   font-weight: 650;
   font-size: 14px;
@@ -144,6 +150,18 @@
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+  min-width: 0;
+}
+
+.cap-card-meta .pill,
+.cap-drawer .pill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  flex-shrink: 1;
+  border-radius: 10px;
+  line-height: 1.4;
+  padding: 3px 9px;
 }
 
 .cap-card-actions {
