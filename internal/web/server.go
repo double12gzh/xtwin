@@ -24,6 +24,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/double12gzh/xtwin/internal/capabilities"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/discovery"
 	"github.com/double12gzh/xtwin/internal/kernel"
@@ -67,6 +68,7 @@ const (
 	routeV1RuntimeDrain     = "/api/v1/runtime/drain"
 	routeV1RuntimeReload    = "/api/v1/runtime/reload"
 	routeV1HostWorkspaces   = "/api/v1/host/workspaces"
+	routeV1Capabilities     = "/api/v1/capabilities"
 	jsonKeyVaultID          = "vault_id"
 	queryParamVault         = "vault"
 
@@ -167,6 +169,9 @@ type Server struct {
 	httpLatencies    [httpLatencyRingSize]float64
 	httpLatencyIdx   int
 	httpLatencyCount int
+	capWriteMu       sync.Mutex
+	capProbeOpts     capabilities.ProbeOptions
+	capHTTPClient    *http.Client
 }
 
 // New constructs a validated Web Console Server.
@@ -408,6 +413,9 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("POST "+routeV1RuntimeDrain, s.handleRuntimeDrainPost)
 	apiMux.HandleFunc("POST "+routeV1RuntimeReload, s.handleRuntimeReloadPost)
 	apiMux.HandleFunc("GET "+routeV1HostWorkspaces, s.handleHostWorkspaces)
+	apiMux.HandleFunc("GET "+routeV1Capabilities, s.handleCapabilitiesList)
+	apiMux.HandleFunc("POST /api/v1/capabilities/{id}/test", s.handleCapabilityTest)
+	apiMux.HandleFunc("POST /api/v1/capabilities/{id}/apply", s.handleCapabilityApply)
 
 	mux.Handle("/api/", s.authMiddleware(apiMux))
 
