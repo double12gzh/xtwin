@@ -334,6 +334,27 @@ agents:
 		t.Fatalf("expected removed config.d/repos.yaml pruned from snapshot, stat err=%v", statErr)
 	}
 
+	// 3c. Declarative sync/orchestrator-sync.yaml is published and pruned on removal.
+	syncContent := "version: \"1\"\ntarget_plugin: sample-orch\nagents:\n  - role_key: assistant\n"
+	mustWriteWSFile(t, filepath.Join(ws, "sync", "orchestrator-sync.yaml"), syncContent)
+	if _, syncPubErr := runCLIForTest(t, "workspace", "publish", "--workspace", ws, "--target", target); syncPubErr != nil {
+		t.Fatalf("publish with orchestrator-sync.yaml failed: %v", syncPubErr)
+	}
+	pubSyncBytes, syncReadErr := os.ReadFile(filepath.Join(target, "sync", "orchestrator-sync.yaml"))
+	if syncReadErr != nil {
+		t.Fatalf("expected sync/orchestrator-sync.yaml published to target: %v", syncReadErr)
+	}
+	if string(pubSyncBytes) != syncContent {
+		t.Fatalf("published orchestrator-sync.yaml mismatch: got %q, want %q", string(pubSyncBytes), syncContent)
+	}
+	_ = os.Remove(filepath.Join(ws, "sync", "orchestrator-sync.yaml"))
+	if _, syncPubErr2 := runCLIForTest(t, "workspace", "publish", "--workspace", ws, "--target", target); syncPubErr2 != nil {
+		t.Fatalf("publish after removing orchestrator-sync.yaml failed: %v", syncPubErr2)
+	}
+	if _, statErr := os.Stat(filepath.Join(target, "sync", "orchestrator-sync.yaml")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected removed sync/orchestrator-sync.yaml pruned from snapshot, stat err=%v", statErr)
+	}
+
 	// 4. Verify failure must abort publish before mutating target.
 	mustWriteWSFile(t, soulSrc, "Broken /Users/bob/secret in workspace.")
 	outFail, err := runCLIForTest(t, "workspace", "publish", "--workspace", ws, "--target", target)

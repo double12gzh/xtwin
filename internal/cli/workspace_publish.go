@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/orchsync"
 	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
@@ -338,6 +339,17 @@ func collectSnapshotEntries(cfg *config.Config) ([]snapshotFileEntry, error) {
 		if err := addFile(envPath, 0o600); err != nil {
 			return nil, err
 		}
+	}
+	syncManifestPath := filepath.Join(wsRoot, filepath.FromSlash(orchsync.DefaultManifestRel))
+	if fi, lErr := os.Lstat(syncManifestPath); lErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, errcode.ErrSecurityHighRisk.WithMsg("refusing to publish symlinked orchestrator sync manifest")
+		}
+		if err := addFile(syncManifestPath, 0o644); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(lErr) {
+		return nil, errcode.ErrInternal.Wrap(lErr)
 	}
 
 	for _, ag := range cfg.Agents {

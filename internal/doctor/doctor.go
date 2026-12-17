@@ -19,6 +19,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/capabilities"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/orchsync"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/internal/store"
@@ -328,6 +329,11 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, st Store, host *plu
 			Detail:     fmt.Sprintf("gate.owner_dm_thread_id (%q) appears to be a group cid instead of a direct openDingTalkId", strings.TrimSpace(cfg.Gate.OwnerDMThreadID)),
 			ActionHint: "set gate.owner_dm_thread_id to dm:<openDingTalkId> (from 'dws auth status' or 'dws contact')",
 		})
+	}
+
+	// 11. Declarative orchestrator sync manifest offline preflight check.
+	if syncRep, hasSync := checkOrchestratorSync(cfg, host); hasSync {
+		checks = append(checks, syncRep)
 	}
 	reportProgress(7, "finalizing diagnostics")
 
@@ -1014,4 +1020,76 @@ func workspaceEnvLookupForDoctor(wsRoot string) func(string) (string, bool) {
 		}
 		return "", false
 	}
+}
+
+func checkOrchestratorSync(cfg *config.Config, host *pluginhost.Host) (sdk.HealthReport, bool) {
+	if cfg == nil || strings.TrimSpace(cfg.WorkspaceRoot) == "" {
+		return sdk.HealthReport{}, false
+	}
+	manifestPath := filepath.Join(cfg.WorkspaceRoot, filepath.FromSlash(orchsync.DefaultManifestRel))
+	fi, err := os.Lstat(manifestPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return sdk.HealthReport{}, false
+		}
+		return sdk.HealthReport{
+			Name:       "orchestrator_sync",
+			Kind:       "sync",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed inspecting %s: %s", orchsync.DefaultManifestRel, logger.RedactSecrets(err.Error())),
+			ActionHint: "verify sync/orchestrator-sync.yaml permissions and rerun 'xtwin sync verify-drift'",
+		}, true
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return sdk.HealthReport{
+			Name:       "orchestrator_sync",
+			Kind:       "sync",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%s must be a regular non-symlink file", orchsync.DefaultManifestRel),
+			ActionHint: "replace symlinked manifest with a regular file",
+		}, true
+	}
+	bundle, err := orchsync.Load(cfg.WorkspaceRoot, orchsync.DefaultManifestRel)
+	if err != nil {
+		return sdk.HealthReport{
+			Name:       "orchestrator_sync",
+			Kind:       "sync",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("failed loading %s: %s", orchsync.DefaultManifestRel, logger.RedactSecrets(err.Error())),
+			ActionHint: "fix sync/orchestrator-sync.yaml and validate via 'xtwin sync verify-drift'",
+		}, true
+	}
+	localDrifts := bundle.LocalDrifts()
+	targetPlugin := bundle.TargetPlugin()
+	if len(localDrifts) > 0 {
+		return sdk.HealthReport{
+			Name:       "orchestrator_sync",
+			Kind:       "sync",
+			State:      sdk.HealthWarning,
+			Detail:     fmt.Sprintf("%s has %d local SSOT drift(s) (target_plugin=%s)", orchsync.DefaultManifestRel, len(localDrifts), targetPlugin),
+			ActionHint: "inspect local manifest issues via 'xtwin sync verify-drift' before applying",
+		}, true
+	}
+	targetReady := false
+	if host != nil && targetPlugin != "" {
+		if ex, ok := host.ResolveExecutor(targetPlugin); ok {
+			_, targetReady = ex.(sdk.SyncTarget)
+		}
+	}
+	if targetReady {
+		return sdk.HealthReport{
+			Name:       "orchestrator_sync",
+			Kind:       "sync",
+			State:      sdk.HealthHealthy,
+			Detail:     fmt.Sprintf("manifest valid (target=%s, agents=%d, skills=%d, squads=%d); live remote drift is not probed by doctor", targetPlugin, len(bundle.Plan.Agents), len(bundle.Plan.Skills), len(bundle.Plan.Squads)),
+			ActionHint: "run 'xtwin sync verify-drift --live' (and 'xtwin sync apply --apply' after review) to reconcile remote orchestrator state",
+		}, true
+	}
+	return sdk.HealthReport{
+		Name:       "orchestrator_sync",
+		Kind:       "sync",
+		State:      sdk.HealthHealthy,
+		Detail:     fmt.Sprintf("manifest valid (target=%s, agents=%d, skills=%d); target plugin is not currently enabled", targetPlugin, len(bundle.Plan.Agents), len(bundle.Plan.Skills)),
+		ActionHint: fmt.Sprintf("enable executors.%s.enabled to reconcile via 'xtwin sync verify-drift --live'", targetPlugin),
+	}, true
 }

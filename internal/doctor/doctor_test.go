@@ -1468,3 +1468,81 @@ func TestDoctorRunWithOptionsReportsProgressAndParallelizesProbes(t *testing.T) 
 		t.Fatalf("unexpected check ordering (echo=%d hook=%d node=%d): %+v", echoIdx, hookIdx, nodeIdx, summary.Checks)
 	}
 }
+
+type syncDoctorTestExecutor struct {
+	legacyDoctorTestExecutor
+}
+
+func (syncDoctorTestExecutor) SyncCapabilities() sdk.SyncCapabilities {
+	return sdk.SyncCapabilities{Writable: []string{sdk.SyncFieldAgents}}
+}
+func (syncDoctorTestExecutor) CollectSyncSnapshot(_ context.Context, _ sdk.SyncSnapshotRequest) (sdk.RemoteSyncSnapshot, error) {
+	return sdk.RemoteSyncSnapshot{}, nil
+}
+func (syncDoctorTestExecutor) ApplySyncOps(_ context.Context, _ sdk.SyncApplyRequest) (sdk.SyncApplyReport, error) {
+	return sdk.SyncApplyReport{}, nil
+}
+
+func TestCheckOrchestratorSync(t *testing.T) {
+	// 1. Workspace without sync/orchestrator-sync.yaml -> omitted cleanly.
+	wsEmpty := t.TempDir()
+	cfgEmpty := &config.Config{
+		WorkspaceRoot: wsEmpty,
+		ConfigPath:    filepath.Join(wsEmpty, "config.yaml"),
+	}
+	if _, ok := checkOrchestratorSync(cfgEmpty, nil); ok {
+		t.Fatalf("expected hasSync=false when sync/orchestrator-sync.yaml is absent")
+	}
+
+	// 2. Valid config.yaml + SOUL.md + matching sync/orchestrator-sync.yaml -> healthy with live verify hint.
+	wsValid := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsValid, "agents", "assistant"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsValid, "sync"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	configYAML := "version: \"1\"\npreset: solo\nworkspace:\n  name: demo-sync\nroles:\n  default: assistant\nagents:\n  assistant:\n    description: Demo assistant\n    soul_file: ./agents/assistant/SOUL.md\n"
+	if err := os.WriteFile(filepath.Join(wsValid, "config.yaml"), []byte(configYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsValid, "agents", "assistant", "SOUL.md"), []byte("You are assistant."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncYAML := "version: \"1\"\ntarget_plugin: sample-orch\nagents:\n  - role_key: assistant\n"
+	if err := os.WriteFile(filepath.Join(wsValid, "sync", "orchestrator-sync.yaml"), []byte(syncYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedCfg, err := config.LoadIsolated(wsValid, "")
+	if err != nil {
+		t.Fatalf("LoadIsolated failed: %v", err)
+	}
+	reg := sdk.NewRegistry()
+	if err := reg.RegisterExecutor(syncDoctorTestExecutor{legacyDoctorTestExecutor: legacyDoctorTestExecutor{name: "sample-orch"}}); err != nil {
+		t.Fatal(err)
+	}
+	host, err := pluginhost.Load(loadedCfg, reg, builtin.DefaultExecutors(loadedCfg)...)
+	if err != nil {
+		t.Fatalf("pluginhost.Load failed: %v", err)
+	}
+	rep, ok := checkOrchestratorSync(loadedCfg, host)
+	if !ok {
+		t.Fatalf("expected hasSync=true for valid manifest")
+	}
+	if rep.Name != "orchestrator_sync" || rep.State != sdk.HealthHealthy || !strings.Contains(rep.ActionHint, "xtwin sync verify-drift --live") {
+		t.Fatalf("unexpected healthy orchestrator_sync report: %+v", rep)
+	}
+
+	// 3. Local drift (agent in orchestrator-sync.yaml missing from config.yaml) -> warning.
+	driftSyncYAML := "version: \"1\"\ntarget_plugin: sample-orch\nagents:\n  - role_key: assistant\n  - role_key: ghost-agent\n"
+	if err := os.WriteFile(filepath.Join(wsValid, "sync", "orchestrator-sync.yaml"), []byte(driftSyncYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	driftRep, ok := checkOrchestratorSync(loadedCfg, host)
+	if !ok {
+		t.Fatalf("expected hasSync=true for manifest with local drift")
+	}
+	if driftRep.Name != "orchestrator_sync" || driftRep.State != sdk.HealthWarning {
+		t.Fatalf("expected HealthWarning for local drift, got %+v", driftRep)
+	}
+}
