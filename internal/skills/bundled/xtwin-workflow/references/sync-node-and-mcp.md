@@ -25,13 +25,14 @@ Optional overrides: `--file <path/to/orchestrator-sync.yaml>`, `--workspace-id <
 
 Rules agents must respect:
 - Only declared fields are written. Omitted fields (for example a model chosen in the orchestrator UI) are never cleared.
-- Agents support optional `description`, `visibility` (`private|workspace`), and `conversation_starters` (plain string or `{label, prompt}`).
+- Agents support optional `description`, `visibility` (`private|workspace`), `runtime_provider`, `previous_names` (in-place rename), and `conversation_starters` (plain string or `{label, prompt}`).
 - The agent persona is SOUL (fragments expanded) + `---` + MEMORY, the same as the runtime persona.
+- Top-level `external_skills` declares shared-library skill names expected to already exist remotely (never uploaded; bound by ID to agents; missing referenced ones fail with `remote_missing_external_skill`). Top-level `managed_only_skills` audits all non-archived remote agents (managed and unmanaged) and reports `remote_unauthorized_skill_binding` when a restricted skill is attached without manifest declaration.
 - `skill_assignment` / `member_reconcile` default to `additive`: missing entries are attached and nothing is removed. Use `exact` to replace with the declared set.
-- Projects support optional `description`, `icon`, `status`, and `lead`.
-- Squads need `leader` and support optional `description`. `playbook_file` becomes the squad instructions. `member_roles` only changes roles that are explicitly declared.
-- An autopilot `playbook_file` supersedes `description` as the run prompt; `issue_title_template` optionally sets the generated issue title template.
-- Remote objects are never deleted. Extras are reported as `remote_unmanaged_*` (allowlist via `unmanaged_allowlist`). Archived matches are reported as `remote_archived_*` and are never recreated.
+- Projects support optional `description`, `icon`, `status`, `lead`, and `previous_titles` (in-place rename).
+- Squads need `leader` and support optional `description` and `previous_names` (in-place rename). `playbook_file` becomes the squad instructions. `member_roles` only changes roles that are explicitly declared.
+- An autopilot `playbook_file` supersedes `description` as the run prompt; `issue_title_template` sets the generated issue title template; `subscriber_policy: creator` and `subscribers` reconcile subscribers additively.
+- Top-level `archived_agents` asserts retired remote agents are archived (`remote_unarchived_agent` if still active; never auto-archives). Remote objects are never deleted; extras are reported as `remote_unmanaged_*` (allowlist via `unmanaged_allowlist`), and archived matches are reported as `remote_archived_*` and never recreated.
 - `apply` fails closed (`ok:false`, no writes) on declared fields the target cannot write, unless the remote value is readable and equal or `--skip-unsupported` is passed. Report skipped fields to the operator.
 
 ---

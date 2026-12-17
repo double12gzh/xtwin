@@ -112,14 +112,15 @@ xtwin sync verify-drift  [--live] [--snapshot <file.json>] [--file ...] [--works
 **语义**
 
 - **只写声明字段**：只写清单中出现的字段，未声明的字段（例如在编排器 UI 中设置的 agent `model`）不会被清空或覆盖。
-- **Agent**：支持可选 `description`、`visibility`（`private|workspace`）、`model`、`thinking_level`、`max_concurrent_tasks`、`skills`、`custom_args` 与 `conversation_starters`（每项支持纯提示词字符串或 `{label, prompt}` 对象）。
+- **Agent**：支持可选 `description`、`visibility`（`private|workspace`）、`runtime_provider`（创建/更新时按 provider 匹配在线 runtime）、`previous_names`（原地改名并上报 `remote_agent_name_drift`）、`model`、`thinking_level`、`max_concurrent_tasks`、`skills`、`custom_args` 与 `conversation_starters`（每项支持纯提示词字符串或 `{label, prompt}` 对象）。
 - **人设**：agent 指令 = SOUL（展开 `{{fragment:...}}`）+ `\n\n---\n\n` + MEMORY（`memory_file` 存在且非空时），与运行时人设完全一致。
 - **技能**：只同步 `skills_dir` 下含 `SKILL.md` 的目录，且该目录没有 `plugin.yaml`，或其 `kind` 为 `pack`/`skill`。hook 与 executor 插件会被跳过。会上传 `references/`、`scripts/`、`assets/`、`config/` 下的附属文件。远端存在但不在 `skills_dir` 中的技能视为共享库，不会上报。
-- **项目**：支持可选 `description`、`icon`、`status` 与 `lead`（agent role key）。
-- **小队**：`leader`（必填，agent role key），可选 `description`、`handoff_mode`（`leader|direct`）、`playbook_file`（其内容即小队指令）、`members`、`member_roles`（`{role_key: role}`）。只有 `member_roles` 显式声明时才修改成员角色。
-- **Autopilot**：声明 `playbook_file` 时，其内容即运行提示词，`description` 仅作为本地文档保留。可选 `issue_title_template` 指定创建议题的标题模板；`timezone` 默认为 `UTC`。
+- **外部共享技能与受控高危技能护栏**：顶层 `external_skills` 声明预期已存在于远端共享库的技能名（不上传；被引用但远端缺失时上报 `remote_missing_external_skill`，存在时自动解析 ID 用于 agent 技能绑定）。顶层 `managed_only_skills` 声明仅允许清单中显式绑定的 agent 持有的本地/外部高危技能；任意未归档远端 agent（无论是否受管）未经声明持有时，均在 `verify-drift --live` 中以 `remote_unauthorized_skill_binding` 失败关闭上报（不会自动从非受管 agent 上剥离）。
+- **项目**：支持可选 `description`、`icon`、`status`、`lead`（agent role key）与 `previous_titles`（原地改名并上报 `remote_project_title_drift`）。
+- **小队**：`leader`（必填，agent role key），可选 `description`、`previous_names`（原地改名并上报 `remote_squad_name_drift`）、`handoff_mode`（`leader|direct`）、`playbook_file`（其内容即小队指令）、`members`、`member_roles`（`{role_key: role}`）。只有 `member_roles` 显式声明时才修改成员角色。
+- **Autopilot**：声明 `playbook_file` 时，其内容即运行提示词，`description` 仅作为本地文档保留。可选 `issue_title_template` 指定创建议题的标题模板；`timezone` 默认为 `UTC`。可选 `subscriber_policy`（`creator`）与 `subscribers`（追加并集）用于对齐订阅者（`remote_autopilot_subscribers_drift`）。
 - **模式**：`skill_assignment` 与 `member_reconcile` 取值为 `additive`（默认：只补齐缺失项，从不移除）或 `exact`（替换为声明集合）。
-- **从不删除**：清单之外的远端 agent、项目、小队、标签与 autopilot 会以 `remote_unmanaged_*` 上报，除非列入 `unmanaged_allowlist`（`agents`、`projects`、`squads`、`labels`、`autopilot_title_prefixes`）。匹配到的远端对象若已归档，则上报 `remote_archived_*`，且不会重新创建。
+- **退役断言与从不删除**：顶层 `archived_agents` 断言已退役的远端 agent 处于归档状态（若仍活跃则上报 `remote_unarchived_agent`，从不自动归档，且不会产生 `remote_unmanaged_agent` 噪音）。清单之外的远端 agent、项目、小队、标签与 autopilot 会以 `remote_unmanaged_*` 上报，除非列入 `unmanaged_allowlist`（`agents`、`projects`、`squads`、`labels`、`autopilot_title_prefixes`）。匹配到的远端对象若已归档，则上报 `remote_archived_*`，且不会重新创建。
 - **不支持的字段**：每个目标都声明自己可写、可读的字段。`plan` 会列出目标无法写入的声明字段。`apply` 遇到这些字段时失败关闭（`ok:false`，不做任何写入），除非远端值可读且已相等，或传入了 `--skip-unsupported`。Multica 的 `workspace_settings.*` 可读但不可写。
 - **元数据**：`agents[].team`、`squads[].team` 与 `projects[].agents` 是本地分组与校验用的元数据，按设计不参与同步。
 
