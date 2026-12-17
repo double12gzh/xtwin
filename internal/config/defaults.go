@@ -165,6 +165,22 @@ func applyDefaults(cfg *Config) {
 	if strings.TrimSpace(cfg.Security.LockfilePath) != "" {
 		cfg.Security.LockfilePath = resolveRelPath(cfg.WorkspaceRoot, cfg.Security.LockfilePath, "")
 	}
+	if len(cfg.Capabilities.Dismissed) > 0 {
+		seen := make(map[string]struct{}, len(cfg.Capabilities.Dismissed))
+		cleaned := make([]string, 0, len(cfg.Capabilities.Dismissed))
+		for _, raw := range cfg.Capabilities.Dismissed {
+			norm := strings.ToLower(strings.TrimSpace(raw))
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			cleaned = append(cleaned, norm)
+		}
+		cfg.Capabilities.Dismissed = cleaned
+	}
 
 	applyReliabilityAndKnowledgeDefaults(cfg)
 }

@@ -1953,3 +1953,123 @@ executor:
 		}
 	})
 }
+
+func TestCapabilitiesConfigAndLocalOverlayMerge(t *testing.T) {
+	baseYAML := `version: "1"
+preset: solo
+agents:
+  assistant:
+    route_prefix: /ask
+roles:
+  default: assistant
+executor:
+  type: echo
+`
+
+	t.Run("local_overlay_adds_and_normalizes_dismissed", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(baseYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		localYAML := `capabilities:
+  dismissed:
+    - " Channel.Telegram "
+    - channel.feishu
+    - channel.telegram
+    - ""
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte(localYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := Load(ws, "")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		want := []string{"channel.telegram", "channel.feishu"}
+		if len(cfg.Capabilities.Dismissed) != len(want) ||
+			cfg.Capabilities.Dismissed[0] != want[0] ||
+			cfg.Capabilities.Dismissed[1] != want[1] {
+			t.Fatalf("expected normalized dismissed=%v, got %v", want, cfg.Capabilities.Dismissed)
+		}
+		if !cfg.Capabilities.IsDismissed("CHANNEL.TELEGRAM") || !cfg.Capabilities.IsDismissed(" channel.feishu ") {
+			t.Fatalf("expected IsDismissed to match case-insensitively: %+v", cfg.Capabilities)
+		}
+		if cfg.Capabilities.IsDismissed("channel.dingtalk") || cfg.Capabilities.IsDismissed("") {
+			t.Fatalf("unexpected IsDismissed true for non-dismissed or empty ID")
+		}
+	})
+
+	t.Run("local_overlay_overrides_base_dismissed_and_can_clear", func(t *testing.T) {
+		ws := t.TempDir()
+		withBaseCap := baseYAML + `capabilities:
+  dismissed:
+    - channel.feishu
+    - executor.orca
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(withBaseCap), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without overlay, base dismissed list is preserved.
+		cfgBase, err := Load(ws, "")
+		if err != nil {
+			t.Fatalf("Load base failed: %v", err)
+		}
+		if !cfgBase.Capabilities.IsDismissed("channel.feishu") || !cfgBase.Capabilities.IsDismissed("executor.orca") {
+			t.Fatalf("expected base dismissed entries preserved, got %v", cfgBase.Capabilities.Dismissed)
+		}
+
+		// Local overlay replaces dismissed list cleanly.
+		localReplace := `capabilities:
+  dismissed:
+    - channel.dingtalk
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte(localReplace), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgReplace, err := Load(ws, "")
+		if err != nil {
+			t.Fatalf("Load replace overlay failed: %v", err)
+		}
+		if len(cfgReplace.Capabilities.Dismissed) != 1 || cfgReplace.Capabilities.Dismissed[0] != "channel.dingtalk" {
+			t.Fatalf("expected overlay dismissed=[channel.dingtalk], got %v", cfgReplace.Capabilities.Dismissed)
+		}
+
+		// Local overlay with empty dismissed slice clears base dismissals cleanly.
+		localClear := `capabilities:
+  dismissed: []
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte(localClear), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgCleared, err := Load(ws, "")
+		if err != nil {
+			t.Fatalf("Load clear overlay failed: %v", err)
+		}
+		if len(cfgCleared.Capabilities.Dismissed) != 0 {
+			t.Fatalf("expected cleared dismissed list, got %v", cfgCleared.Capabilities.Dismissed)
+		}
+	})
+
+	t.Run("base_preserved_when_overlay_touches_other_fields", func(t *testing.T) {
+		ws := t.TempDir()
+		withBaseCap := baseYAML + `capabilities:
+  dismissed:
+    - knowledge.embeddings
+`
+		if err := os.WriteFile(filepath.Join(ws, "config.yaml"), []byte(withBaseCap), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte("web:\n  enabled: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(ws, "")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if !cfg.Web.Enabled || !cfg.Capabilities.IsDismissed("knowledge.embeddings") {
+			t.Fatalf("expected both overlay web.enabled and base capabilities.dismissed preserved: web=%v caps=%+v", cfg.Web.Enabled, cfg.Capabilities)
+		}
+	})
+}

@@ -805,6 +805,25 @@ type SecurityConfig struct {
 	LockfilePath  string `json:"lockfile_path,omitempty" yaml:"lockfile_path,omitempty"`
 }
 
+// CapabilitiesConfig stores user-managed capability catalog preferences, such as explicitly dismissed items.
+type CapabilitiesConfig struct {
+	Dismissed []string `json:"dismissed,omitempty" yaml:"dismissed,omitempty"`
+}
+
+// IsDismissed reports whether capabilityID is listed in Dismissed (trimmed, case-insensitive).
+func (c CapabilitiesConfig) IsDismissed(capabilityID string) bool {
+	needle := strings.ToLower(strings.TrimSpace(capabilityID))
+	if needle == "" {
+		return false
+	}
+	for _, raw := range c.Dismissed {
+		if strings.EqualFold(strings.TrimSpace(raw), needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // Config is the resolved runtime configuration for an XTwin workspace.
 type Config struct {
 	Version       string                      `json:"version" yaml:"version"`
@@ -828,6 +847,7 @@ type Config struct {
 	Outbox        OutboxConfig                `json:"outbox,omitempty" yaml:"outbox,omitempty"`
 	Knowledge     KnowledgeConfig             `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
 	Security      SecurityConfig              `json:"security,omitempty" yaml:"security,omitempty"`
+	Capabilities  CapabilitiesConfig          `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
 	Serve         ServeConfig                 `json:"serve,omitempty" yaml:"serve,omitempty"`
 	Web           WebConfig                   `json:"web,omitempty" yaml:"web,omitempty"`
 	Budget        BudgetConfig                `json:"budget,omitempty" yaml:"budget,omitempty"`
