@@ -94,6 +94,7 @@ type upgradeDeps struct {
 	BackupWorkspaceFunc func(ctx context.Context, ws discovery.WorkspaceInfo) (*upgradeBackupItem, error)
 	RunCommandFunc      func(ctx context.Context, binPath string, args ...string) ([]byte, error)
 	SkillsInstalledFunc func(homeDir string) ([]string, error)
+	OnProgress          func(stage string)
 }
 
 type upgradeBackupItem struct {
@@ -180,7 +181,16 @@ func (a *app) newUpgradeCmdWithDeps(injected upgradeDeps) *cobra.Command {
 			if a.workspaceSource == workspaceSourceFlag && strings.TrimSpace(a.workspaceDir) != "" && deps.ExplicitWorkspace == "" {
 				deps.ExplicitWorkspace = a.workspaceDir
 			}
-			return executeUpgradeCommand(ctx, opts, deps)
+			title := "Upgrading XTwin"
+			if opts.Check {
+				title = "Checking XTwin release"
+			}
+			prog := a.startProgress(title)
+			defer prog.Stop()
+			if deps.OnProgress == nil {
+				deps.OnProgress = prog.SetStage
+			}
+			return executeUpgradeCommandWithStop(ctx, opts, deps, prog.Stop)
 		},
 	}
 
@@ -195,7 +205,14 @@ func (a *app) newUpgradeCmdWithDeps(injected upgradeDeps) *cobra.Command {
 }
 
 func executeUpgradeCommand(ctx context.Context, opts upgradeOptions, deps upgradeDeps) error {
+	return executeUpgradeCommandWithStop(ctx, opts, deps, nil)
+}
+
+func executeUpgradeCommandWithStop(ctx context.Context, opts upgradeOptions, deps upgradeDeps, stopProgress func()) error {
 	res, err := runUpgrade(ctx, opts, deps)
+	if stopProgress != nil {
+		stopProgress()
+	}
 	if err != nil {
 		if res != nil && (res.RolledBack || res.FailedStep != "") {
 			return emitUpgradeFailureWithRollback(ctx, res, err)
@@ -203,6 +220,12 @@ func executeUpgradeCommand(ctx context.Context, opts upgradeOptions, deps upgrad
 		return err
 	}
 	return response.OK(ctx, upgradeResultToMap(res))
+}
+
+func reportUpgradeProgress(deps upgradeDeps, stage string) {
+	if deps.OnProgress != nil {
+		deps.OnProgress(stage)
+	}
 }
 
 func emitUpgradeFailureWithRollback(ctx context.Context, res *upgradeResult, cause error) error {
@@ -405,6 +428,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 		zap.String("current_version", deps.CurrentVersion),
 	)
 
+	reportUpgradeProgress(deps, "resolving release metadata")
 	rel, err := fetchReleaseMetadata(ctx, deps, apiBaseURL, repo, requestedTag)
 	if err != nil {
 		return nil, err
@@ -446,6 +470,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 		return res, nil
 	}
 
+	reportUpgradeProgress(deps, "discovering workspaces & running services")
 	discoveredWS, runningServices, err := discoverUpgradeTargets(ctx, deps)
 	if err != nil {
 		return nil, err
@@ -469,6 +494,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 	}
 
 	// Step 2: Download archive + checksums.txt into isolated temp dir and verify SHA256 before any mutation.
+	reportUpgradeProgress(deps, "downloading release archive "+targetTag)
 	tmpDir, err := os.MkdirTemp("", "xtwin-upgrade-*")
 	if err != nil {
 		return nil, errcode.ErrInternal.WithMsg("failed to create temporary upgrade directory").Wrap(err)
@@ -505,6 +531,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 
 	// Step 3: Back up discovered SQLite workspaces (unless --skip-backup).
 	if !opts.SkipBackup {
+		reportUpgradeProgress(deps, "backing up workspace SQLite stores")
 		for _, ws := range discoveredWS {
 			bkp, bErr := deps.BackupWorkspaceFunc(ctx, ws)
 			if bErr != nil {
@@ -517,6 +544,9 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 	}
 
 	// Step 4: Gracefully stop currently running io.xtwin.* OS services before binary swap.
+	if len(runningServices) > 0 {
+		reportUpgradeProgress(deps, "stopping running XTwin services")
+	}
 	stoppedServices := make([]upgradeServiceTarget, 0, len(runningServices))
 	for _, svc := range runningServices {
 		if _, stopErr := deps.ServiceStopFunc(ctx, svc.Spec); stopErr != nil {
@@ -531,6 +561,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 	}
 
 	// Step 5: Back up current executable (<bin>.bak) and atomically swap in new binary (0755).
+	reportUpgradeProgress(deps, "swapping xtwin binary")
 	backupBinPath := deps.BinaryPath + ".bak"
 	if err := backupExecutableAtomically(deps.BinaryPath, backupBinPath); err != nil {
 		for _, prev := range stoppedServices {
@@ -581,6 +612,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 
 	// Step 5c: Refresh previously installed skills (unless --skip-skills).
 	if !opts.SkipSkills && len(installedSkillTargets) > 0 {
+		reportUpgradeProgress(deps, "refreshing built-in XTwin skills")
 		skillOut, skillErr := deps.RunCommandFunc(ctx, deps.BinaryPath, "skill", "install", "--target", strings.Join(installedSkillTargets, ","))
 		if skillErr != nil {
 			return rollbackAndFail("refresh_skills", fmt.Errorf("skill install failed: %w (%s)", skillErr, truncateUpgradeOutput(skillOut)))
@@ -589,6 +621,9 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 	}
 
 	// Step 6: Restart previously running services and verify post-restart health.
+	if len(stoppedServices) > 0 {
+		reportUpgradeProgress(deps, "restarting XTwin services")
+	}
 	for _, svc := range stoppedServices {
 		if _, startErr := deps.ServiceStartFunc(ctx, svc.Spec); startErr != nil {
 			return rollbackAndFail("restart_services", fmt.Errorf("failed starting service %s: %w", svc.Spec.Label, startErr))
@@ -606,6 +641,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, rawDeps upgradeDeps) (
 	}
 
 	// Step 6b: Post-restart health check (`doctor` for discovered healthy workspaces, or `version` probe).
+	reportUpgradeProgress(deps, "verifying post-upgrade health")
 	if err := runPostUpgradeHealthProbes(ctx, deps, discoveredWS, res); err != nil {
 		return rollbackAndFail("health_check", err)
 	}

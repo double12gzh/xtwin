@@ -54,6 +54,10 @@ func (a *app) newKBSyncCmd() *cobra.Command {
 		Short: "Incrementally index configured local knowledge vaults (or --rebuild from scratch)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			prog := a.startProgress("Syncing knowledge base")
+			defer prog.Stop()
+
+			prog.SetStage("loading knowledge vaults")
 			deps, err := a.loadKBDeps(ctx)
 			if err != nil {
 				return err
@@ -79,7 +83,8 @@ func (a *app) newKBSyncCmd() *cobra.Command {
 				totalErrors   int
 				totalDuration int64
 			)
-			for _, v := range selected {
+			for i, v := range selected {
+				prog.Update(i, len(selected), "indexing vault "+v.ID())
 				stats, syncErr := syncer.SyncVault(ctx, v, rebuild)
 				if syncErr != nil {
 					return syncErr
@@ -92,6 +97,7 @@ func (a *app) newKBSyncCmd() *cobra.Command {
 				totalErrors += stats.Errors
 				totalDuration += stats.DurationMS
 			}
+			prog.Stop()
 
 			payload := map[string]any{
 				"rebuild":     rebuild,

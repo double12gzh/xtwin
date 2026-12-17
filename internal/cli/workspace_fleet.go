@@ -30,10 +30,19 @@ func (a *app) newWorkspaceListCmd() *cobra.Command {
 		Short: "Discover and inspect all XTwin workspaces on this host",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			prog := a.startProgress("Discovering workspaces")
+			defer prog.Stop()
+			if deepFlag {
+				prog.SetStage("inspecting workspaces & SQLite state")
+			} else {
+				prog.SetStage("probing workspaces")
+			}
+
 			rep, err := discovery.Discover(ctx, discovery.Options{
 				ProbeWeb: probeWebFlag,
 				Deep:     deepFlag,
 			})
+			prog.Stop()
 			if err != nil {
 				return err
 			}

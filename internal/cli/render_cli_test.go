@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -152,5 +153,85 @@ func TestRootBannerAndCommandGroups(t *testing.T) {
 	}
 	if strings.Contains(subHelpOut, wordmarkSig) {
 		t.Fatalf("did not expect root welcome banner on subcommand --help:\n%s", subHelpOut)
+	}
+}
+
+func runRootCaptureStdoutAndStderr(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	oldStdout := os.Stdout
+	oldStderr := os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe stdout failed: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe stderr failed: %v", err)
+	}
+	os.Stdout = outW
+	os.Stderr = errW
+	defer func() {
+		os.Stdout = oldStdout
+		os.Stderr = oldStderr
+	}()
+
+	cmd := NewRootCmd()
+	cmd.SetArgs(args)
+	execErr := cmd.Execute()
+	_ = outW.Close()
+	_ = errW.Close()
+
+	var outBuf, errBuf bytes.Buffer
+	_, _ = outBuf.ReadFrom(outR)
+	_, _ = errBuf.ReadFrom(errR)
+	_ = outR.Close()
+	_ = errR.Close()
+	return outBuf.String(), errBuf.String(), execErr
+}
+
+func TestDoctorJSONPuritySuppressesProgressAndANSI(t *testing.T) {
+	ws := t.TempDir()
+	cfgPath := filepath.Join(ws, "config.yaml")
+	cfgYAML := `workspace:
+  name: acme-doctor-json
+preset: solo
+executor:
+  type: echo
+gate:
+  mode: AUTO
+roles:
+  default: assistant
+agents:
+  assistant:
+    description: test assistant
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config.yaml failed: %v", err)
+	}
+
+	// 1. Default non-TTY invocation emits pure JSON on stdout and zero progress/ANSI on stderr.
+	stdoutAuto, stderrAuto, err := runRootCaptureStdoutAndStderr(t, "doctor", "--workspace", ws)
+	if err != nil {
+		t.Fatalf("xtwin doctor auto failed: %v\nstdout=%s\nstderr=%s", err, stdoutAuto, stderrAuto)
+	}
+	var parsed map[string]any
+	if jsonErr := json.Unmarshal([]byte(stdoutAuto), &parsed); jsonErr != nil {
+		t.Fatalf("expected valid JSON from doctor auto mode: %v\nout=%s", jsonErr, stdoutAuto)
+	}
+	if strings.Contains(stdoutAuto, "\x1b[") || stderrAuto != "" {
+		t.Fatalf("expected zero ANSI or stderr progress in non-TTY auto mode: stdout=%q stderr=%q", stdoutAuto, stderrAuto)
+	}
+
+	// 2. Explicit -o json also suppresses ANSI and progress even when XTWIN_FORMAT=pretty.
+	t.Setenv("XTWIN_FORMAT", "pretty")
+	stdoutExplicit, stderrExplicit, err := runRootCaptureStdoutAndStderr(t, "doctor", "--workspace", ws, "-o", "json")
+	if err != nil {
+		t.Fatalf("xtwin doctor -o json failed: %v\nstdout=%s\nstderr=%s", err, stdoutExplicit, stderrExplicit)
+	}
+	if jsonErr := json.Unmarshal([]byte(stdoutExplicit), &parsed); jsonErr != nil {
+		t.Fatalf("expected valid JSON from doctor -o json: %v\nout=%s", jsonErr, stdoutExplicit)
+	}
+	if strings.Contains(stdoutExplicit, "\x1b[") || stderrExplicit != "" {
+		t.Fatalf("expected zero ANSI or stderr progress with -o json: stdout=%q stderr=%q", stdoutExplicit, stderrExplicit)
 	}
 }

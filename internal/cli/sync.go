@@ -81,6 +81,10 @@ func (a *app) newSyncApplyCmd() *cobra.Command {
 		Short: "Run SSOT preflight and synchronize declared fields to the manifest's target_plugin orchestrator",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			prog := a.startProgress("Syncing orchestrator")
+			defer prog.Stop()
+
+			prog.SetStage("loading sync manifest")
 			sc, err := a.resolveSyncContext(ctx, scope)
 			if err != nil {
 				return err
@@ -88,7 +92,13 @@ func (a *app) newSyncApplyCmd() *cobra.Command {
 			defer sc.close()
 
 			effectiveDryRun := !applyFlag || (cmd.Flags().Changed("dry-run") && dryRun)
+			if effectiveDryRun {
+				prog.SetStage("planning dry-run sync")
+			} else {
+				prog.SetStage("applying manifest to " + sc.target.Name())
+			}
 			res, err := orchsync.Apply(ctx, sc.bundle, sc.target, orchsync.ApplyOptions{DryRun: effectiveDryRun, SkipUnsupported: skipUnsupported})
+			prog.Stop()
 			if err != nil {
 				return err
 			}
@@ -121,6 +131,17 @@ func (a *app) newSyncVerifyCmd() *cobra.Command {
 		Short: "Verify SSOT consistency and optional remote snapshot/live orchestrator drift",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			var prog interface {
+				SetStage(string)
+				Stop()
+			}
+			if liveFlag {
+				p := a.startProgress("Verifying orchestrator drift")
+				defer p.Stop()
+				p.SetStage("loading sync manifest")
+				prog = p
+			}
+
 			sc, err := a.resolveSyncContext(ctx, scope)
 			if err != nil {
 				return err
@@ -131,7 +152,13 @@ func (a *app) newSyncVerifyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if prog != nil {
+				prog.SetStage("collecting live snapshot from " + sc.target.Name())
+			}
 			rep, err := orchsync.VerifyDrift(ctx, sc.bundle, sc.target, liveFlag, snap)
+			if prog != nil {
+				prog.Stop()
+			}
 			if err != nil {
 				return err
 			}

@@ -66,6 +66,7 @@ type app struct {
 	logLevel        string
 	serverURL       string
 	format          string
+	resolvedFormat  string
 	detail          bool
 	noColor         bool
 }
@@ -173,6 +174,7 @@ func NewRootCmd() *cobra.Command {
 			if fmtErr != nil {
 				return fmtErr
 			}
+			a.resolvedFormat = resolvedFormat
 			if resolvedFormat == render.FormatPretty {
 				renderer := render.New(render.Options{
 					CommandPath: cmd.CommandPath(),
@@ -364,6 +366,17 @@ func (a *app) shouldShowBanner(cmd *cobra.Command, w io.Writer) bool {
 	isTTY := isWriterTTY(w)
 	formatExplicit := cmd != nil && cmd.Flags().Changed("format")
 	return render.ShouldShowBanner(a.format, formatExplicit, os.Getenv("XTWIN_FORMAT"), isTTY)
+}
+
+func (a *app) startProgress(title string) *render.Progress {
+	stderrIsTTY := isWriterTTY(os.Stderr)
+	p := render.NewProgress(title, render.ProgressOptions{
+		Writer:  os.Stderr,
+		Enabled: render.ShouldShowProgress(a.resolvedFormat, stderrIsTTY),
+		Color:   render.ShouldUseColor(a.noColor, stderrIsTTY),
+	})
+	p.Start()
+	return p
 }
 
 func (a *app) loadRuntime(ctx context.Context) (*runtimeDeps, error) {

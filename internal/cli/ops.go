@@ -25,13 +25,20 @@ func (a *app) newDoctorCmd() *cobra.Command {
 				return a.runDoctorFix(cmd)
 			}
 			ctx := cmd.Context()
+			prog := a.startProgress("Running doctor")
+			defer prog.Stop()
+
+			prog.SetStage("loading workspace runtime")
 			deps, err := a.loadRuntime(ctx)
 			if err != nil {
 				return err
 			}
 			defer deps.close()
 
-			summary := doctor.RunWithTools(ctx, deps.cfg, deps.store, deps.host, deps.tools)
+			summary := doctor.RunWithOptions(ctx, deps.cfg, deps.store, deps.host, deps.tools, doctor.RunOptions{
+				OnProgress: prog.Update,
+			})
+			prog.Stop()
 			if err := response.JSON(ctx, summary); err != nil {
 				return err
 			}
@@ -122,13 +129,19 @@ func (a *app) newPluginCmd() *cobra.Command {
 		Short: "Run health probes against mounted plugins",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
+			prog := a.startProgress("Checking plugins")
+			defer prog.Stop()
+
+			prog.SetStage("loading workspace runtime")
 			deps, err := a.loadRuntime(ctx)
 			if err != nil {
 				return err
 			}
 			defer deps.close()
 
+			prog.SetStage("probing mounted plugins")
 			reports := deps.host.HealthReports(ctx)
+			prog.Stop()
 			allOK := true
 			for _, rep := range reports {
 				if rep.State == sdk.HealthDanger {
