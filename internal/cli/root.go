@@ -238,6 +238,8 @@ func NewRootCmd() *cobra.Command {
 		a.newPluginCmd(),
 		a.newMCPCmd(),
 		a.newSkillCmd(),
+		a.newEnableCmd(),
+		a.newDisableCmd(),
 	)
 	addGroupedCommands(root, groupGovernance,
 		a.newGateCmd(),

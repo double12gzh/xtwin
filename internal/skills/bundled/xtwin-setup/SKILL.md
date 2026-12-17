@@ -79,7 +79,8 @@ If the user asks for an adapter whose external CLI is missing (`multica`, `orca`
    - Ensure `web.addr` uses a free loopback port (e.g. `127.0.0.1:8081` if `8080` is taken).
    - Keep IM bot tokens/apps separate per independent SQLite workspace.
 4. **Configure executor, channels, and `.env`**:
-   - Patch `<target>/config.yaml` using exact field schemas from `references/executors.md` and `references/channels.md`.
+   - Use `xtwin enable --list` to inspect all capability states, `xtwin enable <capability-id> --env KEY=VAL` to turn capabilities on in `config.local.yaml` (`0600`) + `.env` (`0600`) without touching `config.yaml` comments, `xtwin disable <capability-id>` to dismiss unwanted capabilities, or `xtwin doctor --fix` on a TTY to walk through missing prerequisites interactively.
+   - Or patch `<target>/config.yaml` directly using exact field schemas from `references/executors.md` and `references/channels.md`.
    - For `team` / `rd-team`, confirm `gate.mode` and populate `gate.owner_ids` (or clearly inform the user that Web Console / CLI approvals remain active when `owner_ids` is empty).
    - Write secrets to `<target>/.env` and set permissions `chmod 600 <target>/.env`. If external CLI login is required (`lark-cli` or `dws`), pause and ask the user to authenticate, then verify login status before proceeding.
 

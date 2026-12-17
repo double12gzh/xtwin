@@ -16,10 +16,14 @@ import (
 )
 
 func (a *app) newDoctorCmd() *cobra.Command {
+	var fix bool
 	doctorCmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Run actionable health and freshness diagnostics across the workspace",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if fix {
+				return a.runDoctorFix(cmd)
+			}
 			ctx := cmd.Context()
 			deps, err := a.loadRuntime(ctx)
 			if err != nil {
@@ -41,6 +45,7 @@ func (a *app) newDoctorCmd() *cobra.Command {
 			return nil
 		},
 	}
+	doctorCmd.Flags().BoolVar(&fix, doctorFixFlagName, false, "Interactively walk through warnings and missing-prerequisite capabilities to configure, skip, or dismiss them")
 
 	var policyPath string
 	modelsCmd := &cobra.Command{

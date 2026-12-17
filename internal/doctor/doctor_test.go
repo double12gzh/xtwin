@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/double12gzh/xtwin/internal/builtin"
+	"github.com/double12gzh/xtwin/internal/capabilities"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/knowledge"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
@@ -1283,5 +1285,52 @@ func TestInspectModelRuntimeStructuredReport(t *testing.T) {
 	}
 	if len(rep.HighErrorModels) != 1 || rep.HighErrorModels[0] != "acme-b" {
 		t.Fatalf("expected high error model acme-b, got %+v", rep.HighErrorModels)
+	}
+}
+
+func TestDoctorSummaryIncludesCapabilitiesReport(t *testing.T) {
+	ws := t.TempDir()
+	cfg := &config.Config{
+		Preset:        config.PresetSolo,
+		WorkspaceRoot: ws,
+		ConfigPath:    filepath.Join(ws, "config.yaml"),
+		Workspace:     config.WorkspaceConfig{Name: "acme-cap-test"},
+		Gate:          config.GateConfig{Mode: config.GateAuto},
+		Executor:      config.ExecutorConfig{Type: "echo"},
+		Web:           config.WebConfig{Enabled: true},
+		Capabilities:  config.CapabilitiesConfig{Dismissed: []string{capabilities.IDChannelFeishu}},
+		Roles:         config.RolesConfig{Default: "assistant"},
+		Agents:        map[string]config.AgentConfig{"assistant": {}},
+	}
+
+	summary := Run(context.Background(), cfg, nil, nil)
+	if !summary.OK {
+		t.Fatalf("expected healthy summary, got %+v", summary)
+	}
+	if summary.Capabilities == nil {
+		t.Fatalf("expected non-nil Summary.Capabilities")
+	}
+	if summary.Capabilities.Summary.Total != len(capabilities.Catalog()) {
+		t.Fatalf("expected %d capabilities, got %d", len(capabilities.Catalog()), summary.Capabilities.Summary.Total)
+	}
+	webStatus, ok := summary.Capabilities.Find(capabilities.IDChannelWeb)
+	if !ok || webStatus.State != capabilities.StateEnabled {
+		t.Fatalf("expected channel.web enabled, got %+v", webStatus)
+	}
+	feishuStatus, ok := summary.Capabilities.Find(capabilities.IDChannelFeishu)
+	if !ok || feishuStatus.State != capabilities.StateExplicitlyDisabled {
+		t.Fatalf("expected channel.feishu explicitly_disabled, got %+v", feishuStatus)
+	}
+
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if _, hasCaps := decoded["capabilities"]; !hasCaps {
+		t.Fatalf("expected capabilities field in JSON summary: %s", string(raw))
 	}
 }

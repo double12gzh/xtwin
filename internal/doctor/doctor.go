@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/double12gzh/xtwin/internal/capabilities"
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/internal/pluginhost"
 	"github.com/double12gzh/xtwin/internal/service"
@@ -42,6 +44,7 @@ type Summary struct {
 	ExecutorType         string                              `json:"executor_type"`
 	ExecutorCapabilities map[string]sdk.ExecutorCapabilities `json:"executor_capabilities,omitempty"`
 	ChannelCapabilities  map[string]sdk.ChannelCapabilities  `json:"channel_capabilities,omitempty"`
+	Capabilities         *capabilities.Report                `json:"capabilities,omitempty"`
 	GateMode             string                              `json:"gate_mode"`
 	Paused               bool                                `json:"paused"`
 	Checks               []sdk.HealthReport                  `json:"checks"`
@@ -318,6 +321,14 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		pluginCount = len(host.List())
 	}
 
+	var capReport *capabilities.Report
+	if cfg != nil {
+		rep := capabilities.Probe(ctx, cfg, capabilities.ProbeOptions{
+			LookupEnv: workspaceEnvLookupForDoctor(cfg.WorkspaceRoot),
+		})
+		capReport = &rep
+	}
+
 	return Summary{
 		OK:                   overall != sdk.HealthDanger,
 		ExitCode:             exitCode,
@@ -327,6 +338,7 @@ func RunWithTools(ctx context.Context, cfg *config.Config, st Store, host *plugi
 		ExecutorType:         cfg.Executor.Type,
 		ExecutorCapabilities: execCaps,
 		ChannelCapabilities:  channelCaps,
+		Capabilities:         capReport,
 		GateMode:             gateMode,
 		Paused:               paused,
 		Checks:               checks,
@@ -837,4 +849,40 @@ func checkUnresolvedEnvPlaceholders(cfg *config.Config) (sdk.HealthReport, bool)
 		Detail:     fmt.Sprintf("%d config field(s) have unresolved env placeholders or empty entries: %s", len(findings), strings.Join(findings, "; ")),
 		ActionHint: "define missing variables in .env (or shell environment) and remove empty match_threads entries",
 	}, true
+}
+
+func workspaceEnvLookupForDoctor(wsRoot string) func(string) (string, bool) {
+	if strings.TrimSpace(wsRoot) == "" {
+		return os.LookupEnv
+	}
+	dotEnv := make(map[string]string)
+	if raw, err := os.ReadFile(filepath.Join(wsRoot, ".env")); err == nil { // #nosec G304 -- workspace-scoped .env file
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			k, v, ok := strings.Cut(trimmed, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+				v = v[1 : len(v)-1]
+			}
+			if k != "" {
+				dotEnv[k] = v
+			}
+		}
+	}
+	return func(key string) (string, bool) {
+		if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+			return v, true
+		}
+		if v, ok := dotEnv[key]; ok && strings.TrimSpace(v) != "" {
+			return v, true
+		}
+		return "", false
+	}
 }
