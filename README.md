@@ -91,7 +91,7 @@ Read .agents/skills/xtwin-setup/SKILL.md.
 > 📚 **Full Documentation**
 >
 > - [Quickstart Guide](docs/QUICKSTART.md) — Personal (`solo`) & enterprise (`team` / `rd-team`) setup, Docker Compose, channels & OS daemons
-> - [CLI Command Reference](docs/CLI_REFERENCE.md) — All 30 commands & 6 domain manuals
+> - [CLI Command Reference](docs/CLI_REFERENCE.md) — All 36 commands & 6 domain manuals
 > - [Non-Invasive Plugin Guide](docs/PLUGIN_GUIDE.md) — L1 Packs, L2 Protocol/MCP & L3 Go SDK
 
 ---
@@ -185,7 +185,7 @@ See the [Architecture RFCs](docs/architecture/RFC-001-microkernel-and-plugins.md
 
 ## Core CLI Commands
 
-`xtwin --help` displays a concise view of Core & primary Workflow commands by default; pass `xtwin --help-all` (or `xtwin help --all`) to list all **30** top-level commands across all 5 groups. All subcommands support TTY-aware output (`-o auto|pretty|json`, `--detail`, `--no-color`).
+`xtwin --help` displays a concise view of Core & primary Workflow commands by default; pass `xtwin --help-all` (or `xtwin help --all`) to list all **36** top-level commands across all 5 groups. All subcommands support TTY-aware output (`-o auto|pretty|json`, `--detail`, `--no-color`).
 
 | Command | Purpose |
 | :--- | :--- |
@@ -198,7 +198,7 @@ See the [Architecture RFCs](docs/architecture/RFC-001-microkernel-and-plugins.md
 | `xtwin task` | Manage local SQLite source-of-truth tasks and concurrency resource slots |
 | `xtwin workspace` / `hub` | Discover/switch host workspaces (`list`, `use`), verify/publish snapshots, or run `hub serve` |
 
-See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **30** top-level commands (`usage`, `security`, `why`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `mcp`, `node`, `store`, etc.).
+See the [Full CLI Command Reference](docs/CLI_REFERENCE.md) for all **36** top-level commands (`onboard`, `enable`, `disable`, `upgrade`, `export`, `import`, `usage`, `security`, `why`, `effect`, `deferred`, `admission`, `route`, `service`, `skill`, `forge`, `mcp`, `node`, `store`, etc.).
 
 ## Non-Invasive Plugin Examples
 
@@ -212,7 +212,7 @@ Read the complete extension tutorial in [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE
 ## Documentation
 
 - [Quickstart Guide](docs/QUICKSTART.md)
-- [CLI Command Reference (All 30 Commands)](docs/CLI_REFERENCE.md)
+- [CLI Command Reference (All 36 Commands)](docs/CLI_REFERENCE.md)
 - [Non-Invasive Plugin Guide (L1 / L2 / L3)](docs/PLUGIN_GUIDE.md)
 - Built-in Agent Skills: [`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md) · [`xtwin-workflow`](.agents/skills/xtwin-workflow/SKILL.md)
 - [RFC-001: Microkernel & Non-Invasive Plugin Architecture](docs/architecture/RFC-001-microkernel-and-plugins.md)

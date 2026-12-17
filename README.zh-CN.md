@@ -91,7 +91,7 @@ xtwin chat "帮我总结今天最重要的 3 件事"
 > 📚 **完整文档**
 >
 > - [快速入门指南](docs/zh/QUICKSTART.md) — 个人（`solo`）与企业（`team` / `rd-team`）配置、Docker Compose、IM 渠道与守护服务
-> - [CLI 命令手册](docs/zh/CLI_REFERENCE.md) — 全部 30 个命令与 6 份领域专题指南
+> - [CLI 命令手册](docs/zh/CLI_REFERENCE.md) — 全部 36 个命令与 6 份领域专题指南
 > - [非侵入式插件指南](docs/zh/PLUGIN_GUIDE.md) — L1 声明式包、L2 协议/MCP 与 L3 Go SDK
 
 ---
@@ -185,7 +185,7 @@ xtwin hub serve --open     # 一键打开本机全量工作区只读聚合控制
 
 ## 核心 CLI 命令
 
-`xtwin --help` 默认展示精简的核心与主工作流命令；传入 `xtwin --help-all`（或 `xtwin help --all`）可查看全部 5 个分组共 **30** 个顶层命令。所有子命令均支持全局 TTY 自适应输出（`-o auto|pretty|json`、`--detail`、`--no-color`）。
+`xtwin --help` 默认展示精简的核心与主工作流命令；传入 `xtwin --help-all`（或 `xtwin help --all`）可查看全部 5 个分组共 **36** 个顶层命令。所有子命令均支持全局 TTY 自适应输出（`-o auto|pretty|json`、`--detail`、`--no-color`）。
 
 | 命令 | 说明 |
 | :--- | :--- |
@@ -198,7 +198,7 @@ xtwin hub serve --open     # 一键打开本机全量工作区只读聚合控制
 | `xtwin task` | 管理本地 SQLite 真源任务与并发资源槽位 |
 | `xtwin workspace` / `hub` | 发现/切换本机工作区（`list`、`use`）、校验发布快照，或启动只读聚合台 `hub serve` |
 
-完整 **30** 个顶层命令与参数说明请参阅 [CLI 完整命令手册](docs/zh/CLI_REFERENCE.md)（含 `usage`、`security`、`why`、`effect`、`deferred`、`admission`、`route`、`service`、`skill`、`forge`、`mcp`、`node`、`store` 等）。
+完整 **36** 个顶层命令与参数说明请参阅 [CLI 完整命令手册](docs/zh/CLI_REFERENCE.md)（含 `onboard`、`enable`、`disable`、`upgrade`、`export`、`import`、`usage`、`security`、`why`、`effect`、`deferred`、`admission`、`route`、`service`、`skill`、`forge`、`mcp`、`node`、`store` 等）。
 
 ## 非侵入式插件示例
 
@@ -212,7 +212,7 @@ xtwin hub serve --open     # 一键打开本机全量工作区只读聚合控制
 ## 相关文档
 
 - [快速入门指南（QUICKSTART）](docs/zh/QUICKSTART.md)
-- [CLI 完整命令手册（全部 30 个命令）](docs/zh/CLI_REFERENCE.md)
+- [CLI 完整命令手册（全部 36 个命令）](docs/zh/CLI_REFERENCE.md)
 - [非侵入式插件开发指南（L1 / L2 / L3）](docs/zh/PLUGIN_GUIDE.md)
 - 内置 Agent 技能：[`xtwin-setup`](.agents/skills/xtwin-setup/SKILL.md) · [`xtwin-ops`](.agents/skills/xtwin-ops/SKILL.md) · [`xtwin-workflow`](.agents/skills/xtwin-workflow/SKILL.md)
 - [RFC-001：微内核与三层非侵入式插件架构](docs/zh/architecture/RFC-001-microkernel-and-plugins.md)
