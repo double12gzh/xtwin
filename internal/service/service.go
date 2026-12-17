@@ -163,16 +163,38 @@ func SentinelPath(spec Spec) string {
 	return filepath.Join(ws, SentinelFilename)
 }
 
-// Install writes the OS service file (unless dryRun) and optionally loads/starts it.
-func Install(ctx context.Context, spec Spec, dryRun, load bool) (map[string]any, error) {
-	home, _ := os.UserHomeDir()
-	return InstallWithHome(ctx, spec, dryRun, load, home)
+// InstallOptions controls OS daemon installation behavior.
+type InstallOptions struct {
+	DryRun   bool
+	Load     bool
+	AllowTCC bool
 }
 
-// InstallWithHome writes the OS service file and attaches macOS TCC protected-path
-// and Linux systemd user linger warning metadata when applicable.
+// Install writes the OS service file (unless dryRun) and optionally loads/starts it.
+// On macOS, TCC-protected paths fail closed unless InstallWithOptions is called with AllowTCC=true.
+func Install(ctx context.Context, spec Spec, dryRun, load bool) (map[string]any, error) {
+	return InstallWithOptions(ctx, spec, InstallOptions{DryRun: dryRun, Load: load})
+}
+
+// InstallWithOptions writes the OS service file using explicit options and the current user's home directory.
+func InstallWithOptions(ctx context.Context, spec Spec, opts InstallOptions) (map[string]any, error) {
+	home, _ := os.UserHomeDir()
+	return InstallWithHomeOptions(ctx, spec, opts, home)
+}
+
+// InstallWithHome writes the OS service file using an explicit home directory
+// with fail-closed macOS TCC protection and Linux systemd user linger warnings.
 func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir string) (map[string]any, error) {
+	return InstallWithHomeOptions(ctx, spec, InstallOptions{DryRun: dryRun, Load: load}, homeDir)
+}
+
+// InstallWithHomeOptions writes the OS service file using explicit options and home directory.
+// On macOS, TCC-protected paths (~/Documents, ~/Desktop, ~/Downloads) fail closed unless opts.AllowTCC is true.
+func InstallWithHomeOptions(ctx context.Context, spec Spec, opts InstallOptions, homeDir string) (map[string]any, error) {
 	tccPaths := CheckMacOSTCCPathsForOS(spec.GOOS, homeDir, spec.BinaryPath, spec.WorkspaceDir, spec.LogDir)
+	if len(tccPaths) > 0 && !opts.AllowTCC {
+		return nil, newMacOSTCCInstallError(spec, tccPaths)
+	}
 	lingerWarning := CheckLinuxLingerWarningForOS(spec.GOOS, currentUsernameFunc(), linuxLingerDir)
 	attachWarnings := func(out map[string]any) map[string]any {
 		if len(tccPaths) > 0 {
@@ -184,7 +206,7 @@ func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir 
 		}
 		return out
 	}
-	if dryRun {
+	if opts.DryRun {
 		return attachWarnings(map[string]any{
 			"dry_run":      true,
 			"goos":         spec.GOOS,
@@ -209,7 +231,7 @@ func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir 
 	}
 
 	loaded := false
-	if load {
+	if opts.Load {
 		if sp := SentinelPath(spec); sp != "" {
 			_ = os.Remove(sp)
 		}
@@ -225,6 +247,30 @@ func InstallWithHome(ctx context.Context, spec Spec, dryRun, load bool, homeDir 
 		"service_file": spec.ServiceFile,
 		"loaded":       loaded,
 	}), nil
+}
+
+func newMacOSTCCInstallError(spec Spec, tccPaths []string) error {
+	src := strings.TrimSpace(spec.WorkspaceDir)
+	if src == "" {
+		src = "<src>"
+	}
+	suggestedName := strings.TrimPrefix(strings.TrimSpace(spec.Label), "io.xtwin.")
+	if suggestedName == "" || suggestedName == "xtwin-workspace" {
+		if base := filepath.Base(src); base != "" && base != "." && base != string(filepath.Separator) && base != "<src>" {
+			suggestedName = base
+		} else {
+			suggestedName = "workspace"
+		}
+	}
+	return errcode.ErrParamInvalid.
+		WithMsg(fmt.Sprintf(
+			"refusing to install macOS launchd service referencing TCC-protected path(s) (%s): launchd agents without Full Disk Access fail with EX_NOPERM (126)",
+			strings.Join(tccPaths, ", "),
+		)).
+		WithHint(fmt.Sprintf(
+			"publish a non-TCC runtime snapshot first: 'xtwin workspace publish --workspace %s --target ~/.xtwin/%s' (then run 'xtwin service install --workspace ~/.xtwin/%s'), or pass --allow-tcc if Full Disk Access is granted",
+			src, suggestedName, suggestedName,
+		))
 }
 
 // CheckLinuxLingerWarningForOS checks whether systemd user linger is enabled for username on Linux

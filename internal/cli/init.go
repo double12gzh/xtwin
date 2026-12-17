@@ -4,20 +4,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/service"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
 )
 
+var (
+	initGOOS        = runtime.GOOS
+	initUserHomeDir = os.UserHomeDir
+)
+
 func (a *app) newInitCmd() *cobra.Command {
 	var (
-		preset string
-		dir    string
-		force  bool
+		preset         string
+		dir            string
+		name           string
+		force          bool
+		allowTCCSource bool
 	)
 	cmd := &cobra.Command{
 		Use:   "init",
@@ -27,19 +36,43 @@ func (a *app) newInitCmd() *cobra.Command {
 			if preset != config.PresetSolo && preset != config.PresetTeam && preset != "rd-team" {
 				return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported preset %q (expected solo, team, or rd-team)", preset))
 			}
-			targetDir := strings.TrimSpace(dir)
-			if targetDir == "" {
-				targetDir = strings.TrimSpace(a.workspaceDir)
+
+			explicitName := strings.TrimSpace(name)
+			if explicitName != "" {
+				if err := validateInitWorkspaceName(explicitName); err != nil {
+					return err
+				}
 			}
-			if targetDir == "" {
-				targetDir = strings.TrimSpace(os.Getenv("XTWIN_WORKSPACE"))
+			effectiveName := explicitName
+			if effectiveName == "" {
+				effectiveName = preset
 			}
-			if targetDir == "" {
-				targetDir = "./my-xtwin"
+
+			homeDir, _ := initUserHomeDir()
+			homeDir = strings.TrimSpace(homeDir)
+
+			targetDir, err := resolveInitTargetDir(dir, a.workspaceDir, os.Getenv("XTWIN_WORKSPACE"), effectiveName, explicitName != "", homeDir)
+			if err != nil {
+				return err
 			}
 			absDir, err := filepath.Abs(targetDir)
 			if err != nil {
 				return errcode.ErrParamInvalid.Wrap(err)
+			}
+
+			tccPaths := service.CheckMacOSTCCPathsForOS(initGOOS, homeDir, absDir)
+			if len(tccPaths) > 0 && !allowTCCSource {
+				recName := explicitName
+				if recName == "" {
+					if base := filepath.Base(absDir); base != "" && base != "." && base != string(filepath.Separator) && validateInitWorkspaceName(base) == nil {
+						recName = base
+					} else {
+						recName = preset
+					}
+				}
+				return errcode.ErrParamInvalid.
+					WithMsg(fmt.Sprintf("refusing to initialize workspace inside macOS TCC-protected path %s (launchd agents fail with EX_NOPERM (126))", absDir)).
+					WithHint(fmt.Sprintf("initialize under ~/.xtwin/%s instead (e.g. 'xtwin init --preset %s --name %s'), or pass --allow-tcc-source if this directory is only a Git SSOT source for 'xtwin workspace publish'", recName, preset, recName))
 			}
 
 			cfgFile := filepath.Join(absDir, "config.yaml")
@@ -47,16 +80,16 @@ func (a *app) newInitCmd() *cobra.Command {
 				if _, statErr := os.Stat(cfgFile); statErr == nil {
 					return errcode.ErrParamInvalid.
 						WithMsg(fmt.Sprintf("workspace already exists at %s", cfgFile)).
-						WithHint("pass --force to overwrite or choose another --dir")
+						WithHint("pass --force to overwrite, choose another --name, or specify --dir")
 				}
 			}
 
-			created, err := scaffoldWorkspace(absDir, preset)
+			created, err := scaffoldWorkspace(absDir, preset, explicitName)
 			if err != nil {
 				return err
 			}
 
-			return response.OK(cmd.Context(), map[string]any{
+			payload := map[string]any{
 				"preset":    preset,
 				"workspace": absDir,
 				"files":     created,
@@ -65,18 +98,72 @@ func (a *app) newInitCmd() *cobra.Command {
 					fmt.Sprintf("xtwin chat --workspace %s \"Hello XTwin!\"", absDir),
 					"xtwin skill install",
 				},
-			})
+			}
+			if len(tccPaths) > 0 {
+				payload["tcc_protected_paths"] = tccPaths
+				payload["tcc_warning"] = "workspace initialized inside a macOS TCC-protected directory as SSOT source; publish to ~/.xtwin/<name> via 'xtwin workspace publish' before running 'xtwin service install'"
+			}
+			return response.OK(cmd.Context(), payload)
 		},
 	}
 
 	cmd.Flags().StringVar(&preset, "preset", config.PresetSolo, "Workspace preset: solo | team | rd-team")
-	cmd.Flags().StringVar(&dir, "dir", "", "Target directory for the new workspace")
+	cmd.Flags().StringVar(&dir, "dir", "", "Target directory for the new workspace (defaults to ~/.xtwin/<name>)")
+	cmd.Flags().StringVar(&name, "name", "", "Workspace name under ~/.xtwin/<name> (defaults to preset name)")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing config.yaml if present")
+	cmd.Flags().BoolVar(&allowTCCSource, "allow-tcc-source", false, "Allow initializing inside a macOS TCC-protected directory as a Git SSOT source for 'xtwin workspace publish'")
 	return cmd
 }
 
-func scaffoldWorkspace(root, preset string) ([]string, error) {
-	wsName := filepath.Base(root)
+func validateInitWorkspaceName(name string) error {
+	if strings.ContainsAny(name, `/\`) || name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return errcode.ErrParamInvalid.
+			WithMsg(fmt.Sprintf("invalid workspace --name %q (must be a single non-hidden directory name)", name)).
+			WithHint("use a simple name such as 'solo', 'team', or 'my-twin'")
+	}
+	return nil
+}
+
+func resolveInitTargetDir(rawDir, rawWorkspace, envWorkspace, effectiveName string, hasExplicitName bool, homeDir string) (string, error) {
+	targetDir := strings.TrimSpace(rawDir)
+	if targetDir == "" {
+		targetDir = strings.TrimSpace(rawWorkspace)
+	}
+	if targetDir == "" {
+		targetDir = strings.TrimSpace(envWorkspace)
+	}
+	if targetDir != "" {
+		return expandUserPath(targetDir, homeDir)
+	}
+	if homeDir != "" {
+		return filepath.Join(homeDir, ".xtwin", effectiveName), nil
+	}
+	if hasExplicitName {
+		return filepath.Join(".", effectiveName), nil
+	}
+	return "./my-xtwin", nil
+}
+
+func expandUserPath(rawPath, homeDir string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		if homeDir == "" {
+			return "", errcode.ErrParamInvalid.WithMsg("cannot expand '~' when home directory is unavailable")
+		}
+		if trimmed == "~" {
+			return homeDir, nil
+		}
+		rest := strings.TrimPrefix(strings.TrimPrefix(trimmed, "~/"), `~\`)
+		return filepath.Join(homeDir, rest), nil
+	}
+	return trimmed, nil
+}
+
+func scaffoldWorkspace(root, preset, explicitName string) ([]string, error) {
+	wsName := strings.TrimSpace(explicitName)
+	if wsName == "" {
+		wsName = filepath.Base(root)
+	}
 	dirs := []string{
 		root,
 		filepath.Join(root, "data"),

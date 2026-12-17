@@ -25,6 +25,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 	var (
 		dryRun   bool
 		loadNow  bool
+		allowTCC bool
 		targetOS string
 	)
 	installCmd := &cobra.Command{
@@ -36,7 +37,11 @@ func (a *app) newServiceCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := service.Install(ctx, spec, dryRun, loadNow)
+			res, err := service.InstallWithOptions(ctx, spec, service.InstallOptions{
+				DryRun:   dryRun,
+				Load:     loadNow,
+				AllowTCC: allowTCC,
+			})
 			if err != nil {
 				return err
 			}
@@ -45,6 +50,7 @@ func (a *app) newServiceCmd() *cobra.Command {
 	}
 	installCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview generated service file without writing to OS directories")
 	installCmd.Flags().BoolVar(&loadNow, "load", false, "Register and start the daemon immediately via launchctl/systemctl")
+	installCmd.Flags().BoolVar(&allowTCC, "allow-tcc", false, "Allow installing a macOS launchd service under TCC-protected directories (requires Full Disk Access)")
 	installCmd.Flags().StringVar(&targetOS, "os", runtime.GOOS, "Target OS format: darwin | linux")
 
 	var startAll bool

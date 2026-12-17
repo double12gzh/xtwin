@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
 func TestRenderDarwinAndLinuxServices(t *testing.T) {
@@ -132,13 +134,50 @@ func TestCheckMacOSTCCPathsAndServiceInstallMetadata(t *testing.T) {
 		ServiceFile:  filepath.Join(fakeHome, "Library", "LaunchAgents", "io.xtwin.tcc-demo.plist"),
 		Content:      "<plist/>",
 	}
-	res, err := InstallWithHome(context.Background(), spec, true, false, fakeHome)
+
+	// Default InstallWithHome (AllowTCC=false) must fail closed on macOS TCC paths.
+	if _, err := InstallWithHome(context.Background(), spec, true, false, fakeHome); err == nil {
+		t.Fatal("expected InstallWithHome dry-run to fail closed on macOS TCC path without AllowTCC")
+	} else {
+		var ec *errcode.ErrCode
+		if !errors.As(err, &ec) || !errors.Is(err, errcode.ErrParamInvalid) {
+			t.Fatalf("expected ErrParamInvalid on TCC fail-closed, got %T %v", err, err)
+		}
+		if !strings.Contains(ec.Msg, "EX_NOPERM") {
+			t.Fatalf("expected EX_NOPERM in TCC error msg, got %q", ec.Msg)
+		}
+		if !strings.Contains(ec.ActionHint, "xtwin workspace publish") || !strings.Contains(ec.ActionHint, "--allow-tcc") {
+			t.Fatalf("expected workspace publish and --allow-tcc in ActionHint, got %q", ec.ActionHint)
+		}
+	}
+
+	// Non-dry-run install without AllowTCC must fail closed without creating the plist file.
+	if _, err := InstallWithHome(context.Background(), spec, false, false, fakeHome); !errors.Is(err, errcode.ErrParamInvalid) {
+		t.Fatalf("expected ErrParamInvalid on non-dry-run TCC install, got %v", err)
+	}
+	if _, statErr := os.Stat(spec.ServiceFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected plist not to be created when TCC guard rejects install, statErr=%v", statErr)
+	}
+
+	// Explicit AllowTCC=true succeeds and attaches warning metadata.
+	res, err := InstallWithHomeOptions(context.Background(), spec, InstallOptions{
+		DryRun:   true,
+		AllowTCC: true,
+	}, fakeHome)
 	if err != nil {
-		t.Fatalf("InstallWithHome failed: %v", err)
+		t.Fatalf("InstallWithHomeOptions(AllowTCC=true) failed: %v", err)
 	}
 	warnStr, _ := res["tcc_warning"].(string)
 	if !strings.Contains(warnStr, "EX_NOPERM") {
 		t.Fatalf("expected EX_NOPERM TCC warning metadata in service install result, got %#v", res)
+	}
+
+	// Non-darwin OS is unaffected by macOS TCC guard.
+	linuxSpec := spec
+	linuxSpec.GOOS = osLinux
+	linuxSpec.ServiceFile = filepath.Join(fakeHome, ".config", "systemd", "user", "io.xtwin.tcc-demo.service")
+	if _, err := InstallWithHome(context.Background(), linuxSpec, true, false, fakeHome); err != nil {
+		t.Fatalf("expected linux install under ~/Documents to succeed without AllowTCC, got %v", err)
 	}
 }
 
