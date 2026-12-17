@@ -16,6 +16,7 @@ import {
 } from "./js/core.js";
 import { createCapabilitiesView } from "./js/capabilities.js";
 import { applyI18n, getLang, setLang, t } from "./js/i18n.js";
+import { createPWAController } from "./js/pwa.js";
 import { VALID_TABS, runtime } from "./js/state.js";
 import { XTwinUI } from "./js/ui-editor.js";
 import { createApprovalsView } from "./js/views/approvals.js";
@@ -57,6 +58,7 @@ function recordSSEEvent(rawData) {
     clearEl(logEl);
     sseRecentEvents.forEach((line) => logEl.appendChild(el("div", "mono muted small", line)));
   }
+  if (pwaController) pwaController.handleSSEEvent(parsed);
 }
 
 function closeRealtimeStream() {
@@ -155,6 +157,7 @@ function activeEditorSlotsForTab(tab) {
 
 // Late-bound controller references for view hooks
 let views = null;
+let pwaController = null;
 
 function scheduleRealtimeRefresh() {
   if (sseRefreshTimer) return;
@@ -242,6 +245,7 @@ async function loadOverview() {
   } else {
     badge.classList.add("hidden");
   }
+  if (pwaController) pwaController.syncPendingApprovals(data.pending_approvals || 0);
 
   runtime.defaultPluginsDir = data.plugins_dir || "";
   if (data.realtime_events) {
@@ -476,6 +480,7 @@ function initModalsAndChrome() {
     views.ops.renderDoctorAndJobs();
     views.audit.renderAuditTable();
     views.capabilities.renderCapabilitiesView();
+    if (pwaController) pwaController.renderNotifyButton();
   };
   $("btn-token").onclick = () => openTokenModal();
   $("token-cancel").onclick = () => closeTokenModal();
@@ -611,6 +616,8 @@ initChatView({
   loadUsage: opsView.loadUsage,
   loadAttentionInbox: inboxView.loadAttentionInbox,
 });
+pwaController = createPWAController({ switchTab });
+pwaController.init();
 initModalsAndChrome();
 
 // Boot: restore URL hash tab, suspend inactive editors, and load data.

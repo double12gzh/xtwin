@@ -29,7 +29,11 @@ func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 func applySecurityHeaders(h http.Header) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Cache-Control", "no-store")
+	if cc := strings.TrimSpace(h.Get("Cache-Control")); cc == "" {
+		h.Set("Cache-Control", "no-store")
+	} else if !strings.Contains(strings.ToLower(cc), "no-store") {
+		h.Set("Cache-Control", cc+", no-store")
+	}
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", contentSecurityPolicy)
 }

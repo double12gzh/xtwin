@@ -348,7 +348,7 @@ func (s *Server) buildRouter() http.Handler {
 	subFS, err := fs.Sub(staticFiles, "static")
 	if err == nil {
 		fileServer := http.FileServer(http.FS(subFS))
-		mux.Handle("/", fileServer)
+		mux.Handle("/", wrapStaticPWAHeaders(fileServer))
 	}
 
 	// Unauthenticated health probe (60s cached lightweight store check, minimal metadata only, zero PII).
@@ -423,6 +423,19 @@ func (s *Server) buildRouter() http.Handler {
 }
 
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+
+func wrapStaticPWAHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.webmanifest":
+			w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		case "/sw.js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache, no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func (w *securityHeaderResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
