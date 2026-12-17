@@ -317,7 +317,7 @@ func (d *differ) diffSkills() {
 			var changed []sdk.SyncSkillFile
 			var changedPaths []string
 			for _, f := range sk.files {
-				if remoteFiles[f.Path] != SHA256Hex(f.Content) {
+				if remoteFiles[f.Path] != SHA256Hex(strings.TrimSpace(f.Content)) {
 					changed = append(changed, f)
 					changedPaths = append(changedPaths, f.Path)
 				}

@@ -5,10 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
-	"github.com/double12gzh/xtwin/internal/orchsync"
-	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
 	"github.com/double12gzh/xtwin/pkg/sdk"
 )
@@ -18,26 +17,33 @@ const (
 	syncVerbCreate           = "create"
 	syncVerbUpdate           = "update"
 	autopilotModeCreateIssue = "create_issue"
+	defaultSquadMemberRole   = "member"
+	maxConversationStarters  = 3
+	maxStarterLabelRunes     = 79
+	flagSkillIDs             = "--skill-ids"
+	flagMemberID             = "--member-id"
+	flagBaseRevision         = "--base-revision"
+	flagContent              = "--content"
+	flagDescription          = "--description"
+	flagInstructions         = "--instructions"
+	envMulticaRuntimeID      = "MULTICA_RUNTIME_ID"
 )
 
 var _ sdk.SyncTarget = (*Executor)(nil)
 
-// SyncCapabilities declares the manifest fields the Multica CLI adapter can write.
+// SyncCapabilities declares the manifest fields the Multica CLI adapter can write. Workspace
+// settings are readable (`workspace get`) but not writable through the Multica CLI.
 func (e *Executor) SyncCapabilities() sdk.SyncCapabilities {
 	return sdk.SyncCapabilities{
 		Writable: []string{
+			sdk.SyncFieldSkills,
 			sdk.SyncFieldAgents,
-			sdk.SyncFieldAgentInstructions,
-			sdk.SyncFieldAgentDisplayName,
 			sdk.SyncFieldProjects,
-			sdk.SyncFieldProjectIcon,
+			sdk.SyncFieldSquads,
+			sdk.SyncFieldLabels,
 			sdk.SyncFieldAutopilots,
-			sdk.SyncFieldAutopilotCron,
-			sdk.SyncFieldAutopilotTimezone,
-			sdk.SyncFieldAutopilotAgent,
-			sdk.SyncFieldAutopilotProject,
-			sdk.SyncFieldAutopilotPrompt,
 		},
+		Readable: []string{sdk.SyncFieldWorkspaceSettings},
 	}
 }
 
@@ -58,161 +64,27 @@ func (e *Executor) WithSyncScope(workspaceID, profile string) sdk.SyncTarget {
 	return scoped
 }
 
-func (e *Executor) syncQuery(ctx context.Context, subcmd []string, keys ...string) ([]map[string]any, error) {
-	args := append(append([]string(nil), subcmd...), flagOutput, outputJSON)
-	args = e.appendScopeFlags(args)
-	stdout, stderr, err := e.runCLI(ctx, args)
-	if err != nil {
-		detail := firstNonEmpty(stderr, stdout)
-		return nil, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("multica %s failed: %s", strings.Join(subcmd, " "), logger.RedactSecrets(detail))).Wrap(err)
-	}
-	return parseEnvelopeSlice(stdout, keys...)
-}
-
-// CollectSyncSnapshot queries live Multica projects, agents, and autopilots (including schedule triggers).
-func (e *Executor) CollectSyncSnapshot(ctx context.Context, _ sdk.SyncSnapshotRequest) (sdk.RemoteSyncSnapshot, error) {
-	rawProjects, err := e.syncQuery(ctx, []string{cmdProject, "list"}, "projects")
-	if err != nil {
-		return sdk.RemoteSyncSnapshot{}, err
-	}
-	rawAgents, err := e.syncQuery(ctx, []string{cmdAgent, "list"}, "agents")
-	if err != nil {
-		return sdk.RemoteSyncSnapshot{}, err
-	}
-	rawAutopilots, err := e.syncQuery(ctx, []string{cmdAutopilot, "list"}, "autopilots")
-	if err != nil {
-		return sdk.RemoteSyncSnapshot{}, err
-	}
-
-	snap := sdk.RemoteSyncSnapshot{
-		Projects:   make([]sdk.RemoteSyncProject, 0, len(rawProjects)),
-		Agents:     make([]sdk.RemoteSyncAgent, 0, len(rawAgents)),
-		Autopilots: make([]sdk.RemoteSyncAutopilot, 0, len(rawAutopilots)),
-	}
-	for _, p := range rawProjects {
-		if mapString(p, "archived_at") != "" {
-			continue
-		}
-		title := mapString(p, "title", "name")
-		snap.Projects = append(snap.Projects, sdk.RemoteSyncProject{
-			ID:          mapString(p, "id"),
-			Title:       title,
-			DisplayName: title,
-			Icon:        mapString(p, "icon"),
-		})
-	}
-	for _, a := range rawAgents {
-		if mapString(a, "archived_at") != "" {
-			continue
-		}
-		sha := mapString(a, "instructions_sha256")
-		if instr := mapString(a, "instructions"); sha == "" && instr != "" {
-			sha = orchsync.SHA256Hex(instr)
-		}
-		snap.Agents = append(snap.Agents, sdk.RemoteSyncAgent{
-			ID:                 mapString(a, "id"),
-			RoleKey:            mapString(a, "role_key", "name"),
-			Name:               mapString(a, "name"),
-			InstructionsSHA256: sha,
-		})
-	}
-	agentNames := make(map[string]string, len(snap.Agents))
-	for _, a := range snap.Agents {
-		agentNames[a.ID] = a.Name
-	}
-	projectTitles := make(map[string]string, len(snap.Projects))
-	for _, p := range snap.Projects {
-		projectTitles[p.ID] = p.Title
-	}
-	for _, ap := range rawAutopilots {
-		rap, tErr := e.remoteAutopilot(ctx, ap)
-		if tErr != nil {
-			return sdk.RemoteSyncSnapshot{}, tErr
-		}
-		if id := refID(ap, "agent", "assignee"); id != "" {
-			rap.Agent = firstNonEmpty(agentNames[id], refName(ap, "agent", "assignee"), id)
-		}
-		if id := refID(ap, "project"); id != "" {
-			rap.Project = firstNonEmpty(projectTitles[id], refName(ap, "project"), id)
-		}
-		snap.Autopilots = append(snap.Autopilots, rap)
-	}
-	return snap, nil
-}
-
-// refID extracts a referenced object ID from `<base>_id` or a nested `<base>` object.
-func refID(m map[string]any, bases ...string) string {
-	for _, base := range bases {
-		if id := mapString(m, base+"_id"); id != "" {
-			return id
-		}
-		if inner, ok := m[base].(map[string]any); ok {
-			if id := mapString(inner, "id"); id != "" {
-				return id
-			}
-		}
-	}
-	return ""
-}
-
-// refName extracts a referenced object's display name from `<base>_name` or a nested `<base>` object.
-func refName(m map[string]any, bases ...string) string {
-	for _, base := range bases {
-		if name := mapString(m, base+"_name", base+"_title"); name != "" {
-			return name
-		}
-		if inner, ok := m[base].(map[string]any); ok {
-			if name := mapString(inner, "name", "title"); name != "" {
-				return name
-			}
-		}
-	}
-	return ""
-}
-
-func (e *Executor) remoteAutopilot(ctx context.Context, ap map[string]any) (sdk.RemoteSyncAutopilot, error) {
-	apID := mapString(ap, "id")
-	rap := sdk.RemoteSyncAutopilot{
-		ID:          apID,
-		Title:       mapString(ap, "title", "name"),
-		Name:        mapString(ap, "name", "title"),
-		Cron:        mapString(ap, "cron", "schedule"),
-		Timezone:    mapString(ap, "timezone"),
-		Description: mapString(ap, "description"),
-	}
-	if rap.Cron != "" || apID == "" {
-		return rap, nil
-	}
-	trigs, err := e.syncQuery(ctx, []string{cmdAutopilot, "trigger-list", apID}, "triggers")
-	if err != nil {
-		return rap, err
-	}
-	for _, tr := range trigs {
-		if strings.EqualFold(mapString(tr, "kind"), "schedule") {
-			rap.Cron = mapString(tr, "cron_expression", "cron")
-			rap.Timezone = mapString(tr, "timezone")
-			rap.TriggerID = mapString(tr, "id")
-			break
-		}
-	}
-	return rap, nil
-}
-
 // syncApplyState tracks logical-to-remote ID bindings while executing ordered ops.
 type syncApplyState struct {
 	bindings   sdk.SyncBindings
 	autopilots map[string]sdk.RemoteSyncAutopilot
+	skills     map[string]sdk.RemoteSyncSkill
 	runtimeID  string
 }
 
 // ApplySyncOps executes ordered declared-field write operations against the Multica CLI.
+// Only fields listed in each op are written; omitted manifest fields are never touched.
 func (e *Executor) ApplySyncOps(ctx context.Context, req sdk.SyncApplyRequest) (sdk.SyncApplyReport, error) {
 	st := &syncApplyState{
 		bindings:   cloneBindings(req.Bindings),
 		autopilots: make(map[string]sdk.RemoteSyncAutopilot, len(req.Snapshot.Autopilots)),
+		skills:     make(map[string]sdk.RemoteSyncSkill, len(req.Snapshot.Skills)),
 	}
 	for _, ap := range req.Snapshot.Autopilots {
 		st.autopilots[ap.ID] = ap
+	}
+	for _, sk := range req.Snapshot.Skills {
+		st.skills[sk.ID] = sk
 	}
 	report := sdk.SyncApplyReport{Results: make([]sdk.SyncOpResult, 0, len(req.Ops))}
 	for _, op := range req.Ops {
@@ -222,10 +94,16 @@ func (e *Executor) ApplySyncOps(ctx context.Context, req sdk.SyncApplyRequest) (
 			err error
 		)
 		switch op.Kind {
+		case sdk.SyncKindSkill:
+			id, err = e.applySkillOp(ctx, st, op)
 		case sdk.SyncKindAgent:
 			id, err = e.applyAgentOp(ctx, st, op)
 		case sdk.SyncKindProject:
 			id, err = e.applyProjectOp(ctx, st, op)
+		case sdk.SyncKindSquad:
+			id, err = e.applySquadOp(ctx, st, op)
+		case sdk.SyncKindLabel:
+			id, err = e.applyLabelOp(ctx, st, op)
 		case sdk.SyncKindAutopilot:
 			id, err = e.applyAutopilotOp(ctx, st, op)
 		default:
@@ -260,37 +138,184 @@ func cloneBindings(in sdk.SyncBindings) sdk.SyncBindings {
 	}
 }
 
-// runSyncWrite runs one mutating CLI call and returns the created/updated object ID if present.
+// runSyncWrite runs one mutating CLI call and returns its stdout.
 func (e *Executor) runSyncWrite(ctx context.Context, args []string) (string, error) {
 	full := e.appendScopeFlags(append(append([]string(nil), args...), flagOutput, outputJSON))
 	stdout, stderr, err := e.runCLI(ctx, full)
 	if err != nil {
-		return "", fmt.Errorf("multica %s %s: %s", args[0], args[1], logger.RedactSecrets(firstNonEmpty(stderr, stdout, err.Error())))
+		return "", fmt.Errorf("multica %s: %s", strings.Join(args[:min(len(args), 3)], " "), logger.RedactSecrets(firstNonEmpty(stderr, stdout, err.Error())))
 	}
-	return parseCreatedID(stdout), nil
+	return stdout, nil
 }
 
-func parseCreatedID(stdout string) string {
+func (e *Executor) runSyncCreate(ctx context.Context, args []string) (string, error) {
+	stdout, err := e.runSyncWrite(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	id, _ := parseWriteResponse(stdout)
+	if id == "" {
+		return "", fmt.Errorf("multica %s %s returned no object id", args[0], args[1])
+	}
+	return id, nil
+}
+
+// parseWriteResponse extracts the object ID and (when present) revision from a write response.
+func parseWriteResponse(stdout string) (string, int64) {
 	var obj map[string]any
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &obj) != nil {
-		return ""
+		return "", 0
 	}
 	for _, key := range []string{"agent", "project", "autopilot", "skill", "squad", "label", "data"} {
 		if inner, ok := obj[key].(map[string]any); ok {
 			if id := mapString(inner, "id"); id != "" {
-				return id
+				return id, mapInt64(inner, "revision")
 			}
 		}
 	}
-	return mapString(obj, "id")
+	return mapString(obj, "id"), mapInt64(obj, "revision")
 }
 
 func (e *Executor) resolveSyncRuntimeID(ctx context.Context, st *syncApplyState) string {
-	if st.runtimeID != "" {
-		return st.runtimeID
+	if st.runtimeID == "" {
+		st.runtimeID = firstNonEmpty(e.cfg.RuntimeID, os.Getenv(envMulticaRuntimeID), e.resolveDefaultRuntimeID(ctx))
 	}
-	st.runtimeID = firstNonEmpty(os.Getenv("MULTICA_RUNTIME_ID"), e.resolveDefaultRuntimeID(ctx))
 	return st.runtimeID
+}
+
+func (e *Executor) resolveDefaultRuntimeID(ctx context.Context) string {
+	args := e.appendScopeFlags([]string{"runtime", verbList, flagOutput, outputJSON})
+	stdout, _, err := e.runCLI(ctx, args)
+	if err != nil || strings.TrimSpace(stdout) == "" {
+		return ""
+	}
+	items, parseErr := parseEnvelopeSlice(stdout, "runtimes")
+	if parseErr != nil {
+		return ""
+	}
+	for _, rt := range items {
+		if id := mapString(rt, "id"); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func (e *Executor) applySkillOp(ctx context.Context, st *syncApplyState, op sdk.SyncOp) (string, error) {
+	sk := op.Skill
+	if sk == nil {
+		return "", fmt.Errorf("skill op missing desired state")
+	}
+	id := op.RemoteID
+	var revision int64
+	if op.Action == sdk.SyncActionCreate {
+		args := []string{cmdSkill, syncVerbCreate, "--name", sk.Name, flagContent, sk.Content}
+		if op.HasField(sdk.SyncFieldSkillDescription) {
+			args = append(args, flagDescription, sk.Description)
+		}
+		created, err := e.runSyncCreate(ctx, args)
+		if err != nil {
+			return "", err
+		}
+		id = created
+		st.bindings.Skills[sk.Name] = id
+	} else {
+		revision = st.skills[id].Revision
+		if op.HasField(sdk.SyncFieldSkillContent) || op.HasField(sdk.SyncFieldSkillDescription) {
+			args := []string{cmdSkill, syncVerbUpdate, id}
+			if op.HasField(sdk.SyncFieldSkillContent) {
+				args = append(args, flagContent, sk.Content)
+			}
+			if op.HasField(sdk.SyncFieldSkillDescription) {
+				args = append(args, flagDescription, sk.Description)
+			}
+			args = appendRevision(args, revision)
+			out, err := e.runSyncWrite(ctx, args)
+			if err != nil {
+				return id, err
+			}
+			_, revision = parseWriteResponse(out)
+		}
+	}
+	if op.HasField(sdk.SyncFieldSkillFiles) {
+		for _, f := range sk.Files {
+			args := appendRevision([]string{cmdSkill, "files", "upsert", id, "--path", f.Path, flagContent, f.Content}, revision)
+			out, err := e.runSyncWrite(ctx, args)
+			if err != nil {
+				return id, err
+			}
+			_, revision = parseWriteResponse(out)
+		}
+	}
+	return id, nil
+}
+
+func appendRevision(args []string, revision int64) []string {
+	if revision > 0 {
+		return append(args, flagBaseRevision, strconv.FormatInt(revision, 10))
+	}
+	return args
+}
+
+func conversationStartersJSON(prompts []string) (string, error) {
+	if len(prompts) > maxConversationStarters {
+		return "", fmt.Errorf("multica supports at most %d conversation_starters, got %d", maxConversationStarters, len(prompts))
+	}
+	type starter struct {
+		Label  string `json:"label"`
+		Prompt string `json:"prompt"`
+	}
+	items := make([]starter, 0, len(prompts))
+	for _, p := range prompts {
+		first := strings.SplitN(strings.TrimSpace(p), "\n", 2)[0]
+		items = append(items, starter{Label: TruncateTitle(first, maxStarterLabelRunes), Prompt: p})
+	}
+	raw, err := json.Marshal(items)
+	return string(raw), err
+}
+
+func (e *Executor) agentFieldArgs(op sdk.SyncOp) ([]string, error) {
+	ag := op.Agent
+	var args []string
+	if op.Action == sdk.SyncActionUpdate {
+		if op.HasField(sdk.SyncFieldAgentDisplayName) {
+			args = append(args, "--name", ag.Name)
+		}
+		if op.HasField(sdk.SyncFieldAgentInstructions) {
+			args = append(args, flagInstructions, ag.Instructions)
+		}
+	}
+	if op.HasField(sdk.SyncFieldAgentModel) {
+		args = append(args, "--model", ag.Model)
+	}
+	if op.HasField(sdk.SyncFieldAgentThinking) {
+		args = append(args, "--thinking-level", ag.ThinkingLevel)
+	}
+	if op.HasField(sdk.SyncFieldAgentMaxTasks) {
+		args = append(args, "--max-concurrent-tasks", strconv.Itoa(ag.MaxConcurrentTasks))
+	}
+	if op.HasField(sdk.SyncFieldAgentCustomArgs) {
+		raw, err := json.Marshal(nonNilStrings(ag.CustomArgs))
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--custom-args", string(raw))
+	}
+	if op.HasField(sdk.SyncFieldAgentStarters) {
+		raw, err := conversationStartersJSON(ag.ConversationStarters)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--conversation-starters", raw)
+	}
+	return args, nil
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 func (e *Executor) applyAgentOp(ctx context.Context, st *syncApplyState, op sdk.SyncOp) (string, error) {
@@ -298,27 +323,48 @@ func (e *Executor) applyAgentOp(ctx context.Context, st *syncApplyState, op sdk.
 	if ag == nil {
 		return "", fmt.Errorf("agent op missing desired state")
 	}
+	fieldArgs, err := e.agentFieldArgs(op)
+	if err != nil {
+		return op.RemoteID, err
+	}
+	id := op.RemoteID
 	if op.Action == sdk.SyncActionCreate {
 		runtimeID := e.resolveSyncRuntimeID(ctx, st)
 		if runtimeID == "" {
-			return "", fmt.Errorf("missing --runtime-id (set MULTICA_RUNTIME_ID or start a runtime)")
+			return "", fmt.Errorf("missing runtime id (set executors.multica.runtime_id, %s, or start a runtime)", envMulticaRuntimeID)
 		}
-		id, err := e.runSyncWrite(ctx, []string{cmdAgent, syncVerbCreate, "--name", ag.Name, "--runtime-id", runtimeID, "--instructions", ag.Instructions})
-		if err != nil {
-			return "", err
+		args := append([]string{cmdAgent, syncVerbCreate, "--name", ag.Name, "--runtime-id", runtimeID, flagInstructions, ag.Instructions}, fieldArgs...)
+		created, cErr := e.runSyncCreate(ctx, args)
+		if cErr != nil {
+			return "", cErr
 		}
+		id = created
 		st.bindings.Agents[ag.RoleKey] = id
-		return id, nil
+	} else if len(fieldArgs) > 0 {
+		if _, uErr := e.runSyncWrite(ctx, append([]string{cmdAgent, syncVerbUpdate, id}, fieldArgs...)); uErr != nil {
+			return id, uErr
+		}
 	}
-	args := []string{cmdAgent, syncVerbUpdate, op.RemoteID}
-	if op.HasField(sdk.SyncFieldAgentInstructions) {
-		args = append(args, "--instructions", ag.Instructions)
+	if op.HasField(sdk.SyncFieldAgentSkills) {
+		skillIDs := make([]string, 0, len(ag.Skills))
+		for _, name := range ag.Skills {
+			sid := st.bindings.Skills[name]
+			if sid == "" {
+				return id, fmt.Errorf("unresolved skill %q", name)
+			}
+			skillIDs = append(skillIDs, sid)
+		}
+		verb := "add"
+		if ag.SkillsExact {
+			verb = "set"
+		} else if len(skillIDs) == 0 {
+			return id, nil
+		}
+		if _, sErr := e.runSyncWrite(ctx, []string{cmdAgent, "skills", verb, id, flagSkillIDs, strings.Join(skillIDs, ",")}); sErr != nil {
+			return id, sErr
+		}
 	}
-	if op.HasField(sdk.SyncFieldAgentDisplayName) {
-		args = append(args, "--name", ag.Name)
-	}
-	_, err := e.runSyncWrite(ctx, args)
-	return op.RemoteID, err
+	return id, nil
 }
 
 func (e *Executor) applyProjectOp(ctx context.Context, st *syncApplyState, op sdk.SyncOp) (string, error) {
@@ -326,28 +372,128 @@ func (e *Executor) applyProjectOp(ctx context.Context, st *syncApplyState, op sd
 	if p == nil {
 		return "", fmt.Errorf("project op missing desired state")
 	}
+	var fieldArgs []string
+	if op.HasField(sdk.SyncFieldProjectIcon) {
+		fieldArgs = append(fieldArgs, "--icon", p.Icon)
+	}
+	if op.HasField(sdk.SyncFieldProjectLead) {
+		fieldArgs = append(fieldArgs, "--lead", p.Lead)
+	}
 	if op.Action == sdk.SyncActionCreate {
-		args := []string{cmdProject, syncVerbCreate, "--title", p.Title}
-		if op.HasField(sdk.SyncFieldProjectIcon) {
-			args = append(args, "--icon", p.Icon)
-		}
-		id, err := e.runSyncWrite(ctx, args)
+		id, err := e.runSyncCreate(ctx, append([]string{cmdProject, syncVerbCreate, "--title", p.Title}, fieldArgs...))
 		if err != nil {
 			return "", err
 		}
 		st.bindings.Projects[p.Title] = id
 		return id, nil
 	}
-	args := []string{cmdProject, syncVerbUpdate, op.RemoteID}
-	if op.HasField(sdk.SyncFieldProjectIcon) {
-		args = append(args, "--icon", p.Icon)
+	if len(fieldArgs) == 0 {
+		return op.RemoteID, nil
 	}
-	_, err := e.runSyncWrite(ctx, args)
+	_, err := e.runSyncWrite(ctx, append([]string{cmdProject, syncVerbUpdate, op.RemoteID}, fieldArgs...))
 	return op.RemoteID, err
 }
 
-func (st *syncApplyState) agentRef(roleKey string) string {
-	return firstNonEmpty(st.bindings.Agents[roleKey], roleKey)
+func (st *syncApplyState) agentID(roleKey string) (string, error) {
+	if id := st.bindings.Agents[roleKey]; id != "" {
+		return id, nil
+	}
+	return "", fmt.Errorf("unresolved agent %q", roleKey)
+}
+
+func (e *Executor) applySquadOp(ctx context.Context, st *syncApplyState, op sdk.SyncOp) (string, error) {
+	sq := op.Squad
+	if sq == nil {
+		return "", fmt.Errorf("squad op missing desired state")
+	}
+	id := op.RemoteID
+	var updArgs []string
+	if op.Action == sdk.SyncActionCreate {
+		leaderID, err := st.agentID(sq.Leader)
+		if err != nil {
+			return "", err
+		}
+		created, cErr := e.runSyncCreate(ctx, []string{cmdSquad, syncVerbCreate, "--name", sq.Name, "--leader", leaderID})
+		if cErr != nil {
+			return "", cErr
+		}
+		id = created
+		st.bindings.Squads[sq.Name] = id
+	} else if op.HasField(sdk.SyncFieldSquadLeader) {
+		leaderID, err := st.agentID(sq.Leader)
+		if err != nil {
+			return id, err
+		}
+		updArgs = append(updArgs, "--leader", leaderID)
+	}
+	if op.HasField(sdk.SyncFieldSquadHandoffMode) {
+		updArgs = append(updArgs, "--handoff-mode", sq.HandoffMode)
+	}
+	if op.HasField(sdk.SyncFieldSquadPlaybook) {
+		updArgs = append(updArgs, flagInstructions, sq.Instructions)
+	}
+	if len(updArgs) > 0 {
+		if _, err := e.runSyncWrite(ctx, append([]string{cmdSquad, syncVerbUpdate, id}, updArgs...)); err != nil {
+			return id, err
+		}
+	}
+	if op.HasField(sdk.SyncFieldSquadMembers) {
+		for _, m := range sq.AddMembers {
+			agentID, err := st.agentID(m.Agent)
+			if err != nil {
+				return id, err
+			}
+			role := firstNonEmpty(m.Role, defaultSquadMemberRole)
+			if _, err := e.runSyncWrite(ctx, []string{cmdSquad, "member", "add", id, flagMemberID, agentID, "--type", memberTypeAgentFlag, "--role", role}); err != nil {
+				return id, err
+			}
+		}
+		for _, m := range sq.RemoveMembers {
+			if _, err := e.runSyncWrite(ctx, []string{cmdSquad, "member", "remove", id, flagMemberID, m.ID, "--type", memberTypeAgentFlag}); err != nil {
+				return id, err
+			}
+		}
+	}
+	if op.HasField(sdk.SyncFieldSquadMemberRoles) {
+		for _, m := range sq.SetRoles {
+			if _, err := e.runSyncWrite(ctx, []string{cmdSquad, "member", "set-role", id, flagMemberID, m.RemoteID, "--member-type", memberTypeAgentFlag, "--role", m.Role}); err != nil {
+				return id, err
+			}
+		}
+	}
+	return id, nil
+}
+
+const memberTypeAgentFlag = "agent"
+
+func (e *Executor) applyLabelOp(ctx context.Context, st *syncApplyState, op sdk.SyncOp) (string, error) {
+	lbl := op.Label
+	if lbl == nil {
+		return "", fmt.Errorf("label op missing desired state")
+	}
+	var fieldArgs []string
+	if op.HasField(sdk.SyncFieldLabelColor) {
+		fieldArgs = append(fieldArgs, "--color", lbl.Color)
+	}
+	if op.HasField(sdk.SyncFieldLabelDescription) {
+		fieldArgs = append(fieldArgs, flagDescription, lbl.Description)
+	}
+	if op.Action == sdk.SyncActionCreate {
+		if !op.HasField(sdk.SyncFieldLabelColor) {
+			return "", fmt.Errorf("multica requires a color to create label %q", lbl.Name)
+		}
+		id, err := e.runSyncCreate(ctx, append([]string{cmdLabel, syncVerbCreate, "--name", lbl.Name}, fieldArgs...))
+		if err != nil {
+			return "", err
+		}
+		st.bindings.Labels[lbl.Name] = id
+		return id, nil
+	}
+	if len(fieldArgs) == 0 {
+		return op.RemoteID, nil
+	}
+	_, err := e.runSyncWrite(ctx, append([]string{cmdLabel, syncVerbUpdate, op.RemoteID}, fieldArgs...))
+	return op.RemoteID, err
 }
 
 func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op sdk.SyncOp) (string, error) {
@@ -355,20 +501,37 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 	if ap == nil {
 		return "", fmt.Errorf("autopilot op missing desired state")
 	}
+	var fieldArgs []string
+	if op.HasField(sdk.SyncFieldAutopilotPrompt) {
+		fieldArgs = append(fieldArgs, flagDescription, ap.Description)
+	}
+	if op.HasField(sdk.SyncFieldAutopilotAgent) {
+		agentID, err := st.agentID(ap.Agent)
+		if err != nil {
+			return op.RemoteID, err
+		}
+		fieldArgs = append(fieldArgs, "--agent", agentID)
+	}
+	if op.HasField(sdk.SyncFieldAutopilotProject) {
+		pid := st.bindings.Projects[ap.Project]
+		if pid == "" {
+			return op.RemoteID, fmt.Errorf("unresolved project %q", ap.Project)
+		}
+		fieldArgs = append(fieldArgs, "--project", pid)
+	}
+
 	if op.Action == sdk.SyncActionCreate {
-		args := []string{cmdAutopilot, syncVerbCreate, "--title", ap.Title, "--mode", autopilotModeCreateIssue, "--agent", st.agentRef(ap.Agent)}
-		if op.HasField(sdk.SyncFieldAutopilotPrompt) {
-			args = append(args, "--description", ap.Description)
-		}
-		if pid := st.bindings.Projects[ap.Project]; pid != "" && op.HasField(sdk.SyncFieldAutopilotProject) {
-			args = append(args, "--project", pid)
-		}
-		id, err := e.runSyncWrite(ctx, args)
+		id, err := e.runSyncCreate(ctx, append([]string{cmdAutopilot, syncVerbCreate, "--title", ap.Title, "--mode", autopilotModeCreateIssue}, fieldArgs...))
 		if err != nil {
 			return "", err
 		}
 		st.bindings.Autopilots[ap.Title] = id
-		if id != "" && op.HasField(sdk.SyncFieldAutopilotCron) {
+		if op.HasField(sdk.SyncFieldAutopilotStatus) {
+			if _, sErr := e.runSyncWrite(ctx, []string{cmdAutopilot, syncVerbUpdate, id, "--status", ap.Status}); sErr != nil {
+				return id, sErr
+			}
+		}
+		if op.HasField(sdk.SyncFieldAutopilotCron) {
 			if _, tErr := e.runSyncWrite(ctx, []string{cmdAutopilot, "trigger-add", id, "--kind", "schedule", "--cron", ap.Cron, "--timezone", ap.Timezone}); tErr != nil {
 				return id, tErr
 			}
@@ -376,22 +539,14 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 		return id, nil
 	}
 
-	args := []string{cmdAutopilot, syncVerbUpdate, op.RemoteID}
-	if op.HasField(sdk.SyncFieldAutopilotPrompt) {
-		args = append(args, "--description", ap.Description)
+	if op.HasField(sdk.SyncFieldAutopilotTitle) {
+		fieldArgs = append(fieldArgs, "--title", ap.Title)
 	}
-	if op.HasField(sdk.SyncFieldAutopilotAgent) {
-		args = append(args, "--agent", st.agentRef(ap.Agent))
+	if op.HasField(sdk.SyncFieldAutopilotStatus) {
+		fieldArgs = append(fieldArgs, "--status", ap.Status)
 	}
-	if op.HasField(sdk.SyncFieldAutopilotProject) {
-		pid := st.bindings.Projects[ap.Project]
-		if pid == "" {
-			return op.RemoteID, fmt.Errorf("unresolved project %q", ap.Project)
-		}
-		args = append(args, "--project", pid)
-	}
-	if len(args) > 3 {
-		if _, err := e.runSyncWrite(ctx, args); err != nil {
+	if len(fieldArgs) > 0 {
+		if _, err := e.runSyncWrite(ctx, append([]string{cmdAutopilot, syncVerbUpdate, op.RemoteID}, fieldArgs...)); err != nil {
 			return op.RemoteID, err
 		}
 	}
@@ -408,22 +563,4 @@ func (e *Executor) applyAutopilotOp(ctx context.Context, st *syncApplyState, op 
 		}
 	}
 	return op.RemoteID, nil
-}
-
-func (e *Executor) resolveDefaultRuntimeID(ctx context.Context) string {
-	args := e.appendScopeFlags([]string{"runtime", "list", flagOutput, outputJSON})
-	stdout, _, err := e.runCLI(ctx, args)
-	if err != nil || strings.TrimSpace(stdout) == "" {
-		return ""
-	}
-	items, parseErr := parseEnvelopeSlice(stdout, "runtimes")
-	if parseErr != nil {
-		return ""
-	}
-	for _, rt := range items {
-		if id := mapString(rt, "id"); id != "" {
-			return id
-		}
-	}
-	return ""
 }

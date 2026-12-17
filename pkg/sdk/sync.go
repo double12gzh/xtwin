@@ -235,7 +235,8 @@ type RemoteSyncAutopilot struct {
 	Archived    bool   `json:"archived,omitempty"`
 }
 
-// RemoteSyncSkillFile describes one auxiliary file stored with a remote skill.
+// RemoteSyncSkillFile describes one auxiliary file stored with a remote skill. ContentSHA256 is
+// the SHA-256 of the whitespace-trimmed file content.
 type RemoteSyncSkillFile struct {
 	ID            string `json:"id,omitempty"`
 	Path          string `json:"path"`
