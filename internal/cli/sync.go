@@ -12,6 +12,7 @@ import (
 
 	"github.com/double12gzh/xtwin/internal/adapters/multica"
 	"github.com/double12gzh/xtwin/internal/config"
+	"github.com/double12gzh/xtwin/internal/orchsync"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/response"
 	"github.com/double12gzh/xtwin/pkg/sdk"
@@ -44,10 +45,11 @@ func (a *app) newSyncCmd() *cobra.Command {
 			}
 			defer closeFn()
 
-			plan, err := orch.Plan(ctx, wsRoot, filePath)
+			bundle, err := orchsync.Load(wsRoot, filePath)
 			if err != nil {
 				return err
 			}
+			plan := orchsync.Plan(bundle, orch.SyncCapabilities())
 			return response.OK(ctx, map[string]any{
 				"orchestrator": orch.Name(),
 				"workspace":    wsRoot,
@@ -69,7 +71,11 @@ func (a *app) newSyncCmd() *cobra.Command {
 			defer closeFn()
 
 			effectiveDryRun := !applyFlag || (cmd.Flags().Changed("dry-run") && dryRun)
-			res, err := orch.Apply(ctx, wsRoot, filePath, effectiveDryRun)
+			bundle, err := orchsync.Load(wsRoot, filePath)
+			if err != nil {
+				return err
+			}
+			res, err := orchsync.Apply(ctx, bundle, orch, orchsync.ApplyOptions{DryRun: effectiveDryRun})
 			if err != nil {
 				return err
 			}
@@ -114,7 +120,11 @@ func (a *app) newSyncCmd() *cobra.Command {
 				snap = &parsed
 			}
 
-			rep, err := orch.VerifyDrift(ctx, wsRoot, filePath, liveFlag, snap)
+			bundle, err := orchsync.Load(wsRoot, filePath)
+			if err != nil {
+				return err
+			}
+			rep, err := orchsync.VerifyDrift(ctx, bundle, orch, liveFlag, snap)
 			if err != nil {
 				return err
 			}
@@ -138,7 +148,7 @@ func (a *app) newSyncCmd() *cobra.Command {
 	return syncCmd
 }
 
-func (a *app) resolveSyncContext(ctx context.Context, workspaceID, profile string) (wsRoot string, orch sdk.SyncableOrchestrator, closeFn func(), err error) {
+func (a *app) resolveSyncContext(ctx context.Context, workspaceID, profile string) (wsRoot string, orch sdk.SyncTarget, closeFn func(), err error) {
 	deps, err := a.loadRuntime(ctx)
 	if err == nil && deps != nil {
 		wsRoot = strings.TrimSpace(deps.cfg.WorkspaceRoot)
@@ -154,7 +164,7 @@ func (a *app) resolveSyncContext(ctx context.Context, workspaceID, profile strin
 		prof := strings.TrimSpace(profile)
 		if wsID == "" && prof == "" && deps.host != nil {
 			if ex, ok := deps.host.ResolveExecutor("multica"); ok {
-				if so, ok := ex.(sdk.SyncableOrchestrator); ok {
+				if so, ok := ex.(sdk.SyncTarget); ok {
 					return wsRoot, so, deps.close, nil
 				}
 			}
