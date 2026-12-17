@@ -35,6 +35,19 @@ Paste this single prompt to your AI coding agent (**Antigravity, Claude Code, Co
 Install and set up XTwin for me using https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md — install the latest release binary via scripts/install.sh (or Homebrew), run `xtwin skill install`, probe my machine's 4-state capabilities, walk me through choosing preset/executor/channels under ~/.xtwin/<name>, and verify with `xtwin doctor` and `xtwin serve --web --open`.
 ```
 
+<details>
+<summary>Already have a Git SSOT workspace repo? Deploy or upgrade it with one prompt</summary>
+
+Paste this prompt to deploy an existing Git-tracked workspace (e.g. `~/repos/my-xtwin-workspace`) into a non-TCC runtime snapshot (`~/.xtwin/<name>`) while preserving local `.env`, `config.local.yaml`, and `data/`:
+
+```text
+Deploy my existing XTwin SSOT workspace at ~/repos/my-xtwin-workspace using https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-ops/SKILL.md (and any workspace-local AGENTS.md or .agents/skills/ overlay) — ensure the latest `xtwin` binary and built-in skills (`xtwin skill install`) are installed without downgrading a newer build, verify the source (`xtwin workspace verify`), publish a non-TCC runtime snapshot to ~/.xtwin/my-workspace (`xtwin workspace publish`), diff only key names from `.env.example`/`config.local.yaml.example` to help me fill local `.env` and `config.local.yaml` (0600) with zero port/service collisions, then run `xtwin skill sync --verify` (local CLI skills), `xtwin kb sync`, confirm before installing/restarting the OS service, verify with `xtwin doctor`, and if `sync/orchestrator-sync.yaml` exists with an enabled `target_plugin`, run `xtwin sync verify-drift --live` (reporting any missing `external_skills` or `unsupported` fields) and reconcile via `xtwin sync apply --apply` after my confirmation.
+```
+
+For subsequent updates after editing your SSOT repo, run `xtwin workspace upgrade @<alias> --dry-run` and `xtwin workspace upgrade @<alias>`.
+
+</details>
+
 ### Option B · Manual CLI Setup
 
 #### 1. Install

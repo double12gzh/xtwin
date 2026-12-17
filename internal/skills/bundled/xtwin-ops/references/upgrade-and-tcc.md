@@ -80,21 +80,20 @@ xtwin sync verify-drift --workspace "$SRC"
 ```bash
 RUNTIME=~/.xtwin/xtwin-workspace-<name>
 
-# 1) Atomically publish config.yaml, confined YAML includes, agents/, and plugins/
+# 1) Atomically publish config.yaml, confined YAML includes, agents/, plugins/,
+#    and sync/orchestrator-sync.yaml (when present).
 #    Preserves <runtime>/.env, <runtime>/config.local.yaml, data/, and logs/
 xtwin workspace publish --workspace "$SRC" --target "$RUNTIME"
 
-# 2) If sync/orchestrator-sync.yaml is used at runtime, copy it into the runtime snapshot
-# mkdir -p "$RUNTIME/sync" && cp "$SRC/sync/orchestrator-sync.yaml" "$RUNTIME/sync/orchestrator-sync.yaml"
-
-# 3) Validate and atomically sync workspace L1 skill packs (plugins/*/SKILL.md)
+# 2) Validate and atomically sync workspace L1 skill packs (plugins/*/SKILL.md)
+#    to LOCAL agent CLI directories only (does not upload to remote orchestrators)
 xtwin skill sync --workspace "$RUNTIME"
 xtwin skill sync --workspace "$RUNTIME" --verify
 
-# 4) Refresh knowledge index (add --rebuild if vault directory moved or mtimes changed)
+# 3) Refresh knowledge index (add --rebuild if vault directory moved or mtimes changed)
 xtwin kb sync --workspace "$RUNTIME"
 
-# 5) Optional: lock plugin digests & save an atomic rollback snapshot
+# 4) Optional: lock plugin digests & save an atomic rollback snapshot
 xtwin plugin lock --workspace "$RUNTIME"
 xtwin plugin verify --workspace "$RUNTIME"
 ```
@@ -120,18 +119,29 @@ xtwin workspace verify --workspace "$RUNTIME"
 # xtwin channel broadcast --workspace "$RUNTIME" --target <target-id> --title "smoke" --body "ok" --dry-run=true
 ```
 
-### Step 5: Optional External Orchestrator Sync (`xtwin sync`)
+### Step 5: External Orchestrator Sync (Required When `sync/orchestrator-sync.yaml` + `target_plugin` Are Active)
 
-If the workspace syncs a declarative manifest to an external orchestrator (resolved by the manifest's required `target_plugin`, which must be mounted, e.g. `executors.<name>.enabled: true`):
+Do not stop at `xtwin doctor` when `$RUNTIME/sync/orchestrator-sync.yaml` exists and its declared `target_plugin` is enabled (e.g. `executors.<name>.enabled: true`). `xtwin doctor` validates the manifest offline, while live remote drift is reconciled via `xtwin sync`:
 
 ```bash
 xtwin sync verify-drift --workspace "$RUNTIME" --live
 xtwin sync plan --workspace "$RUNTIME"
-# Review diff, then apply (apply defaults to --dry-run=true unless --apply is passed):
-xtwin sync apply --workspace "$RUNTIME" --apply
 ```
 
-`apply` writes only declared fields and fails closed on declared fields the target cannot write. Review the `unsupported` list, then fix the manifest or re-run with `--skip-unsupported`.
+Before applying, review and resolve any prerequisites surfaced by `verify-drift --live` and `plan`:
+- **`remote_missing_external_skill`**: Shared skills listed under `external_skills` must be imported into the orchestrator before `apply`; otherwise agent skill binding fails with `unresolved skill`.
+- **`unsupported` declared fields** (for example read-only `workspace_settings.*`): adjust them in the orchestrator UI or pass `--skip-unsupported` to apply all writable fields.
+- **Confirm diff summary**: Present planned agent/skill/squad/project/label/autopilot changes (including any runtime, model, or skill updates) to the user for confirmation.
+
+```bash
+# Apply declared fields (`apply` defaults to --dry-run=true unless --apply is passed):
+xtwin sync apply --workspace "$RUNTIME" --apply
+# Or skip read-only/unsupported fields explicitly:
+xtwin sync apply --workspace "$RUNTIME" --apply --skip-unsupported
+
+# Re-verify zero writable drift:
+xtwin sync verify-drift --workspace "$RUNTIME" --live
+```
 
 ---
 
@@ -157,7 +167,7 @@ xtwin doctor --workspace "$RUNTIME"
 
 ### Preserving Machine-Local Settings Across `workspace publish`
 
-`xtwin workspace publish` copies `config.yaml`, confined `includes`, `.env` (only if present in `<src>`), `agents/`, and `plugins/`. It preserves `<runtime>/data/`, `<runtime>/logs/`, `<runtime>/.env` (when absent in `<src>`), and `<runtime>/config.local.yaml`.
+`xtwin workspace publish` copies `config.yaml`, confined `includes`, `.env` (only if present in `<src>`), `agents/`, `plugins/`, and `sync/orchestrator-sync.yaml` (when present). It preserves `<runtime>/data/`, `<runtime>/logs/`, `<runtime>/.env` (when absent in `<src>`), and `<runtime>/config.local.yaml`.
 
 Use `<runtime>/config.local.yaml` (`chmod 600`) for host-specific overrides such as:
 - `executor.type`, `executors.<name>.enabled`

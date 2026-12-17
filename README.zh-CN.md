@@ -35,6 +35,19 @@
 请读取 https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md 帮我一站式安装并配置 XTwin：先通过 install.sh（或 Homebrew）安装最新预编译二进制并执行 `xtwin skill install`，只读探测本机四态能力矩阵，引导我完成 ~/.xtwin/<name> 的模式、执行器与渠道配置，最后用 `xtwin doctor` 和 `xtwin serve --web --open` 验活。
 ```
 
+<details>
+<summary>已有 Git SSOT 工作区仓库？用下面的一句话提示词直接发布或升级</summary>
+
+如果你已有本地 Git 管理的 XTwin 工作区仓库（例如 `~/repos/my-xtwin-workspace`），可直接把下面这句话发给 AI 助手，将其发布到非 TCC 运行快照目录（`~/.xtwin/<name>`），并保留本地 `.env`、`config.local.yaml` 与 `data/`：
+
+```text
+请读取 https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-ops/SKILL.md（以及该工作区自带的 AGENTS.md / .agents/skills/ 规则）帮我部署已有的 XTwin SSOT 工作区（~/repos/my-xtwin-workspace）：先确保已安装最新 `xtwin` 二进制（不降级更新的本地构建）并执行 `xtwin skill install`，用 `xtwin workspace verify` 校验源仓后通过 `xtwin workspace publish` 发布非 TCC 运行快照到 ~/.xtwin/my-workspace，仅比对 `.env.example`/`config.local.yaml.example` 的键名引导我补齐本地 `.env` 和 `config.local.yaml`（0600）并避开已有端口/服务名冲突，随后执行 `xtwin skill sync --verify`（同步本机 CLI 技能包）与 `xtwin kb sync`，经我确认后安装/重启系统守护进程并用 `xtwin doctor` 验活；若存在 `sync/orchestrator-sync.yaml` 且对应 `target_plugin` 已启用，继续执行 `xtwin sync verify-drift --live`（列出缺失的 `external_skills` 与 `unsupported` 字段），并在我确认后运行 `xtwin sync apply --apply` 完成远端编排同步。
+```
+
+日常修改 SSOT 源仓后，直接执行 `xtwin workspace upgrade @<alias> --dry-run` 和 `xtwin workspace upgrade @<alias>` 即可一键增量发布。
+
+</details>
+
 ### 方式 B · 手动命令行安装与启动
 
 #### 1. 一行安装
