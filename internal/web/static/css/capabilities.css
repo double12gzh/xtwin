@@ -29,6 +29,30 @@
   margin-bottom: 12px;
 }
 
+.cap-kpi-card {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+}
+
+.cap-kpi-card:hover {
+  border-color: rgba(79, 140, 255, 0.5);
+  background: rgba(79, 140, 255, 0.08);
+}
+
+.cap-kpi-card:focus-visible {
+  outline: 2px solid rgba(79, 140, 255, 0.75);
+  outline-offset: 2px;
+}
+
+.cap-kpi-card.active {
+  border-color: rgba(79, 140, 255, 0.78);
+  background: var(--accent-soft);
+}
+
 .cap-group-section {
   display: flex;
   flex-direction: column;

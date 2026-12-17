@@ -612,6 +612,10 @@ func TestCapabilitiesEmbeddedStaticAssetsAndTabRouting(t *testing.T) {
 				`id="cap-drawer-backdrop"`,
 				`id="onboarding-card"`,
 				`id="banner-cap-reload"`,
+				`data-cap-filter="enabled"`,
+				`data-cap-filter="ready"`,
+				`data-cap-filter="missing_prereq"`,
+				`data-cap-filter="explicitly_disabled"`,
 			},
 		},
 		{
@@ -629,6 +633,7 @@ func TestCapabilitiesEmbeddedStaticAssetsAndTabRouting(t *testing.T) {
 				".cap-drawer",
 				".onboarding-card",
 				".cap-grid",
+				".cap-kpi-card",
 			},
 		},
 		{

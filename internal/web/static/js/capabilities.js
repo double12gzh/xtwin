@@ -324,6 +324,13 @@ export function createCapabilitiesView({ switchTab, refreshAll }) {
     if ($("cap-kpi-missing")) $("cap-kpi-missing").textContent = String(sum.missing_prereq || 0);
     if ($("cap-kpi-dismissed")) $("cap-kpi-dismissed").textContent = String(sum.explicitly_disabled || 0);
 
+    const activeFilter = state.capabilities.stateFilter || "all";
+    document.querySelectorAll(".cap-kpi-card[data-cap-filter]").forEach((card) => {
+      const matched = card.dataset.capFilter === activeFilter;
+      card.classList.toggle("active", matched);
+      card.setAttribute("aria-pressed", matched ? "true" : "false");
+    });
+
     const container = $("cap-groups-container");
     if (!container) return;
     clearEl(container);
@@ -771,6 +778,14 @@ export function createCapabilitiesView({ switchTab, refreshAll }) {
   }
 
   function wireStaticControls() {
+    document.querySelectorAll(".cap-kpi-card[data-cap-filter]").forEach((card) => {
+      card.onclick = () => {
+        const target = card.dataset.capFilter || "all";
+        state.capabilities.stateFilter = state.capabilities.stateFilter === target ? "all" : target;
+        renderCapabilitiesView();
+      };
+    });
+
     const searchEl = $("cap-search");
     if (searchEl) {
       searchEl.oninput = (ev) => {
