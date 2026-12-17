@@ -615,7 +615,9 @@ func (e *Engine) runExecutor(ctx context.Context, p *dispatchPipeline, execImpl 
 	defer unregRun()
 	dispRes, err := e.executeWithSubprocessBudget(runCtx, execImpl, req, interactiveExec)
 	if err != nil {
-		if exit := e.handleToolApprovalInterception(ctx, p, execImpl, dispRes, err); exit != nil {
+		if autoDisp, autoApproved, exit := e.handleToolApprovalInterception(ctx, p, execImpl, dispRes, err); autoApproved {
+			return autoDisp, nil
+		} else if exit != nil {
 			return sdk.DispatchResult{}, exit
 		}
 		e.recordAudit(ctx, ev.ActorID, "event.execute", route.AgentName, "error", err.Error(), time.Since(start).Milliseconds())
@@ -632,17 +634,17 @@ func (e *Engine) handleToolApprovalInterception(
 	execImpl sdk.Executor,
 	dispRes sdk.DispatchResult,
 	execErr error,
-) *stageExit {
+) (sdk.DispatchResult, bool, *stageExit) {
 	var toolAprErr *guard.ToolApprovalRequiredError
 	isToolApproval := errors.As(execErr, &toolAprErr) ||
 		(dispRes.Metadata != nil && dispRes.Metadata[guard.MetaKeyToolApprovalRequired] == guard.MetaFlagTrue)
 	if !isToolApproval {
-		return nil
+		return sdk.DispatchResult{}, false, nil
 	}
 
 	ev, meta, route, start := p.ev, p.meta, p.route, p.start
 	if e.store == nil {
-		return &stageExit{err: errcode.ErrGateBlocked.WithMsg(execErr.Error()).Wrap(execErr)}
+		return sdk.DispatchResult{}, false, &stageExit{err: errcode.ErrGateBlocked.WithMsg(execErr.Error()).Wrap(execErr)}
 	}
 
 	p.executed = true
@@ -698,10 +700,20 @@ func (e *Engine) handleToolApprovalInterception(
 		dispRes.Attention,
 	)
 	subject := fmt.Sprintf("Tool approval: %s", guard.NonEmpty(toolName, "unknown_tool"))
+	elig := EvaluateApprovalAllowSimilarForApproval(store.Approval{
+		Kind:        store.ApprovalKindToolApproval,
+		TargetAgent: route.AgentName,
+		Subject:     subject,
+	}, payload)
+	if autoDisp, autoOK, autoExit := e.tryAutoApproveToolCall(
+		ctx, p, toolName, argsJSON, toolCallID, executorName, continuationJSON, payload, elig,
+	); autoOK || autoExit != nil {
+		return autoDisp, autoOK, autoExit
+	}
 	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindToolApproval, route.AgentName, subject, payload, ev.Channel, ev.ThreadID)
 	if aprErr != nil {
 		e.recordAudit(ctx, ev.ActorID, auditActionToolApproval, route.AgentName, approvalAuditError, logger.RedactSecrets(aprErr.Error()), time.Since(start).Milliseconds())
-		return &stageExit{err: aprErr}
+		return sdk.DispatchResult{}, false, &stageExit{err: aprErr}
 	}
 
 	e.deliverApprovalCard(ctx, apr, ev, summary)
@@ -718,7 +730,7 @@ func (e *Engine) handleToolApprovalInterception(
 	if replyPrefix != "" {
 		reply = replyPrefix + " " + reply
 	}
-	return &stageExit{
+	return sdk.DispatchResult{}, false, &stageExit{
 		result: HandleResult{
 			RequestID:           ev.RequestID,
 			Status:              metricStatusPendingApproval,

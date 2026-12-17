@@ -73,11 +73,18 @@ func TestEmbeddedMigrationsAndOpenValidation(t *testing.T) {
 	if len(files) < 2 || files[0] != "001_schema.sql" || files[1] != "002_deferred_lease.sql" {
 		t.Fatalf("unexpected embedded postgres migrations: %v", files)
 	}
-	if files[len(files)-2] != "018_card_sessions.sql" {
-		t.Fatalf("expected 018_card_sessions.sql before 019, got %v", files)
+	if files[len(files)-2] != "019_scheduled_actions_exec.sql" {
+		t.Fatalf("expected 019_scheduled_actions_exec.sql before 020, got %v", files)
 	}
-	if files[len(files)-1] != "019_scheduled_actions_exec.sql" {
-		t.Fatalf("expected latest postgres migration 019_scheduled_actions_exec.sql, got %v", files)
+	if files[len(files)-1] != "020_approval_allow_rules.sql" {
+		t.Fatalf("expected latest postgres migration 020_approval_allow_rules.sql, got %v", files)
+	}
+	rawAllowMig, allowErr := embeddedMigrationsFS.ReadFile("sql/migrations/020_approval_allow_rules.sql")
+	if allowErr != nil {
+		t.Fatalf("read 020_approval_allow_rules.sql: %v", allowErr)
+	}
+	if !strings.Contains(string(rawAllowMig), "CREATE TABLE IF NOT EXISTS approval_allow_rules") {
+		t.Fatalf("expected idempotent approval_allow_rules migration, got %q", string(rawAllowMig))
 	}
 	rawCoordMig, coordErr := embeddedMigrationsFS.ReadFile("sql/migrations/014_distributed_coordination.sql")
 	if coordErr != nil {

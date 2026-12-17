@@ -183,6 +183,9 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 				cbData = fmt.Sprintf("opt:%d:%s", optIdx, card.ApprovalID)
 				optIdx++
 			}
+			if len(cbData) > 64 && act.ID == sdk.ApprovalActionApproveSimilar {
+				continue
+			}
 			rows = append(rows, []tgInlineButton{{Text: act.Label, CallbackData: cbData}})
 		}
 		markup = tgInlineMarkup{InlineKeyboard: rows}

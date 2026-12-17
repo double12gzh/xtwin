@@ -854,6 +854,26 @@ func (e *Engine) queueAllManualApproval(ctx context.Context, p *dispatchPipeline
 	}
 	subject := guard.TruncateRunes(guard.NonEmpty(route.Body, ev.Text), 120)
 	prompt := composeUntrustedWithQuoted(ev.UntrustedPayload, route.Body, meta[sdk.MetaKeyQuotedText], meta[sdk.MetaKeyContextWindow])
+	elig := EvaluateApprovalAllowSimilarForApproval(store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: route.AgentName,
+		Subject:     subject,
+	}, ApprovalPayload{
+		Prompt:   prompt,
+		Metadata: meta,
+	})
+	if elig.Eligible {
+		if rule, matched, matchErr := e.MatchApprovalAllowRule(ctx, route.AgentName, store.ApprovalKindTaskDispatch, elig.ToolPattern, elig.RiskLevel); matchErr == nil && matched {
+			if meta != nil {
+				meta[sdk.MetaKeyAllowRuleID] = rule.ID
+				p.meta = meta
+			}
+			e.recordAudit(ctx, ev.ActorID, auditActionApprovalAutoAllowed, route.AgentName, "ok",
+				fmt.Sprintf("rule_id=%s action_kind=%s risk=%s subject=%s", rule.ID, store.ApprovalKindTaskDispatch, elig.RiskLevel, subject),
+				time.Since(start).Milliseconds())
+			return nil
+		}
+	}
 	apr, aprErr := e.RequestApproval(ctx, store.ApprovalKindTaskDispatch, route.AgentName, subject, ApprovalPayload{
 		Prompt:   prompt,
 		Metadata: meta,

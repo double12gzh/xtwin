@@ -272,13 +272,19 @@ export function closeDetailModal() {
 }
 
 export function parseApprovalPayload(apr) {
-  const out = { externalId: "", sourceUrl: "", question: "", draftReply: null, options: [] };
+  const out = { externalId: "", sourceUrl: "", question: "", draftReply: null, options: [], allowSimilarEligible: false, riskLevel: "" };
   if (!apr || !apr.payload_json) return out;
   try {
     const parsed = JSON.parse(apr.payload_json);
     if (!parsed || typeof parsed !== "object") return out;
     if (parsed.metadata && parsed.metadata.external_id) {
       out.externalId = String(parsed.metadata.external_id);
+    }
+    if (parsed.metadata && parsed.metadata.allow_similar_eligible === "true") {
+      out.allowSimilarEligible = true;
+    }
+    if (parsed.metadata && parsed.metadata.risk_level) {
+      out.riskLevel = String(parsed.metadata.risk_level);
     }
     if (parsed.source_url && isSafeDeepLink(parsed.source_url)) {
       out.sourceUrl = String(parsed.source_url).trim();

@@ -40,18 +40,22 @@ const (
 	MetaKeyIdempotencyKey   = "idempotency_key"
 
 	// Approval-card and menu interaction contract keys shared by the kernel, CLI, web confirm page, and IM adapters.
-	MetaKeyApprovalID          = "approval_id"
-	MetaKeyCallbackToken       = "callback_token"
-	MetaKeySelectedOption      = "selected_option"
-	MetaKeySelectedOptionIndex = "selected_option_index"
-	MetaKeyConfirmURL          = "confirm_url"
-	MetaKeyMenuIntentID        = "menu_intent_id"
-	MetaKeyIntentID            = "intent_id"
-	MetaKeyMenuButtonsJSON     = "menu_buttons_json"
-	MetaKeyExistingMessageID   = "existing_message_id"
-	MetaKeyMentionCount        = "mention_count"
-	MetaKeyEditedDraftReply    = "edited_draft_reply"
-	MetaKeyContextValue        = "context_value"
+	MetaKeyApprovalID           = "approval_id"
+	MetaKeyCallbackToken        = "callback_token"
+	MetaKeySelectedOption       = "selected_option"
+	MetaKeySelectedOptionIndex  = "selected_option_index"
+	MetaKeyConfirmURL           = "confirm_url"
+	MetaKeyMenuIntentID         = "menu_intent_id"
+	MetaKeyIntentID             = "intent_id"
+	MetaKeyMenuButtonsJSON      = "menu_buttons_json"
+	MetaKeyExistingMessageID    = "existing_message_id"
+	MetaKeyMentionCount         = "mention_count"
+	MetaKeyEditedDraftReply     = "edited_draft_reply"
+	MetaKeyContextValue         = "context_value"
+	MetaKeyRiskLevel            = "risk_level"
+	MetaKeyAllowSimilarEligible = "allow_similar_eligible"
+	MetaKeyToolName             = "tool_name"
+	MetaKeyAllowRuleID          = "allow_rule_id"
 
 	// Async orchestration metadata and tracker sync contract keys.
 	MetaKeyOrchestratorTarget          = "orchestrator_target"
@@ -642,16 +646,17 @@ type ActionEvent struct {
 
 // ApprovalCard describes a pending human-in-the-loop approval rendered by an InteractiveChannel.
 type ApprovalCard struct {
-	ApprovalID string            `json:"approval_id"`
-	Kind       string            `json:"kind"`
-	Title      string            `json:"title"`
-	Subject    string            `json:"subject"`
-	AgentName  string            `json:"agent_name,omitempty"`
-	Summary    string            `json:"summary,omitempty"`
-	Question   string            `json:"question,omitempty"`
-	Options    []string          `json:"options,omitempty"`
-	Attention  *Attention        `json:"attention,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
+	ApprovalID           string            `json:"approval_id"`
+	Kind                 string            `json:"kind"`
+	Title                string            `json:"title"`
+	Subject              string            `json:"subject"`
+	AgentName            string            `json:"agent_name,omitempty"`
+	Summary              string            `json:"summary,omitempty"`
+	Question             string            `json:"question,omitempty"`
+	Options              []string          `json:"options,omitempty"`
+	AllowSimilarEligible bool              `json:"allow_similar_eligible,omitempty"`
+	Attention            *Attention        `json:"attention,omitempty"`
+	Metadata             map[string]string `json:"metadata,omitempty"`
 }
 
 // ActionOutcome is the normalized visual update returned after processing an ActionEvent.

@@ -71,6 +71,7 @@ const (
 	routeV1Capabilities     = "/api/v1/capabilities"
 	routeV1Incidents        = "/api/v1/incidents"
 	routeV1IncidentActions  = "/api/v1/incidents/actions"
+	routeV1ApprovalRules    = "/api/v1/approval-rules"
 	jsonKeyVaultID          = "vault_id"
 	queryParamVault         = "vault"
 
@@ -390,6 +391,8 @@ func (s *Server) buildRouter() http.Handler {
 	apiMux.HandleFunc("POST /api/gate", s.handleGateSet)
 	apiMux.HandleFunc("GET /api/approvals", s.handleApprovalsList)
 	apiMux.HandleFunc("POST /api/approvals/{id}/decide", s.handleApprovalDecide)
+	apiMux.HandleFunc("GET "+routeV1ApprovalRules, s.handleApprovalRulesList)
+	apiMux.HandleFunc("DELETE /api/v1/approval-rules/{id}", s.handleApprovalRuleRevoke)
 	apiMux.HandleFunc("GET /api/usage", s.handleUsage)
 	apiMux.HandleFunc("POST /api/security/scan", s.handleSecurityScan)
 	apiMux.HandleFunc("GET /api/audit", s.handleAuditList)

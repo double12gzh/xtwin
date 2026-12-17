@@ -106,6 +106,15 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 	if strings.TrimSpace(payload.Question) != "" {
 		cardMeta["question"] = strings.TrimSpace(payload.Question)
 	}
+	elig := EvaluateApprovalAllowSimilarForApproval(apr, payload)
+	if payload.Metadata != nil {
+		if toolName := strings.TrimSpace(payload.Metadata[store.ApprovalMetaToolName]); toolName != "" {
+			cardMeta[sdk.MetaKeyToolName] = toolName
+		}
+	}
+	if elig.RiskLevel != "" {
+		cardMeta[sdk.MetaKeyRiskLevel] = elig.RiskLevel
+	}
 
 	var targetCh sdk.InteractiveChannel
 	targetThread := strings.TrimSpace(ev.ThreadID)
@@ -150,15 +159,16 @@ func (e *Engine) deliverApprovalCard(ctx context.Context, apr store.Approval, ev
 			metaArg = cardMeta
 		}
 		ref, err := e.sendApprovalCardWithOutbox(ctx, targetCh, targetThread, sdk.ApprovalCard{
-			ApprovalID: apr.ID,
-			Kind:       apr.Kind,
-			Subject:    apr.Subject,
-			AgentName:  apr.TargetAgent,
-			Summary:    guard.TruncateRunes(summary, 400),
-			Question:   payload.Question,
-			Options:    payload.Options,
-			Attention:  AttentionFromApproval(apr, confirmURL),
-			Metadata:   metaArg,
+			ApprovalID:           apr.ID,
+			Kind:                 apr.Kind,
+			Subject:              apr.Subject,
+			AgentName:            apr.TargetAgent,
+			Summary:              guard.TruncateRunes(summary, 400),
+			Question:             payload.Question,
+			Options:              payload.Options,
+			AllowSimilarEligible: elig.Eligible,
+			Attention:            AttentionFromApproval(apr, confirmURL),
+			Metadata:             metaArg,
 		})
 		if err != nil {
 			logger.Warn(ctx, "failed sending approval card", zap.String("approval_id", apr.ID), zap.String("channel", targetCh.Name()), zap.Error(err))

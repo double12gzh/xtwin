@@ -544,10 +544,22 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		ExpectedFingerprint string `json:"expected_fingerprint"`
 		EditedDraftReply    string `json:"edited_draft_reply"`
 		SelectedOption      string `json:"selected_option"`
+		AllowSimilar        bool   `json:"allow_similar,omitempty"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeFail(ctx, w, http.StatusBadRequest, err)
 		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if req.AllowSimilar {
+		switch strings.ToLower(action) {
+		case "", sdk.ApprovalActionApprove, "approve_task", sdk.ApprovalActionApproveSimilar:
+			action = sdk.ApprovalActionApproveSimilar
+		default:
+			writeFail(ctx, w, httpStatusForError(errcode.ErrSecurityHighRisk),
+				errcode.ErrSecurityHighRisk.WithMsg("allow_similar is only permitted for eligible approve actions"))
+			return
+		}
 	}
 	actor := s.principalFromRequest(r)
 	var meta map[string]string
@@ -563,7 +575,7 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	outcome, err := s.opts.Engine.HandleAction(ctx, sdk.ActionEvent{
 		ApprovalID:       approvalID,
-		Action:           strings.TrimSpace(req.Action),
+		Action:           action,
 		ActorID:          actor,
 		Channel:          "web",
 		EditedDraftReply: req.EditedDraftReply,

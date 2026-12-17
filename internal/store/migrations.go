@@ -34,6 +34,7 @@ const (
 	migrationForgeIssueLinks          = "017_forge_issue_links.sql"
 	migrationCardSessions             = "018_card_sessions.sql"
 	migrationScheduledActionsExec     = "019_scheduled_actions_exec.sql"
+	migrationApprovalAllowRules       = "020_approval_allow_rules.sql"
 )
 
 const schemaMigrationsDDL = `

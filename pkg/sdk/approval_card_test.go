@@ -144,3 +144,133 @@ func TestBuildApprovalCardViewDecisionGateActions(t *testing.T) {
 		t.Fatalf("expected final action to be decision_dismiss, got %+v", viewWithoutDraft.Actions)
 	}
 }
+
+func TestBuildApprovalCardViewAllowSimilarEligibility(t *testing.T) {
+	// 1. Eligible low-risk tool_approval exposes AllowSimilarEligible and approve_similar button.
+	lowView := BuildApprovalCardView(ApprovalCard{
+		ApprovalID:           "APR-LOW-1",
+		Kind:                 ApprovalKindToolApproval,
+		Subject:              "Tool approval: node__git_fetch",
+		AgentName:            "ops",
+		AllowSimilarEligible: true,
+		Metadata: map[string]string{
+			MetaKeyToolName:  "node__git_fetch",
+			MetaKeyRiskLevel: ApprovalRiskLow,
+		},
+	})
+	if !lowView.AllowSimilarEligible {
+		t.Fatalf("expected low-risk tool_approval to be AllowSimilarEligible, got %+v", lowView)
+	}
+	if len(lowView.Actions) != 4 || lowView.Actions[1].ID != ApprovalActionApproveSimilar {
+		t.Fatalf("expected approve_similar action at index 1, got %+v", lowView.Actions)
+	}
+
+	// 2. High-risk / critical / forbidden kinds NEVER expose AllowSimilarEligible even when requested.
+	forbiddenCards := []ApprovalCard{
+		{
+			ApprovalID:           "APR-HIGH-1",
+			Kind:                 ApprovalKindTaskDispatch,
+			Subject:              "Check service health",
+			AllowSimilarEligible: true,
+			Metadata:             map[string]string{MetaKeyRiskLevel: ApprovalRiskHigh},
+		},
+		{
+			ApprovalID:           "APR-CRIT-1",
+			Kind:                 ApprovalKindTaskDispatch,
+			Subject:              "Check service health",
+			AllowSimilarEligible: true,
+			Metadata:             map[string]string{MetaKeyRiskLevel: ApprovalRiskCritical},
+		},
+		{
+			ApprovalID:           "APR-DEPLOY-1",
+			Kind:                 ApprovalKindTaskDispatch,
+			Subject:              "Deploy payment service to prod",
+			AllowSimilarEligible: true,
+			Metadata:             map[string]string{MetaKeyRiskLevel: ApprovalRiskLow},
+		},
+		{
+			ApprovalID:           "APR-DRAFT-1",
+			Kind:                 ApprovalKindDraftReply,
+			Subject:              "Broadcast group reply",
+			Summary:              "Hello everyone",
+			AllowSimilarEligible: true,
+			Metadata:             map[string]string{MetaKeyRiskLevel: ApprovalRiskLow},
+		},
+		{
+			ApprovalID:           "APR-DEL-1",
+			Kind:                 ApprovalKindToolApproval,
+			Subject:              "Tool approval: mcp__delete_file",
+			AllowSimilarEligible: true,
+			Metadata: map[string]string{
+				MetaKeyToolName:  "mcp__delete_file",
+				MetaKeyRiskLevel: ApprovalRiskLow,
+			},
+		},
+		{
+			ApprovalID:           "APR-GATE-1",
+			Kind:                 "gate_change",
+			Subject:              "Switch gate to AUTO",
+			AllowSimilarEligible: true,
+			Metadata:             map[string]string{MetaKeyRiskLevel: ApprovalRiskLow},
+		},
+	}
+	for _, card := range forbiddenCards {
+		view := BuildApprovalCardView(card)
+		if view.AllowSimilarEligible {
+			t.Fatalf("card %s (%s / %s) must NEVER be AllowSimilarEligible", card.ApprovalID, card.Kind, card.Subject)
+		}
+		for _, act := range view.Actions {
+			if act.ID == ApprovalActionApproveSimilar {
+				t.Fatalf("card %s must NEVER emit approve_similar action: %+v", card.ApprovalID, view.Actions)
+			}
+		}
+	}
+}
+
+func TestValidateApprovalAllowRuleAndPatternMatching(t *testing.T) {
+	if err := ValidateApprovalAllowRule("ops", ApprovalKindToolApproval, "node__git_fetch", ApprovalRiskLow); err != nil {
+		t.Fatalf("expected valid low-risk tool rule, got %v", err)
+	}
+	if err := ValidateApprovalAllowRule("ops", ApprovalKindTaskDispatch, "", ApprovalRiskMedium); err != nil {
+		t.Fatalf("expected valid medium-risk task_dispatch rule, got %v", err)
+	}
+
+	invalidCases := []struct {
+		agent, kind, pat, risk string
+	}{
+		{"ops", ApprovalKindTaskDispatch, "", ApprovalRiskHigh},
+		{"ops", ApprovalKindTaskDispatch, "", ApprovalRiskCritical},
+		{"ops", ApprovalKindDraftReply, "", ApprovalRiskLow},
+		{"ops", "deploy", "", ApprovalRiskLow},
+		{"ops", "release", "", ApprovalRiskLow},
+		{"ops", "rollback", "", ApprovalRiskLow},
+		{"ops", "delete", "", ApprovalRiskLow},
+		{"ops", "gate_change", "", ApprovalRiskLow},
+		{"ops", ApprovalKindToolApproval, "", ApprovalRiskLow},
+		{"ops", ApprovalKindToolApproval, "*", ApprovalRiskLow},
+		{"ops", ApprovalKindToolApproval, "mcp__delete_file", ApprovalRiskLow},
+		{"ops", ApprovalKindToolApproval, "ops__deploy_service", ApprovalRiskMedium},
+		{"", ApprovalKindTaskDispatch, "", ApprovalRiskLow},
+	}
+	for _, tc := range invalidCases {
+		if err := ValidateApprovalAllowRule(tc.agent, tc.kind, tc.pat, tc.risk); err == nil {
+			t.Fatalf("expected ValidateApprovalAllowRule(%q,%q,%q,%q) to fail", tc.agent, tc.kind, tc.pat, tc.risk)
+		}
+	}
+
+	if !MatchAllowToolPattern("node__git_fetch", "node__git_fetch") {
+		t.Fatal("expected exact tool match")
+	}
+	if !MatchAllowToolPattern("node__git_*", "NODE__GIT_STATUS") {
+		t.Fatal("expected case-insensitive glob match")
+	}
+	if MatchAllowToolPattern("*", "node__git_fetch") {
+		t.Fatal("bare wildcard * must never match")
+	}
+	if !AllowRuleRiskCovers(ApprovalRiskMedium, ApprovalRiskLow) || !AllowRuleRiskCovers(ApprovalRiskMedium, ApprovalRiskMedium) {
+		t.Fatal("medium max_risk should cover low and medium")
+	}
+	if AllowRuleRiskCovers(ApprovalRiskLow, ApprovalRiskMedium) || AllowRuleRiskCovers(ApprovalRiskMedium, ApprovalRiskHigh) {
+		t.Fatal("risk hierarchy violation")
+	}
+}

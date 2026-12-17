@@ -68,6 +68,7 @@ func (e *Engine) RequestApproval(ctx context.Context, kind, targetAgent, subject
 	if strings.TrimSpace(payload.Metadata[MetaKeyPolicyVersion]) == "" && polVer != "" {
 		payload.Metadata[MetaKeyPolicyVersion] = polVer
 	}
+	annotateApprovalAllowMetadata(effKind, targetAgent, strings.TrimSpace(subject), &payload)
 	expiresAt := resolveDeadlineTimestamp(e.now(), payload.Metadata, MetaKeyApprovalExpiresAt, MetaKeyApprovalTTL)
 	fp := ComputeTargetFingerprint(effKind, targetAgent, payload)
 	rawPayload, err := json.Marshal(payload)
@@ -162,7 +163,25 @@ func (e *Engine) HandleAction(ctx context.Context, act sdk.ActionEvent) (sdk.Act
 	if outcome, handled := e.handleNonApprovedOutcome(ctx, apr, payload, act, action, targetStatus, start); handled {
 		return outcome, nil
 	}
-	return e.dispatchApprovedAction(ctx, apr, payload, act, action, plannedHandler, start)
+	outcome, dispErr := e.dispatchApprovedAction(ctx, apr, payload, act, action, plannedHandler, start)
+	if dispErr != nil {
+		return sdk.ActionOutcome{}, dispErr
+	}
+	if action == sdk.ApprovalActionApproveSimilar {
+		if rule, ruleErr := e.persistAllowRuleForApprovedAction(ctx, apr, payload, act.ActorID, start); ruleErr != nil {
+			logger.Warn(ctx, "failed persisting approval allow rule after approve_similar",
+				zap.String("approval_id", apr.ID),
+				zap.String("error", logger.RedactSecrets(ruleErr.Error())),
+			)
+		} else if rule.ID != "" {
+			ruleLine := fmt.Sprintf("\n- **Allow Rule**: `%s` (agent=`%s`, kind=`%s`, max_risk=`%s`)", rule.ID, rule.Agent, rule.ActionKind, rule.MaxRisk)
+			if rule.ToolPattern != "" {
+				ruleLine = fmt.Sprintf("\n- **Allow Rule**: `%s` (agent=`%s`, kind=`%s`, tool=`%s`, max_risk=`%s`)", rule.ID, rule.Agent, rule.ActionKind, rule.ToolPattern, rule.MaxRisk)
+			}
+			outcome.Body += ruleLine
+		}
+	}
+	return outcome, nil
 }
 
 func (e *Engine) decodePendingApprovalPayload(current store.Approval, act sdk.ActionEvent) (ApprovalPayload, sdk.ActionEvent, error) {
@@ -201,7 +220,7 @@ func (e *Engine) resolveApprovalActionPlan(
 		return action, plan.TargetStatus, plan.SkipExecutionGate, h, nil
 	}
 	switch action {
-	case "approve", "approve_task", actionSendDraftReply, sdk.ApprovalActionDecisionCode, sdk.ApprovalActionDecisionTriage:
+	case "approve", "approve_task", sdk.ApprovalActionApproveSimilar, actionSendDraftReply, sdk.ApprovalActionDecisionCode, sdk.ApprovalActionDecisionTriage:
 		targetStatus = store.ApprovalApproved
 	case "defer", "defer_task":
 		targetStatus = store.ApprovalDeferred
@@ -240,6 +259,18 @@ func (e *Engine) validatePendingApprovalAction(
 	}
 	if targetStatus != store.ApprovalApproved {
 		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(act.Action), sdk.ApprovalActionApproveSimilar) {
+		elig := EvaluateApprovalAllowSimilarForApproval(current, pendingPayload)
+		if !elig.Eligible {
+			e.recordAudit(ctx, act.ActorID, auditActionAllowRuleDenied, current.ID, approvalAuditDenied, elig.Reason, time.Since(start).Milliseconds())
+			return errcode.ErrSecurityHighRisk.WithMsg(
+				fmt.Sprintf("approval %s is not eligible for approve_similar: %s", current.ID, elig.Reason),
+			)
+		}
+		if _, ok := e.approvalAllowRuleStore(); !ok {
+			return errcode.ErrConfigInvalid.WithMsg("approval allowlist store is not configured")
+		}
 	}
 	if strings.TrimSpace(act.SelectedOption) != "" {
 		if _, ok := validateSelectedOption(act.SelectedOption, pendingPayload.Options); !ok {

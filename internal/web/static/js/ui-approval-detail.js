@@ -19,7 +19,7 @@ import { XTwinUI } from "./ui-editor.js";
 // - When options[] exist (e.g. ["📤 发送", "🛠️ 转交修复"]), render them directly as buttons
 //   (`action: "approve"`, `selected_option: opt`) plus reject/ignore — NO redundant <select>.
 // - When options[] are empty, render kind-specific actions (Send Reply / Convert to Task / Ignore or Approve / Defer / Reject).
-function buildApprovalActionSpecs(apr, options) {
+function buildApprovalActionSpecs(apr, options, payload) {
   if (options.length > 0) {
     const specs = options.map((opt, idx) => ({
       act: "approve",
@@ -44,11 +44,15 @@ function buildApprovalActionSpecs(apr, options) {
     ];
   }
 
-  return [
-    { act: "approve", label: t("act_approve"), cls: "btn btn-ok btn-sm", confirm: false },
+  const specs = [{ act: "approve", label: t("act_approve"), cls: "btn btn-ok btn-sm", confirm: false }];
+  if (payload && payload.allowSimilarEligible && (apr.kind === "task_dispatch" || apr.kind === "tool_approval")) {
+    specs.push({ act: "approve", allowSimilar: true, label: t("act_approve_similar"), cls: "btn btn-secondary btn-sm", confirm: false });
+  }
+  specs.push(
     { act: "defer", label: t("act_defer"), cls: "btn btn-secondary btn-sm", confirm: false },
-    { act: "reject", label: t("act_reject"), cls: "btn btn-danger btn-sm", confirm: true },
-  ];
+    { act: "reject", label: t("act_reject"), cls: "btn btn-danger btn-sm", confirm: true }
+  );
+  return specs;
 }
 
 export function renderApprovalDetailCard(apr, attentionMeta, slotKey, hooks) {
@@ -194,13 +198,16 @@ export function renderApprovalDetailCard(apr, attentionMeta, slotKey, hooks) {
   if (apr.status === "pending") {
     const footer = el("div", "detail-actions");
     const btns = el("div", "row-gap");
-    const specs = buildApprovalActionSpecs(apr, options);
+    const specs = buildApprovalActionSpecs(apr, options, payload);
 
     const execDecide = async (spec, btn) => {
       btn.disabled = true;
       try {
         showError("");
         const body = { action: spec.act };
+        if (spec.allowSimilar) {
+          body.allow_similar = true;
+        }
         const editedVal = draftEdits.get(apr.id);
         if (hasDraft && editedVal !== undefined && editedVal !== payload.draftReply) {
           body.edited_draft_reply = editedVal;

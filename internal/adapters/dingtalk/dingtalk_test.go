@@ -2923,3 +2923,50 @@ func TestDingTalkStreamBotAndAlertFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestDingTalkApprovalCardAllowSimilarButtonAndCallbackParsing(t *testing.T) {
+	// 1. Eligible low-risk card renders approve_similar button in A2UI card buttons.
+	lowBtns := buildApprovalButtons(sdk.ApprovalCard{
+		ApprovalID:           "APR-DT-LOW",
+		Kind:                 sdk.ApprovalKindToolApproval,
+		Subject:              "Tool approval: node__git_fetch",
+		AgentName:            "ops",
+		AllowSimilarEligible: true,
+		Metadata: map[string]string{
+			sdk.MetaKeyToolName:  "node__git_fetch",
+			sdk.MetaKeyRiskLevel: sdk.ApprovalRiskLow,
+		},
+	})
+	foundAllowSimilar := false
+	for _, b := range lowBtns {
+		if b.Action == sdk.ApprovalActionApproveSimilar && b.Label == "Approve & Allow Similar" {
+			if b.Context[sdk.MetaKeyApprovalID] == "APR-DT-LOW" && b.Context["action"] == sdk.ApprovalActionApproveSimilar {
+				foundAllowSimilar = true
+			}
+		}
+	}
+	if !foundAllowSimilar {
+		t.Fatalf("expected approve_similar button in low-risk DingTalk card, got %+v", lowBtns)
+	}
+
+	// 2. High-risk card NEVER renders approve_similar button.
+	highBtns := buildApprovalButtons(sdk.ApprovalCard{
+		ApprovalID:           "APR-DT-HIGH",
+		Kind:                 sdk.ApprovalKindTaskDispatch,
+		Subject:              "Rollback production release",
+		AllowSimilarEligible: true,
+		Metadata:             map[string]string{sdk.MetaKeyRiskLevel: sdk.ApprovalRiskHigh},
+	})
+	for _, b := range highBtns {
+		if b.Action == sdk.ApprovalActionApproveSimilar {
+			t.Fatalf("high-risk DingTalk card must NEVER render approve_similar, got %+v", highBtns)
+		}
+	}
+
+	// 3. Inbound A2UI card callback parses approve_similar cleanly.
+	rawCB := `{"type":"user_card_action_triggered","event_id":"ev_allow_1","subscribe_id":"sub1","payload":{"body":{"a2uiEvent":{"action":{"name":"approve_similar","context":{"approval_id":"APR-DT-LOW","action":"approve_similar"}}},"bizInfoDTO":{"bizId":"biz_allow_1","openConversationId":"dm:DdOwner01"},"operatorDTO":{"openDingTalkId":"DdOwner01"}}}}`
+	ev, ok := ParseInboundEvent(rawCB)
+	if !ok || ev.Kind != "action" || ev.Metadata["action"] != sdk.ApprovalActionApproveSimilar || ev.Metadata[sdk.MetaKeyApprovalID] != "APR-DT-LOW" {
+		t.Fatalf("unexpected parsed DingTalk approve_similar callback: ok=%v ev=%+v", ok, ev)
+	}
+}

@@ -105,6 +105,29 @@ type CursorStore interface {
 	ListCursors(ctx context.Context) ([]SyncCursor, error)
 }
 
+// ApprovalAllowRule persists a scoped auto-allow rule created when an operator approves
+// a low- or medium-risk action and chooses to allow similar future actions.
+type ApprovalAllowRule struct {
+	ID               string `json:"id"`
+	Agent            string `json:"agent"`
+	ActionKind       string `json:"action_kind"`
+	ToolPattern      string `json:"tool_pattern,omitempty"`
+	MaxRisk          string `json:"max_risk"` // low | medium
+	CreatedBy        string `json:"created_by,omitempty"`
+	SourceApprovalID string `json:"source_approval_id,omitempty"`
+	ExpiresAt        string `json:"expires_at,omitempty"`
+	RevokedAt        string `json:"revoked_at,omitempty"`
+	CreatedAt        string `json:"created_at"`
+}
+
+// ApprovalAllowRuleStore manages scoped auto-allow rules for low/medium-risk approvals.
+type ApprovalAllowRuleStore interface {
+	CreateApprovalAllowRule(ctx context.Context, rule ApprovalAllowRule) (ApprovalAllowRule, error)
+	ListApprovalAllowRules(ctx context.Context, includeRevoked bool, limit int) ([]ApprovalAllowRule, error)
+	MatchApprovalAllowRule(ctx context.Context, agent, actionKind, toolName, risk string, now time.Time) (ApprovalAllowRule, bool, error)
+	RevokeApprovalAllowRule(ctx context.Context, id, actor string) (ApprovalAllowRule, error)
+}
+
 // ApprovalStore manages human-in-the-loop approval records and atomic state transitions.
 type ApprovalStore interface {
 	CreateApproval(ctx context.Context, req Approval) (Approval, error)
@@ -601,12 +624,13 @@ func IsNil(v any) bool {
 }
 
 var (
-	_ Repository           = (*Store)(nil)
-	_ LocalBackupable      = (*Store)(nil)
-	_ TaskReviewStore      = (*Store)(nil)
-	_ TaskAuditSearchStore = (*Store)(nil)
-	_ PauseLifecycleStore  = (*Store)(nil)
-	_ DeadlineExpiryStore  = (*Store)(nil)
-	_ DeferredBackoffStore = (*Store)(nil)
-	_ UsageWindowStore     = (*Store)(nil)
+	_ Repository             = (*Store)(nil)
+	_ LocalBackupable        = (*Store)(nil)
+	_ TaskReviewStore        = (*Store)(nil)
+	_ TaskAuditSearchStore   = (*Store)(nil)
+	_ PauseLifecycleStore    = (*Store)(nil)
+	_ DeadlineExpiryStore    = (*Store)(nil)
+	_ DeferredBackoffStore   = (*Store)(nil)
+	_ UsageWindowStore       = (*Store)(nil)
+	_ ApprovalAllowRuleStore = (*Store)(nil)
 )

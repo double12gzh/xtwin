@@ -624,3 +624,79 @@ func TestTelegramChannelCapabilitiesContract(t *testing.T) {
 		t.Fatal("expected telegram Channel not to claim EventEnricher / MediaEnrichmentChannel")
 	}
 }
+
+func TestTelegramApprovalCardAllowSimilarButtonAndCallbackParsing(t *testing.T) {
+	var sentPayloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sentPayloads = append(sentPayloads, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_TG_ALLOW_TOKEN", "test-bot-token")
+	ch := NewChannel(config.TelegramChannelConfig{
+		Enabled:       true,
+		TokenEnv:      "TEST_TG_ALLOW_TOKEN",
+		DefaultChatID: "1001",
+		APIBase:       srv.URL,
+	})
+
+	// 1. Eligible low-risk card renders "Approve & Allow Similar" button with xtwin:approve_similar:<id>.
+	if _, err := ch.SendApprovalCard(context.Background(), "1001", sdk.ApprovalCard{
+		ApprovalID:           "APR-TG-1",
+		Kind:                 sdk.ApprovalKindToolApproval,
+		Subject:              "Tool approval: node__git_fetch",
+		AgentName:            "ops",
+		AllowSimilarEligible: true,
+		Metadata: map[string]string{
+			sdk.MetaKeyToolName:  "node__git_fetch",
+			sdk.MetaKeyRiskLevel: sdk.ApprovalRiskLow,
+		},
+	}); err != nil {
+		t.Fatalf("SendApprovalCard(low-risk) failed: %v", err)
+	}
+	rawLow, _ := json.Marshal(sentPayloads[0])
+	if !strings.Contains(string(rawLow), "xtwin:approve_similar:APR-TG-1") {
+		t.Fatalf("expected approve_similar button in low-risk Telegram card, got %s", string(rawLow))
+	}
+
+	// 2. High-risk card NEVER renders approve_similar even if AllowSimilarEligible=true.
+	if _, err := ch.SendApprovalCard(context.Background(), "1001", sdk.ApprovalCard{
+		ApprovalID:           "APR-TG-HIGH",
+		Kind:                 sdk.ApprovalKindTaskDispatch,
+		Subject:              "Deploy production service",
+		AgentName:            "ops",
+		AllowSimilarEligible: true,
+		Metadata: map[string]string{
+			sdk.MetaKeyRiskLevel: sdk.ApprovalRiskHigh,
+		},
+	}); err != nil {
+		t.Fatalf("SendApprovalCard(high-risk) failed: %v", err)
+	}
+	rawHigh, _ := json.Marshal(sentPayloads[1])
+	if strings.Contains(string(rawHigh), "approve_similar") {
+		t.Fatalf("high-risk Telegram card must NEVER render approve_similar, got %s", string(rawHigh))
+	}
+
+	// 3. Callback query parses xtwin:approve_similar:APR-TG-1 into canonical action event.
+	ev, cqID, ok := ParseUpdate(tgUpdate{
+		UpdateID: 901,
+		CallbackQuery: &tgCallbackQuery{
+			ID:   "cq-allow-1",
+			From: tgUser{ID: 42, Username: "owner"},
+			Data: "xtwin:approve_similar:APR-TG-1",
+			Message: &tgMessage{
+				MessageID: 77,
+				Chat:      tgChat{ID: 1001, Type: "private"},
+			},
+		},
+	}, "xtwin_bot", nil)
+	if !ok || cqID != "cq-allow-1" || ev.Kind != "action" ||
+		ev.Metadata["action"] != sdk.ApprovalActionApproveSimilar ||
+		ev.Metadata[sdk.MetaKeyApprovalID] != "APR-TG-1" {
+		t.Fatalf("unexpected parsed approve_similar callback: ok=%v cqID=%q ev=%+v", ok, cqID, ev)
+	}
+}

@@ -11,6 +11,7 @@ import {
   renderPager,
   shortAgentLabel,
   showError,
+  showToast,
 } from "../core.js";
 import { t } from "../i18n.js";
 import { runtime, state } from "../state.js";
@@ -152,13 +153,69 @@ export function createApprovalsView(hooks) {
         })
       );
     }
+    renderApprovalRules();
+  }
+
+  function renderApprovalRules() {
+    const countEl = $("approval-rules-count");
+    const listEl = $("approval-rules-list");
+    if (!countEl || !listEl) return;
+    const rules = Array.isArray(state.approvals.rules) ? state.approvals.rules : [];
+    countEl.textContent = String(rules.length);
+    clearEl(listEl);
+    if (!rules.length) {
+      listEl.appendChild(el("div", "muted small", t("approval_rules_empty")));
+      return;
+    }
+    rules.forEach((rule) => {
+      const row = el("div", "job-item");
+      const info = el("div", "row-gap");
+      info.appendChild(el("span", "mono small", rule.id));
+      info.appendChild(el("span", "pill", rule.agent || "-"));
+      info.appendChild(el("span", "pill pill-accent", rule.action_kind || "-"));
+      if (rule.tool_pattern) {
+        info.appendChild(el("span", "mono small", rule.tool_pattern));
+      }
+      info.appendChild(el("span", pillClass(rule.max_risk === "medium" ? "warn" : "ok"), `max:${rule.max_risk}`));
+      if (rule.source_approval_id) {
+        info.appendChild(el("span", "muted mono small", rule.source_approval_id));
+      }
+      row.appendChild(info);
+
+      const revokeBtn = el("button", "btn btn-danger btn-xs", t("approval_rules_revoke"));
+      revokeBtn.type = "button";
+      revokeBtn.onclick = async () => {
+        revokeBtn.disabled = true;
+        try {
+          showError("");
+          await api(`/api/v1/approval-rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
+          showToast(t("approval_rules_revoked", { id: rule.id }), "ok");
+          await loadApprovalRules();
+        } catch (e) {
+          revokeBtn.disabled = false;
+          showError(e.message);
+        }
+      };
+      row.appendChild(revokeBtn);
+      listEl.appendChild(row);
+    });
+  }
+
+  async function loadApprovalRules() {
+    const data = await api("/api/v1/approval-rules?limit=100");
+    state.approvals.rules = Array.isArray(data.items) ? data.items : [];
+    renderApprovalRules();
   }
 
   async function loadApprovals() {
     const status = $("approval-filter").value;
     const qs = status ? `?status=${encodeURIComponent(status)}&limit=200` : "?limit=200";
-    const data = await api("/api/approvals" + qs);
+    const [data, rulesData] = await Promise.all([
+      api("/api/approvals" + qs),
+      api("/api/v1/approval-rules?limit=100").catch(() => ({ items: [] })),
+    ]);
     state.approvals.items = Array.isArray(data.items) ? data.items : [];
+    state.approvals.rules = Array.isArray(rulesData.items) ? rulesData.items : [];
     state.approvals.truncated = !!data.truncated;
     renderApprovalsView();
   }

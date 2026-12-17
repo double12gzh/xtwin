@@ -15,6 +15,7 @@ import (
 	"github.com/double12gzh/xtwin/internal/store"
 	"github.com/double12gzh/xtwin/pkg/errcode"
 	"github.com/double12gzh/xtwin/pkg/logger"
+	"github.com/double12gzh/xtwin/pkg/sdk"
 )
 
 // RunRepositoryConformance executes end-to-end behavioral and concurrency assertions
@@ -81,6 +82,11 @@ func RunRepositoryConformance(t *testing.T, repo store.Repository) {
 	if locker, ok := repo.(store.DistributedJobLocker); ok {
 		t.Run("distributed_job_lock", func(t *testing.T) {
 			testDistributedJobLock(ctx, t, locker)
+		})
+	}
+	if ruleStore, ok := repo.(store.ApprovalAllowRuleStore); ok {
+		t.Run("approval_allow_rules", func(t *testing.T) {
+			testApprovalAllowRulesConformance(ctx, t, ruleStore)
 		})
 	}
 }
@@ -1676,5 +1682,38 @@ func testMandateSnapshotAndPauseConformance(ctx context.Context, t *testing.T, r
 	gotApr, err := repo.GetApproval(ctx, apr.ID)
 	if err != nil || gotApr.ExpiresAt != wantShifted || gotApr.PauseAccumulatedMS != 300000 {
 		t.Fatalf("unexpected approval after resume shift: %+v err=%v", gotApr, err)
+	}
+}
+
+func testApprovalAllowRulesConformance(ctx context.Context, t *testing.T, ruleStore store.ApprovalAllowRuleStore) {
+	t.Helper()
+	if _, err := ruleStore.CreateApprovalAllowRule(ctx, store.ApprovalAllowRule{
+		Agent:      "ops",
+		ActionKind: sdk.ApprovalKindTaskDispatch,
+		MaxRisk:    sdk.ApprovalRiskHigh,
+	}); !errors.Is(err, errcode.ErrSecurityHighRisk) {
+		t.Fatalf("expected ErrSecurityHighRisk for high-risk allow rule, got %v", err)
+	}
+	now := time.Now().UTC()
+	created, err := ruleStore.CreateApprovalAllowRule(ctx, store.ApprovalAllowRule{
+		Agent:            "ops",
+		ActionKind:       sdk.ApprovalKindToolApproval,
+		ToolPattern:      "node__git_fetch",
+		MaxRisk:          sdk.ApprovalRiskLow,
+		CreatedBy:        "tester",
+		SourceApprovalID: "APR-CONF-1",
+		ExpiresAt:        now.Add(1 * time.Hour).Format(time.RFC3339),
+	})
+	if err != nil || created.ID == "" {
+		t.Fatalf("CreateApprovalAllowRule failed: %+v err=%v", created, err)
+	}
+	if got, ok, err := ruleStore.MatchApprovalAllowRule(ctx, "ops", sdk.ApprovalKindToolApproval, "node__git_fetch", sdk.ApprovalRiskLow, now); err != nil || !ok || got.ID != created.ID {
+		t.Fatalf("expected match for %s, got %+v ok=%v err=%v", created.ID, got, ok, err)
+	}
+	if _, err := ruleStore.RevokeApprovalAllowRule(ctx, created.ID, "tester"); err != nil {
+		t.Fatalf("RevokeApprovalAllowRule failed: %v", err)
+	}
+	if _, ok, err := ruleStore.MatchApprovalAllowRule(ctx, "ops", sdk.ApprovalKindToolApproval, "node__git_fetch", sdk.ApprovalRiskLow, now); err != nil || ok {
+		t.Fatalf("expected no match after revoke, ok=%v err=%v", ok, err)
 	}
 }

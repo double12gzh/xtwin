@@ -20,7 +20,7 @@ export const runtime = {
 
 export const state = {
   inbox: { items: [], counts: {}, truncated: false, selectedId: "", category: "", query: "", page: 1, pageSize: DEFAULT_PAGE_SIZE, bulkSelected: new Set() },
-  approvals: { items: [], truncated: false, selectedId: "", query: "", page: 1, pageSize: DEFAULT_PAGE_SIZE, bulkSelected: new Set() },
+  approvals: { items: [], rules: [], truncated: false, selectedId: "", query: "", page: 1, pageSize: DEFAULT_PAGE_SIZE, bulkSelected: new Set() },
   tasks: { items: [], truncated: false, query: "", page: 1, pageSize: DEFAULT_PAGE_SIZE },
   scheduled: { items: [], truncated: false, page: 1, pageSize: DEFAULT_PAGE_SIZE },
   effects: { items: [], truncated: false, query: "", page: 1, pageSize: DEFAULT_PAGE_SIZE },

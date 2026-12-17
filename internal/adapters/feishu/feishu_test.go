@@ -930,3 +930,53 @@ func TestFeishuChannelCapabilitiesContract(t *testing.T) {
 		t.Fatal("expected feishu Channel to satisfy sdk.ThreadContextChannel")
 	}
 }
+
+func TestFeishuApprovalCardAllowSimilarButtonAndCallbackParsing(t *testing.T) {
+	// 1. Eligible low-risk card renders approve_similar button.
+	lowCard := BuildApprovalCard(sdk.ApprovalCard{
+		ApprovalID:           "APR-FS-LOW",
+		Kind:                 sdk.ApprovalKindToolApproval,
+		Subject:              "Tool approval: node__git_status",
+		AgentName:            "ops",
+		AllowSimilarEligible: true,
+		Metadata: map[string]string{
+			sdk.MetaKeyToolName:  "node__git_status",
+			sdk.MetaKeyRiskLevel: sdk.ApprovalRiskLow,
+		},
+	})
+	rawLow, _ := json.Marshal(lowCard)
+	if !strings.Contains(string(rawLow), `"action":"approve_similar"`) || !strings.Contains(string(rawLow), `Allow Similar`) {
+		t.Fatalf("expected approve_similar button in low-risk Feishu card, got %s", string(rawLow))
+	}
+
+	// 2. High-risk / draft_reply cards NEVER render approve_similar button.
+	highCard := BuildApprovalCard(sdk.ApprovalCard{
+		ApprovalID:           "APR-FS-HIGH",
+		Kind:                 sdk.ApprovalKindTaskDispatch,
+		Subject:              "Deploy release to production",
+		AllowSimilarEligible: true,
+		Metadata:             map[string]string{sdk.MetaKeyRiskLevel: sdk.ApprovalRiskHigh},
+	})
+	rawHigh, _ := json.Marshal(highCard)
+	if strings.Contains(string(rawHigh), "approve_similar") {
+		t.Fatalf("high-risk Feishu card must NEVER render approve_similar, got %s", string(rawHigh))
+	}
+	draftCard := BuildApprovalCard(sdk.ApprovalCard{
+		ApprovalID:           "APR-FS-DRF",
+		Kind:                 sdk.ApprovalKindDraftReply,
+		Subject:              "Reply to group",
+		Summary:              "Draft text",
+		AllowSimilarEligible: true,
+	})
+	rawDraft, _ := json.Marshal(draftCard)
+	if strings.Contains(string(rawDraft), "approve_similar") {
+		t.Fatalf("draft_reply Feishu card must NEVER render approve_similar, got %s", string(rawDraft))
+	}
+
+	// 3. ParseCardActionEvent extracts approve_similar cleanly.
+	rawCB := `{"event":{"token":"tok-allow","operator":{"open_id":"ou_owner"},"context":{"open_chat_id":"oc_1"},"action":{"value":{"action":"approve_similar","approval_id":"APR-FS-LOW"}}}}`
+	act, ok := ParseCardActionEvent(rawCB)
+	if !ok || act.Action != sdk.ApprovalActionApproveSimilar || act.ApprovalID != "APR-FS-LOW" || act.ActorID != "ou_owner" {
+		t.Fatalf("unexpected parsed Feishu approve_similar action: ok=%v act=%+v", ok, act)
+	}
+}

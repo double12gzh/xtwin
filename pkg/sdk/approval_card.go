@@ -12,6 +12,7 @@ import (
 // Approval card action verbs shared across kernel, CLI, web, and IM adapters.
 const (
 	ApprovalActionApprove            = "approve"
+	ApprovalActionApproveSimilar     = "approve_similar"
 	ApprovalActionDefer              = "defer"
 	ApprovalActionReject             = "reject"
 	ApprovalActionSendDraftReply     = "send_draft_reply"
@@ -42,21 +43,22 @@ type ApprovalCardAction struct {
 
 // ApprovalCardView is the channel-neutral projection of an ApprovalCard.
 type ApprovalCardView struct {
-	Title        string
-	Theme        string
-	IsDraftReply bool
-	IDLabel      string // "Approval ID" or "Draft ID"
-	IDValue      string
-	Subject      string
-	AgentName    string
-	Question     string
-	Summary      string
-	SourceURL    string
-	OriginalText string
-	ConfirmURL   string
-	Options      []string
-	Attention    *Attention
-	Actions      []ApprovalCardAction
+	Title                string
+	Theme                string
+	IsDraftReply         bool
+	AllowSimilarEligible bool
+	IDLabel              string // "Approval ID" or "Draft ID"
+	IDValue              string
+	Subject              string
+	AgentName            string
+	Question             string
+	Summary              string
+	SourceURL            string
+	OriginalText         string
+	ConfirmURL           string
+	Options              []string
+	Attention            *Attention
+	Actions              []ApprovalCardAction
 }
 
 // BuildApprovalCardView derives the shared card title, fields, and action set
@@ -147,9 +149,43 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 		}
 		view.Attention = derived.Normalize()
 	}
+	view.AllowSimilarEligible = resolveCardAllowSimilarEligible(card, view.Options)
 	hasDecisionDraft := view.Summary != "" && (card.Metadata == nil || !strings.EqualFold(strings.TrimSpace(card.Metadata["has_draft_reply"]), "false"))
 	view.Actions = buildApprovalCardActions(view, draft, decisionGate, hasDecisionDraft)
 	return view
+}
+
+func resolveCardAllowSimilarEligible(card ApprovalCard, options []string) bool {
+	if card.Metadata != nil && strings.EqualFold(strings.TrimSpace(card.Metadata[MetaKeyAllowSimilarEligible]), "false") {
+		return false
+	}
+	requested := card.AllowSimilarEligible
+	if !requested && card.Metadata != nil {
+		if strings.EqualFold(strings.TrimSpace(card.Metadata[MetaKeyAllowSimilarEligible]), "true") {
+			requested = true
+		} else if _, ok := NormalizeAllowRuleRisk(card.Metadata[MetaKeyRiskLevel]); ok {
+			requested = true
+		}
+	}
+	if !requested {
+		return false
+	}
+	var toolName, riskLevel string
+	if card.Metadata != nil {
+		toolName = strings.TrimSpace(card.Metadata[MetaKeyToolName])
+		riskLevel = strings.TrimSpace(card.Metadata[MetaKeyRiskLevel])
+	}
+	elig := EvaluateApprovalAllowSimilar(ApprovalAllowCandidate{
+		Kind:      card.Kind,
+		AgentName: card.AgentName,
+		Subject:   card.Subject,
+		Prompt:    card.Summary,
+		ToolName:  toolName,
+		RiskLevel: riskLevel,
+		Options:   options,
+		Metadata:  card.Metadata,
+	})
+	return elig.Eligible
 }
 
 func buildApprovalCardActions(view ApprovalCardView, draft, decisionGate, hasDecisionDraft bool) []ApprovalCardAction {
@@ -193,9 +229,14 @@ func buildApprovalCardActions(view ApprovalCardView, draft, decisionGate, hasDec
 		)
 		return out
 	}
-	return []ApprovalCardAction{
-		{ID: ApprovalActionApprove, Label: "Approve", Style: ApprovalCardStylePrimary},
-		{ID: ApprovalActionDefer, Label: "Defer", Style: ApprovalCardStyleDefault},
-		{ID: ApprovalActionReject, Label: "Reject", Style: ApprovalCardStyleDanger},
+	out := make([]ApprovalCardAction, 0, 4)
+	out = append(out, ApprovalCardAction{ID: ApprovalActionApprove, Label: "Approve", Style: ApprovalCardStylePrimary})
+	if view.AllowSimilarEligible {
+		out = append(out, ApprovalCardAction{ID: ApprovalActionApproveSimilar, Label: "Approve & Allow Similar", Style: ApprovalCardStyleDefault})
 	}
+	out = append(out,
+		ApprovalCardAction{ID: ApprovalActionDefer, Label: "Defer", Style: ApprovalCardStyleDefault},
+		ApprovalCardAction{ID: ApprovalActionReject, Label: "Reject", Style: ApprovalCardStyleDanger},
+	)
+	return out
 }
