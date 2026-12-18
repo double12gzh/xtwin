@@ -17,7 +17,7 @@ LDFLAGS = -s -w \
 	-X github.com/double12gzh/xtwin/pkg/version.BuildTime=$(BUILD_TIME) \
 	-X github.com/double12gzh/xtwin/pkg/version.BuildUser=$(BUILD_USER)
 
-.PHONY: all help build build-darwin-arm64 build-darwin-amd64 build-linux-amd64 build-all test vet fmt lint lint-fix sqlc pre-commit-install check docs-dev docs-build clean
+.PHONY: all help build build-darwin-arm64 build-darwin-amd64 build-linux-amd64 build-all package-macos-app test vet fmt lint lint-fix sqlc pre-commit-install check docs-dev docs-build clean
 
 .DEFAULT_GOAL := help
 
@@ -54,6 +54,9 @@ build-linux-amd64: ## Cross-compile Linux AMD64 binary
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/xtwin-linux-amd64 $(PKG)
 
 build-all: build-darwin-arm64 build-darwin-amd64 build-linux-amd64 ## Build release binaries for all platforms
+
+package-macos-app: ## Build universal macOS XTwinMenuBar.app (.zip + .dmg)
+	./scripts/package-macos-app.sh --version "$(VERSION)"
 
 test: ## Run all unit tests with race detector
 	go test -race -v ./... -timeout 300s

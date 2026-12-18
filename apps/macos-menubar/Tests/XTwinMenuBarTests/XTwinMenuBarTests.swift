@@ -373,6 +373,59 @@ struct XTwinMenuBarTests {
         #expect(!notifier.notifyIfNew(item))
         notifier.reconcilePendingIDs([])
     }
+
+    @Test("WorkspaceListParser decodes running state and prefers running healthy workspace")
+    func workspaceListParserPreferredInitialWorkspace() throws {
+        let json = """
+        {
+          "ok": true,
+          "count": 2,
+          "workspaces": [
+            {
+              "alias": "stopped-ws",
+              "name": "Stopped Workspace",
+              "preset": "rd-team",
+              "runtime_dir": "/Users/acme/.xtwin/stopped-ws",
+              "overall_state": "warning",
+              "service": { "running": false },
+              "web": { "addr": "127.0.0.1:8090", "url": "http://127.0.0.1:8090", "healthz_ok": false }
+            },
+            {
+              "alias": "active-ws",
+              "name": "Active Workspace",
+              "preset": "team",
+              "runtime_dir": "/Users/acme/.xtwin/active-ws",
+              "overall_state": "healthy",
+              "service": { "running": true },
+              "web": { "addr": "127.0.0.1:8790", "url": "http://127.0.0.1:8790", "healthz_ok": false }
+            }
+          ]
+        }
+        """
+        let entries = try WorkspaceListParser.parse(from: Data(json.utf8))
+        #expect(entries.count == 2)
+        #expect(!entries[0].isRunning)
+        #expect(entries[1].isRunning)
+        #expect(entries[1].overallState == "healthy")
+
+        let preferred = WorkspaceListParser.preferredInitialWorkspace(from: entries)
+        #expect(preferred?.alias == "active-ws")
+    }
+
+    @Test("XTwinBrandIcon renders full-color menu bar icons and badge")
+    func brandIconRendering() {
+        for level in [HealthIndicatorLevel.green, .yellow, .red] {
+            let icon = XTwinBrandIcon.menuBarImage(level: level)
+            #expect(!icon.isTemplate)
+            #expect(icon.size == NSSize(width: 18, height: 18))
+            #expect(icon.tiffRepresentation != nil)
+        }
+
+        let badge = XTwinBrandIcon.appBadgeImage(size: 18)
+        #expect(!badge.isTemplate)
+        #expect(badge.size == NSSize(width: 18, height: 18))
+        #expect(badge.tiffRepresentation != nil)
+    }
 }
 
 #elseif canImport(XCTest)
@@ -459,6 +512,12 @@ final class XTwinMenuBarTests: XCTestCase {
             bundleURL: URL(fileURLWithPath: "/tmp/cli"),
             bundleIdentifier: nil
         ))
+
+        let greenIcon = XTwinBrandIcon.menuBarImage(level: .green)
+        XCTAssertFalse(greenIcon.isTemplate)
+        XCTAssertEqual(greenIcon.size, NSSize(width: 18, height: 18))
+        let badge = XTwinBrandIcon.appBadgeImage(size: 18)
+        XCTAssertFalse(badge.isTemplate)
     }
 }
 #endif

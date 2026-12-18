@@ -7,6 +7,17 @@ A lightweight, zero-external-dependency SwiftUI `MenuBarExtra` shell for macOS 1
 3. **Native Approval Notifications (`ApprovalNotifier.swift`)**: Registers `UNUserNotificationCenter` quick actions (`APPROVE` / `REJECT`) and posts native macOS banners for new pending approvals, routing action callbacks back to `POST /api/approvals/{id}/decide`. Safely degrades to a no-op when run outside a `.app` bundle via `swift run`.
 4. **Menu Bar UI (`MenuBarView.swift`, `XTwinMenuBarApp.swift`)**: Displays status indicator and pending approval count in the menu bar, workspace selector, monthly token budget progress, inline approval actions, daemon controls, **Open Web Console**, and **Quit**.
 
+## Install
+
+Install both the `xtwin` CLI and Universal `XTwinMenuBar.app` (SHA-256 verified) with one command on macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh -s -- --with-macos-app
+open /Applications/XTwinMenuBar.app 2>/dev/null || open ~/Applications/XTwinMenuBar.app
+```
+
+Or download `XTwinMenuBar_<version>_darwin_universal.dmg` (or `.zip`) directly from [GitHub Releases](https://github.com/double12gzh/xtwin/releases).
+
 ## Requirements
 
 - macOS 13.0 (Ventura) or later
@@ -41,14 +52,35 @@ To point at a specific `xtwin` binary during development:
 XTWIN_BIN=/path/to/xtwin swift run XTwinMenuBar
 ```
 
-## App Bundle Notes (`.app`)
+## App Bundle & Universal Packaging (`.app` / `.zip` / `.dmg`)
 
-macOS `UNUserNotificationCenter` requires the executable to run inside a signed `.app` bundle with a valid `CFBundleIdentifier` in `Info.plist`:
+macOS `UNUserNotificationCenter` requires the executable to run inside a signed `.app` bundle with a valid `CFBundleIdentifier` in `Info.plist`. Use the repository packaging script (or `make package-macos-app`) to build a **Universal (`arm64` + `x86_64`)** `XTwinMenuBar.app` with an embedded Universal Go `xtwin` CLI binary:
 
-1. Build a release binary:
-   ```bash
-   swift build -c release
-   ```
-2. Assemble `XTwinMenuBar.app/Contents/MacOS/XTwinMenuBar` with an `Info.plist` defining `CFBundleIdentifier` (for example, `io.xtwin.menubar`), `CFBundleExecutable`, and `LSUIElement = true` (menu bar-only app without a Dock icon).
-3. Optionally embed the `xtwin` Go binary at `XTwinMenuBar.app/Contents/MacOS/xtwin` or `XTwinMenuBar.app/Contents/Resources/xtwin`; `BinaryLocator` automatically prefers a bundled binary before checking `PATH` and Homebrew locations.
-4. Ad-hoc or Developer ID sign the bundle (`codesign --deep --force --sign - XTwinMenuBar.app`) before launching so macOS can grant notification permissions.
+```bash
+# From repository root
+make package-macos-app
+
+# Or invoke the packager directly
+./scripts/package-macos-app.sh --version v1.2.1 --out-dir dist/macos --formats zip,dmg
+```
+
+This produces:
+
+- `dist/macos/XTwinMenuBar.app` (with `Contents/MacOS/XTwinMenuBar`, embedded `Contents/MacOS/xtwin`, `LSUIElement = true`, and `Info.plist`)
+- `dist/macos/XTwinMenuBar_<version>_darwin_universal.zip`
+- `dist/macos/XTwinMenuBar_<version>_darwin_universal.dmg`
+- `dist/macos/XTwinMenuBar_<version>_darwin_universal_checksums.txt`
+
+### GitHub Actions Automation & Signing
+
+- **CI (`.github/workflows/ci.yml`)**: The `macos-menubar` job runs `swift test` on `macos-15` and builds/uploads the Universal `.zip` + `.dmg` + checksums artifact (`XTwinMenuBar-macos-universal`) on every `main` push and PR.
+- **Release (`.github/workflows/release.yml`)**: Pushing a `v*` tag runs `macos-app` and automatically attaches the Universal `.zip`, `.dmg`, and checksums file to the GitHub Release.
+- **Ad-hoc vs. Developer ID Signing**: Without signing secrets, builds fall back to ad-hoc signing (`codesign --force --sign -`). If a user downloads an ad-hoc build from GitHub, macOS Gatekeeper may quarantine it until cleared once:
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/XTwinMenuBar.app
+  ```
+- **Optional Apple Developer ID & Notarization Secrets**: Configure these repository secrets in GitHub to enable full Developer ID signing and Apple notarization + stapling in `release.yml`:
+  - `APPLE_CERTIFICATE_P12_BASE64` — Base64-encoded `.p12` Developer ID Application certificate
+  - `APPLE_CERTIFICATE_PASSWORD` — Password for the `.p12` certificate
+  - `APPLE_SIGN_IDENTITY` — Signing identity string (for example, `Developer ID Application: Example Corp (TEAMID)`)
+  - `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` — App Store Connect API key credentials (or `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`)

@@ -11,37 +11,13 @@ public struct MenuBarLabelView: View {
 
     public var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: statusSymbolName)
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(statusColor, .primary)
+            Image(nsImage: XTwinBrandIcon.menuBarImage(level: controller.healthStatus.level))
             if controller.pendingApprovalsCount > 0 {
                 Text("\(controller.pendingApprovalsCount)")
                     .font(.caption2.monospacedDigit().weight(.semibold))
             }
         }
         .accessibilityLabel("XTwin \(controller.healthStatus.label), \(controller.pendingApprovalsCount) pending approvals")
-    }
-
-    private var statusSymbolName: String {
-        switch controller.healthStatus.level {
-        case .green:
-            return "circle.fill"
-        case .yellow:
-            return "exclamationmark.circle.fill"
-        case .red:
-            return "xmark.circle.fill"
-        }
-    }
-
-    private var statusColor: Color {
-        switch controller.healthStatus.level {
-        case .green:
-            return .green
-        case .yellow:
-            return .yellow
-        case .red:
-            return .red
-        }
     }
 }
 
@@ -73,20 +49,23 @@ public struct MenuBarView: View {
 
     private var headerSection: some View {
         HStack {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 9, height: 9)
+            HStack(spacing: 7) {
+                Image(nsImage: XTwinBrandIcon.appBadgeImage(size: 18))
                 Text("XTwin")
                     .font(.headline)
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
             }
             Spacer()
             Text(controller.healthStatus.label)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
-            Text("· \(controller.supervisionMode.rawValue)")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+            if controller.supervisionMode.rawValue.caseInsensitiveCompare(controller.healthStatus.label) != .orderedSame {
+                Text("· \(controller.supervisionMode.rawValue)")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
         }
     }
 
@@ -117,7 +96,8 @@ public struct MenuBarView: View {
                     }
                 )) {
                     ForEach(controller.workspaces) { ws in
-                        Text(ws.displayTitle).tag(ws.runtimeDir)
+                        Text(ws.isRunning ? "\(ws.displayTitle) · Running" : "\(ws.displayTitle) · Stopped")
+                            .tag(ws.runtimeDir)
                     }
                 }
                 .labelsHidden()

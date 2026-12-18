@@ -78,3 +78,32 @@ jobs:
 
       - name: Run golangci-lint
         run: go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.5 run --timeout=120s ./...
+
+  macos-menubar:
+    name: macOS Menu Bar App (Universal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Swift unit tests
+        run: swift test --package-path apps/macos-menubar
+
+      - name: Package Universal macOS app (.zip + .dmg)
+        run: ./scripts/package-macos-app.sh --version "0.0.0-ci.${GITHUB_RUN_NUMBER}" --out-dir dist/macos --formats zip,dmg
+
+      - name: Upload macOS app artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: XTwinMenuBar-macos-universal
+          path: |
+            dist/macos/*.zip
+            dist/macos/*.dmg
+            dist/macos/*checksums.txt
+          retention-days: 7

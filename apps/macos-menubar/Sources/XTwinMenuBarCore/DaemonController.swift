@@ -296,13 +296,28 @@ public struct WorkspaceEntry: Equatable, Identifiable, Sendable {
     public let preset: String?
     public let runtimeDir: String
     public let webURL: URL?
+    public let isRunning: Bool
+    public let overallState: String?
+    public let webHealthy: Bool
 
-    public init(alias: String, name: String, preset: String? = nil, runtimeDir: String, webURL: URL? = nil) {
+    public init(
+        alias: String,
+        name: String,
+        preset: String? = nil,
+        runtimeDir: String,
+        webURL: URL? = nil,
+        isRunning: Bool = false,
+        overallState: String? = nil,
+        webHealthy: Bool = false
+    ) {
         self.alias = alias
         self.name = name
         self.preset = preset
         self.runtimeDir = runtimeDir
         self.webURL = webURL
+        self.isRunning = isRunning
+        self.overallState = overallState
+        self.webHealthy = webHealthy
     }
 
     public var displayTitle: String {
@@ -317,6 +332,17 @@ public enum WorkspaceListParser {
     private struct WireWeb: Decodable {
         let url: String?
         let addr: String?
+        let healthzOK: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case url
+            case addr
+            case healthzOK = "healthz_ok"
+        }
+    }
+
+    private struct WireService: Decodable {
+        let running: Bool?
     }
 
     private struct WireItem: Decodable {
@@ -324,6 +350,8 @@ public enum WorkspaceListParser {
         let name: String?
         let preset: String?
         let runtimeDir: String?
+        let overallState: String?
+        let service: WireService?
         let web: WireWeb?
 
         enum CodingKeys: String, CodingKey {
@@ -331,6 +359,8 @@ public enum WorkspaceListParser {
             case name
             case preset
             case runtimeDir = "runtime_dir"
+            case overallState = "overall_state"
+            case service
             case web
         }
     }
@@ -351,9 +381,28 @@ public enum WorkspaceListParser {
                 name: item.name ?? "",
                 preset: item.preset,
                 runtimeDir: dir,
-                webURL: webURL
+                webURL: webURL,
+                isRunning: item.service?.running ?? false,
+                overallState: item.overallState,
+                webHealthy: item.web?.healthzOK ?? false
             )
         }
+    }
+
+    /// Chooses the best default workspace on startup, preferring running and healthy instances.
+    public static func preferredInitialWorkspace(from entries: [WorkspaceEntry]) -> WorkspaceEntry? {
+        if let runningHealthy = entries.first(where: {
+            $0.isRunning && ($0.overallState?.lowercased() == "healthy" || $0.webHealthy)
+        }) {
+            return runningHealthy
+        }
+        if let running = entries.first(where: { $0.isRunning }) {
+            return running
+        }
+        if let healthy = entries.first(where: { $0.overallState?.lowercased() == "healthy" }) {
+            return healthy
+        }
+        return entries.first
     }
 
     static func parseWebURL(rawURL: String?, addr: String?) -> URL? {
@@ -652,11 +701,11 @@ public final class DaemonController: ObservableObject {
             let data = try await runCLICommand(arguments: ["workspace", "list", "--probe-web=false", "-o", "json"])
             let discovered = try WorkspaceListParser.parse(from: data)
             workspaces = discovered
-            if activeWorkspacePath == nil, let first = discovered.first {
-                activeWorkspacePath = first.runtimeDir
-                workspaceName = first.displayTitle
-                workspacePreset = first.preset ?? ""
-                if let url = first.webURL {
+            if activeWorkspacePath == nil, let preferred = WorkspaceListParser.preferredInitialWorkspace(from: discovered) {
+                activeWorkspacePath = preferred.runtimeDir
+                workspaceName = preferred.displayTitle
+                workspacePreset = preferred.preset ?? ""
+                if let url = preferred.webURL {
                     webBaseURL = url
                 }
             }
