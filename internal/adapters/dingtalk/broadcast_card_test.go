@@ -338,3 +338,74 @@ func TestBroadcastCardExpirationAndConcurrency(t *testing.T) {
 		t.Fatalf("expected ErrGateBlocked confirming expired card, got %v", err)
 	}
 }
+
+func TestBuildWebhookMarkdownPayloadWithOptionsAndSendMarkdownWithOptions(t *testing.T) {
+	// 1. IsAtAll=true without @所有人 in text prepends @所有人 and sets At.IsAtAll=true.
+	p1 := BuildWebhookMarkdownPayloadWithOptions("Notice", "Deploy complete", WebhookMarkdownOptions{
+		IsAtAll: true,
+	})
+	if !strings.HasPrefix(p1.Markdown.Text, "@所有人\n\n") {
+		t.Fatalf("expected @所有人 prefix when missing, got %q", p1.Markdown.Text)
+	}
+	if p1.At == nil || !p1.At.IsAtAll || len(p1.At.AtUserIDs) != 0 {
+		t.Fatalf("unexpected At config for IsAtAll-only: %+v", p1.At)
+	}
+
+	// 2. IsAtAll=true with existing @所有人 in text does not duplicate @所有人.
+	p2 := BuildWebhookMarkdownPayloadWithOptions("Notice", "@所有人\n\nDeploy complete", WebhookMarkdownOptions{
+		IsAtAll: true,
+	})
+	if strings.Count(p2.Markdown.Text, "@所有人") != 1 {
+		t.Fatalf("expected single @所有人 in text, got %q", p2.Markdown.Text)
+	}
+	if p2.At == nil || !p2.At.IsAtAll {
+		t.Fatalf("expected At.IsAtAll=true, got %+v", p2.At)
+	}
+
+	// 3. Combined IsAtAll=true + AtUserIDs preserves both and sends over WebhookSender.
+	p3 := BuildWebhookMarkdownPayloadWithOptions("Notice", "Deploy complete", WebhookMarkdownOptions{
+		AtUserIDs: []string{"u_oncall", "u_lead", "u_oncall"},
+		IsAtAll:   true,
+	})
+	if !strings.HasPrefix(p3.Markdown.Text, "@所有人 @u_oncall @u_lead\n\n") {
+		t.Fatalf("expected @所有人 and deduplicated user mentions prefix, got %q", p3.Markdown.Text)
+	}
+	if p3.At == nil || !p3.At.IsAtAll || len(p3.At.AtUserIDs) != 2 || p3.At.AtUserIDs[0] != "u_oncall" || p3.At.AtUserIDs[1] != "u_lead" {
+		t.Fatalf("unexpected combined At config: %+v", p3.At)
+	}
+
+	var gotPayload WebhookMarkdownPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_DT_OPTS_URL", srv.URL+"/robot/send?access_token=tok_opts")
+	t.Setenv("TEST_DT_OPTS_SECRET", "SEC_opts_secret")
+
+	sender := NewWebhookSender(config.DingTalkBroadcastConfig{
+		Enabled: true,
+		Targets: map[string]config.DingTalkWebhookTargetConfig{
+			"grp_ops": {
+				GroupName:      "Ops Room",
+				ConversationID: "cid_ops_1",
+				WebhookURLEnv:  "TEST_DT_OPTS_URL",
+				SecretEnv:      "TEST_DT_OPTS_SECRET",
+			},
+		},
+	})
+	if err := sender.SendMarkdownWithOptions(context.Background(), "grp_ops", "Notice", "Check logs", WebhookMarkdownOptions{
+		AtUserIDs: []string{"u_oncall"},
+		IsAtAll:   true,
+	}); err != nil {
+		t.Fatalf("SendMarkdownWithOptions failed: %v", err)
+	}
+	if gotPayload.At == nil || !gotPayload.At.IsAtAll || len(gotPayload.At.AtUserIDs) != 1 || gotPayload.At.AtUserIDs[0] != "u_oncall" {
+		t.Fatalf("unexpected delivered webhook At block: %+v", gotPayload.At)
+	}
+	if !strings.HasPrefix(gotPayload.Markdown.Text, "@所有人 @u_oncall\n\n") {
+		t.Fatalf("unexpected delivered markdown text: %q", gotPayload.Markdown.Text)
+	}
+}

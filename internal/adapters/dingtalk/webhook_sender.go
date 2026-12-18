@@ -188,18 +188,35 @@ type WebhookMarkdownPayload struct {
 	At       *WebhookAtConfig       `json:"at,omitempty"`
 }
 
+// WebhookMarkdownOptions configures optional @mentions for DingTalk custom robot Markdown payloads.
+type WebhookMarkdownOptions struct {
+	AtUserIDs []string
+	IsAtAll   bool
+}
+
 // BuildWebhookMarkdownPayload constructs a normalized DingTalk custom robot Markdown payload.
 func BuildWebhookMarkdownPayload(title, text string, atUserIDs []string) WebhookMarkdownPayload {
+	return BuildWebhookMarkdownPayloadWithOptions(title, text, WebhookMarkdownOptions{
+		AtUserIDs: atUserIDs,
+	})
+}
+
+// BuildWebhookMarkdownPayloadWithOptions constructs a normalized DingTalk custom robot Markdown payload
+// with support for both per-user @mentions and @all (isAtAll).
+func BuildWebhookMarkdownPayloadWithOptions(title, text string, opts WebhookMarkdownOptions) WebhookMarkdownPayload {
 	cleanTitle := truncateRunesCount(strings.TrimSpace(title), webhookTitleMaxRunes)
 	if cleanTitle == "" {
 		cleanTitle = "XTwin Broadcast"
 	}
 	bodyText := NormalizeWebhookMarkdown(text)
 
-	seen := make(map[string]struct{}, len(atUserIDs))
-	cleanAt := make([]string, 0, len(atUserIDs))
+	seen := make(map[string]struct{}, len(opts.AtUserIDs))
+	cleanAt := make([]string, 0, len(opts.AtUserIDs))
 	var missingMentions []string
-	for _, raw := range atUserIDs {
+	if opts.IsAtAll && !strings.Contains(bodyText, "@所有人") {
+		missingMentions = append(missingMentions, "@所有人")
+	}
+	for _, raw := range opts.AtUserIDs {
 		uid := strings.TrimSpace(raw)
 		if uid == "" {
 			continue
@@ -229,10 +246,10 @@ func BuildWebhookMarkdownPayload(title, text string, atUserIDs []string) Webhook
 			Text:  bodyText,
 		},
 	}
-	if len(cleanAt) > 0 {
+	if len(cleanAt) > 0 || opts.IsAtAll {
 		payload.At = &WebhookAtConfig{
 			AtUserIDs: cleanAt,
-			IsAtAll:   false,
+			IsAtAll:   opts.IsAtAll,
 		}
 	}
 	return payload
@@ -282,6 +299,14 @@ func (s *WebhookSender) SetHTTPClient(client *http.Client) {
 // SendMarkdown resolves targetID from config/env, signs the webhook URL using HMAC-SHA256,
 // and delivers a normalized Markdown payload with fail-closed error classification.
 func (s *WebhookSender) SendMarkdown(ctx context.Context, targetID, title, text string, atUserIDs []string) error {
+	return s.SendMarkdownWithOptions(ctx, targetID, title, text, WebhookMarkdownOptions{
+		AtUserIDs: atUserIDs,
+	})
+}
+
+// SendMarkdownWithOptions resolves targetID from config/env, signs the webhook URL using HMAC-SHA256,
+// and delivers a normalized Markdown payload configured with opts.
+func (s *WebhookSender) SendMarkdownWithOptions(ctx context.Context, targetID, title, text string, opts WebhookMarkdownOptions) error {
 	if s == nil {
 		return &WebhookRejectedError{ErrCode: -1, ErrMsg: "webhook sender is nil"}
 	}
@@ -301,7 +326,7 @@ func (s *WebhookSender) SendMarkdown(ctx context.Context, targetID, title, text 
 		return &WebhookRejectedError{ErrCode: -1, ErrMsg: logger.RedactSecrets(err.Error())}
 	}
 
-	payload := BuildWebhookMarkdownPayload(title, text, atUserIDs)
+	payload := BuildWebhookMarkdownPayloadWithOptions(title, text, opts)
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
 		return &WebhookRejectedError{ErrCode: -1, ErrMsg: err.Error()}

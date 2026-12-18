@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 
@@ -98,6 +100,9 @@ func (a *app) newChannelCmd() *cobra.Command {
 		bcTags           []string
 		bcTitle          string
 		bcBody           string
+		bcBodyFile       string
+		bcAtUsers        []string
+		bcAtAll          bool
 		bcDeliveryMode   string
 		bcIdempotencyKey string
 		bcDryRun         bool
@@ -112,6 +117,28 @@ func (a *app) newChannelCmd() *cobra.Command {
 				return err
 			}
 			defer deps.close()
+
+			trimmedBodyFile := strings.TrimSpace(bcBodyFile)
+			if cmd.Flags().Changed("body") && trimmedBodyFile != "" {
+				return errcode.ErrParamInvalid.WithMsg("specify either --body or --body-file, not both")
+			}
+			if trimmedBodyFile != "" {
+				var rawBytes []byte
+				var readErr error
+				if trimmedBodyFile == "-" {
+					rawBytes, readErr = io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
+				} else {
+					rawBytes, readErr = os.ReadFile(trimmedBodyFile)
+				}
+				if readErr != nil {
+					return errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("failed reading --body-file %q: %v", trimmedBodyFile, readErr))
+				}
+				bcBody = string(rawBytes)
+			}
+			if strings.TrimSpace(bcBody) == "" {
+				return errcode.ErrParamMissing.WithMsg("either --body or --body-file is required")
+			}
+			cleanAtUsers := normalizeBroadcastAtUsers(bcAtUsers)
 
 			bcfg := deps.cfg.Channels.DingTalkBroadcast
 			if bcfg == nil || !bcfg.Enabled {
@@ -169,6 +196,10 @@ func (a *app) newChannelCmd() *cobra.Command {
 					"dry_run":          true,
 					"resolved_targets": resolvedPlans,
 					"card":             card,
+					"at": map[string]any{
+						"is_at_all":   bcAtAll,
+						"at_user_ids": cleanAtUsers,
+					},
 				})
 			}
 
@@ -218,7 +249,10 @@ func (a *app) newChannelCmd() *cobra.Command {
 					if sender == nil {
 						sender = dingtalk.NewWebhookSender(*bcfg)
 					}
-					sendErr := sender.SendMarkdown(ctx, it.TargetID, bcTitle, bcBody, nil)
+					sendErr := sender.SendMarkdownWithOptions(ctx, it.TargetID, bcTitle, bcBody, dingtalk.WebhookMarkdownOptions{
+						AtUserIDs: cleanAtUsers,
+						IsAtAll:   bcAtAll,
+					})
 					rec["ok"] = sendErr == nil
 					if sendErr != nil {
 						rec["error"] = sendErr.Error()
@@ -237,14 +271,36 @@ func (a *app) newChannelCmd() *cobra.Command {
 	broadcastCmd.Flags().StringSliceVar(&bcTags, "tag", nil, "Tag name(s) resolved via targets[].tags")
 	broadcastCmd.Flags().StringVar(&bcTitle, "title", "", "Broadcast Markdown title")
 	broadcastCmd.Flags().StringVar(&bcBody, "body", "", "Broadcast Markdown body")
+	broadcastCmd.Flags().StringVar(&bcBodyFile, "body-file", "", "Path to Markdown file for broadcast body (use '-' for stdin; mutually exclusive with --body)")
+	broadcastCmd.Flags().StringSliceVar(&bcAtUsers, "at-user", nil, "Optional DingTalk userId(s) to @mention in webhook broadcasts")
+	broadcastCmd.Flags().BoolVar(&bcAtAll, "at-all", false, "Whether to @all (isAtAll=true) in webhook broadcasts")
 	broadcastCmd.Flags().StringVar(&bcDeliveryMode, "delivery-mode", broadcastDeliveryWebhook, "Delivery mode: webhook | card")
 	broadcastCmd.Flags().StringVar(&bcIdempotencyKey, "idempotency-key", "", "Optional idempotency key for card deliveries")
 	broadcastCmd.Flags().BoolVar(&bcDryRun, "dry-run", true, "Preview signed broadcast card without delivering webhooks")
 	_ = broadcastCmd.MarkFlagRequired("title")
-	_ = broadcastCmd.MarkFlagRequired("body")
 
 	channelCmd.AddCommand(syncCmd, broadcastCmd, a.newChannelCardCmd(), a.newChannelTargetCmd())
 	return channelCmd
+}
+
+func normalizeBroadcastAtUsers(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		uid := strings.TrimSpace(entry)
+		if uid == "" {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		out = append(out, uid)
+	}
+	return out
 }
 
 const (

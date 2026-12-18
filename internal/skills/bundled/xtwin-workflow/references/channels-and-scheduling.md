@@ -19,6 +19,12 @@ xtwin channel broadcast --workspace "$WS" \
   --target grp_ops --title "Release Notice" --body "All checks green." \
   --delivery-mode webhook --dry-run=false
 
+# Read Markdown body from file (or '-' for stdin) and @mention all / specific users
+xtwin channel broadcast --workspace "$WS" \
+  --target grp_ops --title "Release Notice" \
+  --body-file ./notice.md --at-all --at-user u_oncall \
+  --delivery-mode webhook --dry-run=true
+
 # Sync workspace slash commands to native channel menu (e.g. Feishu '/')
 xtwin channel sync-commands --workspace "$WS" --channel feishu --dry-run
 xtwin channel sync-commands --workspace "$WS" --channel feishu
