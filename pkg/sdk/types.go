@@ -83,6 +83,7 @@ const (
 // Canonical event source kinds carried in approval and radar payloads.
 const (
 	SourceKindIMGroup        = "im_group"
+	SourceKindIMDirect       = "im_direct"
 	SourceKindDocComment     = "doc_comment"
 	SourceKindCommentMention = "comment_mention"
 )
@@ -672,6 +673,7 @@ type ActionOutcome struct {
 type TrackerCompletionReport struct {
 	Summary       string   `json:"summary,omitempty"`
 	DraftReply    string   `json:"draft_reply,omitempty"`
+	FullBody      string   `json:"full_body,omitempty"`
 	AgentName     string   `json:"agent_name,omitempty"`
 	Options       []string `json:"options,omitempty"`
 	HandoffTarget string   `json:"handoff_target,omitempty"`

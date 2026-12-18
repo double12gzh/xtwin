@@ -1004,3 +1004,110 @@ func TestAsyncCompletionAutoReplyPreemptionAndCloseCuration(t *testing.T) {
 		t.Fatalf("expected fallback to pending_approval on group send failure, got %+v err=%v", ing3, err)
 	}
 }
+
+func TestOwnerDirectDMCompletionDeliversFullReportWithoutApprovalCard(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, backend, ch := newAsyncTestSetup(t)
+
+	// 1. Owner-initiated direct chat task (/triage in owner's own DM).
+	dispOwner, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:        "evt-owner-dm-1",
+		Channel:   "dingtalk",
+		ActorID:   "owner-1",
+		ThreadID:  "cid_owner_self_dm",
+		Kind:      "message",
+		Text:      "/triage analyze timeout_error on staging",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeDirect,
+			sdk.MetaKeyMessageID: "msg-owner-dm-1",
+		},
+	})
+	if err != nil || dispOwner.Dispatch == nil {
+		t.Fatalf("owner DM dispatch failed: %+v err=%v", dispOwner, err)
+	}
+	ownerTaskID := dispOwner.Dispatch.Metadata[sdk.MetaKeyTaskID]
+
+	fullReport := "**核心结论**：非线上故障。\n\n**监控链接**：https://metrics.example.com\n\n**待审群回复草稿**：\n> 已排查无故障。"
+	ingOwner, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-owner-dm-1",
+		TaskID:     ownerTaskID,
+		ExternalID: dispOwner.Dispatch.ExternalID,
+		Title:      "Analyze timeout_error",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			Summary:    "核心结论...",
+			DraftReply: "已排查无故障。",
+			FullBody:   fullReport,
+			AgentName:  "triage",
+		},
+		Hash: "h-owner-dm-1",
+	})
+	if err != nil {
+		t.Fatalf("IngestTrackerRecord for owner DM failed: %v", err)
+	}
+	if ingOwner.Status != "owner_dm_delivered" || ingOwner.Approval != nil {
+		t.Fatalf("expected owner_dm_delivered with no approval card, got %+v", ingOwner)
+	}
+	if len(ch.snapshotCards()) != 0 {
+		t.Fatalf("expected 0 approval cards for owner DM task, got %+v", ch.snapshotCards())
+	}
+	sends := ch.snapshotSends()
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 direct send, got %d: %+v", len(sends), sends)
+	}
+	if sends[0].threadID != "cid_owner_self_dm" || sends[0].text != fullReport {
+		t.Fatalf("expected full report sent to cid_owner_self_dm, got %+v", sends[0])
+	}
+	if sends[0].meta[sdk.MetaKeyChatType] != sdk.ChatTypeDirect || sends[0].meta[sdk.MetaKeyReplyTo] != "msg-owner-dm-1" {
+		t.Fatalf("expected chat_type=direct and reply_to=msg-owner-dm-1, got %+v", sends[0].meta)
+	}
+	ownerTask, err := st.GetTask(ctx, ownerTaskID)
+	if err != nil || ownerTask.Status != store.TaskStatusClosed {
+		t.Fatalf("expected owner DM task closed, got %+v err=%v", ownerTask, err)
+	}
+	if len(backend.syncs) != 1 || backend.syncs[0].fields[sdk.TrackerSyncFieldNoWake] != true {
+		t.Fatalf("expected silent external sync with no_wake=true, got %+v", backend.syncs)
+	}
+
+	// 2. Non-owner direct chat task must still route to owner draft_reply approval card.
+	dispColleague, err := eng.HandleEvent(ctx, sdk.Event{
+		ID:        "evt-colleague-dm-1",
+		Channel:   "dingtalk",
+		ActorID:   "colleague-9",
+		ThreadID:  "cid_colleague_dm",
+		Kind:      "message",
+		Text:      "/triage check staging error",
+		Timestamp: time.Now().UTC(),
+		Metadata: map[string]string{
+			sdk.MetaKeyChatType:  sdk.ChatTypeDirect,
+			sdk.MetaKeyMessageID: "msg-colleague-dm-1",
+		},
+	})
+	if err != nil || dispColleague.Dispatch == nil {
+		t.Fatalf("colleague DM dispatch failed: %+v err=%v", dispColleague, err)
+	}
+	ingColleague, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-colleague-dm-1",
+		TaskID:     dispColleague.Dispatch.Metadata[sdk.MetaKeyTaskID],
+		ExternalID: dispColleague.Dispatch.ExternalID,
+		Title:      "Check staging error",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			Summary:    "Summary...",
+			DraftReply: "Staging issue resolved.",
+			FullBody:   "Internal details...\n## 草稿回复\nStaging issue resolved.",
+			AgentName:  "triage",
+		},
+		Hash: "h-colleague-dm-1",
+	})
+	if err != nil {
+		t.Fatalf("IngestTrackerRecord for colleague DM failed: %v", err)
+	}
+	if ingColleague.Status != "pending_approval" || ingColleague.Approval == nil || ingColleague.Approval.Kind != store.ApprovalKindDraftReply {
+		t.Fatalf("expected pending_approval draft_reply for non-owner DM, got %+v", ingColleague)
+	}
+	if len(ch.snapshotCards()) != 1 {
+		t.Fatalf("expected 1 owner approval card for non-owner DM, got %d", len(ch.snapshotCards()))
+	}
+}

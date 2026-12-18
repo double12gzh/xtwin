@@ -491,6 +491,7 @@ func TestMulticaPollRecordsCompletionAndAutopilotAlertsAndSyncNoWake(t *testing.
 		t.Fatalf("expected completion report for ACME-42, got %+v", comp)
 	}
 	if comp.Report.DraftReply != "Checkout 502 was caused by connection pool exhaustion." ||
+		comp.Report.FullBody != "Found pool exhaustion.\n## Draft Reply\nCheckout 502 was caused by connection pool exhaustion." ||
 		comp.Report.HandoffTarget != "coder-bot" ||
 		comp.Report.AgentName != "Triage Bot" ||
 		comp.Report.ArtifactURL != "https://multica.ai/acme/issues/uuid-42" {
@@ -1076,5 +1077,53 @@ func TestMulticaCreateDraftTicketAndHandoffFallback(t *testing.T) {
 	}
 	if hRes.ToAgent != "dev-alias-not-in-dir" || hRes.Metadata["assignee_id"] != testCoderUUID {
 		t.Fatalf("unexpected HandoffResult with fallback: %+v", hRes)
+	}
+}
+
+func TestExtractDraftReplyFromComment(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "bold pending group draft header with parenthetical and blockquote",
+			body: "**核心结论**：非线上故障。\n\n**监控链接**：https://metrics.example.com\n\n**待审群回复草稿**（交由审批门禁投递）：\n> 已排查：这次 timeout_error 不是后端网关故障。\n> 建议改用本地重试退避实现。",
+			want: "已排查：这次 timeout_error 不是后端网关故障。\n建议改用本地重试退避实现。",
+		},
+		{
+			name: "markdown heading suggested draft reply",
+			body: "内部排查过程\n\n### 💡 建议回复草稿\n\n请业务侧检查超时配置。",
+			want: "请业务侧检查超时配置。",
+		},
+		{
+			name: "inline colon draft reply",
+			body: "Root cause verified.\n\n**草稿回复**：问题已定位，请升级到 v2.1。",
+			want: "问题已定位，请升级到 v2.1。",
+		},
+		{
+			name: "legacy draft reply heading",
+			body: "Found pool exhaustion.\n## Draft Reply\nCheckout 502 was caused by connection pool exhaustion.",
+			want: "Checkout 502 was caused by connection pool exhaustion.",
+		},
+		{
+			name: "prose mention not falsely matched as header",
+			body: "该任务生成的待审群回复草稿将在审批后发送。\n请确认是否需要继续排查。",
+			want: "该任务生成的待审群回复草稿将在审批后发送。\n请确认是否需要继续排查。",
+		},
+		{
+			name: "fallback to full text when no header present",
+			body: "  Only summary analysis without draft section.  ",
+			want: "Only summary analysis without draft section.",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractDraftReplyFromComment(tc.body)
+			if got != tc.want {
+				t.Fatalf("extractDraftReplyFromComment() =\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
 	}
 }

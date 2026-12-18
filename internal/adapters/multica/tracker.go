@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.uber.org/zap"
 
@@ -334,6 +335,7 @@ func (e *Executor) pollIssueCompletionCached(ctx context.Context, iss multicaIss
 		Report: &sdk.TrackerCompletionReport{
 			Summary:       summary,
 			DraftReply:    draftReply,
+			FullBody:      strings.TrimSpace(latest.Body),
 			AgentName:     agentName,
 			HandoffTarget: handoffTarget,
 			ArtifactURL:   issueURL,
@@ -801,8 +803,125 @@ func parseCommentTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+var draftReplyHeaderPrefixes = []string{
+	"待审群回复草稿",
+	"待审回复草稿",
+	"建议回复草稿",
+	"对外回复草稿",
+	"群回复草稿",
+	"草稿回复",
+	"Draft Reply",
+}
+
+func parseDraftReplyHeaderLine(line string) (bool, string) {
+	trimmed := strings.TrimLeftFunc(line, func(r rune) bool {
+		if unicode.IsSpace(r) || unicode.IsSymbol(r) {
+			return true
+		}
+		switch r {
+		case '#', '*', '-', '_', '>', '\ufe0f', '\u200d':
+			return true
+		}
+		return false
+	})
+	lowerTrimmed := strings.ToLower(trimmed)
+	var rest string
+	matchedPrefix := false
+	for _, p := range draftReplyHeaderPrefixes {
+		if strings.HasPrefix(lowerTrimmed, strings.ToLower(p)) {
+			rest = trimmed[len(p):]
+			matchedPrefix = true
+			break
+		}
+	}
+	if !matchedPrefix {
+		return false, ""
+	}
+
+	stripDecor := func(s string) string {
+		return strings.TrimLeftFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || r == '*' || r == '_' || r == '`' || r == '#'
+		})
+	}
+	rest = stripDecor(rest)
+	if strings.HasPrefix(rest, "(") {
+		if closeIdx := strings.Index(rest, ")"); closeIdx >= 0 {
+			rest = stripDecor(rest[closeIdx+1:])
+		}
+	} else if strings.HasPrefix(rest, "（") {
+		if closeIdx := strings.Index(rest, "）"); closeIdx >= 0 {
+			rest = stripDecor(rest[closeIdx+len("）"):])
+		}
+	}
+
+	if strings.TrimRight(rest, " \t*#_`") == "" {
+		return true, ""
+	}
+	if strings.HasPrefix(rest, ":") {
+		return true, strings.TrimSpace(rest[1:])
+	}
+	if strings.HasPrefix(rest, "：") {
+		return true, strings.TrimSpace(rest[len("："):])
+	}
+	return false, ""
+}
+
 func extractDraftReplyFromComment(body string) string {
 	clean := strings.TrimSpace(body)
+	if clean == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(clean, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	for i, line := range lines {
+		ok, inline := parseDraftReplyHeaderLine(line)
+		if !ok {
+			continue
+		}
+		var block []string
+		if inline != "" {
+			block = append(block, inline)
+		}
+		block = append(block, lines[i+1:]...)
+
+		for len(block) > 0 && strings.TrimSpace(block[0]) == "" {
+			block = block[1:]
+		}
+		for len(block) > 0 && strings.TrimSpace(block[len(block)-1]) == "" {
+			block = block[:len(block)-1]
+		}
+		if len(block) == 0 {
+			continue
+		}
+
+		allQuoted := true
+		hasNonEmpty := false
+		for _, bLine := range block {
+			if strings.TrimSpace(bLine) == "" {
+				continue
+			}
+			hasNonEmpty = true
+			if !strings.HasPrefix(strings.TrimLeft(bLine, " \t"), ">") {
+				allQuoted = false
+				break
+			}
+		}
+		if hasNonEmpty && allQuoted {
+			for idx, bLine := range block {
+				if strings.TrimSpace(bLine) == "" {
+					block[idx] = ""
+					continue
+				}
+				unquoted := strings.TrimPrefix(strings.TrimLeft(bLine, " \t"), ">")
+				unquoted = strings.TrimPrefix(unquoted, " ")
+				block[idx] = unquoted
+			}
+		}
+		if extracted := strings.TrimSpace(strings.Join(block, "\n")); extracted != "" {
+			return extracted
+		}
+	}
+
 	for _, marker := range []string{"## 草稿回复", "## Draft Reply", "草稿回复：", "Draft Reply:"} {
 		if idx := strings.Index(clean, marker); idx >= 0 {
 			after := strings.TrimSpace(clean[idx+len(marker):])

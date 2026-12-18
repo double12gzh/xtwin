@@ -159,6 +159,9 @@ func (e *Engine) persistAsyncDispatchTask(
 	if sourceKind == "" && meta != nil {
 		sourceKind = strings.TrimSpace(meta[sdk.MetaKeySourceKind])
 	}
+	if sourceKind == "" && ev.Metadata != nil && strings.EqualFold(strings.TrimSpace(ev.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+		sourceKind = sdk.SourceKindIMDirect
+	}
 	mergedMeta := cloneMap(meta)
 	delete(mergedMeta, guard.MetaTrustedControlPlane)
 	for k, v := range dispRes.Metadata {
@@ -631,9 +634,18 @@ func (e *Engine) ingestTrackerReport(
 		payloadMeta[sdk.MetaKeySourceChatID] = sourceChatID
 	}
 
+	sourceKind := strings.TrimSpace(asyncCtx.SourceKind)
+	if sourceKind == "" {
+		if strings.EqualFold(strings.TrimSpace(payloadMeta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+			sourceKind = sdk.SourceKindIMDirect
+		} else {
+			sourceKind = sdk.SourceKindIMGroup
+		}
+	}
+
 	payload := ApprovalPayload{
 		TaskID:          taskID,
-		SourceKind:      guard.NonEmpty(asyncCtx.SourceKind, sdk.SourceKindIMGroup),
+		SourceKind:      sourceKind,
 		SourceChatID:    sourceChatID,
 		SourceMessageID: strings.TrimSpace(guard.NonEmpty(asyncCtx.SourceMessageID, ev.Metadata["source_message_id"])),
 		SourceURL:       strings.TrimSpace(guard.NonEmpty(report.ArtifactURL, guard.NonEmpty(rec.URL, guard.NonEmpty(asyncCtx.SourceURL, ev.Metadata[sdk.MetaKeySourceURL])))),
@@ -641,6 +653,10 @@ func (e *Engine) ingestTrackerReport(
 		DraftReply:      draftReply,
 		Options:         options,
 		Metadata:        payloadMeta,
+	}
+
+	if res, handled := e.tryDeliverOwnerDirectCompletion(ctx, ev, task, hasTask, taskID, externalID, agentName, targetChannel, dmThread, subject, asyncCtx, payload, report, rec, start); handled {
+		return res, nil
 	}
 
 	if res, handled := e.tryAsyncAutoReplyCompletion(ctx, ev, task, hasTask, taskID, externalID, agentName, targetChannel, dmThread, subject, payload, rec, start); handled {
@@ -680,6 +696,108 @@ func (e *Engine) ingestTrackerReport(
 		Approval:            &apr,
 		DurationMS:          durationMS,
 	}, nil
+}
+
+func (e *Engine) tryDeliverOwnerDirectCompletion(
+	ctx context.Context,
+	ev sdk.Event,
+	task store.Task,
+	hasTask bool,
+	taskID, externalID, agentName, targetChannel, dmThread, subject string,
+	asyncCtx asyncDispatchContext,
+	payload ApprovalPayload,
+	report *sdk.TrackerCompletionReport,
+	rec sdk.TrackerRecord,
+	start time.Time,
+) (HandleResult, bool) {
+	if e == nil || e.store == nil {
+		return HandleResult{}, false
+	}
+	isDirect := strings.EqualFold(strings.TrimSpace(payload.SourceKind), sdk.SourceKindIMDirect) ||
+		strings.EqualFold(strings.TrimSpace(payload.Metadata[sdk.MetaKeyChatType]), sdk.ChatTypeDirect)
+	if !isDirect {
+		return HandleResult{}, false
+	}
+
+	ownerActor := strings.TrimSpace(guard.NonEmpty(asyncCtx.ActorID, payload.Metadata["actor_id"]))
+	if !e.Radar().IsConfiguredOwner(ownerActor) {
+		return HandleResult{}, false
+	}
+
+	ch := e.Radar().ResolveChannelWithContext(ctx, targetChannel)
+	deliverTarget := strings.TrimSpace(guard.NonEmpty(payload.SourceChatID, dmThread))
+	if ch == nil || deliverTarget == "" {
+		return HandleResult{}, false
+	}
+
+	fullBody := ""
+	if report != nil {
+		fullBody = report.FullBody
+	}
+	directBody := strings.TrimSpace(guard.NonEmpty(fullBody, payload.DraftReply))
+	if directBody == "" {
+		return HandleResult{}, false
+	}
+
+	idemKey := fmt.Sprintf("owner_dm_completion:%s:%s", guard.NonEmpty(taskID, externalID), guard.NonEmpty(rec.Hash, ev.ID))
+	sendMeta := map[string]string{
+		sdk.MetaKeyChatType:       sdk.ChatTypeDirect,
+		sdk.MetaKeyIdempotencyKey: idemKey,
+	}
+	if replyTo := strings.TrimSpace(payload.SourceMessageID); replyTo != "" {
+		sendMeta[sdk.MetaKeyReplyTo] = replyTo
+	}
+
+	sendCtx := e.AttachSubprocessContext(ctx, ev)
+	var sendErr error
+	if e.outbox != nil {
+		effPayload := map[string]string{
+			"channel":     ch.Name(),
+			"thread_id":   deliverTarget,
+			"task_id":     taskID,
+			"external_id": externalID,
+			"agent":       agentName,
+		}
+		_, sendErr = e.outbox.RunWithOptions(sendCtx, "channel.owner_dm_completion", idemKey, effPayload, execrt.EffectRunOptions{MaxAttempts: 1}, func(runCtx context.Context) (string, error) {
+			if cErr := ch.Send(runCtx, deliverTarget, directBody, sendMeta); cErr != nil {
+				return "", cErr
+			}
+			return outboxSentOKJSON, nil
+		})
+	} else {
+		sendErr = ch.Send(sendCtx, deliverTarget, directBody, sendMeta)
+	}
+	if sendErr != nil {
+		logger.Warn(ctx, "owner direct completion delivery failed; falling back to draft_reply approval",
+			zap.String("agent", agentName),
+			zap.String("task_id", taskID),
+			zap.String("error", logger.RedactSecrets(sendErr.Error())),
+		)
+		return HandleResult{}, false
+	}
+
+	if hasTask && task.ID != "" && !guard.IsTerminalStage2TaskStatus(task.Status) {
+		e.maybeAutoCurateAsyncTask(ctx, taskID, externalID, agentName, subject, payload)
+	}
+	e.closeAndSyncExternalTask(ctx, taskID, externalID, "owner_dm_delivered", ownerActor)
+
+	durationMS := time.Since(start).Milliseconds()
+	e.recordAudit(
+		ctx,
+		ownerActor,
+		"tracker.owner_dm_delivered",
+		guard.NonEmpty(taskID, externalID),
+		"ok",
+		fmt.Sprintf("agent=%s thread=%s", agentName, deliverTarget),
+		durationMS,
+	)
+	return HandleResult{
+		RequestID:           ev.RequestID,
+		Status:              "owner_dm_delivered",
+		Reply:               directBody,
+		SuppressSourceReply: true,
+		DurationMS:          durationMS,
+	}, true
 }
 
 func (e *Engine) tryAsyncAutoReplyCompletion(
