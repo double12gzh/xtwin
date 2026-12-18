@@ -184,10 +184,59 @@ jobs:
             dist/macos/*checksums.txt \
             --clobber
 
-      - name: Clean up Apple signing credentials
+      - name: Publish Homebrew Cask (xtwin-menubar)
+        env:
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_GITHUB_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_GITHUB_TOKEN not set; skipping Homebrew Cask update."
+            exit 0
+          fi
+          case "$RELEASE_TAG" in
+            *-*)
+              echo "Skipping Homebrew Cask update for pre-release tag ${RELEASE_TAG}."
+              exit 0
+              ;;
+          esac
+
+          VER="${RELEASE_TAG#v}"
+          ZIP_NAME="XTwinMenuBar_${VER}_darwin_universal.zip"
+          CHECKSUMS_FILE="dist/macos/XTwinMenuBar_${VER}_darwin_universal_checksums.txt"
+          ZIP_SHA="$(awk -v f="$ZIP_NAME" '$2 == f || $2 == ("*" f) { print $1; exit }' "$CHECKSUMS_FILE")"
+          if [ -z "$ZIP_SHA" ]; then
+            echo "error: SHA256 for ${ZIP_NAME} not found in ${CHECKSUMS_FILE}" >&2
+            exit 1
+          fi
+
+          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+          rm -rf "$TAP_DIR"
+          GIT_TERMINAL_PROMPT=0 git clone --depth 1 \
+            "https://x-access-token:${HOMEBREW_TAP_GITHUB_TOKEN}@github.com/double12gzh/homebrew-tap.git" \
+            "$TAP_DIR"
+
+          ./scripts/render-homebrew-cask.sh \
+            --version "$RELEASE_TAG" \
+            --sha256 "$ZIP_SHA" \
+            --output "${TAP_DIR}/Casks/xtwin-menubar.rb"
+
+          cd "$TAP_DIR"
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Casks/xtwin-menubar.rb already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+
+          git config user.name "goreleaserbot"
+          git config user.email "bot@goreleaser.com"
+          git add Casks/xtwin-menubar.rb
+          git commit -m "chore(homebrew): update xtwin-menubar to ${RELEASE_TAG}"
+          GIT_TERMINAL_PROMPT=0 git push origin HEAD
+
+      - name: Clean up temporary signing and tap files
         if: always()
         run: |
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "${KEYCHAIN_PATH:-}" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
-          rm -f "${RUNNER_TEMP}/xtwin-cert.p12" "${RUNNER_TEMP}/AuthKey.p8"
+          rm -rf "${RUNNER_TEMP}/xtwin-cert.p12" "${RUNNER_TEMP}/AuthKey.p8" "${RUNNER_TEMP}/homebrew-tap"

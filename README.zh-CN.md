@@ -56,6 +56,9 @@
 # macOS / Linux（Homebrew CLI）
 brew install double12gzh/tap/xtwin
 
+# macOS 菜单栏伴侣应用（Homebrew Cask；ad-hoc 签名阶段需加 --no-quarantine）
+brew install --cask --no-quarantine double12gzh/tap/xtwin-menubar
+
 # macOS 一并安装 xtwin CLI 与 Universal 菜单栏应用 XTwinMenuBar.app（自动校验 SHA256）
 curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh -s -- --with-macos-app
 

@@ -56,6 +56,9 @@ For subsequent updates after editing your SSOT repo, run `xtwin workspace upgrad
 # macOS / Linux (Homebrew CLI)
 brew install double12gzh/tap/xtwin
 
+# macOS Menu Bar Companion App (Homebrew Cask; pass --no-quarantine for ad-hoc signed builds)
+brew install --cask --no-quarantine double12gzh/tap/xtwin-menubar
+
 # macOS: install both xtwin CLI and Universal XTwinMenuBar.app (SHA256-verified)
 curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh -s -- --with-macos-app
 

@@ -16,7 +16,11 @@ curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/inst
 open /Applications/XTwinMenuBar.app 2>/dev/null || open ~/Applications/XTwinMenuBar.app
 ```
 
-Or download `XTwinMenuBar_<version>_darwin_universal.dmg` (or `.zip`) directly from [GitHub Releases](https://github.com/double12gzh/xtwin/releases).
+Or install via Homebrew Cask (pass `--no-quarantine` while builds are ad-hoc signed) or download `XTwinMenuBar_<version>_darwin_universal.dmg` / `.zip` directly from [GitHub Releases](https://github.com/double12gzh/xtwin/releases):
+
+```bash
+brew install --cask --no-quarantine double12gzh/tap/xtwin-menubar
+```
 
 ## Requirements
 
@@ -74,7 +78,7 @@ This produces:
 ### GitHub Actions Automation & Signing
 
 - **CI (`.github/workflows/ci.yml`)**: The `macos-menubar` job runs `swift test` on `macos-15` and builds/uploads the Universal `.zip` + `.dmg` + checksums artifact (`XTwinMenuBar-macos-universal`) on every `main` push and PR.
-- **Release (`.github/workflows/release.yml`)**: Pushing a `v*` tag runs `macos-app` and automatically attaches the Universal `.zip`, `.dmg`, and checksums file to the GitHub Release.
+- **Release (`.github/workflows/release.yml`)**: Pushing a `v*` tag runs `macos-app`, attaches the Universal `.zip`, `.dmg`, and checksums file to the GitHub Release, and (when `HOMEBREW_TAP_GITHUB_TOKEN` is configured) updates `Casks/xtwin-menubar.rb` in `double12gzh/homebrew-tap` for non-prerelease tags.
 - **Ad-hoc vs. Developer ID Signing**: Without signing secrets, builds fall back to ad-hoc signing (`codesign --force --sign -`). If a user downloads an ad-hoc build from GitHub, macOS Gatekeeper may quarantine it until cleared once:
   ```bash
   xattr -dr com.apple.quarantine /Applications/XTwinMenuBar.app

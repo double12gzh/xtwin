@@ -116,3 +116,63 @@ func TestPackageMacOSAppInvalidFormat(t *testing.T) {
 		t.Errorf("expected unsupported format error, got:\n%s", out)
 	}
 }
+
+func TestRenderHomebrewCask(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test skipped on windows")
+	}
+	script, err := filepath.Abs("render-homebrew-cask.sh")
+	if err != nil {
+		t.Fatalf("resolve render-homebrew-cask.sh: %v", err)
+	}
+	info, err := os.Stat(script)
+	if err != nil {
+		t.Fatalf("stat render-homebrew-cask.sh: %v", err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Fatalf("render-homebrew-cask.sh must be executable (mode=%o)", info.Mode())
+	}
+	if out, shErr := exec.Command("sh", "-n", script).CombinedOutput(); shErr != nil {
+		t.Fatalf("sh -n render-homebrew-cask.sh failed: %v\n%s", shErr, out)
+	}
+
+	outFile := filepath.Join(t.TempDir(), "Casks", "xtwin-menubar.rb")
+	upperSHA := strings.Repeat("AB", 32)
+	lowerSHA := strings.ToLower(upperSHA)
+	if out, runErr := exec.Command(script, "--version", "v1.2.3", "--sha256", upperSHA, "--output", outFile).CombinedOutput(); runErr != nil {
+		t.Fatalf("render-homebrew-cask.sh failed: %v\n%s", runErr, out)
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read rendered cask: %v", err)
+	}
+	got := string(raw)
+	for _, want := range []string{
+		`cask "xtwin-menubar" do`,
+		`version "1.2.3"`,
+		`sha256 "` + lowerSHA + `"`,
+		`url "https://github.com/double12gzh/xtwin/releases/download/v#{version}/XTwinMenuBar_#{version}_darwin_universal.zip"`,
+		`depends_on macos: ">= :ventura"`,
+		`app "XTwinMenuBar.app"`,
+		`~/Library/Preferences/io.xtwin.menubar.plist`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("rendered cask missing %q\ngot:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `binary "xtwin"`) {
+		t.Errorf("rendered cask must not declare binary \"xtwin\" (conflicts with Casks/xtwin.rb)\ngot:\n%s", got)
+	}
+
+	if rubyPath, lookErr := exec.LookPath("ruby"); lookErr == nil {
+		if out, rubyErr := exec.Command(rubyPath, "-c", outFile).CombinedOutput(); rubyErr != nil {
+			t.Fatalf("ruby -c failed on rendered cask: %v\n%s", rubyErr, out)
+		}
+	}
+
+	badOut, badErr := exec.Command(script, "--version", "v1.2.3", "--sha256", "not-hex").CombinedOutput()
+	if badErr == nil {
+		t.Fatalf("expected invalid sha256 error, got success:\n%s", badOut)
+	}
+}
