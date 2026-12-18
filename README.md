@@ -32,7 +32,7 @@
 Paste this single prompt to your AI coding agent (**Antigravity, Claude Code, Codex, Cursor**, etc.) — even on a brand-new machine with no repo cloned:
 
 ```text
-Install and set up XTwin for me using https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md — install the latest release binary via scripts/install.sh (or Homebrew), run `xtwin skill install`, probe my machine's 4-state capabilities, walk me through choosing preset/executor/channels under ~/.xtwin/<name>, and verify with `xtwin doctor` and `xtwin serve --web --open`.
+Install and set up XTwin for me using https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md — install the latest release binary via scripts/install.sh (with `--with-macos-app` on macOS so `XTwinMenuBar.app` is installed too; skip on non-macOS), run `xtwin skill install`, probe my machine's 4-state capabilities, walk me through choosing preset/executor/channels under ~/.xtwin/<name>, verify with `xtwin doctor` and `xtwin serve --web --open`, and open `XTwinMenuBar.app` on macOS.
 ```
 
 <details>
@@ -53,12 +53,17 @@ For subsequent updates after editing your SSOT repo, run `xtwin workspace upgrad
 #### 1. Install
 
 ```bash
-# macOS / Linux (Homebrew)
+# macOS / Linux (Homebrew CLI)
 brew install double12gzh/tap/xtwin
 
-# Linux / macOS (checksum-verified release binary)
+# macOS: install both xtwin CLI and Universal XTwinMenuBar.app (SHA256-verified)
+curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh -s -- --with-macos-app
+
+# Linux / macOS CLI-only (SHA256-verified release binary)
 curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh
 ```
+
+> On macOS, you can also download the Universal `XTwinMenuBar_<version>_darwin_universal.dmg` (or `.zip`) directly from [GitHub Releases](https://github.com/double12gzh/xtwin/releases) — see [macOS Menu Bar Companion](apps/macos-menubar/README.md).
 
 <details>
 <summary>Alternative install: Docker / Compose or build from source</summary>

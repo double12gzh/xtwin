@@ -64,12 +64,13 @@ If the user asks for an adapter whose external CLI is missing (`multica`, `orca`
 ## Step 3: Install or Locate `xtwin` & Configure Workspace
 
 1. **Locate or install binary (release-first)**:
-   - First check whether an up-to-date `xtwin` binary is already available on `PATH` (`command -v xtwin && xtwin version`).
+   - First check whether an up-to-date `xtwin` binary is already available on `PATH` (`command -v xtwin && xtwin version`), and on macOS (`OS == Darwin`) check whether `/Applications/XTwinMenuBar.app` or `~/Applications/XTwinMenuBar.app` is installed.
    - Otherwise, install a prebuilt release binary using one of:
-     - **Homebrew** (macOS / Linux): `brew install double12gzh/tap/xtwin`
-     - **One-line installer** (macOS / Linux, SHA256-verified): `curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh`
-     - **GitHub Releases**: download the matching `xtwin_<ver>_<os>_<arch>.tar.gz` archive and verify against `checksums.txt`.
-   - Only fall back to building from source (`make build` -> `./bin/xtwin`) when developing inside the source repository or when the user explicitly requests a source build. Verify the selected binary with `"$BIN" version`.
+     - **One-line installer (macOS — installs `xtwin` CLI + Universal `XTwinMenuBar.app`, SHA256-verified)**: `curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh -s -- --with-macos-app`
+     - **One-line installer (Linux / CLI-only, SHA256-verified)**: `curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh` (passing `--with-macos-app` on non-macOS skips the desktop app automatically)
+     - **Homebrew** (macOS / Linux): `brew install double12gzh/tap/xtwin` (plus `install.sh --with-macos-app` or the Universal `.dmg` from GitHub Releases for `XTwinMenuBar.app` on macOS)
+     - **GitHub Releases**: download the matching `xtwin_<ver>_<os>_<arch>.tar.gz` archive (and `XTwinMenuBar_<ver>_darwin_universal.dmg` / `.zip` on macOS) and verify against checksums.
+   - Only fall back to building from source (`make build` -> `./bin/xtwin`, and `make package-macos-app` on macOS) when developing inside the source repository or when the user explicitly requests a source build. Verify the selected binary with `"$BIN" version`.
 2. **Initialize or incrementally update workspace**:
    - **Interactive wizard (recommended on TTY)**: Run `xtwin onboard` (or `xtwin init -i`) to pick a scenario, inspect the 4-state capability readiness matrix, configure executor/channels into `config.local.yaml` (`0600`) and `.env` (`0600`), and verify via `xtwin doctor`.
    - **New workspace (non-interactive)**: Run `xtwin init --preset <solo|team|rd-team> --dir <target>` (or `"$BIN" init ...` if using a local build).
@@ -114,13 +115,16 @@ If any check reports errors or misconfigurations, fix the workspace config and r
 
 ---
 
-## Step 5: Optional OS Daemon & Handover
+## Step 5: Optional OS Daemon, macOS Menu Bar Launch & Handover
 
 Ask explicitly before registering a background OS service:
 - If the user wants 24/7 background operation, run `"$BIN" service install --load --workspace <target>` and confirm via `"$BIN" service status --workspace <target>`.
 
+On **macOS (`OS == Darwin`)**, launch `XTwinMenuBar.app` if installed so the menu bar companion attaches to the active workspace automatically:
+- `open /Applications/XTwinMenuBar.app 2>/dev/null || open ~/Applications/XTwinMenuBar.app 2>/dev/null || true`
+
 Present a concise handover summary:
-1. Binary & workspace paths (`<target>/config.yaml`, `<target>/.env`).
+1. Binary, macOS app (if installed), & workspace paths (`<target>/config.yaml`, `<target>/.env`).
 2. Active preset, executor/model, enabled channels, and safety gate (`mode`, `owner_ids`).
 3. Ready-to-run commands for daily use (`chat`, `serve --web`, `web login-url`, `doctor`, `usage summary`, `why`), plus any deferred optional adapters and how to enable them later.
 4. Recommend running `"$BIN" skill install` (supports `--target agents,claude,pi,codex,cursor` or `--target all`) so `xtwin-setup`, `xtwin-ops`, and `xtwin-workflow` are available across sessions for upgrades, service control, KB governance, Forge/task workflows, and troubleshooting.

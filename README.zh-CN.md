@@ -32,7 +32,7 @@
 在全新机器上，直接把下面这一句话发给你的 AI 编程助手（**Antigravity、Claude Code、Codex、Cursor** 等）即可一键完成安装与初始化：
 
 ```text
-请读取 https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md 帮我一站式安装并配置 XTwin：先通过 install.sh（或 Homebrew）安装最新预编译二进制并执行 `xtwin skill install`，只读探测本机四态能力矩阵，引导我完成 ~/.xtwin/<name> 的模式、执行器与渠道配置，最后用 `xtwin doctor` 和 `xtwin serve --web --open` 验活。
+请读取 https://raw.githubusercontent.com/double12gzh/xtwin/main/internal/skills/bundled/xtwin-setup/SKILL.md 帮我一站式安装并配置 XTwin：先通过 install.sh 安装最新预编译二进制（若是 macOS 则默认带上 `--with-macos-app` 一并安装 `XTwinMenuBar.app`，非 macOS 自动跳过）并执行 `xtwin skill install`，只读探测本机四态能力矩阵，引导我完成 ~/.xtwin/<name> 的模式、执行器与渠道配置，最后用 `xtwin doctor` 和 `xtwin serve --web --open` 验活，并在 macOS 上打开 `XTwinMenuBar.app`。
 ```
 
 <details>
@@ -53,12 +53,17 @@
 #### 1. 一行安装
 
 ```bash
-# macOS / Linux（Homebrew）
+# macOS / Linux（Homebrew CLI）
 brew install double12gzh/tap/xtwin
 
-# Linux / macOS（自动校验 SHA256 的预编译安装脚本）
+# macOS 一并安装 xtwin CLI 与 Universal 菜单栏应用 XTwinMenuBar.app（自动校验 SHA256）
+curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh -s -- --with-macos-app
+
+# Linux / macOS 仅安装 CLI（自动校验 SHA256 的预编译安装脚本）
 curl -fsSL https://raw.githubusercontent.com/double12gzh/xtwin/main/scripts/install.sh | sh
 ```
+
+> macOS 用户也可直接从 [GitHub Releases](https://github.com/double12gzh/xtwin/releases) 下载 Universal `XTwinMenuBar_<version>_darwin_universal.dmg`（或 `.zip`）拖拽安装，详见 [macOS 菜单栏伴侣应用说明](apps/macos-menubar/README.md)。
 
 <details>
 <summary>其他安装方式：Docker / Compose 或源码构建</summary>

@@ -8,6 +8,8 @@ REPO="${XTWIN_INSTALL_REPO:-double12gzh/xtwin}"
 BASE_URL="${XTWIN_INSTALL_BASE_URL:-https://github.com/${REPO}/releases/download}"
 VERSION=""
 BIN_DIR=""
+APP_DIR=""
+WITH_MACOS_APP=0
 DRY_RUN=0
 TMP_DIR=""
 
@@ -19,12 +21,15 @@ Install the XTwin (`xtwin`) CLI from GitHub Releases with SHA256 verification.
 
 Options:
   --version <vX.Y.Z>   Install a specific release version (default: latest)
-  --bin-dir <dir>      Target install directory (default: ~/.local/bin, fallback /usr/local/bin)
+  --bin-dir <dir>      Target install directory for xtwin CLI (default: ~/.local/bin, fallback /usr/local/bin)
+  --with-macos-app     On macOS, also install Universal XTwinMenuBar.app (skipped on non-macOS)
+  --app-dir <dir>      Target install directory for XTwinMenuBar.app (default: /Applications, fallback ~/Applications)
   --dry-run            Print resolved platform, URLs, and target path without modifying disk
   -h, --help           Show this help message
 
 Environment overrides:
   XTWIN_BIN_DIR             Default target directory when --bin-dir is omitted
+  XTWIN_APP_DIR             Default macOS app directory when --app-dir is omitted
   XTWIN_INSTALL_REPO        GitHub repository (default: double12gzh/xtwin)
   XTWIN_INSTALL_BASE_URL    Override release download base URL (for mirrors or tests)
   XTWIN_INSTALL_OS          Override detected OS (darwin|linux)
@@ -77,6 +82,26 @@ parse_args() {
 				BIN_DIR="${1#--bin-dir=}"
 				if [ -z "$BIN_DIR" ]; then
 					err "--bin-dir requires a non-empty directory path"
+					exit 2
+				fi
+				shift
+				;;
+			--with-macos-app)
+				WITH_MACOS_APP=1
+				shift
+				;;
+			--app-dir|-a)
+				if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+					err "--app-dir requires a directory path"
+					exit 2
+				fi
+				APP_DIR="$2"
+				shift 2
+				;;
+			--app-dir=*)
+				APP_DIR="${1#--app-dir=}"
+				if [ -z "$APP_DIR" ]; then
+					err "--app-dir requires a non-empty directory path"
 					exit 2
 				fi
 				shift
@@ -163,6 +188,37 @@ resolve_bin_dir() {
 		fi
 	fi
 	printf '/usr/local/bin'
+}
+
+resolve_app_dir() {
+	if [ -n "$APP_DIR" ]; then
+		printf '%s' "$APP_DIR"
+		return
+	fi
+	if [ -n "${XTWIN_APP_DIR:-}" ]; then
+		printf '%s' "$XTWIN_APP_DIR"
+		return
+	fi
+	if [ -d "/Applications" ] && [ -w "/Applications" ]; then
+		printf '/Applications'
+		return
+	fi
+	if [ -n "${HOME:-}" ]; then
+		candidate="${HOME}/Applications"
+		if [ "$DRY_RUN" -eq 1 ]; then
+			printf '%s' "$candidate"
+			return
+		fi
+		if [ -d "$candidate" ] && [ -w "$candidate" ]; then
+			printf '%s' "$candidate"
+			return
+		fi
+		if mkdir -p "$candidate" 2>/dev/null && [ -w "$candidate" ]; then
+			printf '%s' "$candidate"
+			return
+		fi
+	fi
+	printf '/Applications'
 }
 
 download_file() {
@@ -262,6 +318,13 @@ main() {
 	CHECKSUMS_URL="${BASE_URL}/${TAG}/checksums.txt"
 	TARGET_PATH="${TARGET_BIN_DIR}/xtwin"
 
+	APP_ARCHIVE="XTwinMenuBar_${VER}_darwin_universal.zip"
+	APP_CHECKSUMS="XTwinMenuBar_${VER}_darwin_universal_checksums.txt"
+	APP_ARCHIVE_URL="${BASE_URL}/${TAG}/${APP_ARCHIVE}"
+	APP_CHECKSUMS_URL="${BASE_URL}/${TAG}/${APP_CHECKSUMS}"
+	TARGET_APP_DIR="$(resolve_app_dir)"
+	APP_TARGET_PATH="${TARGET_APP_DIR}/XTwinMenuBar.app"
+
 	if [ "$DRY_RUN" -eq 1 ]; then
 		log "XTwin installer (dry-run)"
 		log "  repo:      ${REPO}"
@@ -270,6 +333,15 @@ main() {
 		log "  archive:   ${ARCHIVE_URL}"
 		log "  checksums: ${CHECKSUMS_URL}"
 		log "  target:    ${TARGET_PATH}"
+		if [ "$WITH_MACOS_APP" -eq 1 ]; then
+			if [ "$OS" = "darwin" ]; then
+				log "  macos_app:     ${APP_ARCHIVE_URL}"
+				log "  app_checksums: ${APP_CHECKSUMS_URL}"
+				log "  app_target:    ${APP_TARGET_PATH}"
+			else
+				log "  macos_app: skipped (${OS} is not macOS)"
+			fi
+		fi
 		print_path_hint "$TARGET_BIN_DIR"
 		exit 0
 	fi
@@ -321,7 +393,75 @@ main() {
 	mv -f "$STAGED_BIN" "$TARGET_PATH"
 
 	log "Installed xtwin (${TAG}) to ${TARGET_PATH}"
+	if [ "$WITH_MACOS_APP" -eq 1 ]; then
+		if [ "$OS" = "darwin" ]; then
+			install_macos_app
+		else
+			log "Skipping XTwinMenuBar.app installation (${OS} is not macOS)."
+		fi
+	fi
 	print_path_hint "$TARGET_BIN_DIR"
+}
+
+install_macos_app() {
+	log "Downloading ${APP_ARCHIVE_URL} ..."
+	download_file "$APP_ARCHIVE_URL" "${TMP_DIR}/${APP_ARCHIVE}"
+
+	log "Downloading ${APP_CHECKSUMS_URL} ..."
+	download_file "$APP_CHECKSUMS_URL" "${TMP_DIR}/${APP_CHECKSUMS}"
+
+	APP_EXPECTED_SHA="$(awk -v f="$APP_ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/${APP_CHECKSUMS}")"
+	if [ -z "$APP_EXPECTED_SHA" ]; then
+		err "checksum entry for ${APP_ARCHIVE} not found in ${APP_CHECKSUMS}"
+		exit 1
+	fi
+
+	APP_ACTUAL_SHA="$(sha256_file "${TMP_DIR}/${APP_ARCHIVE}")"
+	if [ "$APP_EXPECTED_SHA" != "$APP_ACTUAL_SHA" ]; then
+		err "SHA256 mismatch for ${APP_ARCHIVE} (expected ${APP_EXPECTED_SHA}, got ${APP_ACTUAL_SHA})"
+		exit 1
+	fi
+	log "App checksum verified (sha256: ${APP_ACTUAL_SHA})"
+
+	mkdir -p "${TMP_DIR}/app-extract"
+	if command -v ditto >/dev/null 2>&1; then
+		ditto -x -k "${TMP_DIR}/${APP_ARCHIVE}" "${TMP_DIR}/app-extract"
+	elif command -v unzip >/dev/null 2>&1; then
+		unzip -q "${TMP_DIR}/${APP_ARCHIVE}" -d "${TMP_DIR}/app-extract"
+	else
+		err "ditto or unzip is required to extract ${APP_ARCHIVE}"
+		exit 1
+	fi
+
+	EXTRACTED_APP="${TMP_DIR}/app-extract/XTwinMenuBar.app"
+	if [ ! -d "$EXTRACTED_APP" ] || [ -L "$EXTRACTED_APP" ] || [ ! -f "${EXTRACTED_APP}/Contents/MacOS/XTwinMenuBar" ]; then
+		err "expected XTwinMenuBar.app bundle inside ${APP_ARCHIVE}"
+		exit 1
+	fi
+
+	mkdir -p "$TARGET_APP_DIR"
+	if [ ! -w "$TARGET_APP_DIR" ]; then
+		err "target app directory ${TARGET_APP_DIR} is not writable; re-run with --app-dir <writable-dir> or appropriate permissions"
+		exit 1
+	fi
+
+	STAGED_APP="${TARGET_APP_DIR}/.XTwinMenuBar.app.tmp.$$"
+	rm -rf "$STAGED_APP"
+	if command -v ditto >/dev/null 2>&1; then
+		ditto "$EXTRACTED_APP" "$STAGED_APP"
+	else
+		cp -R "$EXTRACTED_APP" "$STAGED_APP"
+	fi
+	chmod 0755 "${STAGED_APP}/Contents/MacOS/XTwinMenuBar"
+	if [ -f "${STAGED_APP}/Contents/MacOS/xtwin" ]; then
+		chmod 0755 "${STAGED_APP}/Contents/MacOS/xtwin"
+	fi
+
+	rm -rf "$APP_TARGET_PATH"
+	mv -f "$STAGED_APP" "$APP_TARGET_PATH"
+
+	log "Installed XTwinMenuBar.app (${TAG}) to ${APP_TARGET_PATH}"
+	log "Launch with: open \"${APP_TARGET_PATH}\""
 }
 
 main "$@"

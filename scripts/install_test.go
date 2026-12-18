@@ -3,6 +3,7 @@ package scripts_test
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
@@ -188,5 +189,171 @@ func TestInstallScriptChecksumVerificationAndInstall(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(badDir, "xtwin")); !os.IsNotExist(err) {
 		t.Fatalf("binary must not be installed on checksum mismatch")
+	}
+}
+
+func buildTestAppZip(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	addFile := func(name string, mode os.FileMode, content []byte) {
+		hdr := &zip.FileHeader{
+			Name:   name,
+			Method: zip.Deflate,
+		}
+		hdr.SetMode(mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("create zip entry %s: %v", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("write zip entry %s: %v", name, err)
+		}
+	}
+
+	addFile("XTwinMenuBar.app/Contents/MacOS/XTwinMenuBar", 0o755, []byte("#!/bin/sh\necho app-ok\n"))
+	addFile("XTwinMenuBar.app/Contents/Info.plist", 0o644, []byte("<plist><dict></dict></plist>"))
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestInstallScriptDryRunWithMacOSApp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test skipped on windows")
+	}
+	script := installScriptPath(t)
+	binDir := filepath.Join(t.TempDir(), "custom-bin")
+	appDir := filepath.Join(t.TempDir(), "custom-apps")
+
+	// macOS prints app archive, checksums, and target path without touching disk.
+	cmd := exec.Command(script, "--dry-run", "--version", "v1.2.3", "--bin-dir", binDir, "--with-macos-app", "--app-dir", appDir)
+	cmd.Env = append(os.Environ(),
+		"XTWIN_INSTALL_OS=darwin",
+		"XTWIN_INSTALL_ARCH=arm64",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install.sh --dry-run --with-macos-app (darwin) failed: %v\n%s", err, out)
+	}
+	got := string(out)
+	for _, want := range []string{
+		"https://github.com/double12gzh/xtwin/releases/download/v1.2.3/XTwinMenuBar_1.2.3_darwin_universal.zip",
+		"https://github.com/double12gzh/xtwin/releases/download/v1.2.3/XTwinMenuBar_1.2.3_darwin_universal_checksums.txt",
+		filepath.Join(appDir, "XTwinMenuBar.app"),
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("darwin dry-run missing %q\ngot:\n%s", want, got)
+		}
+	}
+	if _, err := os.Stat(appDir); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not create appDir %s", appDir)
+	}
+
+	// Non-macOS cleanly skips macOS app installation.
+	linuxCmd := exec.Command(script, "--dry-run", "--version", "v1.2.3", "--bin-dir", binDir, "--with-macos-app")
+	linuxCmd.Env = append(os.Environ(),
+		"XTWIN_INSTALL_OS=linux",
+		"XTWIN_INSTALL_ARCH=amd64",
+	)
+	linuxOut, linuxErr := linuxCmd.CombinedOutput()
+	if linuxErr != nil {
+		t.Fatalf("install.sh --dry-run --with-macos-app (linux) failed: %v\n%s", linuxErr, linuxOut)
+	}
+	if !strings.Contains(string(linuxOut), "skipped (linux is not macOS)") {
+		t.Errorf("linux dry-run missing skip notice\ngot:\n%s", linuxOut)
+	}
+}
+
+func TestInstallScriptWithMacOSAppChecksumAndInstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test skipped on windows")
+	}
+	script := installScriptPath(t)
+
+	cliBytes := buildTestTarGz(t, []byte("#!/bin/sh\necho cli-ok\n"))
+	cliSum := sha256.Sum256(cliBytes)
+	cliSHA := hex.EncodeToString(cliSum[:])
+	cliArchive := "xtwin_1.2.3_darwin_arm64.tar.gz"
+
+	appBytes := buildTestAppZip(t)
+	appSum := sha256.Sum256(appBytes)
+	appSHA := hex.EncodeToString(appSum[:])
+	appArchive := "XTwinMenuBar_1.2.3_darwin_universal.zip"
+	appChecksumsName := "XTwinMenuBar_1.2.3_darwin_universal_checksums.txt"
+
+	var (
+		mu              sync.RWMutex
+		appChecksumBody string
+	)
+	setAppChecksum := func(body string) {
+		mu.Lock()
+		appChecksumBody = body
+		mu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.2.3/" + cliArchive:
+			_, _ = w.Write(cliBytes)
+		case "/v1.2.3/checksums.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", cliSHA, cliArchive)
+		case "/v1.2.3/" + appArchive:
+			_, _ = w.Write(appBytes)
+		case "/v1.2.3/" + appChecksumsName:
+			mu.RLock()
+			body := appChecksumBody
+			mu.RUnlock()
+			_, _ = w.Write([]byte(body))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Valid checksum installs both CLI and XTwinMenuBar.app.
+	setAppChecksum(fmt.Sprintf("%s  %s\n", appSHA, appArchive))
+	binDir := filepath.Join(t.TempDir(), "bin")
+	appDir := filepath.Join(t.TempDir(), "Applications")
+	cmd := exec.Command(script, "--version", "v1.2.3", "--bin-dir", binDir, "--with-macos-app", "--app-dir", appDir)
+	cmd.Env = append(os.Environ(),
+		"XTWIN_INSTALL_BASE_URL="+srv.URL,
+		"XTWIN_INSTALL_OS=darwin",
+		"XTWIN_INSTALL_ARCH=arm64",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install with macOS app failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(binDir, "xtwin")); err != nil {
+		t.Fatalf("expected installed CLI binary: %v", err)
+	}
+	appExec := filepath.Join(appDir, "XTwinMenuBar.app", "Contents", "MacOS", "XTwinMenuBar")
+	if _, err := os.Stat(appExec); err != nil {
+		t.Fatalf("expected installed app executable at %s: %v", appExec, err)
+	}
+
+	// 2. Tampered app checksum fails and does not install XTwinMenuBar.app.
+	setAppChecksum(fmt.Sprintf("%s  %s\n", strings.Repeat("0", 64), appArchive))
+	badBinDir := filepath.Join(t.TempDir(), "bad-bin")
+	badAppDir := filepath.Join(t.TempDir(), "bad-Apps")
+	badCmd := exec.Command(script, "--version", "v1.2.3", "--bin-dir", badBinDir, "--with-macos-app", "--app-dir", badAppDir)
+	badCmd.Env = append(os.Environ(),
+		"XTWIN_INSTALL_BASE_URL="+srv.URL,
+		"XTWIN_INSTALL_OS=darwin",
+		"XTWIN_INSTALL_ARCH=arm64",
+	)
+	badOut, badErr := badCmd.CombinedOutput()
+	if badErr == nil {
+		t.Fatalf("expected app checksum mismatch failure, but succeeded:\n%s", badOut)
+	}
+	if !strings.Contains(string(badOut), "SHA256 mismatch") {
+		t.Fatalf("expected SHA256 mismatch error, got:\n%s", badOut)
+	}
+	if _, err := os.Stat(filepath.Join(badAppDir, "XTwinMenuBar.app")); !os.IsNotExist(err) {
+		t.Fatalf("XTwinMenuBar.app must not be installed on checksum mismatch")
 	}
 }
