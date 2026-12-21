@@ -22,6 +22,7 @@ type activeCardState struct {
 	Title      string    `json:"title,omitempty"`
 	FlowStatus string    `json:"flow_status"`
 	UpdatedAt  time.Time `json:"updated_at"`
+	Mutated    bool      `json:"-"`
 }
 
 type cardPoolDisk struct {
@@ -419,4 +420,47 @@ func (p *CardPool) lookupSurfaceID(bizID, fallback string) string {
 		return st.SurfaceID
 	}
 	return fallback
+}
+
+func (p *CardPool) resolveBizID(bizOrApprovalID string) string {
+	key := strings.TrimSpace(bizOrApprovalID)
+	if key == "" {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if mapped, ok := p.byApprovalRef[key]; ok {
+		return mapped
+	}
+	if st, ok := p.byBizID[key]; ok && st.BizID != "" {
+		return st.BizID
+	}
+	return key
+}
+
+func (p *CardPool) markMutated(bizID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.byBizID[strings.TrimSpace(bizID)]; ok {
+		st.Mutated = true
+	}
+}
+
+func (p *CardPool) canRunInitialInputting(bizID string) bool {
+	target := strings.TrimSpace(bizID)
+	if target == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.byBizID[target]
+	if !ok || st.Mutated {
+		return false
+	}
+	for _, id := range p.activeOrder {
+		if id == target {
+			return true
+		}
+	}
+	return false
 }

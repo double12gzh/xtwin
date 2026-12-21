@@ -117,6 +117,7 @@ type Engine struct {
 	tools          toolDeps
 	metrics        metricsState
 	contextNotes   contextOnlyNotesState
+	sideEffects    sideEffectRunner
 	clockMu        sync.RWMutex
 	nowFunc        func() time.Time
 	mandateState   mandateRuntimeState

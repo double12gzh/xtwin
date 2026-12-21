@@ -3024,3 +3024,186 @@ func TestDingTalkApprovalCardAllowSimilarButtonAndCallbackParsing(t *testing.T) 
 		t.Fatalf("unexpected parsed DingTalk approve_similar callback: ok=%v ev=%+v", ok, ev)
 	}
 }
+
+func TestDingTalkAsyncCardMaintenanceEvictionAndInputtingGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SendApprovalCard returns immediately while initial INPUTTING update sleeps in background.
+	ch := NewChannel(config.DingTalkChannelConfig{})
+	ch.EnableAsyncCardMaintenance()
+	var (
+		mu             sync.Mutex
+		inputtingCalls int
+	)
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "send-a2ui-card") {
+			return `{"result":{"bizId":"biz_async_1","messageId":"msg_async_1"}}`, "", nil
+		}
+		if strings.Contains(joined, "update-a2ui-card") && strings.Contains(joined, "--flow-status INPUTTING") {
+			time.Sleep(220 * time.Millisecond)
+			mu.Lock()
+			inputtingCalls++
+			mu.Unlock()
+		}
+		return `{"result":{"ok":true}}`, "", nil
+	}
+
+	start := time.Now()
+	bizID, err := ch.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
+		ApprovalID: "APR-ASYNC-1",
+		Kind:       sdk.ApprovalKindTaskDispatch,
+		Title:      "Async Card",
+		Summary:    "check",
+	})
+	if err != nil || bizID != "biz_async_1" {
+		t.Fatalf("SendApprovalCard failed: biz=%q err=%v", bizID, err)
+	}
+	if elapsed := time.Since(start); elapsed >= 120*time.Millisecond {
+		t.Fatalf("expected async SendApprovalCard to return before 220ms INPUTTING update, took %v", elapsed)
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err = ch.DrainCardMaintenance(drainCtx); err != nil {
+		t.Fatalf("DrainCardMaintenance failed: %v", err)
+	}
+	mu.Lock()
+	gotInp := inputtingCalls
+	mu.Unlock()
+	if gotInp != 1 {
+		t.Fatalf("expected 1 background INPUTTING call after drain, got %d", gotInp)
+	}
+
+	// 2. Ordering guard: UpdateCallbackCard FINISH supersedes pending async INPUTTING.
+	chGuard := NewChannel(config.DingTalkChannelConfig{})
+	chGuard.EnableAsyncCardMaintenance()
+	var (
+		guardMu     sync.Mutex
+		guardSeq    []string
+		sendCounter int
+	)
+	chGuard.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "send-a2ui-card") {
+			guardMu.Lock()
+			sendCounter++
+			id := fmt.Sprintf("biz_g_%d", sendCounter)
+			guardMu.Unlock()
+			return fmt.Sprintf(`{"result":{"bizId":"%s","messageId":"m_%s"}}`, id, id), "", nil
+		}
+		if strings.Contains(joined, "update-a2ui-card") {
+			status := "UNKNOWN"
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--flow-status" {
+					status = args[i+1]
+				}
+			}
+			biz := ""
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--biz-id" {
+					biz = args[i+1]
+				}
+			}
+			guardMu.Lock()
+			guardSeq = append(guardSeq, biz+":"+status)
+			guardMu.Unlock()
+		}
+		return `{"result":{"ok":true}}`, "", nil
+	}
+	// Pre-acquire biz lock so async INPUTTING waits until after FINISH marks CardPool finished.
+	unlockG1 := chGuard.lockMenuBiz("biz_g_1")
+	if _, err = chGuard.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
+		ApprovalID: "APR-G-1",
+		Kind:       sdk.ApprovalKindTaskDispatch,
+		Title:      "Guard 1",
+		Summary:    "check",
+	}); err != nil {
+		unlockG1()
+		t.Fatal(err)
+	}
+	// Mark card finished directly under lock (same state transition as UpdateCallbackCard) then release.
+	chGuard.ensureCardPool().markFinished("biz_g_1", flowStatusFinish)
+	unlockG1()
+	if err = chGuard.DrainCardMaintenance(drainCtx); err != nil {
+		t.Fatal(err)
+	}
+	guardMu.Lock()
+	for _, entry := range guardSeq {
+		if entry == "biz_g_1:INPUTTING" {
+			guardMu.Unlock()
+			t.Fatalf("stale async INPUTTING should have been skipped after FINISH, seq=%v", guardSeq)
+		}
+	}
+	guardMu.Unlock()
+
+	// 3. Ordering guard for menu card: existingBizID update marks Mutated and skips stale initial INPUTTING.
+	unlockG2 := chGuard.lockMenuBiz("biz_g_2")
+	if _, err = chGuard.SendMenuCard(ctx, "dm:DdOwner01", "", "Menu v1", "page 1", nil); err != nil {
+		unlockG2()
+		t.Fatal(err)
+	}
+	chGuard.ensureCardPool().markMutated("biz_g_2")
+	unlockG2()
+	if err = chGuard.DrainCardMaintenance(drainCtx); err != nil {
+		t.Fatal(err)
+	}
+	guardMu.Lock()
+	for _, entry := range guardSeq {
+		if entry == "biz_g_2:INPUTTING" {
+			guardMu.Unlock()
+			t.Fatalf("stale async INPUTTING should have been skipped after menu mutation, seq=%v", guardSeq)
+		}
+	}
+	guardMu.Unlock()
+
+	// 4. 21st card eviction finalizes oldest card asynchronously with FINISH.
+	chEv := NewChannel(config.DingTalkChannelConfig{})
+	chEv.EnableAsyncCardMaintenance()
+	var (
+		evMu          sync.Mutex
+		evSeq         int
+		evictedFinish []string
+	)
+	chEv.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "send-a2ui-card") {
+			evMu.Lock()
+			evSeq++
+			id := fmt.Sprintf("biz_ev_%d", evSeq)
+			evMu.Unlock()
+			return fmt.Sprintf(`{"result":{"bizId":"%s","messageId":"m_%s"}}`, id, id), "", nil
+		}
+		if strings.Contains(joined, "update-a2ui-card") && strings.Contains(joined, "--flow-status FINISH") {
+			time.Sleep(150 * time.Millisecond)
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--biz-id" {
+					evMu.Lock()
+					evictedFinish = append(evictedFinish, args[i+1])
+					evMu.Unlock()
+				}
+			}
+		}
+		return `{"result":{"ok":true}}`, "", nil
+	}
+	for i := 1; i <= 20; i++ {
+		if _, err = chEv.StartProgress(ctx, sdk.Event{ID: fmt.Sprintf("e%d", i), ThreadID: "cid_ev"}, "ops", "run"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evStart := time.Now()
+	if _, err = chEv.StartProgress(ctx, sdk.Event{ID: "e21", ThreadID: "cid_ev"}, "ops", "run"); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(evStart); elapsed >= 100*time.Millisecond {
+		t.Fatalf("expected 21st card eviction FINISH to run asynchronously, took %v", elapsed)
+	}
+	if err = chEv.DrainCardMaintenance(drainCtx); err != nil {
+		t.Fatal(err)
+	}
+	evMu.Lock()
+	gotEv := append([]string(nil), evictedFinish...)
+	evMu.Unlock()
+	if len(gotEv) != 1 || gotEv[0] != "biz_ev_1" {
+		t.Fatalf("expected evicted oldest card biz_ev_1 finalized with FINISH, got %v", gotEv)
+	}
+}

@@ -255,13 +255,15 @@ func (e *Engine) updateExternalApprovalCard(ctx context.Context, apr store.Appro
 		return
 	}
 	tok := resolveChannelCallbackToken(ch, apr.ExternalRef, apr.ThreadID)
-	if err := ic.UpdateCallbackCard(ctx, tok, outcome, actorID); err != nil {
-		logger.Warn(ctx, "failed updating interactive callback card after /edit",
-			zap.String("approval_id", apr.ID),
-			zap.String("channel", ch.Name()),
-			zap.String("error", logger.RedactSecrets(err.Error())),
-		)
-	}
+	e.runSideEffect(ctx, "channel.update_external_card", externalCardUpdateTimeout, func(bgCtx context.Context) {
+		if err := ic.UpdateCallbackCard(bgCtx, tok, outcome, actorID); err != nil {
+			logger.Warn(bgCtx, "failed updating interactive callback card",
+				zap.String("approval_id", apr.ID),
+				zap.String("channel", ch.Name()),
+				zap.String("error", logger.RedactSecrets(err.Error())),
+			)
+		}
+	})
 }
 
 // SendChannelReply delivers an outbound channel message protected by the Outbox EffectRunner.

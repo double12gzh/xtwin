@@ -103,6 +103,10 @@ type channelCardState struct {
 	menuBizLocks map[string]*sync.Mutex
 	menuRevMu    sync.Mutex
 	menuLastRev  map[string]uint64
+	asyncEnabled atomic.Bool
+	asyncMu      sync.Mutex
+	asyncSem     chan struct{}
+	asyncWG      sync.WaitGroup
 }
 
 type channelPollState struct {
@@ -192,6 +196,81 @@ func (c *Channel) ChannelCapabilities() sdk.ChannelCapabilities {
 // and is currently connected, reading purely from in-memory atomic state with zero subprocess calls.
 func (c *Channel) IsStreamConnected() bool {
 	return c != nil && c.stream.connected.Load()
+}
+
+const defaultCardMaintenanceConcurrency = 4
+
+func (c *Channel) ensureCardAsyncSem() chan struct{} {
+	c.cards.asyncMu.Lock()
+	defer c.cards.asyncMu.Unlock()
+	if c.cards.asyncSem == nil {
+		c.cards.asyncSem = make(chan struct{}, defaultCardMaintenanceConcurrency)
+	}
+	return c.cards.asyncSem
+}
+
+// EnableAsyncCardMaintenance switches non-critical secondary A2UI updates (evicted-card FINISH
+// and initial INPUTTING transitions) to bounded background execution drained via DrainCardMaintenance.
+func (c *Channel) EnableAsyncCardMaintenance() {
+	if c == nil {
+		return
+	}
+	_ = c.ensureCardAsyncSem()
+	c.cards.asyncEnabled.Store(true)
+}
+
+// DrainCardMaintenance waits for in-flight async card maintenance calls to finish or ctx to expire.
+func (c *Channel) DrainCardMaintenance(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		c.cards.asyncWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Channel) runCardMaintenanceOp(callCtx context.Context, name string, timeout time.Duration, fn func(context.Context)) {
+	if fn == nil {
+		return
+	}
+	if c == nil || !c.cards.asyncEnabled.Load() {
+		fn(callCtx)
+		return
+	}
+	sem := c.ensureCardAsyncSem()
+	baseCtx := sdk.WithInteractiveExecution(context.WithoutCancel(callCtx), false)
+	c.cards.asyncWG.Add(1)
+	go func() {
+		defer c.cards.asyncWG.Done()
+		sem <- struct{}{}
+		defer func() { <-sem }()
+
+		bgCtx := baseCtx
+		cancel := func() {}
+		if timeout > 0 {
+			bgCtx, cancel = context.WithTimeout(baseCtx, timeout)
+		}
+		defer cancel()
+
+		defer func() {
+			if rec := recover(); rec != nil {
+				logger.Warn(bgCtx, "async dingtalk card maintenance panicked",
+					zap.String("op", name),
+					zap.String("panic", logger.RedactSecrets(fmt.Sprint(rec))),
+				)
+			}
+		}()
+
+		fn(bgCtx)
+	}()
 }
 
 // Binary returns the resolved `dws` executable path.

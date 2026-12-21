@@ -191,6 +191,17 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 		}()
 	}
 
+	type asyncCardMaintainer interface {
+		EnableAsyncCardMaintenance()
+		DrainCardMaintenance(context.Context) error
+	}
+	eng.EnableAsyncSideEffects()
+	for _, ch := range c.Host.Channels() {
+		if am, ok := ch.(asyncCardMaintainer); ok {
+			am.EnableAsyncCardMaintenance()
+		}
+	}
+
 	if channels := c.Host.Channels(); len(channels) > 0 {
 		wg.Add(1)
 		go func() {
@@ -264,6 +275,28 @@ func (c *Container) Serve(ctx context.Context, opts ServeOptions) error {
 	}
 	if drainErr := DrainDispatcherWithProgress(baseCtx, dispatcher, finalTimeout, defaultServeDrainProgressInterval, nil); drainErr != nil {
 		logger.Warn(baseCtx, "ingress dispatcher drain timed out", zap.Error(drainErr))
+	}
+	seTimeout := finalTimeout
+	if seTimeout < 5*time.Second {
+		seTimeout = 5 * time.Second
+	}
+	if seTimeout > 15*time.Second {
+		seTimeout = 15 * time.Second
+	}
+	seCtx, seCancel := context.WithTimeout(baseCtx, seTimeout)
+	defer seCancel()
+	if seErr := eng.DrainSideEffects(seCtx); seErr != nil {
+		logger.Warn(baseCtx, "engine side-effects drain timed out", zap.Error(seErr))
+	}
+	for _, ch := range c.Host.Channels() {
+		if am, ok := ch.(asyncCardMaintainer); ok {
+			if cmErr := am.DrainCardMaintenance(seCtx); cmErr != nil {
+				logger.Warn(baseCtx, "channel card maintenance drain timed out",
+					zap.String("channel", ch.Name()),
+					zap.Error(cmErr),
+				)
+			}
+		}
 	}
 	logger.Info(baseCtx, "xtwin daemon stopped gracefully")
 	return nil

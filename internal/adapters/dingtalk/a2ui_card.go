@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -45,7 +46,10 @@ const (
 	flowStatusInputting  = "INPUTTING"
 	flowStatusFinish     = "FINISH"
 	flowStatusError      = "ERROR"
-	menuSurfaceID        = "xtwin-menu"
+
+	cardMaintenanceEvictTimeout     = 20 * time.Second
+	cardMaintenanceInputtingTimeout = 15 * time.Second
+	menuSurfaceID                   = "xtwin-menu"
 )
 
 // SendApprovalCard implements sdk.InteractiveChannel via `dws chat message send-a2ui-card`.
@@ -101,8 +105,15 @@ func (c *Channel) UpdateCallbackCard(ctx context.Context, callbackToken string, 
 		flowStatus = flowStatusError
 		statusEmoji = "⚠️"
 	}
+	bizID := c.ensureCardPool().resolveBizID(lookup)
+	if bizID == "" {
+		return nil
+	}
+	unlock := c.lockMenuBiz(bizID)
+	defer unlock()
+
 	state, found := c.ensureCardPool().markFinished(lookup, flowStatus)
-	bizID := nonEmpty(state.BizID, strings.TrimSpace(callbackToken))
+	bizID = nonEmpty(state.BizID, bizID)
 	if bizID == "" {
 		return nil
 	}
@@ -147,6 +158,9 @@ func (c *Channel) UpdateProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 	if bizID == "" || body == "" {
 		return nil
 	}
+	unlock := c.lockMenuBiz(bizID)
+	defer unlock()
+	c.ensureCardPool().markMutated(bizID)
 	title := fmt.Sprintf("Working | %s", nonEmpty(agentName, "agent"))
 	c.recordSentCardTitle(title)
 	surfaceID := c.ensureCardPool().lookupSurfaceID(bizID, "xtwin-prog-"+sanitizeSurfaceID(bizID))
@@ -171,6 +185,8 @@ func (c *Channel) FinishProgress(ctx context.Context, _ sdk.Event, cardRef, agen
 	if bizID == "" {
 		return nil
 	}
+	unlock := c.lockMenuBiz(bizID)
+	defer unlock()
 	flowStatus := flowStatusFinish
 	statusEmoji := "✅"
 	title := fmt.Sprintf("Completed | %s", nonEmpty(agentName, res.AgentName))
@@ -270,6 +286,7 @@ func (c *Channel) sendMenuCardWithOptions(ctx context.Context, threadID, existin
 		if c.shouldSkipMenuRevision(biz, revision) {
 			return biz, nil
 		}
+		c.ensureCardPool().markMutated(biz)
 		surfaceID := c.ensureCardPool().lookupSurfaceID(biz, menuSurfaceID)
 		contentJSON, err := EncodeA2UIMessages(buildDeltaA2UICardMessagesWithField(surfaceID, title, markdownBody, buttons, field, true))
 		if err != nil {
@@ -329,16 +346,24 @@ func (c *Channel) sendAndTrackA2UICardWithField(ctx context.Context, threadID, s
 			UpdatedAt:  c.now(),
 		})
 		if activateInputting {
-			if ackJSON, ackErr := EncodeA2UIMessages(buildInitialAckDeltaMessages(cleanSurface, title)); ackErr == nil {
-				if updArgs, argErr := BuildUpdateA2UICardArgs(c.cfg, bizID, ackJSON, flowStatusInputting); argErr == nil {
-					if _, updErr := c.runJSON(ctx, updArgs); updErr != nil {
-						logger.Warn(ctx, "failed transitioning dingtalk A2UI card to INPUTTING",
-							zap.String("biz_id", bizID),
-							zap.String("error", logger.RedactSecrets(updErr.Error())),
-						)
+			cleanBizID := bizID
+			c.runCardMaintenanceOp(ctx, "activate_card_inputting", cardMaintenanceInputtingTimeout, func(bgCtx context.Context) {
+				unlock := c.lockMenuBiz(cleanBizID)
+				defer unlock()
+				if !c.ensureCardPool().canRunInitialInputting(cleanBizID) {
+					return
+				}
+				if ackJSON, ackErr := EncodeA2UIMessages(buildInitialAckDeltaMessages(cleanSurface, title)); ackErr == nil {
+					if updArgs, argErr := BuildUpdateA2UICardArgs(c.cfg, cleanBizID, ackJSON, flowStatusInputting); argErr == nil {
+						if _, updErr := c.runJSON(bgCtx, updArgs); updErr != nil {
+							logger.Warn(bgCtx, "failed transitioning dingtalk A2UI card to INPUTTING",
+								zap.String("biz_id", cleanBizID),
+								zap.String("error", logger.RedactSecrets(updErr.Error())),
+							)
+						}
 					}
 				}
-			}
+			})
 		}
 	}
 	return bizID, nil
@@ -349,21 +374,26 @@ func (c *Channel) trackNewProcessingCard(ctx context.Context, state activeCardSt
 	if evicted == nil || strings.TrimSpace(evicted.BizID) == "" {
 		return
 	}
-	evictBody := "Card streaming session closed automatically after active card limit was reached."
-	contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(evicted.SurfaceID, nonEmpty(evicted.Title, "XTwin"), evictBody, nil))
-	if err != nil {
-		return
-	}
-	args, err := BuildUpdateA2UICardArgs(c.cfg, evicted.BizID, contentJSON, flowStatusFinish)
-	if err != nil {
-		return
-	}
-	if _, updErr := c.runJSON(ctx, args); updErr != nil {
-		logger.Warn(ctx, "failed finalizing evicted dingtalk A2UI card",
-			zap.String("biz_id", evicted.BizID),
-			zap.String("error", logger.RedactSecrets(updErr.Error())),
-		)
-	}
+	evictState := *evicted
+	c.runCardMaintenanceOp(ctx, "evict_card_finish", cardMaintenanceEvictTimeout, func(bgCtx context.Context) {
+		unlock := c.lockMenuBiz(evictState.BizID)
+		defer unlock()
+		evictBody := "Card streaming session closed automatically after active card limit was reached."
+		contentJSON, err := EncodeA2UIMessages(BuildDeltaA2UICardMessages(evictState.SurfaceID, nonEmpty(evictState.Title, "XTwin"), evictBody, nil))
+		if err != nil {
+			return
+		}
+		args, err := BuildUpdateA2UICardArgs(c.cfg, evictState.BizID, contentJSON, flowStatusFinish)
+		if err != nil {
+			return
+		}
+		if _, updErr := c.runJSON(bgCtx, args); updErr != nil {
+			logger.Warn(bgCtx, "failed finalizing evicted dingtalk A2UI card",
+				zap.String("biz_id", evictState.BizID),
+				zap.String("error", logger.RedactSecrets(updErr.Error())),
+			)
+		}
+	})
 }
 
 func resolveEventCardTarget(ev sdk.Event, defaultChatID string) string {

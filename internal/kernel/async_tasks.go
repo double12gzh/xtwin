@@ -1248,7 +1248,9 @@ func (e *Engine) closeAndSyncExternalTask(ctx context.Context, taskID, externalI
 			_ = e.store.UpdateTaskStatus(ctx, tid, store.TaskStatusClosed, "", 0, "", "")
 		}
 	}
-	e.syncTrackersSilentClose(ctx, tid, extID, reason, actorID)
+	e.runSideEffect(ctx, "tracker.sync_silent_close", trackerSilentCloseTimeout, func(bgCtx context.Context) {
+		e.syncTrackersSilentClose(bgCtx, tid, extID, reason, actorID)
+	})
 }
 
 func (e *Engine) detachTaskSubscriptionsAndPendingApprovals(ctx context.Context, taskID, actor string) {
@@ -1331,6 +1333,7 @@ func (e *Engine) syncTrackersSilentClose(ctx context.Context, taskID, externalID
 		if tr == nil {
 			continue
 		}
+		syncStart := time.Now()
 		if syncErr := tr.SyncTask(ctx, syncTargetID, store.TaskStatusClosed, fields); syncErr != nil {
 			logger.Warn(ctx, "failed syncing silent close to tracker",
 				zap.String("task_id", syncTargetID),
@@ -1338,7 +1341,7 @@ func (e *Engine) syncTrackersSilentClose(ctx context.Context, taskID, externalID
 				zap.String("error", logger.RedactSecrets(syncErr.Error())),
 			)
 		} else {
-			e.recordAudit(ctx, guard.NonEmpty(actorID, "system"), "tracker.sync_silent_close", syncTargetID, store.TaskStatusClosed, fmt.Sprintf("tracker=%s external_id=%s no_wake=true", tr.Name(), guard.NonEmpty(extID, "-")), 0)
+			e.recordAudit(ctx, guard.NonEmpty(actorID, "system"), "tracker.sync_silent_close", syncTargetID, store.TaskStatusClosed, fmt.Sprintf("tracker=%s external_id=%s no_wake=true", tr.Name(), guard.NonEmpty(extID, "-")), time.Since(syncStart).Milliseconds())
 		}
 	}
 }
