@@ -716,3 +716,41 @@ func TestStdioTrackerExampleIntegration(t *testing.T) {
 		t.Fatalf("unexpected polled records: %#v", recs)
 	}
 }
+
+func TestStdioPluginInjectsXtwinBinAndRespectsManifestOverride(t *testing.T) {
+	t.Setenv("XTWIN_BIN", "")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "echo_env.sh")
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"state\":\"healthy\",\"detail\":\"%s\"}}\\n' \"$XTWIN_BIN\"\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	defaultPlugin := newStdioPlugin(sdk.PluginManifest{
+		Name:      "echo-default-bin",
+		Kind:      sdk.PluginKindExecutor,
+		Transport: sdk.TransportStdio,
+		Command:   []string{scriptPath},
+	})
+	repDefault := defaultPlugin.Health(context.Background())
+	if repDefault.State != sdk.HealthHealthy || repDefault.Detail != exe {
+		t.Fatalf("expected injected XTWIN_BIN=%q, got %#v", exe, repDefault)
+	}
+
+	overridePlugin := newStdioPlugin(sdk.PluginManifest{
+		Name:      "echo-override-bin",
+		Kind:      sdk.PluginKindExecutor,
+		Transport: sdk.TransportStdio,
+		Command:   []string{scriptPath},
+		Env:       map[string]string{"XTWIN_BIN": "/custom/xtwin"},
+	})
+	repOverride := overridePlugin.Health(context.Background())
+	if repOverride.State != sdk.HealthHealthy || repOverride.Detail != "/custom/xtwin" {
+		t.Fatalf("expected manifest XTWIN_BIN override=/custom/xtwin, got %#v", repOverride)
+	}
+}

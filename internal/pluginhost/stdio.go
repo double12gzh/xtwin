@@ -203,6 +203,7 @@ func (s *stdioPlugin) ListenChannel(ctx context.Context, opts l2ManifestOptions,
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	cmd.Env = buildStdioPluginEnv(os.Environ(), s.manifest.Env, logger.RequestIDFromContext(ctx))
 
 	if err := cmd.Start(); err != nil {
 		return errcode.ErrPluginFailed.WithMsg(fmt.Sprintf("stdio channel %q failed to start: %s", s.manifest.Name, logger.RedactSecrets(err.Error()))).Wrap(err)
@@ -318,10 +319,7 @@ func (s *stdioPlugin) call(ctx context.Context, method string, params any) (json
 	if s.pluginDir != "" {
 		cmd.Dir = s.pluginDir
 	}
-	cmd.Env = append(os.Environ(), flattenEnv(s.manifest.Env)...)
-	if reqID := logger.RequestIDFromContext(ctx); reqID != "" {
-		cmd.Env = append(cmd.Env, "XTWIN_REQUEST_ID="+reqID)
-	}
+	cmd.Env = buildStdioPluginEnv(os.Environ(), s.manifest.Env, logger.RequestIDFromContext(ctx))
 	cmd.Stdin = bytes.NewReader(inBytes)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -345,6 +343,32 @@ func (s *stdioPlugin) call(ctx context.Context, method string, params any) (json
 			Wrap(resp.Error)
 	}
 	return resp.Result, nil
+}
+
+func buildStdioPluginEnv(base []string, manifestEnv map[string]string, reqID string) []string {
+	out := make([]string, 0, len(base)+len(manifestEnv)+2)
+	hasXtwinBin := false
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "XTWIN_BIN=") && strings.TrimSpace(strings.TrimPrefix(kv, "XTWIN_BIN=")) != "" {
+			hasXtwinBin = true
+		}
+		out = append(out, kv)
+	}
+	for _, kv := range flattenEnv(manifestEnv) {
+		if strings.HasPrefix(kv, "XTWIN_BIN=") && strings.TrimSpace(strings.TrimPrefix(kv, "XTWIN_BIN=")) != "" {
+			hasXtwinBin = true
+		}
+		out = append(out, kv)
+	}
+	if !hasXtwinBin {
+		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+			out = append(out, "XTWIN_BIN="+exe)
+		}
+	}
+	if reqID != "" {
+		out = append(out, "XTWIN_REQUEST_ID="+reqID)
+	}
+	return out
 }
 
 func flattenEnv(env map[string]string) []string {
