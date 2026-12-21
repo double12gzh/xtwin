@@ -353,9 +353,25 @@ func TestCurateFromResolvedTaskAndRuleOfThreeGraduation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pluginhost.Load failed on graduated L1 pack: %v", err)
 	}
+	var foundPack bool
+	for _, p := range host.DeclarativePacks() {
+		if p.Manifest.Name != execRes.PackSlug {
+			continue
+		}
+		foundPack = true
+		if len(p.AttachTo) != 0 {
+			t.Fatalf("expected graduated pack to omit wildcard attach_to, got %#v", p.AttachTo)
+		}
+		if !strings.Contains(strings.Join(p.SkillContents, "\n"), "Payment Worker Pool Tuning") {
+			t.Fatalf("expected graduated pack SkillContents to include note content, got %#v", p.SkillContents)
+		}
+	}
+	if !foundPack {
+		t.Fatalf("expected graduated pack %q loaded in DeclarativePacks", execRes.PackSlug)
+	}
 	addendum := host.SystemPromptAddendum("assistant")
-	if !strings.Contains(addendum, "Payment Worker Pool Tuning") {
-		t.Fatalf("expected graduated SKILL.md injected into SystemPromptAddendum, got:\n%s", addendum)
+	if strings.Contains(addendum, "Payment Worker Pool Tuning") {
+		t.Fatalf("expected graduated SKILL.md NOT wildcard-injected into unrelated assistant prompt, got:\n%s", addendum)
 	}
 }
 

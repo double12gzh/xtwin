@@ -166,7 +166,6 @@ func WriteConfinedSkillPack(
 		Transport:   sdk.TransportDeclarative,
 		Description: sanitizeDraftText(description),
 		SkillFiles:  []string{"SKILL.md"},
-		AttachTo:    []string{"*"},
 	}
 	var mfBuf bytes.Buffer
 	enc := yaml.NewEncoder(&mfBuf)
