@@ -78,7 +78,7 @@ func (c *Channel) SendApprovalCard(ctx context.Context, threadID string, card sd
 		return c.sendMenuCardWithOptions(ctx, target, existingBiz, title, strings.TrimSpace(card.Summary), buttons, rev, field)
 	}
 	var field *a2uiFieldSpec
-	if strings.EqualFold(strings.TrimSpace(card.Kind), sdk.ApprovalKindDraftReply) && strings.TrimSpace(card.Summary) != "" {
+	if view := sdk.BuildApprovalCardView(card); view.IsDraftReply && view.HasReplyTarget && strings.TrimSpace(card.Summary) != "" {
 		field = &a2uiFieldSpec{
 			Label:        "Edit Draft Reply",
 			InitialValue: strings.TrimSpace(card.Summary),

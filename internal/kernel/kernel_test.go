@@ -665,6 +665,54 @@ func TestEngineDraftReplyCardCallbacksAndIdempotency(t *testing.T) {
 	if len(ch.commentCalls) != commentsBefore || len(ch.sentThreads) != threadsBefore {
 		t.Fatalf("ignore_draft must not send external messages or comments")
 	}
+
+	// 5. Fail-closed send_draft_reply when SourceChatID is empty (never falls back to owner DM ThreadID).
+	aprNoTarget, err := eng.RequestApproval(ctx, "draft_reply", "triage", "Cron report without group", ApprovalPayload{
+		SourceKind: sdk.SourceKindTrackerReport,
+		DraftReply: "Internal report summary",
+		Options:    []string{sdk.ApprovalOptionSendReply, sdk.ApprovalOptionAckClose},
+	}, "feishu", "dm:owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: aprNoTarget.ID,
+		Action:     "send_draft_reply",
+		ActorID:    "owner-1",
+		Channel:    "feishu",
+	}); !errors.Is(err, errcode.ErrParamMissing) {
+		t.Fatalf("expected ErrParamMissing when send_draft_reply has empty SourceChatID, got %v", err)
+	}
+	reopenedNoTarget, err := st.GetApproval(ctx, aprNoTarget.ID)
+	if err != nil || reopenedNoTarget.Status != store.ApprovalPending {
+		t.Fatalf("expected approval reopened to pending, got %#v err=%v", reopenedNoTarget, err)
+	}
+	if _, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     aprNoTarget.ID,
+		Action:         "approve",
+		ActorID:        "owner-1",
+		Channel:        "feishu",
+		SelectedOption: sdk.ApprovalOptionSendReply,
+	}); !errors.Is(err, errcode.ErrParamMissing) {
+		t.Fatalf("expected ErrParamMissing when approve+send option has empty SourceChatID, got %v", err)
+	}
+	if len(ch.sentThreads) != threadsBefore || len(ch.commentCalls) != commentsBefore {
+		t.Fatalf("fail-closed send_draft_reply must not fall back to apr.ThreadID")
+	}
+
+	// 6. Explicit ack_close succeeds with 0 external sends.
+	outAck, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID: aprNoTarget.ID,
+		Action:     sdk.ApprovalActionAckClose,
+		ActorID:    "owner-1",
+		Channel:    "feishu",
+	})
+	if err != nil || outAck.Status != "closed" {
+		t.Fatalf("expected ack_close status=closed, got %#v err=%v", outAck, err)
+	}
+	if len(ch.sentThreads) != threadsBefore || len(ch.commentCalls) != commentsBefore {
+		t.Fatalf("ack_close must not send external messages or comments")
+	}
 }
 
 type recordReqExec struct {

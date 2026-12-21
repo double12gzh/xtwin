@@ -491,6 +491,9 @@ func resolveMenuApproveActionVerb(apr store.Approval, editedReply string) (strin
 	if strings.TrimSpace(apr.PayloadJSON) != "" {
 		_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 	}
+	if !hasExternalReplyTarget(payload) && strings.TrimSpace(editedReply) == "" {
+		return sdk.ApprovalActionAckClose, nil
+	}
 	if strings.TrimSpace(editedReply) != "" || strings.TrimSpace(payload.DraftReply) != "" {
 		return actionSendDraftReply, nil
 	}

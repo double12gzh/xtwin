@@ -272,22 +272,58 @@ export function closeDetailModal() {
 }
 
 export function parseApprovalPayload(apr) {
-  const out = { externalId: "", sourceUrl: "", question: "", draftReply: null, options: [], allowSimilarEligible: false, riskLevel: "" };
+  const out = {
+    externalId: "",
+    sourceUrl: "",
+    sourceChatId: "",
+    sourceKind: "",
+    hasReplyTarget: true,
+    deliveryTarget: "",
+    question: "",
+    draftReply: null,
+    options: [],
+    allowSimilarEligible: false,
+    riskLevel: "",
+  };
   if (!apr || !apr.payload_json) return out;
   try {
     const parsed = JSON.parse(apr.payload_json);
     if (!parsed || typeof parsed !== "object") return out;
-    if (parsed.metadata && parsed.metadata.external_id) {
-      out.externalId = String(parsed.metadata.external_id);
+    const meta = parsed.metadata && typeof parsed.metadata === "object" ? parsed.metadata : {};
+    if (meta.external_id) {
+      out.externalId = String(meta.external_id);
     }
-    if (parsed.metadata && parsed.metadata.allow_similar_eligible === "true") {
+    if (meta.allow_similar_eligible === "true") {
       out.allowSimilarEligible = true;
     }
-    if (parsed.metadata && parsed.metadata.risk_level) {
-      out.riskLevel = String(parsed.metadata.risk_level);
+    if (meta.risk_level) {
+      out.riskLevel = String(meta.risk_level);
     }
     if (parsed.source_url && isSafeDeepLink(parsed.source_url)) {
       out.sourceUrl = String(parsed.source_url).trim();
+    }
+    if (parsed.source_chat_id) {
+      out.sourceChatId = String(parsed.source_chat_id).trim();
+    }
+    if (parsed.source_kind) {
+      out.sourceKind = String(parsed.source_kind).trim();
+    }
+    const isComment =
+      out.sourceKind === "doc_comment" ||
+      out.sourceKind === "comment_mention" ||
+      (Boolean(parsed.file_token) && Boolean(parsed.comment_id));
+    if (meta.has_external_reply_target === "false") {
+      out.hasReplyTarget = false;
+    } else if (apr.kind === "draft_reply" && !isComment && !out.sourceChatId) {
+      out.hasReplyTarget = false;
+    }
+    if (meta.delivery_target) {
+      out.deliveryTarget = String(meta.delivery_target).trim();
+    } else if (isComment) {
+      out.deliveryTarget = out.sourceUrl ? `文档评论 (${out.sourceUrl})` : "文档评论";
+    } else if (out.sourceChatId) {
+      const srcCh = String(meta.source_channel || apr.channel || "").trim();
+      out.deliveryTarget = srcCh && srcCh.toLowerCase() !== "multica" ? `${srcCh} / ${out.sourceChatId}` : out.sourceChatId;
     }
     if (parsed.question) {
       out.question = String(parsed.question);

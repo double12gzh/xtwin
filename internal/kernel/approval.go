@@ -220,7 +220,7 @@ func (e *Engine) resolveApprovalActionPlan(
 		return action, plan.TargetStatus, plan.SkipExecutionGate, h, nil
 	}
 	switch action {
-	case "approve", "approve_task", sdk.ApprovalActionApproveSimilar, actionSendDraftReply, sdk.ApprovalActionDecisionCode, sdk.ApprovalActionDecisionTriage:
+	case "approve", "approve_task", sdk.ApprovalActionApproveSimilar, actionSendDraftReply, sdk.ApprovalActionAckClose, sdk.ApprovalActionDecisionCode, sdk.ApprovalActionDecisionTriage:
 		targetStatus = store.ApprovalApproved
 	case "defer", "defer_task":
 		targetStatus = store.ApprovalDeferred
@@ -439,6 +439,9 @@ func (e *Engine) dispatchApprovedAction(
 			return out, nil
 		}
 	}
+	if action == sdk.ApprovalActionAckClose {
+		return e.executeAckCloseDraft(ctx, apr, payload, act, start)
+	}
 	if action == actionSendDraftReply {
 		return e.executeDraftReply(ctx, apr, payload, act, start)
 	}
@@ -451,6 +454,12 @@ func (e *Engine) dispatchApprovedAction(
 	case strings.EqualFold(apr.Kind, ApprovalKindKBGraduate):
 		return e.executeKBGraduate(ctx, apr, payload, act, start)
 	case strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply):
+		if isAckCloseSelectedOption(act.SelectedOption) {
+			return e.executeAckCloseDraft(ctx, apr, payload, act, start)
+		}
+		if !isSendReplySelectedOption(act.SelectedOption) && !hasExternalReplyTarget(payload) {
+			return e.executeAckCloseDraft(ctx, apr, payload, act, start)
+		}
 		return e.executeDraftReply(ctx, apr, payload, act, start)
 	case strings.EqualFold(apr.Kind, store.ApprovalKindToolApproval):
 		return e.executeToolApproval(ctx, apr, payload, act, start)
@@ -498,6 +507,95 @@ func (e *Engine) resolveChannel(preferred string) sdk.Channel {
 	return nil
 }
 
+func isDraftCommentPayload(payload ApprovalPayload) bool {
+	return strings.EqualFold(strings.TrimSpace(payload.SourceKind), sdk.SourceKindDocComment) ||
+		strings.EqualFold(strings.TrimSpace(payload.SourceKind), sdk.SourceKindCommentMention) ||
+		(strings.TrimSpace(payload.FileToken) != "" && strings.TrimSpace(payload.CommentID) != "")
+}
+
+func hasExternalReplyTarget(payload ApprovalPayload) bool {
+	return isDraftCommentPayload(payload) || strings.TrimSpace(payload.SourceChatID) != ""
+}
+
+func formatDraftDeliveryTarget(channel string, payload ApprovalPayload) string {
+	if isDraftCommentPayload(payload) {
+		if srcURL := strings.TrimSpace(payload.SourceURL); srcURL != "" {
+			return fmt.Sprintf("文档评论 (%s)", srcURL)
+		}
+		if fileToken := strings.TrimSpace(payload.FileToken); fileToken != "" {
+			return fmt.Sprintf("文档评论 (%s)", fileToken)
+		}
+		return "文档评论"
+	}
+	chatID := strings.TrimSpace(payload.SourceChatID)
+	if chatID == "" {
+		return ""
+	}
+	srcCh := strings.TrimSpace(guard.NonEmpty(payload.Metadata["source_channel"], channel))
+	if srcCh != "" && !strings.EqualFold(srcCh, "multica") {
+		return srcCh + " / " + chatID
+	}
+	return chatID
+}
+
+func isAckCloseSelectedOption(selected string) bool {
+	norm := strings.ToLower(strings.Trim(strings.TrimSpace(selected), "[] "))
+	if norm == "" {
+		return false
+	}
+	return strings.Contains(norm, "确认结单") ||
+		strings.Contains(norm, "ack_close") ||
+		strings.Contains(norm, "ack close")
+}
+
+func isSendReplySelectedOption(selected string) bool {
+	trimmed := strings.TrimSpace(selected)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == sdk.ApprovalOptionSendReply {
+		return true
+	}
+	norm := strings.ToLower(strings.Trim(trimmed, "[] 📤"))
+	return norm == "发送" || norm == "send" || norm == actionSendDraftReply
+}
+
+func (e *Engine) executeAckCloseDraft(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
+	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
+		_ = e.store.ReopenApproval(ctx, apr.ID)
+		return sdk.ActionOutcome{}, err
+	}
+	extID := strings.TrimSpace(payload.Metadata[sdk.MetaKeyExternalID])
+	if payload.TaskID != "" || extID != "" {
+		e.closeAndSyncExternalTask(ctx, payload.TaskID, extID, "owner_ack_closed", act.ActorID)
+	}
+	e.recordAudit(
+		ctx,
+		act.ActorID,
+		"approval.ack_close",
+		apr.ID,
+		"ok",
+		fmt.Sprintf("acknowledged and closed without resending (external_id=%s)", guard.NonEmpty(extID, "-")),
+		time.Since(start).Milliseconds(),
+	)
+	bodyLines := []string{
+		fmt.Sprintf("已确认结单 **%s**（操作人：`%s`），未向任何会话重新发送消息。", apr.ID, act.ActorID),
+	}
+	if extID != "" {
+		bodyLines = append(bodyLines, fmt.Sprintf("- **External Task**: `%s` (已静默关闭, `no_wake=true`)", extID))
+	}
+	if strings.TrimSpace(payload.SourceURL) != "" {
+		bodyLines = append(bodyLines, fmt.Sprintf("- **Source**: %s", payload.SourceURL))
+	}
+	return sdk.ActionOutcome{
+		ApprovalID: apr.ID,
+		Status:     "closed",
+		Title:      fmt.Sprintf("Acknowledged & Closed | %s", apr.ID),
+		Theme:      "green",
+		Body:       strings.Join(bodyLines, "\n"),
+	}, nil
+}
+
 func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payload ApprovalPayload, act sdk.ActionEvent, start time.Time) (sdk.ActionOutcome, error) {
 	if err := e.verifyApprovalExecutionAllowed(ctx, apr, act.ActorID, start); err != nil {
 		_ = e.store.ReopenApproval(ctx, apr.ID)
@@ -532,9 +630,7 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 		return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg("no channel mounted to deliver draft reply")
 	}
 
-	isComment := payload.SourceKind == sdk.SourceKindDocComment ||
-		payload.SourceKind == sdk.SourceKindCommentMention ||
-		(strings.TrimSpace(payload.FileToken) != "" && strings.TrimSpace(payload.CommentID) != "")
+	isComment := isDraftCommentPayload(payload)
 
 	var (
 		crc          sdk.CommentReplyChannel
@@ -548,10 +644,11 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 			return sdk.ActionOutcome{}, errcode.ErrExecutorFailed.WithMsg(fmt.Sprintf("channel %q does not support comment replies", ch.Name()))
 		}
 	} else {
-		targetThread = guard.NonEmpty(payload.SourceChatID, apr.ThreadID)
-		if strings.TrimSpace(targetThread) == "" {
+		targetThread = strings.TrimSpace(payload.SourceChatID)
+		if targetThread == "" {
 			_ = e.store.ReopenApproval(ctx, apr.ID)
-			return sdk.ActionOutcome{}, errcode.ErrParamMissing.WithMsg("draft reply requires source_chat_id or thread_id")
+			e.recordAudit(ctx, act.ActorID, "approval.send_draft_reply", apr.ID, approvalAuditError, "missing external source_chat_id; refused owner DM fallback", time.Since(start).Milliseconds())
+			return sdk.ActionOutcome{}, errcode.ErrParamMissing.WithMsg("draft reply has no external delivery target (source_chat_id is empty); use ack_close or ignore_draft instead")
 		}
 	}
 
@@ -616,6 +713,11 @@ func (e *Engine) executeDraftReply(ctx context.Context, apr store.Approval, payl
 	e.recordAudit(ctx, act.ActorID, "approval.send_draft_reply", apr.ID, "ok", auditSummary, time.Since(start).Milliseconds())
 	var bodyLines []string
 	bodyLines = append(bodyLines, fmt.Sprintf("Draft **%s** reply sent via `%s` by `%s`.", apr.ID, ch.Name(), act.ActorID))
+	if isComment {
+		bodyLines = append(bodyLines, fmt.Sprintf("- **Delivered To**: comment `%s`", strings.TrimSpace(payload.CommentID)))
+	} else if targetThread != "" {
+		bodyLines = append(bodyLines, fmt.Sprintf("- **Delivered To**: `%s`", targetThread))
+	}
 	if strings.TrimSpace(payload.SourceURL) != "" {
 		bodyLines = append(bodyLines, fmt.Sprintf("- **Source**: %s", payload.SourceURL))
 	}

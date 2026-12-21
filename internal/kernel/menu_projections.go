@@ -257,19 +257,37 @@ func (m *MenuService) buildMenuPreviewProjection(ctx context.Context, channelNam
 			mdLines = append(mdLines, "", "**Original Message**:", "> "+guard.TruncateRunes(payload.OriginalText, 300))
 		}
 		isDraft := strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply)
+		hasTarget := hasExternalReplyTarget(payload)
+		if isDraft {
+			if hasTarget {
+				if dt := formatDraftDeliveryTarget(apr.Channel, payload); dt != "" {
+					mdLines = append(mdLines, fmt.Sprintf("**将发送到**: `%s`", dt))
+				}
+			} else {
+				mdLines = append(mdLines, "**投递目标**: 仅确认结单（无外部会话，不重发消息）")
+			}
+		}
 		if isDraft && strings.TrimSpace(payload.DraftReply) != "" {
-			mdLines = append(mdLines, "", "**Draft Reply**:", guard.TruncateRunes(payload.DraftReply, 600))
-			inputField = &MenuInputField{
-				Label:        "Edit Draft Reply",
-				DefaultValue: payload.DraftReply,
-				LongText:     true,
+			if hasTarget {
+				mdLines = append(mdLines, "", "**Draft Reply**:", guard.TruncateRunes(payload.DraftReply, 600))
+				inputField = &MenuInputField{
+					Label:        "Edit Draft Reply",
+					DefaultValue: payload.DraftReply,
+					LongText:     true,
+				}
+			} else {
+				mdLines = append(mdLines, "", "**Report Summary**:", guard.TruncateRunes(payload.DraftReply, 600))
 			}
 		} else if strings.TrimSpace(payload.Prompt) != "" {
 			mdLines = append(mdLines, "", "**Payload**:", guard.TruncateRunes(payload.Prompt, 400))
 		}
 		confirmLabel := "Confirm Approve"
-		if isDraft && strings.TrimSpace(payload.DraftReply) != "" {
-			confirmLabel = "Confirm Send"
+		if isDraft {
+			if !hasTarget {
+				confirmLabel = "Confirm Close"
+			} else if strings.TrimSpace(payload.DraftReply) != "" {
+				confirmLabel = "Confirm Send"
+			}
 		}
 		buttons = []MenuButton{
 			{

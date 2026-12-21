@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -511,6 +512,20 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 	if confirmURL != "" {
 		cardMeta[sdk.MetaKeyConfirmURL] = confirmURL
 	}
+	hasReplyTarget := hasExternalReplyTarget(payload)
+	cardMeta[sdk.MetaKeyHasExternalReplyTarget] = strconv.FormatBool(hasReplyTarget)
+	if dt := formatDraftDeliveryTarget(apr.Channel, payload); dt != "" {
+		cardMeta[sdk.MetaKeyDeliveryTarget] = dt
+	}
+	if payload.FileToken != "" {
+		cardMeta["file_token"] = payload.FileToken
+	}
+	if payload.CommentID != "" {
+		cardMeta["comment_id"] = payload.CommentID
+	}
+	if srcCh := strings.TrimSpace(guard.NonEmpty(payload.Metadata["source_channel"], apr.Channel)); srcCh != "" {
+		cardMeta["source_channel"] = srcCh
+	}
 
 	decisionGate := strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDecisionGate)
 	cardTitle := fmt.Sprintf("Draft Reply Confirmation | %s", apr.ID)
@@ -566,19 +581,35 @@ func (r *RadarService) DeliverRadarDraftCard(ctx context.Context, apr *store.App
 		headerLine,
 		fmt.Sprintf("Source: %s (%s)", guard.NonEmpty(payload.SourceChatID, payload.SourceKind), apr.TargetAgent),
 	}
+	if !decisionGate {
+		if hasReplyTarget {
+			if dt := formatDraftDeliveryTarget(apr.Channel, payload); dt != "" {
+				lines = append(lines, "将发送到: "+dt)
+			}
+		} else {
+			lines = append(lines, "投递目标: 仅确认结单（无外部会话，不重发消息）")
+		}
+	}
 	if strings.TrimSpace(payload.OriginalText) != "" {
 		lines = append(lines, "Original: "+guard.TruncateRunes(payload.OriginalText, 240))
 	}
 	if strings.TrimSpace(payload.DraftReply) != "" {
-		lines = append(lines, "", "Proposed Reply:", guard.TruncateRunes(payload.DraftReply, 1000))
+		summaryLabel := "Proposed Reply:"
+		if !decisionGate && !hasReplyTarget {
+			summaryLabel = "Report Summary:"
+		}
+		lines = append(lines, "", summaryLabel, guard.TruncateRunes(payload.DraftReply, 1000))
 	}
 	if confirmURL != "" {
 		lines = append(lines, "", "Confirm / Edit in Browser: "+confirmURL)
 	}
-	if decisionGate {
+	switch {
+	case decisionGate:
 		lines = append(lines, "",
 			fmt.Sprintf("Quote-reply this message (e.g. \"转开发修一下\" / \"先排障\" / \"忽略\") or run: xtwin approval decide %s --action decision_code|decision_triage|decision_dismiss", apr.ID))
-	} else {
+	case !hasReplyTarget:
+		lines = append(lines, "", fmt.Sprintf("Run: xtwin approval decide %s --action ack_close", apr.ID))
+	default:
 		lines = append(lines, "", fmt.Sprintf("Run: xtwin approval decide %s --action send_draft_reply", apr.ID))
 	}
 	body := strings.Join(lines, "\n")

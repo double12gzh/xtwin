@@ -51,6 +51,13 @@ func feishuApprovalLines(view sdk.ApprovalCardView) []string {
 	if view.SourceURL != "" {
 		lines = append(lines, fmt.Sprintf("**Source**: %s", view.SourceURL))
 	}
+	if view.IsDraftReply {
+		if view.HasReplyTarget && view.DeliveryTarget != "" {
+			lines = append(lines, fmt.Sprintf("**将发送到**: `%s`", view.DeliveryTarget))
+		} else if !view.HasReplyTarget {
+			lines = append(lines, "**投递目标**: 仅确认结单（无外部会话，不重发消息）")
+		}
+	}
 	if view.OriginalText != "" {
 		lines = append(lines, "", "**Original Message**:", "> "+view.OriginalText)
 	}
@@ -59,7 +66,11 @@ func feishuApprovalLines(view sdk.ApprovalCardView) []string {
 	}
 	if view.Summary != "" {
 		if view.IsDraftReply {
-			lines = append(lines, "", "**Proposed Reply**:", view.Summary)
+			label := "**Proposed Reply**:"
+			if !view.HasReplyTarget {
+				label = "**Report Summary**:"
+			}
+			lines = append(lines, "", label, view.Summary)
 		} else {
 			lines = append(lines, "", view.Summary)
 		}

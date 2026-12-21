@@ -65,7 +65,10 @@ const (
 	EventKindTrackerStatus             = "tracker_status"
 	TrackerSyncFieldNoWake             = "no_wake"
 	ApprovalOptionSendReply            = "📤 发送"
+	ApprovalOptionAckClose             = "✅ 确认结单"
 	ApprovalOptionHandoffFix           = "🛠️ 转交修复"
+	MetaKeyHasExternalReplyTarget      = "has_external_reply_target"
+	MetaKeyDeliveryTarget              = "delivery_target"
 	MetaKeyHandback                    = "handback"
 	MetaKeyHandbackReason              = "handback_reason"
 	MetaKeyHandbackReleaseSubscription = "handback_release_subscription"
@@ -84,6 +87,7 @@ const (
 const (
 	SourceKindIMGroup        = "im_group"
 	SourceKindIMDirect       = "im_direct"
+	SourceKindTrackerReport  = "tracker_report"
 	SourceKindDocComment     = "doc_comment"
 	SourceKindCommentMention = "comment_mention"
 )

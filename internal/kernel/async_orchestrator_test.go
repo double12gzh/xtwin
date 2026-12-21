@@ -1111,3 +1111,94 @@ func TestOwnerDirectDMCompletionDeliversFullReportWithoutApprovalCard(t *testing
 		t.Fatalf("expected 1 owner approval card for non-owner DM, got %d", len(ch.snapshotCards()))
 	}
 }
+
+func TestAsyncUnsolicitedTrackerReportUsesAckCloseWithoutResending(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _, backend, ch := newAsyncTestSetup(t)
+
+	// 1. Unsolicited tracker completion report with no source_chat_id (e.g. scheduled tracker cron report ACME-415).
+	ingRes, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-cron-415",
+		ExternalID: "ACME-415",
+		Title:      "Sample-service nightly E2E",
+		Status:     "completed",
+		URL:        "https://tracker.example.com/issues/ACME-415",
+		Report: &sdk.TrackerCompletionReport{
+			Summary:       "16/16 gates passed",
+			DraftReply:    "16/16 gates passed on main@abc1234",
+			AgentName:     "triage",
+			HandoffTarget: "coder-bot",
+		},
+		Hash: "h-cron-415",
+	})
+	if err != nil || ingRes.Approval == nil {
+		t.Fatalf("IngestTrackerRecord failed: %+v err=%v", ingRes, err)
+	}
+	var p kernel.ApprovalPayload
+	if err := json.Unmarshal([]byte(ingRes.Approval.PayloadJSON), &p); err != nil {
+		t.Fatalf("unmarshal payload failed: %v", err)
+	}
+	if p.SourceKind != sdk.SourceKindTrackerReport {
+		t.Fatalf("expected source_kind=%q, got %q", sdk.SourceKindTrackerReport, p.SourceKind)
+	}
+	if !slices.Equal(p.Options, []string{sdk.ApprovalOptionAckClose, sdk.ApprovalOptionHandoffFix}) {
+		t.Fatalf("expected [%q, %q], got %#v", sdk.ApprovalOptionAckClose, sdk.ApprovalOptionHandoffFix, p.Options)
+	}
+	cards := ch.snapshotCards()
+	if len(cards) != 1 || cards[0].card.Metadata[sdk.MetaKeyHasExternalReplyTarget] != "false" {
+		t.Fatalf("expected DM card with has_external_reply_target=false, got %+v", cards)
+	}
+
+	// Clicking ✅ 确认结单 closes approval + silently closes external task with 0 IM sends.
+	outAck, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     ingRes.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "owner-1",
+		Channel:        "dingtalk",
+		SelectedOption: sdk.ApprovalOptionAckClose,
+	})
+	if err != nil || outAck.Status != "closed" {
+		t.Fatalf("expected ack_close outcome status=closed, got out=%+v err=%v", outAck, err)
+	}
+	if sends := ch.snapshotSends(); len(sends) != 0 {
+		t.Fatalf("expected 0 IM sends on ack_close, got %+v", sends)
+	}
+	gotApr, err := st.GetApproval(ctx, ingRes.Approval.ID)
+	if err != nil || gotApr.Status != store.ApprovalApproved {
+		t.Fatalf("expected approval status=approved, got %+v err=%v", gotApr, err)
+	}
+	if len(backend.syncs) != 1 || backend.syncs[0].status != store.TaskStatusClosed || backend.syncs[0].fields[sdk.TrackerSyncFieldNoWake] != true || backend.syncs[0].fields["external_id"] != "ACME-415" {
+		t.Fatalf("expected silent close sync for ACME-415, got %+v", backend.syncs)
+	}
+
+	// 2. 🛠️ 转交修复 still triggers HandoffTask on a sourceless tracker report.
+	ingRes2, err := eng.IngestTrackerRecord(ctx, backend.Name(), sdk.TrackerRecord{
+		RecordID:   "rec-cron-416",
+		ExternalID: "ACME-416",
+		Title:      "Nightly E2E found regression",
+		Status:     "completed",
+		Report: &sdk.TrackerCompletionReport{
+			Summary:       "1 gate failed",
+			DraftReply:    "Regression in scheduler heartbeat",
+			AgentName:     "triage",
+			HandoffTarget: "coder-bot",
+		},
+		Hash: "h-cron-416",
+	})
+	if err != nil || ingRes2.Approval == nil {
+		t.Fatalf("second IngestTrackerRecord failed: %+v err=%v", ingRes2, err)
+	}
+	outHandoff, err := eng.HandleAction(ctx, sdk.ActionEvent{
+		ApprovalID:     ingRes2.Approval.ID,
+		Action:         sdk.ApprovalActionApprove,
+		ActorID:        "owner-1",
+		Channel:        "dingtalk",
+		SelectedOption: sdk.ApprovalOptionHandoffFix,
+	})
+	if err != nil || outHandoff.Status != "handed_off" {
+		t.Fatalf("expected handoff outcome on sourceless report, got out=%+v err=%v", outHandoff, err)
+	}
+	if len(backend.handoffs) != 1 || backend.handoffs[0].ExternalID != "ACME-416" || backend.handoffs[0].ToAgent != "coder-bot" {
+		t.Fatalf("expected HandoffTask for ACME-416, got %+v", backend.handoffs)
+	}
+}

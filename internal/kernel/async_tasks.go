@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -583,29 +584,6 @@ func (e *Engine) ingestTrackerReport(
 	draftReply := strings.TrimSpace(guard.NonEmpty(report.DraftReply, guard.NonEmpty(report.Summary, guard.NonEmpty(ev.Text, rec.Title))))
 	subject := guard.TruncateRunes(guard.NonEmpty(rec.Title, guard.NonEmpty(task.Title, guard.NonEmpty(asyncCtx.OriginalText, fmt.Sprintf("Task %s completed", guard.NonEmpty(taskID, externalID))))), 120)
 
-	options := make([]string, 0, len(report.Options))
-	for _, opt := range report.Options {
-		if clean := strings.TrimSpace(opt); clean != "" {
-			options = append(options, clean)
-		}
-	}
-	if len(options) == 0 {
-		hasExtRef := externalID != "" || taskID != "" || strings.TrimSpace(report.HandoffTarget) != ""
-		if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
-			Stage:          sdk.DispatchPolicyStageDraftOptions,
-			Event:          ev,
-			AgentName:      agentName,
-			HasExternalRef: hasExtRef,
-			Metadata: map[string]string{
-				sdk.MetaKeyTaskID:        taskID,
-				sdk.MetaKeyExternalID:    externalID,
-				sdk.MetaKeyHandoffTarget: strings.TrimSpace(report.HandoffTarget),
-			},
-		}); handled && len(polDec.DraftOptions) > 0 {
-			options = append(options, polDec.DraftOptions...)
-		}
-	}
-
 	payloadMeta := cloneMap(asyncCtx.Metadata)
 	delete(payloadMeta, guard.MetaTrustedControlPlane)
 	if taskID != "" {
@@ -636,10 +614,44 @@ func (e *Engine) ingestTrackerReport(
 
 	sourceKind := strings.TrimSpace(asyncCtx.SourceKind)
 	if sourceKind == "" {
-		if strings.EqualFold(strings.TrimSpace(payloadMeta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect) {
+		switch {
+		case strings.EqualFold(strings.TrimSpace(payloadMeta[sdk.MetaKeyChatType]), sdk.ChatTypeDirect):
 			sourceKind = sdk.SourceKindIMDirect
-		} else {
+		case sourceChatID != "":
 			sourceKind = sdk.SourceKindIMGroup
+		default:
+			sourceKind = sdk.SourceKindTrackerReport
+		}
+	}
+	isComment := strings.EqualFold(sourceKind, sdk.SourceKindDocComment) ||
+		strings.EqualFold(sourceKind, sdk.SourceKindCommentMention) ||
+		(strings.TrimSpace(ev.Metadata["file_token"]) != "" && strings.TrimSpace(ev.Metadata["comment_id"]) != "")
+	hasReplyTarget := isComment || sourceChatID != ""
+	payloadMeta[sdk.MetaKeyHasExternalReplyTarget] = strconv.FormatBool(hasReplyTarget)
+
+	options := make([]string, 0, len(report.Options))
+	for _, opt := range report.Options {
+		if clean := strings.TrimSpace(opt); clean != "" {
+			options = append(options, clean)
+		}
+	}
+	if len(options) == 0 {
+		hasExtRef := externalID != "" || taskID != "" || strings.TrimSpace(report.HandoffTarget) != ""
+		if polDec, handled := e.evaluateDispatchPolicies(ctx, sdk.DispatchPolicyRequest{
+			Stage:          sdk.DispatchPolicyStageDraftOptions,
+			Event:          ev,
+			AgentName:      agentName,
+			HasExternalRef: hasExtRef,
+			Metadata: map[string]string{
+				sdk.MetaKeyTaskID:                 taskID,
+				sdk.MetaKeyExternalID:             externalID,
+				sdk.MetaKeyHandoffTarget:          strings.TrimSpace(report.HandoffTarget),
+				sdk.MetaKeySourceChatID:           sourceChatID,
+				sdk.MetaKeySourceKind:             sourceKind,
+				sdk.MetaKeyHasExternalReplyTarget: strconv.FormatBool(hasReplyTarget),
+			},
+		}); handled && len(polDec.DraftOptions) > 0 {
+			options = append(options, polDec.DraftOptions...)
 		}
 	}
 

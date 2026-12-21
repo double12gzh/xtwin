@@ -2543,6 +2543,60 @@ func TestDingTalkA2UITextFieldAndContextValuePropagation(t *testing.T) {
 	if !strings.Contains(sentToGroup, "Edited inline from DingTalk A2UI") {
 		t.Fatalf("expected edited draft delivered via dingtalk Send, got args: %s", sentToGroup)
 	}
+
+	// 4. DraftReply with explicit delivery target renders 将发送到; sourceless report omits TextField and renders 投递目标/报告摘要.
+	var withTargetArgs, noTargetArgs []string
+	ch.execFn = func(_ context.Context, _ string, args []string) (string, string, error) {
+		if len(args) >= 3 && args[2] == "send-a2ui-card" {
+			if len(withTargetArgs) == 0 {
+				withTargetArgs = append([]string(nil), args...)
+			} else {
+				noTargetArgs = append([]string(nil), args...)
+			}
+			return `{"success":true,"result":{"bizId":"biz_tf_2"}}`, "", nil
+		}
+		return `{"success":true}`, "", nil
+	}
+	if _, err := ch.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
+		ApprovalID: "T-APR-TGT-1",
+		Kind:       sdk.ApprovalKindDraftReply,
+		Subject:    "Group reply",
+		AgentName:  "assistant",
+		Summary:    "Group draft body",
+		Metadata: map[string]string{
+			sdk.MetaKeySourceKind:             sdk.SourceKindIMGroup,
+			sdk.MetaKeySourceChatID:           "cid_grp_1",
+			"source_channel":                  "dingtalk",
+			sdk.MetaKeyHasExternalReplyTarget: "true",
+		},
+	}); err != nil {
+		t.Fatalf("SendApprovalCard(with target) failed: %v", err)
+	}
+	if _, err := ch.SendApprovalCard(ctx, "dm:DdOwner01", sdk.ApprovalCard{
+		ApprovalID: "T-APR-TGT-2",
+		Kind:       sdk.ApprovalKindDraftReply,
+		Subject:    "Nightly report",
+		AgentName:  "ops-bot",
+		Summary:    "16/16 passed",
+		Options:    []string{sdk.ApprovalOptionAckClose, sdk.ApprovalOptionHandoffFix},
+		Metadata: map[string]string{
+			sdk.MetaKeySourceKind:             sdk.SourceKindTrackerReport,
+			sdk.MetaKeyHasExternalReplyTarget: "false",
+		},
+	}); err != nil {
+		t.Fatalf("SendApprovalCard(no target) failed: %v", err)
+	}
+	joinedWith := strings.Join(withTargetArgs, " ")
+	if !strings.Contains(joinedWith, "将发送到: dingtalk / cid_grp_1") || !strings.Contains(joinedWith, `\"component\":\"TextField\"`) {
+		t.Fatalf("expected delivery target and TextField on targeted draft card, got: %s", joinedWith)
+	}
+	joinedNo := strings.Join(noTargetArgs, " ")
+	if !strings.Contains(joinedNo, "投递目标: 仅确认结单（无外部会话，不重发消息）") || !strings.Contains(joinedNo, "报告摘要:") {
+		t.Fatalf("expected no-target notice and report summary label on sourceless report card, got: %s", joinedNo)
+	}
+	if strings.Contains(joinedNo, `\"component\":\"TextField\"`) {
+		t.Fatalf("expected NO Edit Draft Reply TextField on sourceless report card, got: %s", joinedNo)
+	}
 }
 
 func TestDingTalkResultBizIDInputtingAndOwnerDMPollDedup(t *testing.T) {

@@ -157,8 +157,16 @@ func TestDispatchPolicyStagesAndConfigurableVocabularies(t *testing.T) {
 		t.Fatalf("unexpected decision gate decision: %+v err=%v", decGate, err)
 	}
 	draftOpts, err := pol.EvaluatePolicy(ctx, sdk.DispatchPolicyRequest{Stage: sdk.DispatchPolicyStageDraftOptions, HasExternalRef: true})
-	if err != nil || !draftOpts.Handled || len(draftOpts.DraftOptions) != 2 || draftOpts.DraftOptions[1] != sdk.ApprovalOptionHandoffFix {
+	if err != nil || !draftOpts.Handled || len(draftOpts.DraftOptions) != 2 || draftOpts.DraftOptions[0] != sdk.ApprovalOptionSendReply || draftOpts.DraftOptions[1] != sdk.ApprovalOptionHandoffFix {
 		t.Fatalf("unexpected draft options decision: %+v err=%v", draftOpts, err)
+	}
+	noTargetOpts, err := pol.EvaluatePolicy(ctx, sdk.DispatchPolicyRequest{
+		Stage:          sdk.DispatchPolicyStageDraftOptions,
+		HasExternalRef: true,
+		Metadata:       map[string]string{sdk.MetaKeyHasExternalReplyTarget: "false"},
+	})
+	if err != nil || !noTargetOpts.Handled || len(noTargetOpts.DraftOptions) != 2 || noTargetOpts.DraftOptions[0] != sdk.ApprovalOptionAckClose || noTargetOpts.DraftOptions[1] != sdk.ApprovalOptionHandoffFix {
+		t.Fatalf("unexpected sourceless draft options decision: %+v err=%v", noTargetOpts, err)
 	}
 	dispDec, err := pol.EvaluatePolicy(ctx, sdk.DispatchPolicyRequest{
 		Stage:          sdk.DispatchPolicyStageApprovalDispatch,

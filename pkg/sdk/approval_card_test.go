@@ -274,3 +274,78 @@ func TestValidateApprovalAllowRuleAndPatternMatching(t *testing.T) {
 		t.Fatal("risk hierarchy violation")
 	}
 }
+
+func TestBuildApprovalCardViewDraftReplyTarget(t *testing.T) {
+	// External group chat target.
+	grpView := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-GRP-1",
+		Kind:       ApprovalKindDraftReply,
+		Subject:    "Group reply",
+		Summary:    "Draft text",
+		Metadata: map[string]string{
+			MetaKeySourceKind:             SourceKindIMGroup,
+			MetaKeySourceChatID:           "cid_grp_1",
+			"source_channel":              "dingtalk",
+			MetaKeyHasExternalReplyTarget: "true",
+		},
+	})
+	if !grpView.HasReplyTarget || grpView.DeliveryTarget != "dingtalk / cid_grp_1" {
+		t.Fatalf("expected group delivery target, got has=%v target=%q", grpView.HasReplyTarget, grpView.DeliveryTarget)
+	}
+	if len(grpView.Actions) == 0 || grpView.Actions[0].ID != ApprovalActionSendDraftReply {
+		t.Fatalf("expected send_draft_reply as primary action, got %#v", grpView.Actions)
+	}
+
+	// Doc comment target.
+	docView := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-DOC-1",
+		Kind:       ApprovalKindDraftReply,
+		Subject:    "Doc reply",
+		Summary:    "Draft comment",
+		Metadata: map[string]string{
+			MetaKeySourceKind: SourceKindDocComment,
+			MetaKeySourceURL:  "https://example.com/docx/123",
+			"file_token":      "dox_123",
+			"comment_id":      "cmt_1",
+		},
+	})
+	if !docView.HasReplyTarget || docView.DeliveryTarget != "文档评论 (https://example.com/docx/123)" {
+		t.Fatalf("expected doc comment delivery target, got has=%v target=%q", docView.HasReplyTarget, docView.DeliveryTarget)
+	}
+
+	// Sourceless tracker report with explicit flag and empty options -> ack_close action.
+	noTargetView := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-CRON-1",
+		Kind:       ApprovalKindDraftReply,
+		Subject:    "Nightly patrol",
+		Summary:    "16/16 passed",
+		Metadata: map[string]string{
+			MetaKeySourceKind:             SourceKindTrackerReport,
+			MetaKeyHasExternalReplyTarget: "false",
+		},
+	})
+	if noTargetView.HasReplyTarget || noTargetView.DeliveryTarget != "" {
+		t.Fatalf("expected HasReplyTarget=false, got has=%v target=%q", noTargetView.HasReplyTarget, noTargetView.DeliveryTarget)
+	}
+	if len(noTargetView.Actions) == 0 || noTargetView.Actions[0].ID != ApprovalActionAckClose || noTargetView.Actions[0].Label != ApprovalOptionAckClose {
+		t.Fatalf("expected ack_close as primary action, got %#v", noTargetView.Actions)
+	}
+
+	// Implicit sourceless tracker_report (without explicit flag) with custom options preserved.
+	implicitView := BuildApprovalCardView(ApprovalCard{
+		ApprovalID: "APR-CRON-2",
+		Kind:       ApprovalKindDraftReply,
+		Subject:    "KB curation",
+		Summary:    "All clean",
+		Options:    []string{ApprovalOptionAckClose, ApprovalOptionHandoffFix},
+		Metadata: map[string]string{
+			MetaKeySourceKind: SourceKindTrackerReport,
+		},
+	})
+	if implicitView.HasReplyTarget {
+		t.Fatalf("expected implicit tracker_report without chat id to have HasReplyTarget=false")
+	}
+	if len(implicitView.Actions) != 3 || implicitView.Actions[0].Label != ApprovalOptionAckClose || implicitView.Actions[1].Label != ApprovalOptionHandoffFix {
+		t.Fatalf("expected ack_close + handoff options preserved, got %#v", implicitView.Actions)
+	}
+}

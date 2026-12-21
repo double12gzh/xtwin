@@ -37,8 +37,11 @@ function buildApprovalActionSpecs(apr, options, payload) {
   }
 
   if (apr.kind === "draft_reply") {
+    const primary = payload && !payload.hasReplyTarget
+      ? { act: "ack_close", label: "✅ 确认结单", cls: "btn btn-ok btn-sm", confirm: false }
+      : { act: "send_draft_reply", label: t("act_send_reply"), cls: "btn btn-ok btn-sm", confirm: false };
     return [
-      { act: "send_draft_reply", label: t("act_send_reply"), cls: "btn btn-ok btn-sm", confirm: false },
+      primary,
       { act: "convert_draft_to_task", label: t("act_convert_task"), cls: "btn btn-secondary btn-sm", confirm: false },
       { act: "ignore_draft", label: t("act_ignore"), cls: "btn btn-danger btn-sm", confirm: true },
     ];
@@ -104,6 +107,12 @@ export function renderApprovalDetailCard(apr, attentionMeta, slotKey, hooks) {
   if (apr.channel) meta.appendChild(el("span", "pill", apr.channel));
   if (apr.created_at) meta.appendChild(el("span", "mono", formatLocalTime(apr.created_at)));
   if (apr.decided_by) meta.appendChild(el("span", "mono", `by ${apr.decided_by}`));
+  if (apr.kind === "draft_reply") {
+    const targetText = payload.hasReplyTarget && payload.deliveryTarget
+      ? `将发送到: ${payload.deliveryTarget}`
+      : "投递目标: 仅确认结单（无外部会话，不重发消息）";
+    meta.appendChild(el("span", payload.hasReplyTarget ? "pill pill-accent" : "pill", targetText));
+  }
   card.appendChild(meta);
 
   if (payload.question && payload.question !== apr.subject) {

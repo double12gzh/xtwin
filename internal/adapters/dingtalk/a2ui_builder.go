@@ -628,6 +628,13 @@ func buildApprovalCaptionBody(card sdk.ApprovalCard) string {
 	if view.SourceURL != "" {
 		lines = append(lines, "来源: "+view.SourceURL)
 	}
+	if view.IsDraftReply {
+		if view.HasReplyTarget && view.DeliveryTarget != "" {
+			lines = append(lines, "将发送到: "+view.DeliveryTarget)
+		} else if !view.HasReplyTarget {
+			lines = append(lines, "投递目标: 仅确认结单（无外部会话，不重发消息）")
+		}
+	}
 	if view.OriginalText != "" {
 		lines = append(lines, "", "原消息: "+view.OriginalText)
 	}
@@ -636,7 +643,11 @@ func buildApprovalCaptionBody(card sdk.ApprovalCard) string {
 	}
 	if view.Summary != "" {
 		if view.IsDraftReply {
-			lines = append(lines, "", "建议回复:", view.Summary)
+			label := "建议回复:"
+			if !view.HasReplyTarget {
+				label = "报告摘要:"
+			}
+			lines = append(lines, "", label, view.Summary)
 		} else {
 			lines = append(lines, "", view.Summary)
 		}

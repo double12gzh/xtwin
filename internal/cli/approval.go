@@ -203,7 +203,7 @@ func (a *app) newApprovalDecideCmd() *cobra.Command {
 	)
 	decideCmd := &cobra.Command{
 		Use:   "decide <APR-NNN>",
-		Short: "Apply any approval or draft action (approve|defer|reject|send_draft_reply|convert_draft_to_task|ignore_draft)",
+		Short: "Apply any approval or draft action (approve|defer|reject|send_draft_reply|ack_close|convert_draft_to_task|ignore_draft)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -230,7 +230,7 @@ func (a *app) newApprovalDecideCmd() *cobra.Command {
 			return response.OK(ctx, map[string]any{"outcome": out})
 		},
 	}
-	decideCmd.Flags().StringVar(&decideAction, "action", "approve", "Action: approve | defer | reject | send_draft_reply | convert_draft_to_task | ignore_draft")
+	decideCmd.Flags().StringVar(&decideAction, "action", "approve", "Action: approve | defer | reject | send_draft_reply | ack_close | convert_draft_to_task | ignore_draft")
 	decideCmd.Flags().StringVar(&decideActor, flagActor, "cli-operator", "Operator ID checked against owner_ids whitelist")
 	decideCmd.Flags().StringVar(&decideExpectedFP, expectedFingerprintFlag, "", "Optional expected target_fingerprint to guard against target drift")
 	decideCmd.Flags().StringVar(&decideEditReply, "edit-reply", "", "Inline edited reply text (honored ONLY for draft_reply approvals)")

@@ -209,9 +209,13 @@ func (p *Policy) evaluateDraftOptionsStage(req sdk.DispatchPolicyRequest) sdk.Di
 	if !hasExt {
 		return sdk.DispatchPolicyDecision{}
 	}
+	primaryOpt := sdk.ApprovalOptionSendReply
+	if req.Metadata != nil && strings.EqualFold(strings.TrimSpace(req.Metadata[sdk.MetaKeyHasExternalReplyTarget]), "false") {
+		primaryOpt = sdk.ApprovalOptionAckClose
+	}
 	return sdk.DispatchPolicyDecision{
 		Handled:      true,
-		DraftOptions: []string{sdk.ApprovalOptionSendReply, sdk.ApprovalOptionHandoffFix},
+		DraftOptions: []string{primaryOpt, sdk.ApprovalOptionHandoffFix},
 	}
 }
 

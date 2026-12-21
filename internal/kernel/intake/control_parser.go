@@ -281,7 +281,7 @@ func parseDMQuoteQuickApproval(ev sdk.Event, utterance, quoted string) (RouteRes
 	}
 	switch norm {
 	case "approve", "approved", "ok", "okay", "yep", "lgtm", "send",
-		"通过", "同意", "确认", "批准", "放行", "发送", "发", "好", "好的", "可以", "✅", "👍":
+		"通过", "同意", "确认", "批准", "放行", "发送", "发", "结单", "确认结单", "好", "好的", "可以", "✅", "👍":
 		return RouteResult{
 			Mode:   RouteModeControl,
 			Action: ActionApprove,

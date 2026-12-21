@@ -16,6 +16,7 @@ const (
 	ApprovalActionDefer              = "defer"
 	ApprovalActionReject             = "reject"
 	ApprovalActionSendDraftReply     = "send_draft_reply"
+	ApprovalActionAckClose           = "ack_close"
 	ApprovalActionConvertDraftToTask = "convert_draft_to_task"
 	ApprovalActionIgnoreDraft        = "ignore_draft"
 	ApprovalActionDecisionCode       = "decision_code"
@@ -46,6 +47,8 @@ type ApprovalCardView struct {
 	Title                string
 	Theme                string
 	IsDraftReply         bool
+	HasReplyTarget       bool
+	DeliveryTarget       string
 	AllowSimilarEligible bool
 	IDLabel              string // "Approval ID" or "Draft ID"
 	IDValue              string
@@ -150,9 +153,58 @@ func BuildApprovalCardView(card ApprovalCard) ApprovalCardView {
 		view.Attention = derived.Normalize()
 	}
 	view.AllowSimilarEligible = resolveCardAllowSimilarEligible(card, view.Options)
+	if draft {
+		view.HasReplyTarget, view.DeliveryTarget = resolveDraftCardReplyTarget(card, view.SourceURL)
+	}
 	hasDecisionDraft := view.Summary != "" && (card.Metadata == nil || !strings.EqualFold(strings.TrimSpace(card.Metadata["has_draft_reply"]), "false"))
 	view.Actions = buildApprovalCardActions(view, draft, decisionGate, hasDecisionDraft)
 	return view
+}
+
+func resolveDraftCardReplyTarget(card ApprovalCard, sourceURL string) (bool, string) {
+	hasTarget := true
+	if card.Metadata != nil {
+		rawFlag := strings.TrimSpace(card.Metadata[MetaKeyHasExternalReplyTarget])
+		if strings.EqualFold(rawFlag, "false") {
+			hasTarget = false
+		} else if rawFlag == "" &&
+			strings.EqualFold(strings.TrimSpace(card.Metadata[MetaKeySourceKind]), SourceKindTrackerReport) &&
+			strings.TrimSpace(card.Metadata[MetaKeySourceChatID]) == "" &&
+			strings.TrimSpace(card.Metadata[MetaKeyDeliveryTarget]) == "" {
+			hasTarget = false
+		}
+	}
+	if !hasTarget {
+		return false, ""
+	}
+	if card.Metadata == nil {
+		return true, ""
+	}
+	if explicit := strings.TrimSpace(card.Metadata[MetaKeyDeliveryTarget]); explicit != "" {
+		return true, explicit
+	}
+	srcKind := strings.TrimSpace(card.Metadata[MetaKeySourceKind])
+	fileToken := strings.TrimSpace(card.Metadata["file_token"])
+	commentID := strings.TrimSpace(card.Metadata["comment_id"])
+	if strings.EqualFold(srcKind, SourceKindDocComment) ||
+		strings.EqualFold(srcKind, SourceKindCommentMention) ||
+		(fileToken != "" && commentID != "") {
+		if sourceURL != "" {
+			return true, fmt.Sprintf("文档评论 (%s)", sourceURL)
+		}
+		if fileToken != "" {
+			return true, fmt.Sprintf("文档评论 (%s)", fileToken)
+		}
+		return true, "文档评论"
+	}
+	if sourceChatID := strings.TrimSpace(card.Metadata[MetaKeySourceChatID]); sourceChatID != "" {
+		srcCh := strings.TrimSpace(card.Metadata["source_channel"])
+		if srcCh != "" && !strings.EqualFold(srcCh, "multica") {
+			return true, srcCh + " / " + sourceChatID
+		}
+		return true, sourceChatID
+	}
+	return true, ""
 }
 
 func resolveCardAllowSimilarEligible(card ApprovalCard, options []string) bool {
@@ -220,7 +272,9 @@ func buildApprovalCardActions(view ApprovalCardView, draft, decisionGate, hasDec
 	}
 	if draft {
 		out := make([]ApprovalCardAction, 0, 3)
-		if view.Summary != "" {
+		if !view.HasReplyTarget {
+			out = append(out, ApprovalCardAction{ID: ApprovalActionAckClose, Label: ApprovalOptionAckClose, Style: ApprovalCardStylePrimary})
+		} else if view.Summary != "" {
 			out = append(out, ApprovalCardAction{ID: ApprovalActionSendDraftReply, Label: "Send Reply", Style: ApprovalCardStylePrimary})
 		}
 		out = append(out,

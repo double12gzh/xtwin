@@ -37,20 +37,22 @@ type actTokenClaims struct {
 }
 
 type actConfirmViewData struct {
-	WorkspaceName string
-	TokenPath     string
-	CSRFToken     string
-	Approval      store.Approval
-	ShortFP       string
-	IsPending     bool
-	IsDraftReply  bool
-	DraftReply    string
-	OriginalText  string
-	Prompt        string
-	Question      string
-	Options       []string
-	Outcome       *sdk.ActionOutcome
-	ErrorMsg      string
+	WorkspaceName  string
+	TokenPath      string
+	CSRFToken      string
+	Approval       store.Approval
+	ShortFP        string
+	IsPending      bool
+	IsDraftReply   bool
+	HasReplyTarget bool
+	DeliveryTarget string
+	DraftReply     string
+	OriginalText   string
+	Prompt         string
+	Question       string
+	Options        []string
+	Outcome        *sdk.ActionOutcome
+	ErrorMsg       string
 }
 
 var actConfirmTmpl = template.Must(template.New("act_confirm").Parse(`<!doctype html>
@@ -152,15 +154,39 @@ var actConfirmTmpl = template.Must(template.New("act_confirm").Parse(`<!doctype 
         {{end}}
 
         {{if .IsDraftReply}}
-        <div class="section">
-          <label class="label" for="edited_draft_reply">Proposed Reply (editable before sending)</label>
-          <textarea id="edited_draft_reply" name="edited_draft_reply">{{.DraftReply}}</textarea>
-        </div>
-        <div class="actions">
-          <button class="btn-primary" type="submit" name="action" value="send_draft_reply">Confirm &amp; Send Reply</button>
-          <button class="btn-secondary" type="submit" name="action" value="convert_draft_to_task">Convert to Task</button>
-          <button class="btn-danger" type="submit" name="action" value="ignore_draft">Ignore</button>
-        </div>
+          {{if .HasReplyTarget}}
+          {{if .DeliveryTarget}}
+          <div class="section">
+            <span class="label">将发送到</span>
+            <div><span class="mono">{{.DeliveryTarget}}</span></div>
+          </div>
+          {{end}}
+          <div class="section">
+            <label class="label" for="edited_draft_reply">Proposed Reply (editable before sending)</label>
+            <textarea id="edited_draft_reply" name="edited_draft_reply">{{.DraftReply}}</textarea>
+          </div>
+          <div class="actions">
+            <button class="btn-primary" type="submit" name="action" value="send_draft_reply">Confirm &amp; Send Reply</button>
+            <button class="btn-secondary" type="submit" name="action" value="convert_draft_to_task">Convert to Task</button>
+            <button class="btn-danger" type="submit" name="action" value="ignore_draft">Ignore</button>
+          </div>
+          {{else}}
+          <div class="section">
+            <span class="label">投递目标</span>
+            <div>仅确认结单（无外部会话，不重发消息）</div>
+          </div>
+          {{if .DraftReply}}
+          <div class="section">
+            <span class="label">Report Summary</span>
+            <pre>{{.DraftReply}}</pre>
+          </div>
+          {{end}}
+          <div class="actions">
+            <button class="btn-primary" type="submit" name="action" value="ack_close">Confirm &amp; Close</button>
+            <button class="btn-secondary" type="submit" name="action" value="convert_draft_to_task">Convert to Task</button>
+            <button class="btn-danger" type="submit" name="action" value="ignore_draft">Ignore</button>
+          </div>
+          {{end}}
         {{else}}
         <div class="actions">
           <button class="btn-primary" type="submit" name="action" value="approve">Confirm &amp; Approve</button>
@@ -381,21 +407,53 @@ func (s *Server) renderActConfirmHTML(w http.ResponseWriter, status int, rawToke
 		wsName = cfg.Identity.DisplayName
 	}
 
+	isDraft := strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply)
+	hasReplyTarget := false
+	deliveryTarget := ""
+	if isDraft {
+		isComment := strings.EqualFold(strings.TrimSpace(payload.SourceKind), sdk.SourceKindDocComment) ||
+			strings.EqualFold(strings.TrimSpace(payload.SourceKind), sdk.SourceKindCommentMention) ||
+			(strings.TrimSpace(payload.FileToken) != "" && strings.TrimSpace(payload.CommentID) != "")
+		chatID := strings.TrimSpace(payload.SourceChatID)
+		hasReplyTarget = isComment || chatID != ""
+		if isComment {
+			if srcURL := strings.TrimSpace(payload.SourceURL); srcURL != "" {
+				deliveryTarget = fmt.Sprintf("文档评论 (%s)", srcURL)
+			} else if ft := strings.TrimSpace(payload.FileToken); ft != "" {
+				deliveryTarget = fmt.Sprintf("文档评论 (%s)", ft)
+			} else {
+				deliveryTarget = "文档评论"
+			}
+		} else if chatID != "" {
+			srcCh := strings.TrimSpace(payload.Metadata["source_channel"])
+			if srcCh == "" {
+				srcCh = strings.TrimSpace(apr.Channel)
+			}
+			if srcCh != "" && !strings.EqualFold(srcCh, "multica") {
+				deliveryTarget = srcCh + " / " + chatID
+			} else {
+				deliveryTarget = chatID
+			}
+		}
+	}
+
 	data := actConfirmViewData{
-		WorkspaceName: wsName,
-		TokenPath:     "/act/" + rawToken,
-		CSRFToken:     s.computeActCSRF(rawToken),
-		Approval:      apr,
-		ShortFP:       shortFP,
-		IsPending:     apr.Status == store.ApprovalPending && !payloadCorrupt,
-		IsDraftReply:  strings.EqualFold(apr.Kind, store.ApprovalKindDraftReply),
-		DraftReply:    firstNonEmptyStr(payload.DraftReply, payload.Prompt),
-		OriginalText:  payload.OriginalText,
-		Prompt:        payload.Prompt,
-		Question:      payload.Question,
-		Options:       payload.Options,
-		Outcome:       outcome,
-		ErrorMsg:      errMsg,
+		WorkspaceName:  wsName,
+		TokenPath:      "/act/" + rawToken,
+		CSRFToken:      s.computeActCSRF(rawToken),
+		Approval:       apr,
+		ShortFP:        shortFP,
+		IsPending:      apr.Status == store.ApprovalPending && !payloadCorrupt,
+		IsDraftReply:   isDraft,
+		HasReplyTarget: hasReplyTarget,
+		DeliveryTarget: deliveryTarget,
+		DraftReply:     firstNonEmptyStr(payload.DraftReply, payload.Prompt),
+		OriginalText:   payload.OriginalText,
+		Prompt:         payload.Prompt,
+		Question:       payload.Question,
+		Options:        payload.Options,
+		Outcome:        outcome,
+		ErrorMsg:       errMsg,
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
