@@ -231,8 +231,18 @@ func TestMenuServiceStandaloneHelpCardAndMenuProjection(t *testing.T) {
 	if !strings.Contains(helpRes.MenuCard.Markdown, "/ask · /code") {
 		t.Fatalf("expected agent route prefixes in help markdown, got:\n%s", helpRes.MenuCard.Markdown)
 	}
-	if len(helpRes.MenuCard.Buttons) != 4 {
-		t.Fatalf("expected 4 help buttons, got %d", len(helpRes.MenuCard.Buttons))
+	if len(helpRes.MenuCard.Buttons) != 5 {
+		t.Fatalf("expected 5 help buttons, got %d", len(helpRes.MenuCard.Buttons))
+	}
+	hasApprovalsBtn := false
+	for _, b := range helpRes.MenuCard.Buttons {
+		if b.Label == "待审批列表" {
+			hasApprovalsBtn = true
+			break
+		}
+	}
+	if !hasApprovalsBtn {
+		t.Fatalf("expected 待审批列表 button in help card, got %+v", helpRes.MenuCard.Buttons)
 	}
 
 	// 3 pending approvals + 3 active tasks (1 done task filtered out) = 6 items -> 2 pages.

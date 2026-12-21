@@ -10,30 +10,32 @@ import (
 )
 
 var (
-	reStatus      = regexp.MustCompile(`(?i)^/status$`)
-	reHelp        = regexp.MustCompile(`(?i)^/help$`)
-	reDigest      = regexp.MustCompile(`(?i)^/digest$`)
-	reMenu        = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
-	reGate        = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
-	reEngine      = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
-	reRadar       = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
-	reAutoReply   = regexp.MustCompile(`(?i)^/autoreply(?:\s+(\S+)(?:\s+(\S+))?)?$`)
-	rePause       = regexp.MustCompile(`(?i)^/pause$`)
-	reResume      = regexp.MustCompile(`(?i)^/resume$`)
-	reReset       = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
-	reRemember    = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
-	reEditDraft   = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reApprove     = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReject      = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
-	reReply       = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
-	reFix         = regexp.MustCompile(`(?is)^/fix(?:\s+(.*))?$`)
-	reHandoff     = regexp.MustCompile(`(?is)^/handoff(?:\s+(.*))?$`)
-	reDeploy      = regexp.MustCompile(`(?is)^/deploy(?:\s+(.*))?$`)
-	reRollback    = regexp.MustCompile(`(?is)^/rollback(?:\s+(.*))?$`)
-	reFlow        = regexp.MustCompile(`(?is)^/flow(?:\s+(.*))?$`)
-	reUnsubscribe = regexp.MustCompile(`(?i)^/unsubscribe(?:\s+(\S+))?$`)
-	reStop        = regexp.MustCompile(`(?i)^/stop(?:\s+(\S+))?$`)
-	reAbort       = regexp.MustCompile(`(?i)^/abort(?:\s+(\S+))?$`)
+	reStatus       = regexp.MustCompile(`(?i)^/status$`)
+	reHelp         = regexp.MustCompile(`(?i)^/help$`)
+	reDigest       = regexp.MustCompile(`(?i)^/digest(?:\s+(.*))?$`)
+	reApprovals    = regexp.MustCompile(`(?i)^/(?:approvals|apr|list)(?:\s+(.*))?$`)
+	reApprovalShow = regexp.MustCompile(`(?i)^/(?:approval|show)(?:\s+(\S+))?$`)
+	reMenu         = regexp.MustCompile(`(?i)^/menu(?:\s+(\S+))?$`)
+	reGate         = regexp.MustCompile(`(?i)^/gate(?:\s+(\S+))?$`)
+	reEngine       = regexp.MustCompile(`(?i)^/(?:engine|executor)(?:\s+(\S+))?$`)
+	reRadar        = regexp.MustCompile(`(?i)^/radar(?:\s+(\S+))?$`)
+	reAutoReply    = regexp.MustCompile(`(?i)^/autoreply(?:\s+(\S+)(?:\s+(\S+))?)?$`)
+	rePause        = regexp.MustCompile(`(?i)^/pause$`)
+	reResume       = regexp.MustCompile(`(?i)^/resume$`)
+	reReset        = regexp.MustCompile(`(?i)^/(?:reset|new)$`)
+	reRemember     = regexp.MustCompile(`(?is)^/remember(?:\s+(.*))?$`)
+	reEditDraft    = regexp.MustCompile(`(?is)^/edit(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reApprove      = regexp.MustCompile(`(?is)^/approve(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReject       = regexp.MustCompile(`(?is)^/reject(?:\s+(\S+)(?:\s+(.*))?)?$`)
+	reReply        = regexp.MustCompile(`(?is)^/reply(?:\s+(.*))?$`)
+	reFix          = regexp.MustCompile(`(?is)^/fix(?:\s+(.*))?$`)
+	reHandoff      = regexp.MustCompile(`(?is)^/handoff(?:\s+(.*))?$`)
+	reDeploy       = regexp.MustCompile(`(?is)^/deploy(?:\s+(.*))?$`)
+	reRollback     = regexp.MustCompile(`(?is)^/rollback(?:\s+(.*))?$`)
+	reFlow         = regexp.MustCompile(`(?is)^/flow(?:\s+(.*))?$`)
+	reUnsubscribe  = regexp.MustCompile(`(?i)^/unsubscribe(?:\s+(\S+))?$`)
+	reStop         = regexp.MustCompile(`(?i)^/stop(?:\s+(\S+))?$`)
+	reAbort        = regexp.MustCompile(`(?i)^/abort(?:\s+(\S+))?$`)
 	// ReApprovalID matches approval IDs such as APR-123 or WS-APR-123 in control and quote commands.
 	ReApprovalID   = regexp.MustCompile(`(?i)\b((?:[A-Z0-9]+-)?APR-[A-Z0-9_-]+)\b`)
 	reDMQuoteReply = regexp.MustCompile(`(?is)^(?:回复|reply)\s*[:：]\s*(.+)$`)
@@ -67,8 +69,25 @@ func parseControlWithTable(cleaned string) (RouteResult, bool) {
 	if reHelp.MatchString(cleaned) {
 		return RouteResult{Mode: RouteModeControl, Action: ActionHelp, Cleaned: cleaned}, true
 	}
-	if reDigest.MatchString(cleaned) {
-		return RouteResult{Mode: RouteModeControl, Action: ActionDigest, Cleaned: cleaned}, true
+	if m := reDigest.FindStringSubmatch(cleaned); len(m) > 0 {
+		body := strings.TrimSpace(m[1])
+		arg := ""
+		if fields := strings.Fields(body); len(fields) > 0 {
+			arg = fields[0]
+		}
+		return RouteResult{Mode: RouteModeControl, Action: ActionDigest, Arg: arg, Body: body, Cleaned: cleaned}, true
+	}
+	if m := reApprovals.FindStringSubmatch(cleaned); len(m) > 0 {
+		body := strings.TrimSpace(m[1])
+		arg := ""
+		if fields := strings.Fields(body); len(fields) > 0 {
+			arg = fields[0]
+		}
+		return RouteResult{Mode: RouteModeControl, Action: ActionApprovals, Arg: arg, Body: body, Cleaned: cleaned}, true
+	}
+	if m := reApprovalShow.FindStringSubmatch(cleaned); len(m) > 0 {
+		arg := strings.TrimSpace(m[1])
+		return RouteResult{Mode: RouteModeControl, Action: ActionApprovalShow, Arg: arg, Body: arg, Cleaned: cleaned}, true
 	}
 	if m := reMenu.FindStringSubmatch(cleaned); len(m) > 0 {
 		arg := strings.TrimSpace(m[1])

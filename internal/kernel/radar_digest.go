@@ -199,32 +199,15 @@ func BuildApprovalDigest(ctx context.Context, replyPrefix string, st store.Appro
 	if st == nil {
 		return fmt.Sprintf("%s digest: 0 pending approvals (draft_reply=0, task_dispatch=0)", pfx), 0, nil
 	}
-	pending, err := st.ListApprovals(ctx, store.ApprovalPending, 100)
+	pending, err := st.ListApprovals(ctx, store.ApprovalPending, approvalListFetchLimit)
 	if err != nil {
 		return "", 0, err
-	}
-	draftCount := 0
-	taskCount := 0
-	otherCount := 0
-	for _, apr := range pending {
-		switch strings.ToLower(strings.TrimSpace(apr.Kind)) {
-		case store.ApprovalKindDraftReply:
-			draftCount++
-		case store.ApprovalKindTaskDispatch:
-			taskCount++
-		default:
-			otherCount++
-		}
 	}
 	if len(pending) == 0 {
 		return fmt.Sprintf("%s digest: 0 pending approvals (draft_reply=0, task_dispatch=0)", pfx), 0, nil
 	}
 
-	header := fmt.Sprintf("%s digest: %d pending approval(s) (draft_reply=%d, task_dispatch=%d", pfx, len(pending), draftCount, taskCount)
-	if otherCount > 0 {
-		header += fmt.Sprintf(", other=%d", otherCount)
-	}
-	header += ")"
+	header := fmt.Sprintf("%s digest: %d pending approval(s) (%s)", pfx, len(pending), formatApprovalKindCounts(pending, true))
 
 	lines := make([]string, 0, len(pending)+2)
 	lines = append(lines, header)
@@ -240,6 +223,15 @@ func BuildApprovalDigest(ctx context.Context, replyPrefix string, st store.Appro
 		lines = append(lines, fmt.Sprintf("...and %d more pending approval(s)", rem))
 	}
 	return strings.Join(lines, "\n"), len(pending), nil
+}
+
+// BuildApprovalDigestFiltered preserves the default `/digest` summary verbatim when called with
+// default filters, and delegates to paginated plain-text listing when status, kind, or page is specified.
+func BuildApprovalDigestFiltered(ctx context.Context, replyPrefix string, st store.ApprovalStore, filter ApprovalListFilter) (string, int, error) {
+	if isDefaultApprovalFilter(filter) {
+		return BuildApprovalDigest(ctx, replyPrefix, st)
+	}
+	return BuildApprovalListText(ctx, replyPrefix, st, filter, maxDigestPreviewItems)
 }
 
 // MaybeSendProactiveDigest delivers a pending-approval digest at most once per cooldown (default 8h)

@@ -42,6 +42,8 @@ const (
 	ActionHelp          = "help"
 	ActionDigest        = "digest"
 	ControlDigest       = ActionDigest
+	ActionApprovals     = "approvals"
+	ActionApprovalShow  = "approval_show"
 	ActionMenu          = "menu"
 	ControlMenu         = ActionMenu
 	ActionGateSet       = "gate_set"
@@ -807,7 +809,7 @@ func (r *Router) Parse(rawText string) RouteResult {
 }
 
 // RouteEvent deterministically classifies an incoming sdk.Event across 6 strict priority layers:
-//  1. Built-in Control Slash Commands (/status, /help, /digest, /pause, /resume, /gate, /engine, /executor, /radar, /remember, /reset)
+//  1. Built-in Control Slash Commands (/status, /help, /digest, /approvals, /apr, /list, /show, /approval, /pause, /resume, /gate, /engine, /executor, /radar, /remember, /reset)
 //  2. Explicit /prefix route command
 //  3. @MentionAliases in the user's new utterance (excluding quoted_text)
 //  4. MatchThreads / MatchThreadNames binding (honoring ExclusiveThread + MatchKeywords)

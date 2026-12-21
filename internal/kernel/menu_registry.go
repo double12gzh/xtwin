@@ -52,6 +52,8 @@ const (
 	MenuIntentControls = "controls"
 	// MenuIntentHelp opens the interactive help & command reference view.
 	MenuIntentHelp = "help"
+	// MenuIntentApprovals opens the filterable, paginated approval list view.
+	MenuIntentApprovals = "approvals"
 
 	menuTargetApproval        = "approval"
 	menuTargetApprovalApprove = "approval_approve"

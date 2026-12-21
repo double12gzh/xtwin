@@ -160,6 +160,10 @@ func (m *MenuService) buildMenuProjection(ctx context.Context, channelName strin
 			Label:    "Schedules",
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentSchedules, Page: 1}),
 		},
+		MenuButton{
+			Label:    "Approvals",
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentApprovals, Page: 1, Value: encodeApprovalsFilter(store.ApprovalPending, "")}),
+		},
 	)
 
 	// Per-approval quick-approve & 2-step preview/edit buttons on current page
@@ -248,62 +252,53 @@ func (m *MenuService) buildMenuPreviewProjection(ctx context.Context, channelNam
 			_ = json.Unmarshal([]byte(apr.PayloadJSON), &payload)
 		}
 		title = fmt.Sprintf("Preview Approval | %s", apr.ID)
-		mdLines = append(mdLines,
-			fmt.Sprintf("**Approval**: `%s` (`%s`)", apr.ID, apr.Kind),
-			fmt.Sprintf("**Target Agent**: `%s` | **Status**: `%s`", apr.TargetAgent, apr.Status),
-			fmt.Sprintf("**Subject**: %s", apr.Subject),
-		)
-		if strings.TrimSpace(payload.OriginalText) != "" {
-			mdLines = append(mdLines, "", "**Original Message**:", "> "+guard.TruncateRunes(payload.OriginalText, 300))
-		}
+		mdLines = append(mdLines, FormatApprovalDetailMarkdown(apr, payload)...)
+
 		isDraft := strings.EqualFold(strings.TrimSpace(apr.Kind), store.ApprovalKindDraftReply)
+		isPending := strings.EqualFold(strings.TrimSpace(apr.Status), store.ApprovalPending)
 		hasTarget := hasExternalReplyTarget(payload)
-		if isDraft {
-			if hasTarget {
-				if dt := formatDraftDeliveryTarget(apr.Channel, payload); dt != "" {
-					mdLines = append(mdLines, fmt.Sprintf("**将发送到**: `%s`", dt))
+		if isPending && isDraft && hasTarget && strings.TrimSpace(payload.DraftReply) != "" {
+			inputField = &MenuInputField{
+				Label:        "Edit Draft Reply",
+				DefaultValue: payload.DraftReply,
+				LongText:     true,
+			}
+		}
+
+		buttons = make([]MenuButton, 0, 3)
+		if isPending {
+			confirmLabel := "Confirm Approve"
+			if isDraft {
+				if !hasTarget {
+					confirmLabel = "Confirm Close"
+				} else if strings.TrimSpace(payload.DraftReply) != "" {
+					confirmLabel = "Confirm Send"
 				}
-			} else {
-				mdLines = append(mdLines, "**投递目标**: 仅确认结单（无外部会话，不重发消息）")
 			}
+			buttons = append(buttons,
+				MenuButton{
+					Label:        confirmLabel,
+					IntentID:     reg.Register(MenuIntent{Kind: MenuIntentConfirm, TargetKind: menuTargetApprovalApprove, Page: backPage, Value: apr.ID, SubValue: intent.SubValue}),
+					Primary:      true,
+					CollectInput: inputField != nil,
+				},
+				MenuButton{
+					Label:    "Confirm Reject",
+					IntentID: reg.Register(MenuIntent{Kind: MenuIntentConfirm, TargetKind: menuTargetApprovalReject, Page: backPage, Value: apr.ID, SubValue: intent.SubValue}),
+				},
+			)
 		}
-		if isDraft && strings.TrimSpace(payload.DraftReply) != "" {
-			if hasTarget {
-				mdLines = append(mdLines, "", "**Draft Reply**:", guard.TruncateRunes(payload.DraftReply, 600))
-				inputField = &MenuInputField{
-					Label:        "Edit Draft Reply",
-					DefaultValue: payload.DraftReply,
-					LongText:     true,
-				}
-			} else {
-				mdLines = append(mdLines, "", "**Report Summary**:", guard.TruncateRunes(payload.DraftReply, 600))
-			}
-		} else if strings.TrimSpace(payload.Prompt) != "" {
-			mdLines = append(mdLines, "", "**Payload**:", guard.TruncateRunes(payload.Prompt, 400))
-		}
-		confirmLabel := "Confirm Approve"
-		if isDraft {
-			if !hasTarget {
-				confirmLabel = "Confirm Close"
-			} else if strings.TrimSpace(payload.DraftReply) != "" {
-				confirmLabel = "Confirm Send"
-			}
-		}
-		buttons = []MenuButton{
-			{
-				Label:        confirmLabel,
-				IntentID:     reg.Register(MenuIntent{Kind: MenuIntentConfirm, TargetKind: menuTargetApprovalApprove, Page: backPage, Value: apr.ID}),
-				Primary:      true,
-				CollectInput: inputField != nil,
-			},
-			{
-				Label:    "Confirm Reject",
-				IntentID: reg.Register(MenuIntent{Kind: MenuIntentConfirm, TargetKind: menuTargetApprovalReject, Page: backPage, Value: apr.ID}),
-			},
-			{
+		if strings.HasPrefix(intent.SubValue, approvalsBackPrefix) {
+			buttons = append(buttons, MenuButton{
+				Label:    "返回审批列表",
+				IntentID: reg.Register(MenuIntent{Kind: MenuIntentApprovals, Page: backPage, Value: strings.TrimPrefix(intent.SubValue, approvalsBackPrefix)}),
+				Footer:   true,
+			})
+		} else {
+			buttons = append(buttons, MenuButton{
 				Label:    "Back to Menu",
 				IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: backPage}),
-			},
+			})
 		}
 
 	case menuTargetScheduleCancel:
@@ -550,6 +545,128 @@ func (m *MenuService) buildMenuSchedulesProjection(ctx context.Context, channelN
 		Buttons:    buttons,
 	}
 	reply := fmt.Sprintf("%s Scheduled Actions (%d/%d)\n%s", m.replyPrefix(), page, totalPages, md)
+	return view, reply, nil
+}
+
+func (m *MenuService) buildMenuApprovalsProjection(ctx context.Context, channelName string, filter ApprovalListFilter, banner string) (*MenuCardView, string, error) {
+	reg := m.Registry()
+	channelNotice := m.probeMenuChannelNotice(ctx, channelName)
+
+	allForStatus, err := m.deps.Store.ListApprovals(ctx, filter.Status, approvalListFetchLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	filtered := filterApprovalsByKind(allForStatus, filter.Kind)
+	page, totalPages, startIdx, endIdx := normalizeApprovalPage(filter.Page, len(filtered), MenuPageSize)
+	slice := filtered[startIdx:endIdx]
+
+	statusLabel := approvalStatusLabel(filter.Status)
+	kindFilterLabel := strings.TrimSpace(filter.Kind)
+	if kindFilterLabel == "" {
+		kindFilterLabel = approvalFilterStatusAll
+	}
+	encodedFilter := encodeApprovalsFilter(filter.Status, filter.Kind)
+	backRef := approvalsBackPrefix + encodedFilter
+
+	var mdLines []string
+	if channelNotice != "" {
+		mdLines = append(mdLines, channelNotice, "")
+	}
+	if strings.TrimSpace(banner) != "" {
+		mdLines = append(mdLines, "**Update**: "+strings.TrimSpace(banner), "")
+	}
+	summaryLine := fmt.Sprintf("**Status**: `%s` · **Matching**: %d/%d", statusLabel, len(filtered), len(allForStatus))
+	if counts := formatApprovalKindCounts(allForStatus, false); counts != "" {
+		summaryLine += fmt.Sprintf(" (%s)", counts)
+	}
+	mdLines = append(mdLines,
+		summaryLine,
+		fmt.Sprintf("**Filter**: `%s` · **Page**: %d/%d", kindFilterLabel, page, totalPages),
+	)
+	if len(slice) == 0 {
+		mdLines = append(mdLines, "", "_No matching approvals._")
+	} else {
+		mdLines = append(mdLines, "")
+		for _, apr := range slice {
+			line := fmt.Sprintf("- **%s** · `%s`", apr.ID, apr.Kind)
+			if filter.Status != store.ApprovalPending {
+				line += fmt.Sprintf(" · `%s`", apr.Status)
+			}
+			if agentLabel := formatMenuAgentLabel(apr.TargetAgent); agentLabel != "" {
+				line += " · " + agentLabel
+			}
+			line += " · " + guard.TruncateRunes(apr.Subject, 52)
+			mdLines = append(mdLines, line)
+		}
+	}
+	mdLines = append(mdLines, "", fmt.Sprintf("Tip: `/approvals %s <页码>` 翻页 · `/show <APR-ID>` 看详情", statusLabel))
+
+	bucketSpecs := []struct {
+		kind  string
+		label string
+	}{
+		{kind: "", label: "All"},
+		{kind: store.ApprovalKindDraftReply, label: "Draft"},
+		{kind: store.ApprovalKindTaskDispatch, label: "Task"},
+		{kind: approvalKindBucketKB, label: "KB"},
+		{kind: store.ApprovalKindToolApproval, label: "Tool"},
+		{kind: store.ApprovalKindDecisionGate, label: "Decision"},
+	}
+	buttons := make([]MenuButton, 0, len(bucketSpecs)+len(slice)+3)
+	for _, spec := range bucketSpecs {
+		count := len(allForStatus)
+		if spec.kind != "" {
+			count = len(filterApprovalsByKind(allForStatus, spec.kind))
+		}
+		isActive := strings.EqualFold(strings.TrimSpace(filter.Kind), spec.kind)
+		if spec.kind != "" && count == 0 && !isActive {
+			continue
+		}
+		buttons = append(buttons, MenuButton{
+			Label:    fmt.Sprintf("%s (%d)", spec.label, count),
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentApprovals, Page: 1, Value: encodeApprovalsFilter(filter.Status, spec.kind)}),
+			Primary:  isActive,
+		})
+	}
+	for _, apr := range slice {
+		buttons = append(buttons, MenuButton{
+			Label:          "详情",
+			IntentID:       reg.Register(MenuIntent{Kind: MenuIntentPreview, TargetKind: menuTargetApproval, Page: page, Value: apr.ID, SubValue: backRef}),
+			PrefixTag:      apr.ID,
+			PrefixTagTheme: "orange",
+		})
+	}
+	if page > 1 {
+		buttons = append(buttons, MenuButton{
+			Label:    fmt.Sprintf("Prev (%d/%d)", page-1, totalPages),
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentApprovals, Page: page - 1, Value: encodedFilter}),
+			Footer:   true,
+		})
+	}
+	if page < totalPages {
+		buttons = append(buttons, MenuButton{
+			Label:    fmt.Sprintf("Next (%d/%d)", page+1, totalPages),
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentApprovals, Page: page + 1, Value: encodedFilter}),
+			Footer:   true,
+		})
+	}
+	buttons = append(buttons, MenuButton{
+		Label:    "返回菜单",
+		IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: 1}),
+		Footer:   true,
+	})
+
+	title := fmt.Sprintf("%s Approvals (%s) (%d/%d)", m.displayName(), statusLabel, page, totalPages)
+	md := strings.Join(mdLines, "\n")
+	view := &MenuCardView{
+		Revision:   reg.Revision(),
+		Page:       page,
+		TotalPages: totalPages,
+		Title:      title,
+		Markdown:   md,
+		Buttons:    buttons,
+	}
+	reply := fmt.Sprintf("%s Approvals (%s, Page %d/%d)\n%s", m.replyPrefix(), statusLabel, page, totalPages, md)
 	return view, reply, nil
 }
 

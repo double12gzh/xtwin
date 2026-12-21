@@ -108,7 +108,7 @@ func ClassifyEventLane(router *intake.Router, ev sdk.Event) IngressLane {
 			}
 			return LaneControlRO
 		}
-		if route.Action == intake.ActionStatus || route.Action == intake.ActionHelp || route.Action == intake.ActionDigest {
+		if route.Action == intake.ActionStatus || route.Action == intake.ActionHelp || route.Action == intake.ActionDigest || route.Action == intake.ActionApprovals || route.Action == intake.ActionApprovalShow {
 			return LaneControlRO
 		}
 		return LaneInteractive

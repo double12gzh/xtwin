@@ -247,7 +247,7 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route inta
 		"点击下方入口即可操作，私聊直接发 /智能体前缀 + 内容 即可派发任务。",
 		"控制命令：/menu 控制面板 · /status 运行状态 · /digest 待审批汇总",
 		"策略切换：/gate 门禁 · /radar 雷达 · /engine 执行器 · /pause · /resume",
-		"审批处理：/approve 编号 · /reject 编号 · /reply 编号 内容",
+		"审批管理：/approvals [类型|状态] [页码] · /show 编号 · /approve 编号 · /reject 编号 · /reply 编号 内容",
 		"研发运维：/fix 任务 · /handoff 任务 角色 · /deploy 服务 环境 · /rollback 服务 环境 版本 · /flow status|advance|cancel|worktree-gc",
 	}
 	if len(agentPrefixes) > 0 {
@@ -262,6 +262,10 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route inta
 			Label:    "打开控制面板",
 			IntentID: reg.Register(MenuIntent{Kind: MenuIntentPage, Page: 1}),
 			Primary:  true,
+		},
+		{
+			Label:    "待审批列表",
+			IntentID: reg.Register(MenuIntent{Kind: MenuIntentApprovals, Page: 1, Value: encodeApprovalsFilter(store.ApprovalPending, "")}),
 		},
 		{
 			Label:    "控制与智能体",
@@ -290,6 +294,50 @@ func (m *MenuService) HandleHelpCard(_ context.Context, ev sdk.Event, route inta
 		Status:     intake.RouteModeControl,
 		Route:      route,
 		Reply:      fmt.Sprintf("%s Help\n%s", m.replyPrefix(), md),
+		MenuCard:   view,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// HandleApprovalsCard renders the interactive `/approvals` filterable, paginated MenuCardView.
+func (m *MenuService) HandleApprovalsCard(ctx context.Context, ev sdk.Event, route intake.RouteResult, filter ApprovalListFilter, start time.Time) (HandleResult, error) {
+	if m == nil || m.deps.Store == nil {
+		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /approvals")
+	}
+	view, reply, err := m.buildMenuApprovalsProjection(ctx, ev.Channel, filter, "")
+	if err != nil {
+		return HandleResult{}, err
+	}
+	return HandleResult{
+		RequestID:  ev.RequestID,
+		Status:     intake.RouteModeControl,
+		Route:      route,
+		Reply:      reply,
+		MenuCard:   view,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// HandleApprovalDetailCard renders the interactive detail/preview card for `/show <APR-ID>`.
+func (m *MenuService) HandleApprovalDetailCard(ctx context.Context, ev sdk.Event, route intake.RouteResult, aprID string, start time.Time) (HandleResult, error) {
+	if m == nil || m.deps.Store == nil {
+		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /show")
+	}
+	view, reply, err := m.buildMenuPreviewProjection(ctx, ev.Channel, MenuIntent{
+		Kind:       MenuIntentPreview,
+		TargetKind: menuTargetApproval,
+		Page:       1,
+		Value:      strings.TrimSpace(aprID),
+		SubValue:   approvalsBackPrefix + encodeApprovalsFilter(store.ApprovalPending, ""),
+	})
+	if err != nil {
+		return HandleResult{}, err
+	}
+	return HandleResult{
+		RequestID:  ev.RequestID,
+		Status:     intake.RouteModeControl,
+		Route:      route,
+		Reply:      reply,
 		MenuCard:   view,
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
@@ -329,6 +377,24 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route intake
 		switch intent.Kind {
 		case MenuIntentHelp:
 			return m.HandleHelpCard(ctx, ev, route, start)
+		case MenuIntentApprovals:
+			status, kind := decodeApprovalsFilter(intent.Value)
+			view, reply, aErr := m.buildMenuApprovalsProjection(ctx, ev.Channel, ApprovalListFilter{
+				Status: status,
+				Kind:   kind,
+				Page:   page,
+			}, statusBanner)
+			if aErr != nil {
+				return m.buildMenuErrorResult(ctx, ev, route, page, aErr, start)
+			}
+			return HandleResult{
+				RequestID:  ev.RequestID,
+				Status:     intake.RouteModeControl,
+				Route:      route,
+				Reply:      reply,
+				MenuCard:   view,
+				DurationMS: time.Since(start).Milliseconds(),
+			}, nil
 		case MenuIntentPreview:
 			view, reply, pErr := m.buildMenuPreviewProjection(ctx, ev.Channel, intent)
 			if pErr != nil {
@@ -376,6 +442,25 @@ func (m *MenuService) HandleMenu(ctx context.Context, ev sdk.Event, route intake
 			}
 			if intent.Kind == MenuIntentConfirm {
 				switch intent.TargetKind {
+				case menuTargetApprovalApprove, menuTargetApprovalReject:
+					if strings.HasPrefix(intent.SubValue, approvalsBackPrefix) {
+						status, kind := decodeApprovalsFilter(strings.TrimPrefix(intent.SubValue, approvalsBackPrefix))
+						view, reply, aErr := m.buildMenuApprovalsProjection(ctx, ev.Channel, ApprovalListFilter{
+							Status: status,
+							Kind:   kind,
+							Page:   page,
+						}, statusBanner)
+						if aErr == nil {
+							return HandleResult{
+								RequestID:  ev.RequestID,
+								Status:     intake.RouteModeControl,
+								Route:      route,
+								Reply:      reply,
+								MenuCard:   view,
+								DurationMS: time.Since(start).Milliseconds(),
+							}, nil
+						}
+					}
 				case menuTargetScheduleCancel:
 					view, reply, sErr := m.buildMenuSchedulesProjection(ctx, ev.Channel, page, statusBanner)
 					if sErr == nil {

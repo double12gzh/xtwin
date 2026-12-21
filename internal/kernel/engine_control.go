@@ -93,7 +93,11 @@ func (e *Engine) handleControl(ctx context.Context, ev sdk.Event, route intake.R
 	case intake.ActionMenu:
 		return e.Menu().HandleMenu(ctx, ev, route, start)
 	case intake.ActionDigest:
-		gate, reply, err = e.handleControlDigest(ctx, replyPrefix)
+		gate, reply, err = e.handleControlDigest(ctx, route, replyPrefix)
+	case intake.ActionApprovals:
+		return e.handleControlApprovals(ctx, ev, route, start, replyPrefix)
+	case intake.ActionApprovalShow:
+		return e.handleControlApprovalShow(ctx, ev, route, start, replyPrefix)
 	case intake.ActionGateSet:
 		gate, reply, err = e.handleControlGateSet(ctx, ev, route, start, replyPrefix)
 	case intake.ActionEngineSet:
@@ -179,7 +183,7 @@ func (e *Engine) formatControlHelp(replyPrefix string) string {
 	return fmt.Sprintf(
 		"%s commands:\n"+
 			"- `/menu` / `/help` — interactive control menu\n"+
-			"- `/status` | `/digest` | `/pause` | `/resume` | `/reset` | `/unsubscribe` | `/stop`\n"+
+			"- `/status` | `/digest [filter] [page]` | `/approvals [filter] [page]` | `/show <APR-ID>` | `/pause` | `/resume` | `/reset` | `/unsubscribe` | `/stop`\n"+
 			"- `/approve <APR-ID>` | `/reject <APR-ID>` | `/reply <APR-ID> <text>` | `/edit <APR-ID> <reply>`\n"+
 			"- `/gate <AUTO|AUTO_LOW_RISK|ALL_MANUAL>` | `/radar <DM_DRAFT|AUTO_LOW_RISK|OFF>` | `/autoreply [agent] [on|off|reset|status]` | `/engine <name>`\n"+
 			"- `/fix <task-or-ext-id> [--repos r1,r2] [note]` | `/handoff <task-or-ext-id> <role> [note]`\n"+
@@ -190,16 +194,87 @@ func (e *Engine) formatControlHelp(replyPrefix string) string {
 	)
 }
 
-func (e *Engine) handleControlDigest(ctx context.Context, replyPrefix string) (store.GateState, string, error) {
+func (e *Engine) handleControlDigest(ctx context.Context, route intake.RouteResult, replyPrefix string) (store.GateState, string, error) {
 	var gate store.GateState
 	if e.store != nil {
 		gate, _ = e.store.GetGateState(ctx)
+	}
+	if strings.TrimSpace(route.Body) != "" {
+		filter, parseErr := ParseApprovalListFilter(route.Body)
+		if parseErr != nil {
+			return store.GateState{}, "", parseErr
+		}
+		reply, _, err := BuildApprovalDigestFiltered(ctx, replyPrefix, e.store, filter)
+		if err != nil {
+			return store.GateState{}, "", err
+		}
+		return gate, reply, nil
 	}
 	reply, _, err := BuildApprovalDigest(ctx, replyPrefix, e.store)
 	if err != nil {
 		return store.GateState{}, "", err
 	}
 	return gate, reply, nil
+}
+
+func (e *Engine) isInteractiveControlChannel(ctx context.Context, channelName string) bool {
+	if channelName == guard.ControlChannelCLI || channelName == guard.ControlChannelWeb {
+		return false
+	}
+	_, isIC := e.Radar().ResolveChannelWithContext(ctx, channelName).(sdk.InteractiveChannel)
+	return isIC
+}
+
+func (e *Engine) handleControlApprovals(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time, replyPrefix string) (HandleResult, error) {
+	filter, parseErr := ParseApprovalListFilter(route.Body)
+	if parseErr != nil {
+		return HandleResult{}, parseErr
+	}
+	if e.isInteractiveControlChannel(ctx, ev.Channel) {
+		return e.Menu().HandleApprovalsCard(ctx, ev, route, filter, start)
+	}
+	var gate store.GateState
+	if e.store != nil {
+		gate, _ = e.store.GetGateState(ctx)
+	}
+	reply, _, err := BuildApprovalListText(ctx, replyPrefix, e.store, filter, approvalTextPageSize)
+	if err != nil {
+		return HandleResult{}, err
+	}
+	return HandleResult{
+		RequestID:  ev.RequestID,
+		Status:     "control",
+		Route:      route,
+		Reply:      reply,
+		GateState:  &gate,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func (e *Engine) handleControlApprovalShow(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time, replyPrefix string) (HandleResult, error) {
+	aprID := e.resolveControlApprovalID(ctx, ev, route.Arg)
+	if aprID == "" {
+		return HandleResult{}, errcode.ErrParamInvalid.WithMsg("usage: /show <APR-ID> (or /approval <APR-ID>)")
+	}
+	if e.store == nil {
+		return HandleResult{}, errcode.ErrConfigInvalid.WithMsg("workspace store is required for /show")
+	}
+	if e.isInteractiveControlChannel(ctx, ev.Channel) {
+		return e.Menu().HandleApprovalDetailCard(ctx, ev, route, aprID, start)
+	}
+	apr, err := e.store.GetApproval(ctx, aprID)
+	if err != nil {
+		return HandleResult{}, err
+	}
+	gate, _ := e.store.GetGateState(ctx)
+	return HandleResult{
+		RequestID:  ev.RequestID,
+		Status:     "control",
+		Route:      route,
+		Reply:      FormatApprovalDetailText(replyPrefix, apr),
+		GateState:  &gate,
+		DurationMS: time.Since(start).Milliseconds(),
+	}, nil
 }
 
 func (e *Engine) handleControlGateSet(ctx context.Context, ev sdk.Event, route intake.RouteResult, start time.Time, replyPrefix string) (store.GateState, string, error) {

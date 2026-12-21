@@ -68,6 +68,33 @@ func TestRouterLayeredRoutingAndLKG(t *testing.T) {
 		t.Fatalf("expected /pm digest control route, got %+v", pmCtrl)
 	}
 
+	// Approval list/filter/detail commands and aliases
+	listCases := []struct {
+		text       string
+		wantAction string
+		wantArg    string
+		wantBody   string
+	}{
+		{text: "/approvals", wantAction: ActionApprovals, wantArg: "", wantBody: ""},
+		{text: "/approvals 2", wantAction: ActionApprovals, wantArg: "2", wantBody: "2"},
+		{text: "/approvals kb 2", wantAction: ActionApprovals, wantArg: "kb", wantBody: "kb 2"},
+		{text: "/apr draft", wantAction: ActionApprovals, wantArg: "draft", wantBody: "draft"},
+		{text: "/list approved", wantAction: ActionApprovals, wantArg: "approved", wantBody: "approved"},
+		{text: "/pm approvals kb", wantAction: ActionApprovals, wantArg: "kb", wantBody: "kb"},
+		{text: "/show APR-120", wantAction: ActionApprovalShow, wantArg: "APR-120", wantBody: "APR-120"},
+		{text: "/approval APR-120", wantAction: ActionApprovalShow, wantArg: "APR-120", wantBody: "APR-120"},
+		{text: "/show", wantAction: ActionApprovalShow, wantArg: "", wantBody: ""},
+		{text: "/pm show APR-120", wantAction: ActionApprovalShow, wantArg: "APR-120", wantBody: "APR-120"},
+		{text: "/digest", wantAction: ActionDigest, wantArg: "", wantBody: ""},
+		{text: "/digest kb 2", wantAction: ActionDigest, wantArg: "kb", wantBody: "kb 2"},
+	}
+	for _, tc := range listCases {
+		got := r.RouteEvent(sdk.Event{Channel: "feishu", Text: tc.text})
+		if got.Mode != RouteModeControl || got.Action != tc.wantAction || got.Arg != tc.wantArg || got.Body != tc.wantBody {
+			t.Fatalf("%q: got %+v, want action=%q arg=%q body=%q", tc.text, got, tc.wantAction, tc.wantArg, tc.wantBody)
+		}
+	}
+
 	// @MentionAlias layer (respecting channel filter)
 	mention := r.RouteEventReadOnly(sdk.Event{Channel: "feishu", Text: "hey @sre-bot please check"})
 	if mention.Mode != RouteModeDirect || mention.AgentName != "sre" || mention.MatchedLayer != MatchedLayerMentionAlias {
