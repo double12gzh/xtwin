@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: "XTwin"
+message: "If you use XTwin in your research or engineering work, please cite our technical report."
+type: software
+authors:
+  - family-names: "Guan"
+    given-names: "Zenghui"
+repository-code: "https://github.com/double12gzh/xtwin"
+abstract: "A lightweight, pure-Go, pluggable AI Twin and Digital Workforce Hub microkernel providing fail-closed governance, crash-safe durability, atomic approvals, and zero-middleware deployment for always-on LLM agents."
+keywords:
+  - llm-agents
+  - microkernel
+  - agent-governance
+  - ai-workforce
+  - reliability
+  - pure-go
+license: Apache-2.0
+version: "1.3.2"
+date-released: "2026-12-22"
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Guan"
+      given-names: "Zenghui"
+  title: "XTwin: A Zero-Middleware Governance and Reliability Microkernel for Always-On LLM Agents"
+  journal: "arXiv preprint arXiv:2612.50241"
+  year: 2026
+  url: "https://arxiv.org/abs/2612.50241"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.50241"
+      description: "The arXiv preprint of the technical report"
