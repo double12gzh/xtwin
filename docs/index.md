@@ -13,14 +13,11 @@ hero:
       text: 5-Minute Quickstart
       link: /QUICKSTART
     - theme: alt
-      text: CLI Reference (36 Commands)
+      text: CLI Reference
       link: /CLI_REFERENCE
     - theme: alt
-      text: Technical Report (arXiv)
+      text: arXiv Paper
       link: https://arxiv.org/abs/2612.50241
-    - theme: alt
-      text: GitHub
-      link: https://github.com/double12gzh/xtwin
 
 features:
   - title: One Microkernel, Two Worlds

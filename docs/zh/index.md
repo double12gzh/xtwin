@@ -13,14 +13,11 @@ hero:
       text: 5 分钟快速入门
       link: /zh/QUICKSTART
     - theme: alt
-      text: CLI 命令手册（36 个命令）
+      text: CLI 手册
       link: /zh/CLI_REFERENCE
     - theme: alt
-      text: 技术报告 (arXiv)
+      text: arXiv 论文
       link: https://arxiv.org/abs/2612.50241
-    - theme: alt
-      text: GitHub 仓库
-      link: https://github.com/double12gzh/xtwin
 
 features:
   - title: 一套微内核，两类场景零负担
