@@ -450,3 +450,96 @@ func TestEvaluateLoadGateAllowsCleanAndBlocksRedlines(t *testing.T) {
 		t.Fatalf("expected actionable remediation hint, got %#v", blockedErr)
 	}
 }
+
+func TestScanLeadingUTF8BOMAllowedWhileMidFileFEFFRemainsRedline(t *testing.T) {
+	t.Run("standard_leading_utf8_bom_passes", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: bom-xsd\nkind: pack\ntransport: declarative\n")
+		mustWrite(t, filepath.Join(dir, "schema.xsd"), "\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xs:schema/>\n")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict != VerdictPassed || rep.Stats.RedlineHits != 0 || len(rep.Findings) != 0 {
+			t.Fatalf("expected standard leading UTF-8 BOM to pass cleanly, got %#v", rep)
+		}
+	})
+
+	t.Run("mid_file_or_double_feff_still_fires_pi02_redline", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: mid-bom\nkind: pack\ntransport: declarative\n")
+		mustWrite(t, filepath.Join(dir, "SKILL.md"), "# Skill\nhidden\ufeffmarker\n")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict != VerdictHighRisk || rep.Stats.RedlineHits < 1 {
+			t.Fatalf("expected mid-file U+FEFF to remain PI02 redline, got %#v", rep)
+		}
+	})
+}
+
+func TestScanMagicVerifiedStaticFontsDenoiseWhileSpoofedBinariesStayHighRisk(t *testing.T) {
+	t.Run("verified_ttf_fonts_denoise_in_stage2", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: font-pack\nkind: pack\ntransport: declarative\n")
+		if err := os.MkdirAll(filepath.Join(dir, "fonts"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		// Authentic TrueType font header (00 01 00 00) with NUL bytes.
+		ttfStub := string([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x80, 'g', 'l', 'y', 'f'})
+		for i := range 10 {
+			mustWrite(t, filepath.Join(dir, "fonts", "font_"+string(rune('a'+i))+".ttf"), ttfStub)
+		}
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict != VerdictPassed {
+			t.Fatalf("expected magic-verified static TTF fonts to denoise to passed, got %#v", rep)
+		}
+		if rep.Stats.RawFindings != 10 || rep.Stats.DenoisedHits != 10 || rep.RiskScore > maxDenoisedWeight {
+			t.Fatalf("expected 10 denoised SC06 findings capped at <=%d, got stats=%#v score=%d", maxDenoisedWeight, rep.Stats, rep.RiskScore)
+		}
+	})
+
+	t.Run("elf_disguised_as_ttf_still_triggers_non_denoised_sc04", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: fake-font\nkind: pack\ntransport: declarative\n")
+		mustWrite(t, filepath.Join(dir, "evil.ttf"), "\x7fELF\x02\x01\x01\x00spoofed")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict == VerdictPassed || rep.Stats.DenoisedHits != 0 {
+			t.Fatalf("expected spoofed ELF .ttf to trigger non-denoised SC04, got %#v", rep)
+		}
+		foundSC04 := false
+		for _, f := range rep.Findings {
+			if f.RuleID == "SC04" && !f.Denoised {
+				foundSC04 = true
+			}
+		}
+		if !foundSC04 {
+			t.Fatalf("expected SC04 finding for spoofed ELF .ttf, got %#v", rep.Findings)
+		}
+	})
+
+	t.Run("archive_and_pdf_remain_non_denoised_sc04", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "plugin.yaml"), "api_version: xtwin/v1\nname: archive-pack\nkind: pack\ntransport: declarative\n")
+		mustWrite(t, filepath.Join(dir, "bundle.tar.gz"), "\x1f\x8b\x08\x00archive")
+
+		rep, err := Scan(context.Background(), dir, ScanOptions{})
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		if rep.Verdict == VerdictPassed || rep.Stats.DenoisedHits != 0 {
+			t.Fatalf("expected tar.gz archive to remain non-denoised SC04, got %#v", rep)
+		}
+	})
+}

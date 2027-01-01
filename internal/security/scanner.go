@@ -119,10 +119,12 @@ type LoadGateResult struct {
 }
 
 const (
-	maxScanFileBytes  = 512 * 1024
-	binaryProbeBytes  = 8 * 1024
-	maxSnippetLength  = 180
-	maxDenoisedWeight = 15
+	maxScanFileBytes     = 512 * 1024
+	binaryProbeBytes     = 8 * 1024
+	maxSnippetLength     = 180
+	maxDenoisedWeight    = 15
+	ruleUnverifiedBinary = "SC04"
+	ruleStaticMediaAsset = "SC06"
 )
 
 type staticRule struct {
@@ -317,14 +319,28 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 			return
 		}
 		if isBinaryData(raw) {
+			role := classifyFileRole(relPath, d.Mode())
+			if isVerifiedStaticMediaAsset(relPath, d.Mode(), raw) {
+				stats.FilesScanned++
+				findings = append(findings, Finding{
+					RuleID:           ruleStaticMediaAsset,
+					Category:         "supply_chain",
+					OriginalSeverity: SeverityHigh,
+					Severity:         SeverityHigh,
+					File:             relPath,
+					FileRole:         role,
+					Message:          "magic-verified non-executable static font or image asset",
+				})
+				return
+			}
 			stats.FilesSkipped++
 			findings = append(findings, Finding{
-				RuleID:           "SC04",
+				RuleID:           ruleUnverifiedBinary,
 				Category:         "supply_chain",
 				OriginalSeverity: SeverityHigh,
 				Severity:         SeverityHigh,
 				File:             relPath,
-				FileRole:         classifyFileRole(relPath, d.Mode()),
+				FileRole:         role,
 				Message:          "binary or compiled artifact was not inspected; unverifiable payloads are high risk",
 			})
 			return
@@ -335,7 +351,9 @@ func Scan(ctx context.Context, targetPath string, opts ScanOptions) (Report, err
 		if pathUni := guard.DetectInvisibleUnicode(relPath); pathUni.HasAny() {
 			findings = append(findings, newInvisibleUnicodeFinding(relPath, role, 0, relPath, "file path", pathUni))
 		}
-		text := string(raw)
+		// Strip at most one standard RFC 3629 UTF-8 BOM (EF BB BF) at byte offset 0 so legitimate
+		// XML/XSD/CSV schemas do not trigger PI02; mid-file or repeated U+FEFF still fires PI02.
+		text := string(bytes.TrimPrefix(raw, utf8BOMPrefix))
 		files = append(files, scannedFile{relPath: relPath, role: role, content: text})
 		findings = append(findings, scanContent(relPath, role, text)...)
 	}
@@ -539,8 +557,14 @@ func applyStage2Denoise(f *Finding) {
 	if f.Redline {
 		return // Redline findings are never downgraded.
 	}
-	if f.RuleID == "SC03" || f.RuleID == "SC04" || f.RuleID == "SC05" {
+	if f.RuleID == "SC03" || f.RuleID == ruleUnverifiedBinary || f.RuleID == "SC05" {
 		return // Uninspected artifact findings must not be downgraded to passed.
+	}
+	if f.RuleID == ruleStaticMediaAsset && f.FileRole == RoleTemplateAsset {
+		f.Severity = downgradeTwoTiers(f.OriginalSeverity)
+		f.Denoised = true
+		f.DenoiseReason = "magic-verified static font/image asset"
+		return
 	}
 	if f.FileRole != RoleDocumentation && f.FileRole != RoleExampleOrTest {
 		return
@@ -718,12 +742,78 @@ func isWithinRoot(rootDir, candidate string) bool {
 	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
 }
 
+var utf8BOMPrefix = []byte{0xEF, 0xBB, 0xBF}
+
 func isBinaryData(data []byte) bool {
 	probe := data
 	if len(probe) > binaryProbeBytes {
 		probe = probe[:binaryProbeBytes]
 	}
 	return bytes.IndexByte(probe, 0) >= 0
+}
+
+// isVerifiedStaticMediaAsset returns true only when a non-executable file carries both a
+// pure static font/image extension and a matching authentic magic header (never executables,
+// archives, PDFs, or mismatched spoofed extensions).
+func isVerifiedStaticMediaAsset(relPath string, mode fs.FileMode, raw []byte) bool {
+	if mode&0o111 != 0 || len(raw) < 4 {
+		return false
+	}
+	if hasExecutableOrArchiveMagic(raw) {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(relPath))
+	switch ext {
+	case ".ttf":
+		return bytes.HasPrefix(raw, []byte{0x00, 0x01, 0x00, 0x00}) ||
+			bytes.HasPrefix(raw, []byte("true")) ||
+			bytes.HasPrefix(raw, []byte("typ1")) ||
+			bytes.HasPrefix(raw, []byte("ttcf"))
+	case ".otf":
+		return bytes.HasPrefix(raw, []byte("OTTO"))
+	case ".woff":
+		return bytes.HasPrefix(raw, []byte("wOFF"))
+	case ".woff2":
+		return bytes.HasPrefix(raw, []byte("wOF2"))
+	case ".png":
+		return len(raw) >= 8 && bytes.HasPrefix(raw, []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})
+	case ".jpg", ".jpeg":
+		return len(raw) >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF
+	case ".gif":
+		return len(raw) >= 6 && (bytes.HasPrefix(raw, []byte("GIF87a")) || bytes.HasPrefix(raw, []byte("GIF89a")))
+	case ".webp":
+		return len(raw) >= 12 && bytes.HasPrefix(raw, []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP"))
+	case ".ico":
+		return bytes.HasPrefix(raw, []byte{0x00, 0x00, 0x01, 0x00})
+	default:
+		return false
+	}
+}
+
+func hasExecutableOrArchiveMagic(raw []byte) bool {
+	for _, sig := range [][]byte{
+		{0x7F, 'E', 'L', 'F'},          // ELF
+		{0xFE, 0xED, 0xFA, 0xCE},       // Mach-O 32 BE
+		{0xFE, 0xED, 0xFA, 0xCF},       // Mach-O 64 BE
+		{0xCE, 0xFA, 0xED, 0xFE},       // Mach-O 32 LE
+		{0xCF, 0xFA, 0xED, 0xFE},       // Mach-O 64 LE
+		{0xCA, 0xFE, 0xBA, 0xBE},       // Mach-O fat / Java class
+		{'M', 'Z'},                     // PE / DOS executable
+		{0x00, 'a', 's', 'm'},          // WebAssembly
+		{'P', 'K', 0x03, 0x04},         // ZIP / JAR / Office archive
+		{0x1F, 0x8B},                   // GZIP
+		{'B', 'Z', 'h'},                // BZIP2
+		{0xFD, '7', 'z', 'X', 'Z', 0},  // XZ
+		{'7', 'z', 0xBC, 0xAF},         // 7-Zip
+		{'R', 'a', 'r', '!'},           // RAR
+		{'%', 'P', 'D', 'F', '-'},      // PDF (may embed scripts/actions)
+		{'S', 'Q', 'L', 'i', 't', 'e'}, // SQLite DB
+	} {
+		if bytes.HasPrefix(raw, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 func truncateSnippet(s string) string {
