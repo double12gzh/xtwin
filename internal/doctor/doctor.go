@@ -234,6 +234,7 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, st Store, host *plu
 	)
 	finishTask := func(idx int) {
 		progMu.Lock()
+		defer progMu.Unlock()
 		probeTasks[idx].done = true
 		completed++
 		doneCount := completed
@@ -243,7 +244,6 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, st Store, host *plu
 				remaining = append(remaining, pt.label)
 			}
 		}
-		progMu.Unlock()
 
 		stage := "checking knowledge vaults & runtime models"
 		if len(remaining) > 0 {
