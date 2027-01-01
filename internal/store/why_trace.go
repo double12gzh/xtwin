@@ -96,7 +96,7 @@ func escapeSQLLike(raw string) string {
 
 // QueryAudits filters audit_logs on SQLite using conjunctive exact and case-insensitive substring predicates.
 func (s *Store) QueryAudits(ctx context.Context, filter AuditFilter) ([]AuditEntry, error) {
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +106,7 @@ func (s *Store) QueryAudits(ctx context.Context, filter AuditFilter) ([]AuditEnt
 
 // CountAudits returns the total number of audit_logs matching filter on SQLite.
 func (s *Store) CountAudits(ctx context.Context, filter AuditFilter) (int, error) {
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return 0, err
 	}
@@ -116,7 +116,7 @@ func (s *Store) CountAudits(ctx context.Context, filter AuditFilter) (int, error
 
 // TraceWhy resolves the full correlated causal timeline for ref on SQLite.
 func (s *Store) TraceWhy(ctx context.Context, ref string) (WhyTrace, error) {
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return WhyTrace{}, err
 	}

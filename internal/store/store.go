@@ -21,11 +21,17 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
+const defaultSQLiteReadPoolConns = 4
+
 // Store wraps an embedded SQLite database serving as XTwin's local source of truth.
+// Write transactions serialize on db (MaxOpenConns=1, _txlock=immediate), while read-only
+// snapshots execute concurrently on readDB (mode=ro, query_only=ON) under SQLite WAL mode.
 type Store struct {
 	dbMu         sync.RWMutex
 	db           *sql.DB
 	queries      *sqlcgen.Queries
+	readDB       *sql.DB
+	readQueries  *sqlcgen.Queries
 	dbPath       string
 	taskIDPrefix string
 	taskNumRe    *regexp.Regexp
@@ -88,6 +94,57 @@ func (s *Store) openDB() (*sql.DB, error) {
 		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
 	}
 	return db, nil
+}
+
+func (s *Store) openReadDB() (*sql.DB, error) {
+	if s == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	s.dbMu.RLock()
+	rdb := s.readDB
+	db := s.db
+	s.dbMu.RUnlock()
+	if rdb != nil {
+		return rdb, nil
+	}
+	if db == nil {
+		return nil, errcode.ErrConfigInvalid.WithMsg("sqlite store is closed")
+	}
+	return db, nil
+}
+
+func (s *Store) beginReadTx(ctx context.Context) (*sql.Tx, error) {
+	db, err := s.openReadDB()
+	if err != nil {
+		return nil, err
+	}
+	return db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+}
+
+func (s *Store) rq() *sqlcgen.Queries {
+	s.dbMu.RLock()
+	rq := s.readQueries
+	rdb := s.readDB
+	dbPath := s.dbPath
+	s.dbMu.RUnlock()
+	if rq != nil {
+		return rq
+	}
+	if rdb != nil {
+		return sqlcgen.New(&corruptDetectingDBTX{db: rdb, dbPath: dbPath})
+	}
+	return s.q()
+}
+
+func openSQLiteReadPool(dbPath string) (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)", dbPath)
+	rdb, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, errcode.ErrInternal.Wrap(err)
+	}
+	rdb.SetMaxOpenConns(defaultSQLiteReadPoolConns)
+	rdb.SetMaxIdleConns(defaultSQLiteReadPoolConns)
+	return rdb, nil
 }
 
 func (s *Store) openDBAndQueries() (*sql.DB, *sqlcgen.Queries, error) {
@@ -342,21 +399,49 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 		_ = db.Close()
 		return nil, err
 	}
+	readDB, err := openSQLiteReadPool(dbPath)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := retryOnSQLiteBusy(ctx, 3*time.Second, func() error {
+		if pingErr := readDB.PingContext(ctx); pingErr != nil {
+			return errcode.ErrInternal.WithMsg("sqlite read pool ping failed").Wrap(pingErr)
+		}
+		return nil
+	}); err != nil {
+		_ = readDB.Close()
+		_ = db.Close()
+		return nil, err
+	}
+	st.readDB = readDB
+	st.readQueries = sqlcgen.New(&corruptDetectingDBTX{db: readDB, dbPath: dbPath})
 	return st, nil
 }
 
-// Close releases the underlying SQLite connection.
+// Close releases the underlying SQLite writer and WAL read-pool connections.
+// Leaving the closed *sql.DB handles in place ensures subsequent queries return
+// sql.ErrConnDone rather than dereferencing a nil handle during shutdown races.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.dbMu.Lock()
+	rdb := s.readDB
 	db := s.db
 	s.dbMu.Unlock()
-	if db == nil {
-		return nil
+	var firstErr error
+	if rdb != nil {
+		if err := rdb.Close(); err != nil {
+			firstErr = err
+		}
 	}
-	return db.Close()
+	if db != nil {
+		if err := db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // DBPath returns the absolute path of the SQLite file.
@@ -490,7 +575,7 @@ func taskFromSQLC(row sqlcgen.Task) Task {
 
 // GetGateState reads the current gate configuration from SQLite.
 func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
-	row, err := s.q().GetGateState(ctx)
+	row, err := s.rq().GetGateState(ctx)
 	if err != nil {
 		return GateState{}, s.wrapSQLiteErr(err)
 	}
@@ -660,7 +745,7 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.q().ListTasks(ctx, int64(limit))
+	rows, err := s.rq().ListTasks(ctx, int64(limit))
 	if err != nil {
 		return nil, s.wrapSQLiteErr(err)
 	}
@@ -749,7 +834,7 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
-	rows, err := s.q().ListAuditLogs(ctx, int64(limit))
+	rows, err := s.rq().ListAuditLogs(ctx, int64(limit))
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -798,7 +883,7 @@ func (s *Store) AdvanceCursor(ctx context.Context, key, cursorTime, cursorID str
 
 // ListCursors returns all persisted sync cursors for freshness health reporting.
 func (s *Store) ListCursors(ctx context.Context) ([]SyncCursor, error) {
-	rows, err := s.q().ListSyncCursors(ctx)
+	rows, err := s.rq().ListSyncCursors(ctx)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}

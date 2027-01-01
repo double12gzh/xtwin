@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/double12gzh/xtwin/internal/config"
 	"github.com/double12gzh/xtwin/pkg/errcode"
@@ -184,5 +185,87 @@ func TestRestoreConcurrentWithReadsAndWritesIsRaceClean(t *testing.T) {
 	}
 	if _, err := st.CreateTask(ctx, "post-restore", "assistant", "", "cli", "", ""); err != nil {
 		t.Fatalf("CreateTask after Restore failed: %v", err)
+	}
+}
+
+func TestWALReadPoolDoesNotBlockBehindActiveWriteTx(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "W", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tsk, err := st.CreateTask(ctx, "Seed task", "assistant", TaskStatusOpen, "cli", "", "req-wal-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateApproval(ctx, Approval{
+		Kind:        ApprovalKindTaskDispatch,
+		TargetAgent: "assistant",
+		Subject:     "Seed approval",
+		PayloadJSON: `{"task_id":"` + tsk.ID + `"}`,
+		RequestID:   "req-wal-seed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an active IMMEDIATE write transaction on the single writer connection for 250ms.
+	tx, err := st.beginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin write tx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE gate_state SET updated_by = 'writer-hold' WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("hold write lock: %v", err)
+	}
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		time.Sleep(250 * time.Millisecond)
+		_ = tx.Commit()
+	}()
+
+	// Concurrent read-only queries on the WAL read pool must complete well before the 250ms writer commits.
+	readStart := time.Now()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if _, rErr := st.GetGateState(ctx); rErr != nil {
+				errCh <- fmt.Errorf("GetGateState[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.ListApprovals(ctx, "", 20); rErr != nil {
+				errCh <- fmt.Errorf("ListApprovals[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.ListTasks(ctx, 20); rErr != nil {
+				errCh <- fmt.Errorf("ListTasks[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.ReadWebMetrics(ctx); rErr != nil {
+				errCh <- fmt.Errorf("ReadWebMetrics[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.TraceWhy(ctx, tsk.ID); rErr != nil {
+				errCh <- fmt.Errorf("TraceWhy[%d]: %w", idx, rErr)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	readElapsed := time.Since(readStart)
+	<-writerDone
+
+	close(errCh)
+	for rErr := range errCh {
+		t.Fatal(rErr)
+	}
+	if readElapsed >= 150*time.Millisecond {
+		t.Fatalf("expected concurrent WAL reads to finish without waiting for 250ms writer, took %v", readElapsed)
 	}
 }

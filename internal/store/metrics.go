@@ -142,7 +142,7 @@ func (s *Store) readWebMetricsAt(ctx context.Context, now time.Time) (WebMetrics
 		},
 	}
 
-	tx, err := s.beginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.beginReadTx(ctx)
 	if err != nil {
 		return WebMetricsSnapshot{}, errcode.ErrInternal.Wrap(err)
 	}

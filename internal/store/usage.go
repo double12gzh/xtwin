@@ -143,7 +143,7 @@ func (s *Store) monthlyUsageSummaryAt(ctx context.Context, yearMonth string, lim
 	monthStart = monthStart.UTC()
 	monthEnd := monthStart.AddDate(0, 1, 0)
 
-	rows, err := s.q().AggregateMonthlyUsageByAgent(ctx, sqlcgen.AggregateMonthlyUsageByAgentParams{
+	rows, err := s.rq().AggregateMonthlyUsageByAgent(ctx, sqlcgen.AggregateMonthlyUsageByAgentParams{
 		StartTime: monthStart.Format(time.RFC3339),
 		EndTime:   monthEnd.Format(time.RFC3339),
 	})
@@ -228,7 +228,7 @@ type AgentUsageProfile struct {
 
 // AgentUsageProfiles returns per-agent token & cache profiles for yearMonth ("YYYY-MM", defaults to current UTC month).
 func (s *Store) AgentUsageProfiles(ctx context.Context, yearMonth string) ([]AgentUsageProfile, error) {
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +394,7 @@ type UsageWindowSummary struct {
 
 // UsageSummaryWindow aggregates usage_logs records within [start, end] UTC, grouped by model.
 func (s *Store) UsageSummaryWindow(ctx context.Context, start, end time.Time) (UsageWindowSummary, error) {
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return UsageWindowSummary{}, err
 	}

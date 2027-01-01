@@ -448,7 +448,7 @@ func (s *Store) GetTask(ctx context.Context, taskID string) (Task, error) {
 	if id == "" {
 		return Task{}, errcode.ErrParamMissing.WithMsg("task id is required")
 	}
-	row, err := s.q().GetTask(ctx, id)
+	row, err := s.rq().GetTask(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Task{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("task %q not found", id))
 	}
@@ -572,7 +572,7 @@ func (s *Store) ListTasksByStatus(ctx context.Context, status string, limit int)
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.q().ListTasksByStatus(ctx, sqlcgen.ListTasksByStatusParams{
+	rows, err := s.rq().ListTasksByStatus(ctx, sqlcgen.ListTasksByStatusParams{
 		Status: status,
 		Limit:  int64(limit),
 	})
@@ -678,7 +678,7 @@ func (s *Store) nextApprovalID(ctx context.Context, q *sqlcgen.Queries) (string,
 
 // GetApproval fetches one Approval by ID.
 func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
-	row, err := s.q().GetApproval(ctx, id)
+	row, err := s.rq().GetApproval(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, errcode.ErrTaskNotFound.WithMsg(fmt.Sprintf("approval %q not found", id))
 	}
@@ -698,12 +698,12 @@ func (s *Store) ListApprovals(ctx context.Context, status string, limit int) ([]
 		err  error
 	)
 	if strings.TrimSpace(status) != "" {
-		rows, err = s.q().ListApprovalsByStatus(ctx, sqlcgen.ListApprovalsByStatusParams{
+		rows, err = s.rq().ListApprovalsByStatus(ctx, sqlcgen.ListApprovalsByStatusParams{
 			Status: status,
 			Limit:  int64(limit),
 		})
 	} else {
-		rows, err = s.q().ListApprovals(ctx, int64(limit))
+		rows, err = s.rq().ListApprovals(ctx, int64(limit))
 	}
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
@@ -811,7 +811,7 @@ func (s *Store) ShouldSendAlert(ctx context.Context, alertKey string, cooldown t
 	if cooldown <= 0 {
 		cooldown = 12 * time.Hour
 	}
-	lastSent, err := s.q().GetAlertCooldownLastSent(ctx, alertKey)
+	lastSent, err := s.rq().GetAlertCooldownLastSent(ctx, alertKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}

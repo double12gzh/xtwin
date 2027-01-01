@@ -287,7 +287,7 @@ func (s *Store) GetKBNote(ctx context.Context, vaultID, relPath string) (KBNote,
 	if v == "" || r == "" {
 		return KBNote{}, false, errcode.ErrParamMissing.WithMsg("vault_id and rel_path are required")
 	}
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return KBNote{}, false, err
 	}
@@ -313,7 +313,7 @@ func (s *Store) GetKBNoteByID(ctx context.Context, noteID string) (KBNote, bool,
 	if id == "" {
 		return KBNote{}, false, errcode.ErrParamMissing.WithMsg("note_id is required")
 	}
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return KBNote{}, false, err
 	}
@@ -343,7 +343,7 @@ func (s *Store) ListKBNotes(ctx context.Context, vaultID string) ([]KBNote, erro
 	}
 	query += ` ORDER BY vault_id ASC, rel_path ASC`
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +398,7 @@ func (s *Store) SearchKBNotesFTS(ctx context.Context, ftsQuery string, filter KB
 	ORDER BY bm25_score DESC, n.rel_path ASC
 	LIMIT ?`
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +449,7 @@ func (s *Store) ListEligibleKBNotes(ctx context.Context, filter KBSearchFilter) 
 	WHERE ` + strings.Join(clauses, ` AND `) + `
 	ORDER BY n.vault_id ASC, n.rel_path ASC`
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -674,7 +674,7 @@ func (s *Store) GetKBEmbedding(ctx context.Context, noteID, model string) (KBEmb
 	if id == "" || m == "" {
 		return KBEmbedding{}, false, errcode.ErrParamMissing.WithMsg("note_id and model are required")
 	}
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return KBEmbedding{}, false, err
 	}
@@ -702,7 +702,7 @@ func (s *Store) GetKBEmbeddingByHash(ctx context.Context, contentSHA256, model s
 	if sha == "" || m == "" {
 		return KBEmbedding{}, false, errcode.ErrParamMissing.WithMsg("content_sha256 and model are required")
 	}
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return KBEmbedding{}, false, err
 	}
@@ -743,7 +743,7 @@ func (s *Store) ListKBEmbeddings(ctx context.Context, vaultID, model string) ([]
 	}
 	query += ` ORDER BY e.note_id ASC`
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +829,7 @@ func (s *Store) ListKBTelemetryCounts(ctx context.Context, vaultID string, since
 	}
 	query += ` GROUP BY rel_path`
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -868,7 +868,7 @@ func (s *Store) ListKBNoteDistinctRequestHits(ctx context.Context, vaultID strin
 	}
 	query += ` GROUP BY n.id`
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
@@ -952,7 +952,7 @@ func (s *Store) GetKBDraft(ctx context.Context, id string) (KBDraft, error) {
 	if draftID == "" {
 		return KBDraft{}, errcode.ErrParamMissing.WithMsg("draft id is required")
 	}
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return KBDraft{}, err
 	}
@@ -996,7 +996,7 @@ func (s *Store) ListKBDrafts(ctx context.Context, vaultID, status string, limit 
 	query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
 	args = append(args, limit)
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}

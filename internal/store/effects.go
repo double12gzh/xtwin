@@ -314,7 +314,7 @@ func (s *Store) GetEffect(ctx context.Context, id string) (Effect, error) {
 	if effectID == "" {
 		return Effect{}, errcode.ErrParamMissing.WithMsg("effect id is required")
 	}
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return Effect{}, err
 	}
@@ -360,7 +360,7 @@ func (s *Store) ListEffects(ctx context.Context, statusFilter string, limit int)
 		return nil, errcode.ErrParamInvalid.WithMsg(fmt.Sprintf("unsupported effect status filter %q", statusFilter))
 	}
 
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}

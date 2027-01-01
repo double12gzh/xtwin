@@ -259,8 +259,15 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
 
+	if s.readDB != nil {
+		_ = s.readDB.Close()
+		s.readDB = nil
+		s.readQueries = nil
+	}
 	if s.db != nil {
 		_ = s.db.Close()
+		s.db = nil
+		s.queries = nil
 	}
 
 	if err := replaceSQLiteFileAtomically(srcFile, s.dbPath); err != nil {
@@ -282,8 +289,15 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 		_ = db.Close()
 		return err
 	}
+	readDB, err := openSQLiteReadPool(s.dbPath)
+	if err != nil {
+		_ = db.Close()
+		return err
+	}
 	s.db = db
 	s.queries = q
+	s.readDB = readDB
+	s.readQueries = sqlcgen.New(&corruptDetectingDBTX{db: readDB, dbPath: s.dbPath})
 	return nil
 }
 

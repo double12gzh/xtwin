@@ -157,7 +157,7 @@ func (s *Store) listDeferredEventsByStatusAt(ctx context.Context, status string,
 		limit = 50
 	}
 	nowStr := now.UTC().Format(time.RFC3339)
-	db, err := s.openDB()
+	db, err := s.openReadDB()
 	if err != nil {
 		return nil, err
 	}
