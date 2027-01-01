@@ -18,7 +18,7 @@ const enSidebar = [
   {
     text: 'CLI Reference',
     items: [
-      { text: 'Command Index', link: '/CLI_REFERENCE' },
+      { text: 'Command Index (36 Commands)', link: '/CLI_REFERENCE' },
       { text: 'Workspace Lifecycle & Fleet', link: '/cli/lifecycle-fleet' },
       { text: 'Runtime, Channels & Web Console', link: '/cli/runtime-web' },
       { text: 'Governance, Approvals & Cost', link: '/cli/governance-cost' },
@@ -30,6 +30,7 @@ const enSidebar = [
   {
     text: 'Architecture RFCs',
     items: [
+      { text: 'Paper (arXiv:2612.50241)', link: 'https://arxiv.org/abs/2612.50241' },
       { text: 'RFC-001 Microkernel & Plugins', link: '/architecture/RFC-001-microkernel-and-plugins' },
       { text: 'RFC-002 Runtime Control Loop', link: '/architecture/RFC-002-runtime-control-loop' },
       { text: 'RFC-003 Direct Pi / omp Executor', link: '/architecture/RFC-003-pi-executor' },
@@ -50,7 +51,7 @@ const zhSidebar = [
   {
     text: 'CLI 命令手册',
     items: [
-      { text: '命令总览 (29 个命令)', link: '/zh/CLI_REFERENCE' },
+      { text: '命令总览 (36 个命令)', link: '/zh/CLI_REFERENCE' },
       { text: '工作区生命周期与多工作区舰队', link: '/zh/cli/lifecycle-fleet' },
       { text: '运行时、渠道与 Web 控制台', link: '/zh/cli/runtime-web' },
       { text: '治理、人工审批与成本控制', link: '/zh/cli/governance-cost' },
@@ -62,6 +63,7 @@ const zhSidebar = [
   {
     text: '架构设计与 RFC',
     items: [
+      { text: '技术报告 (arXiv:2612.50241)', link: 'https://arxiv.org/abs/2612.50241' },
       { text: 'RFC-001 微内核与插件架构', link: '/zh/architecture/RFC-001-microkernel-and-plugins' },
       { text: 'RFC-002 运行时控制闭环', link: '/zh/architecture/RFC-002-runtime-control-loop' },
       { text: 'RFC-003 Pi / omp 直连执行器', link: '/zh/architecture/RFC-003-pi-executor' },
@@ -92,7 +94,8 @@ export default defineConfig({
           { text: 'Quickstart', link: '/QUICKSTART' },
           { text: 'CLI Reference', link: '/CLI_REFERENCE' },
           { text: 'Plugin Guide', link: '/PLUGIN_GUIDE' },
-          { text: 'Architecture', link: '/architecture/RFC-001-microkernel-and-plugins' }
+          { text: 'Architecture', link: '/architecture/RFC-001-microkernel-and-plugins' },
+          { text: 'Paper', link: 'https://arxiv.org/abs/2612.50241' }
         ],
         sidebar: enSidebar
       }
@@ -106,7 +109,8 @@ export default defineConfig({
           { text: '快速入门', link: '/zh/QUICKSTART' },
           { text: 'CLI 手册', link: '/zh/CLI_REFERENCE' },
           { text: '插件指南', link: '/zh/PLUGIN_GUIDE' },
-          { text: '架构 RFC', link: '/zh/architecture/RFC-001-microkernel-and-plugins' }
+          { text: '架构 RFC', link: '/zh/architecture/RFC-001-microkernel-and-plugins' },
+          { text: '论文', link: 'https://arxiv.org/abs/2612.50241' }
         ],
         sidebar: zhSidebar,
         editLink: {

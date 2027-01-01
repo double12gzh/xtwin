@@ -1,6 +1,6 @@
 # XTwin Quickstart Guide
 
-This guide walks you from a fresh binary to a working **personal AI twin (`solo`)**, an **enterprise AI workforce (`team` / `rd-team`)**, budget guardrails, security scanning, and OS daemon supervision. See [CLI Command Reference](CLI_REFERENCE.md) for all 29 commands and flags.
+This guide walks you from a fresh binary to a working **personal AI twin (`solo`)**, an **enterprise AI workforce (`team` / `rd-team`)**, budget guardrails, security scanning, and OS daemon supervision. See [CLI Command Reference](CLI_REFERENCE.md) for all 36 commands and flags.
 
 ---
 

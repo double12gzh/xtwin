@@ -13,8 +13,11 @@ hero:
       text: 5-Minute Quickstart
       link: /QUICKSTART
     - theme: alt
-      text: CLI Reference (29 Commands)
+      text: CLI Reference (36 Commands)
       link: /CLI_REFERENCE
+    - theme: alt
+      text: Technical Report (arXiv)
+      link: https://arxiv.org/abs/2612.50241
     - theme: alt
       text: GitHub
       link: https://github.com/double12gzh/xtwin
@@ -59,4 +62,22 @@ features:
       <img src="./assets/demo-web.gif" alt="XTwin Embedded Web Console Demo" />
     </div>
   </div>
+</div>
+
+<div class="xtwin-home-section">
+
+## Citation
+
+If you find XTwin or its microkernel governance primitives useful in your research or engineering systems, please cite our [technical report (arXiv:2612.50241)](https://arxiv.org/abs/2612.50241):
+
+```bibtex
+@article{guan2026xtwin,
+  title   = {{XTwin}: A Zero-Middleware Governance and Reliability Microkernel for Always-On {LLM} Agents},
+  author  = {Guan, Zenghui},
+  journal = {arXiv preprint arXiv:2612.50241},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.50241}
+}
+```
+
 </div>

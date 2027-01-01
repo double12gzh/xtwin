@@ -113,7 +113,7 @@ xtwin sync verify-drift  [--live] [--snapshot <file.json>] [--file ...] [--works
 
 - **只写声明字段**：只写清单中出现的字段，未声明的字段（例如在编排器 UI 中设置的 agent `model`）不会被清空或覆盖。
 - **Agent**：支持可选 `description`、`visibility`（`private|workspace`）、`runtime_provider`（创建/更新时按 provider 匹配在线 runtime）、`previous_names`（原地改名并上报 `remote_agent_name_drift`）、`model`、`thinking_level`、`max_concurrent_tasks`、`skills`、`custom_args` 与 `conversation_starters`（每项支持纯提示词字符串或 `{label, prompt}` 对象）。
-- **人设**：agent 指令 = SOUL（展开 `{{fragment:...}}`）+ `\n\n---\n\n` + MEMORY（`memory_file` 存在且非空时），与运行时人设完全一致。
+- **人设**：agent 指令 = SOUL（展开 <code v-pre>{{fragment:...}}</code>）+ `\n\n---\n\n` + MEMORY（`memory_file` 存在且非空时），与运行时人设完全一致。
 - **技能**：只同步 `skills_dir` 下含 `SKILL.md` 的目录，且该目录没有 `plugin.yaml`，或其 `kind` 为 `pack`/`skill`。hook 与 executor 插件会被跳过。会上传 `references/`、`scripts/`、`assets/`、`config/` 下的附属文件。远端存在但不在 `skills_dir` 中的技能视为共享库，不会上报。
 - **外部共享技能与受控高危技能护栏**：顶层 `external_skills` 声明预期已存在于远端共享库的技能名（不上传；被引用但远端缺失时上报 `remote_missing_external_skill`，存在时自动解析 ID 用于 agent 技能绑定）。顶层 `managed_only_skills` 声明仅允许清单中显式绑定的 agent 持有的本地/外部高危技能；任意未归档远端 agent（无论是否受管）未经声明持有时，均在 `verify-drift --live` 中以 `remote_unauthorized_skill_binding` 失败关闭上报（不会自动从非受管 agent 上剥离）。
 - **项目**：支持可选 `description`、`icon`、`status`、`lead`（agent role key）与 `previous_titles`（原地改名并上报 `remote_project_title_drift`）。

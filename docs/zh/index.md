@@ -13,8 +13,11 @@ hero:
       text: 5 分钟快速入门
       link: /zh/QUICKSTART
     - theme: alt
-      text: CLI 命令手册（29 个命令）
+      text: CLI 命令手册（36 个命令）
       link: /zh/CLI_REFERENCE
+    - theme: alt
+      text: 技术报告 (arXiv)
+      link: https://arxiv.org/abs/2612.50241
     - theme: alt
       text: GitHub 仓库
       link: https://github.com/double12gzh/xtwin
@@ -59,4 +62,22 @@ features:
       <img src="../assets/demo-web-zh.gif" alt="XTwin 单二进制内嵌 Web 控制台演示" />
     </div>
   </div>
+</div>
+
+<div class="xtwin-home-section">
+
+## 论文引用
+
+如果 XTwin 或其确定性治理微内核对你的研究或工程实践有所帮助，欢迎引用我们的 [arXiv 技术报告（arXiv:2612.50241）](https://arxiv.org/abs/2612.50241)：
+
+```bibtex
+@article{guan2026xtwin,
+  title   = {{XTwin}: A Zero-Middleware Governance and Reliability Microkernel for Always-On {LLM} Agents},
+  author  = {Guan, Zenghui},
+  journal = {arXiv preprint arXiv:2612.50241},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.50241}
+}
+```
+
 </div>

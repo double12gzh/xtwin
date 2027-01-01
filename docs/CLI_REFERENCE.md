@@ -1,6 +1,6 @@
 # XTwin CLI Command Reference
 
-High-level index for all **29** top-level `xtwin` commands, global flags, output modes, and exit codes. Follow the domain guide links below for complete subcommand flag tables and multi-step workflows.
+High-level index for all **36** top-level `xtwin` commands, global flags, output modes, and exit codes. Follow the domain guide links below for complete subcommand flag tables and multi-step workflows.
 
 ---
 
