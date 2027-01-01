@@ -15,6 +15,7 @@
   </p>
 
   <p>
+    <a href="https://arxiv.org/abs/2612.50241"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.50241-b31b1b.svg"></a>
     <a href="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg"></a>
     <a href="https://github.com/double12gzh/xtwin/releases"><img alt="Release" src="https://img.shields.io/github/v/release/double12gzh/xtwin"></a>
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg"></a>
@@ -230,6 +231,7 @@ xtwin hub serve --open     # 一键打开本机全量工作区只读聚合控制
 
 ## 相关文档
 
+- [系统技术报告（arXiv:2612.50241）](https://arxiv.org/abs/2612.50241) —— *XTwin: A Zero-Middleware Governance and Reliability Microkernel for Always-On LLM Agents*
 - [快速入门指南（QUICKSTART）](docs/zh/QUICKSTART.md)
 - [CLI 完整命令手册（全部 36 个命令）](docs/zh/CLI_REFERENCE.md)
 - [非侵入式插件开发指南（L1 / L2 / L3）](docs/zh/PLUGIN_GUIDE.md)
@@ -240,6 +242,20 @@ xtwin hub serve --open     # 一键打开本机全量工作区只读聚合控制
 - [RFC-004：生产级可靠性内核与通用知识记忆飞轮](docs/zh/architecture/RFC-004-reliability-and-knowledge-flywheel.md)
 - [贡献指南（CONTRIBUTING）](CONTRIBUTING.md)
 - [AGENTS.md](AGENTS.md)
+
+## 论文引用
+
+如果 XTwin 或其确定性治理微内核对你的研究或工程实践有所帮助，欢迎引用我们的 [arXiv 技术报告](https://arxiv.org/abs/2612.50241)：
+
+```bibtex
+@article{guan2026xtwin,
+  title   = {{XTwin}: A Zero-Middleware Governance and Reliability Microkernel for Always-On {LLM} Agents},
+  author  = {Guan, Zenghui},
+  journal = {arXiv preprint arXiv:2612.50241},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.50241}
+}
+```
 
 ## 开源协议
 

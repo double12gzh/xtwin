@@ -15,6 +15,7 @@
   </p>
 
   <p>
+    <a href="https://arxiv.org/abs/2612.50241"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.50241-b31b1b.svg"></a>
     <a href="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/double12gzh/xtwin/actions/workflows/ci.yml/badge.svg"></a>
     <a href="https://github.com/double12gzh/xtwin/releases"><img alt="Release" src="https://img.shields.io/github/v/release/double12gzh/xtwin"></a>
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg"></a>
@@ -230,6 +231,7 @@ Read the complete extension tutorial in [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE
 
 ## Documentation
 
+- [Technical Report (arXiv:2612.50241)](https://arxiv.org/abs/2612.50241) — *XTwin: A Zero-Middleware Governance and Reliability Microkernel for Always-On LLM Agents*
 - [Quickstart Guide](docs/QUICKSTART.md)
 - [CLI Command Reference (All 36 Commands)](docs/CLI_REFERENCE.md)
 - [Non-Invasive Plugin Guide (L1 / L2 / L3)](docs/PLUGIN_GUIDE.md)
@@ -240,6 +242,20 @@ Read the complete extension tutorial in [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE
 - [RFC-004: Production Reliability Kernel & Universal Knowledge Flywheel](docs/architecture/RFC-004-reliability-and-knowledge-flywheel.md)
 - [Contributing Guide](CONTRIBUTING.md)
 - [AGENTS.md](AGENTS.md)
+
+## Citation
+
+If you find XTwin or its microkernel governance primitives useful in your research or engineering systems, please cite our [technical report](https://arxiv.org/abs/2612.50241):
+
+```bibtex
+@article{guan2026xtwin,
+  title   = {{XTwin}: A Zero-Middleware Governance and Reliability Microkernel for Always-On {LLM} Agents},
+  author  = {Guan, Zenghui},
+  journal = {arXiv preprint arXiv:2612.50241},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2612.50241}
+}
+```
 
 ## License
 
