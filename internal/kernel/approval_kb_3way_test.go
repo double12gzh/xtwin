@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -245,4 +246,24 @@ func TestDeliverKBApprovalCardAndThreeWayExecution(t *testing.T) {
 
 func filepathJoinSafe(parts ...string) string {
 	return strings.Join(parts, "/")
+}
+
+func TestWriteFallbackGraduatedPackOmitsWildcardAttachTo(t *testing.T) {
+	pluginsDir := t.TempDir()
+	res, err := writeFallbackGraduatedPack(KBGraduateRequest{
+		PackSlug:   "kb-skill-fallback-demo",
+		PluginsDir: pluginsDir,
+		Prompt:     "# Fallback Skill\n\n1. Inspect logs.\n",
+	}, "Fallback Demo Skill")
+	if err != nil {
+		t.Fatalf("writeFallbackGraduatedPack failed: %v", err)
+	}
+	rawManifest, err := os.ReadFile(res.ManifestPath)
+	if err != nil {
+		t.Fatalf("read manifest failed: %v", err)
+	}
+	manifestStr := string(rawManifest)
+	if strings.Contains(manifestStr, "attach_to") || strings.Contains(manifestStr, `"*"`) || strings.Contains(manifestStr, "- *") {
+		t.Fatalf("expected fallback graduated plugin.yaml to omit wildcard attach_to, got:\n%s", manifestStr)
+	}
 }

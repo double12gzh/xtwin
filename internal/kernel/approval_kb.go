@@ -523,7 +523,6 @@ func writeFallbackGraduatedPack(req KBGraduateRequest, fallbackTitle string) (KB
 		Transport:   sdk.TransportDeclarative,
 		Description: logger.RedactSecrets(guard.NonEmpty(fallbackTitle, fmt.Sprintf("Graduated skill pack %s", req.PackSlug))),
 		SkillFiles:  []string{"SKILL.md"},
-		AttachTo:    []string{"*"},
 	}
 	var mfBuf bytes.Buffer
 	enc := yaml.NewEncoder(&mfBuf)
