@@ -1463,3 +1463,106 @@ func TestSearchExtractsFullBodyHitWindowBeyondBodyPreview(t *testing.T) {
 		<-done
 	}
 }
+
+type countingPresenceKnowledgeStore struct {
+	*store.Store
+	hasCalls  int
+	listCalls int
+}
+
+func (c *countingPresenceKnowledgeStore) HasKBEmbeddings(ctx context.Context, vaultID, model string) (bool, error) {
+	c.hasCalls++
+	return c.Store.HasKBEmbeddings(ctx, vaultID, model)
+}
+
+func (c *countingPresenceKnowledgeStore) ListKBEmbeddings(ctx context.Context, vaultID, model string) ([]store.KBEmbedding, error) {
+	c.listCalls++
+	return c.Store.ListKBEmbeddings(ctx, vaultID, model)
+}
+
+func TestSearcherFailOpenSkipsBlobScanBeforeEmbedFailure(t *testing.T) {
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	vaultDir := filepath.Join(wsDir, "vault")
+
+	rawStore, err := store.Open(ctx, filepath.Join(wsDir, "data"), "T", "AUTO", "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawStore.Close() }()
+
+	vault, err := NewLocalVault(config.VaultConfig{
+		ID:       "default",
+		Mode:     config.VaultModeLocal,
+		RootPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(vaultDir, "01-Notes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "01-Notes", "outage.md"), []byte("---\ntitle: Embedder Outage Runbook\nstatus: published\n---\n\nDiagnose ERR_OUTAGE_FAST_FAIL cleanly.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewSyncer(rawStore).SyncVault(ctx, vault, false); err != nil {
+		t.Fatal(err)
+	}
+
+	embedCalls := 0
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		embedCalls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+
+	spy := &countingPresenceKnowledgeStore{Store: rawStore}
+	emb := NewEmbedder(config.EmbeddingConfig{
+		Enabled: true,
+		BaseURL: failSrv.URL + "/v1",
+		Model:   "fastfail-model",
+		Timeout: "200ms",
+	}, spy)
+	searcher := NewSearcher(spy, WithVaults(vault), WithEmbedderClient(emb))
+
+	// 1. No embeddings cached yet: HasKBEmbeddings short-circuits with zero HTTP calls and zero BLOB scans.
+	resEmpty, err := searcher.Search(ctx, SearchRequest{Query: "ERR_OUTAGE_FAST_FAIL", VaultID: "default", TopK: 3})
+	if err != nil {
+		t.Fatalf("Search on empty embeddings failed: %v", err)
+	}
+	if resEmpty.VectorUsed || resEmpty.VectorFallback {
+		t.Fatalf("expected used=false fallback=false when no embeddings cached, got used=%v fallback=%v", resEmpty.VectorUsed, resEmpty.VectorFallback)
+	}
+	if spy.hasCalls != 1 || embedCalls != 0 || spy.listCalls != 0 {
+		t.Fatalf("expected has=1 embed=0 list=0 on empty cache, got has=%d embed=%d list=%d", spy.hasCalls, embedCalls, spy.listCalls)
+	}
+
+	// 2. Seed one cached embedding and trigger embedder failure: EmbedOne fails BEFORE ListKBEmbeddings scans BLOBs.
+	note, ok, err := rawStore.GetKBNote(ctx, "default", "01-Notes/outage.md")
+	if err != nil || !ok {
+		t.Fatalf("GetKBNote failed: ok=%v err=%v", ok, err)
+	}
+	if err := rawStore.SaveKBEmbedding(ctx, store.KBEmbedding{
+		NoteID:        note.ID,
+		Model:         "fastfail-model",
+		ContentSHA256: note.ContentSHA256,
+		Dim:           4,
+		VectorBlob:    EncodeFloat32LE([]float32{0.5, 0.5, 0.5, 0.5}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resFail, err := searcher.Search(ctx, SearchRequest{Query: "ERR_OUTAGE_FAST_FAIL", VaultID: "default", TopK: 3})
+	if err != nil {
+		t.Fatalf("Fail-open search failed: %v", err)
+	}
+	if resFail.VectorUsed || !resFail.VectorFallback {
+		t.Fatalf("expected used=false fallback=true on embedder outage, got used=%v fallback=%v", resFail.VectorUsed, resFail.VectorFallback)
+	}
+	if len(resFail.Hits) == 0 || resFail.Hits[0].RelPath != "01-Notes/outage.md" {
+		t.Fatalf("expected lexical hit 01-Notes/outage.md during outage, got %+v", resFail.Hits)
+	}
+	if spy.hasCalls != 2 || embedCalls != 1 || spy.listCalls != 0 {
+		t.Fatalf("expected has=2 embed=1 list=0 (skip BLOB scan on outage), got has=%d embed=%d list=%d", spy.hasCalls, embedCalls, spy.listCalls)
+	}
+}

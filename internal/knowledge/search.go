@@ -432,33 +432,9 @@ func (s *Searcher) runVectorLeg(
 		return false, false
 	}
 
-	cached, listErr := s.store.ListKBEmbeddings(ctx, filter.VaultID, s.embedder.Model())
-	if listErr != nil {
-		logger.Warn(
-			ctx,
-			"fail-open embedding cache list failed; using lexical retrieval",
-			zap.String("vault_id", filter.VaultID),
-			zap.String("error", logger.RedactSecrets(listErr.Error())),
-		)
-		return false, true
-	}
-	if len(cached) == 0 {
-		return false, false
-	}
-
-	queryVec, embErr := s.embedder.EmbedOne(ctx, trimmedQuery)
-	if embErr != nil || len(queryVec) == 0 {
-		errText := "empty embedding vector"
-		if embErr != nil {
-			errText = logger.RedactSecrets(embErr.Error())
-		}
-		logger.Warn(
-			ctx,
-			"fail-open embedding query failed; using lexical retrieval",
-			zap.String("vault_id", filter.VaultID),
-			zap.String("error", errText),
-		)
-		return false, true
+	queryVec, cached, ok, fallback := s.loadVectorQueryAndCache(ctx, trimmedQuery, filter.VaultID)
+	if !ok {
+		return false, fallback
 	}
 
 	type vecHit struct {
@@ -495,6 +471,82 @@ func (s *Searcher) runVectorLeg(
 		c.vectorScore = h.sim
 	}
 	return true, false
+}
+
+func (s *Searcher) loadVectorQueryAndCache(
+	ctx context.Context,
+	trimmedQuery, vaultID string,
+) (queryVec []float32, cached []store.KBEmbedding, ok, fallback bool) {
+	model := s.embedder.Model()
+	if presence, hasPresence := s.store.(store.KBEmbeddingPresenceStore); hasPresence {
+		hasEmb, presErr := presence.HasKBEmbeddings(ctx, vaultID, model)
+		if presErr != nil {
+			logger.Warn(
+				ctx,
+				"fail-open embedding presence check failed; using lexical retrieval",
+				zap.String("vault_id", vaultID),
+				zap.String("error", logger.RedactSecrets(presErr.Error())),
+			)
+			return nil, nil, false, true
+		}
+		if !hasEmb {
+			return nil, nil, false, false
+		}
+		queryVec, ok = s.embedQueryFailOpen(ctx, trimmedQuery, vaultID)
+		if !ok {
+			return nil, nil, false, true
+		}
+		cached, ok, fallback = s.listEmbeddingsFailOpen(ctx, vaultID, model)
+		if !ok {
+			return nil, nil, false, fallback
+		}
+		return queryVec, cached, true, false
+	}
+
+	cached, ok, fallback = s.listEmbeddingsFailOpen(ctx, vaultID, model)
+	if !ok {
+		return nil, nil, false, fallback
+	}
+	queryVec, ok = s.embedQueryFailOpen(ctx, trimmedQuery, vaultID)
+	if !ok {
+		return nil, nil, false, true
+	}
+	return queryVec, cached, true, false
+}
+
+func (s *Searcher) embedQueryFailOpen(ctx context.Context, trimmedQuery, vaultID string) ([]float32, bool) {
+	queryVec, embErr := s.embedder.EmbedOne(ctx, trimmedQuery)
+	if embErr == nil && len(queryVec) > 0 {
+		return queryVec, true
+	}
+	errText := "empty embedding vector"
+	if embErr != nil {
+		errText = logger.RedactSecrets(embErr.Error())
+	}
+	logger.Warn(
+		ctx,
+		"fail-open embedding query failed; using lexical retrieval",
+		zap.String("vault_id", vaultID),
+		zap.String("error", errText),
+	)
+	return nil, false
+}
+
+func (s *Searcher) listEmbeddingsFailOpen(ctx context.Context, vaultID, model string) (cached []store.KBEmbedding, ok, fallback bool) {
+	rows, listErr := s.store.ListKBEmbeddings(ctx, vaultID, model)
+	if listErr != nil {
+		logger.Warn(
+			ctx,
+			"fail-open embedding cache list failed; using lexical retrieval",
+			zap.String("vault_id", vaultID),
+			zap.String("error", logger.RedactSecrets(listErr.Error())),
+		)
+		return nil, false, true
+	}
+	if len(rows) == 0 {
+		return nil, false, false
+	}
+	return rows, true, false
 }
 
 func (s *Searcher) scoreAndSortCandidates(ctx context.Context, candidates map[string]*rrfCandidate) []*rrfCandidate {
