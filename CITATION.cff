@@ -15,8 +15,8 @@ keywords:
   - reliability
   - pure-go
 license: Apache-2.0
-version: "1.3.2"
-date-released: "2026-12-22"
+version: "1.3.4"
+date-released: "2027-01-02"
 preferred-citation:
   type: article
   authors:
