@@ -243,6 +243,13 @@ type KnowledgeStore interface {
 	KBDraftStore
 }
 
+// KBEmbeddingPresenceStore is an optional fast-path capability implemented by stores that can
+// check whether at least one cached embedding exists for (vaultID, model) without loading
+// vector BLOB payloads into memory.
+type KBEmbeddingPresenceStore interface {
+	HasKBEmbeddings(ctx context.Context, vaultID, model string) (bool, error)
+}
+
 // Canonical real-time control-plane change event names emitted over ChangeNotifier (LISTEN/NOTIFY).
 const (
 	ChangeEventGateModeChanged           = "gate.mode_changed"

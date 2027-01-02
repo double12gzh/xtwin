@@ -243,6 +243,27 @@ func testApprovalsAndCooldowns(ctx context.Context, t *testing.T, repo store.Rep
 	if err != nil || reopened.Status != store.ApprovalPending {
 		t.Fatalf("expected pending after ReopenApproval, got %+v err=%v", reopened, err)
 	}
+
+	// ReopenApproval must guard status='approved' and leave rejected records unchanged.
+	rejApr, err := repo.CreateApproval(ctx, store.Approval{
+		Kind:        store.ApprovalKindTaskDispatch,
+		TargetAgent: "dev",
+		Subject:     "Reject guard check",
+		PayloadJSON: `{"task_id":"T-002","prompt":"noop"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval rejected guard failed: %v", err)
+	}
+	if _, ok, trErr := repo.TransitionApproval(ctx, rejApr.ID, store.ApprovalRejected, "owner-1"); trErr != nil || !ok {
+		t.Fatalf("TransitionApproval rejected failed: ok=%v err=%v", ok, trErr)
+	}
+	if err := repo.ReopenApproval(ctx, rejApr.ID); err != nil {
+		t.Fatalf("ReopenApproval on rejected failed: %v", err)
+	}
+	stillRejected, err := repo.GetApproval(ctx, rejApr.ID)
+	if err != nil || stillRejected.Status != store.ApprovalRejected {
+		t.Fatalf("expected rejected approval to remain rejected after ReopenApproval, got %+v err=%v", stillRejected, err)
+	}
 	listed, err := repo.ListApprovals(ctx, store.ApprovalPending, 10)
 	if err != nil || len(listed) == 0 {
 		t.Fatalf("ListApprovals failed: %+v err=%v", listed, err)
@@ -562,6 +583,13 @@ func testOutboxEffectsLifecycle(ctx context.Context, t *testing.T, repo store.Re
 	uncList, err := repo.ListApprovals(ctx, store.ApprovalUncertain, 10)
 	if err != nil || len(uncList) != 1 || uncList[0].ID != aprSucc.ID {
 		t.Fatalf("ListApprovals(uncertain) failed: %+v err=%v", uncList, err)
+	}
+	if err := repo.ReopenApproval(ctx, aprSucc.ID); err != nil {
+		t.Fatalf("ReopenApproval on uncertain failed: %v", err)
+	}
+	stillUnc, err := repo.GetApproval(ctx, aprSucc.ID)
+	if err != nil || stillUnc.Status != store.ApprovalUncertain {
+		t.Fatalf("expected ReopenApproval to leave uncertain approval unchanged, got %+v err=%v", stillUnc, err)
 	}
 	if _, err := repo.ReconcileEffect(ctx, effSucc.ID, store.EffectStatusSucceeded, "verified task created", "reconciler-1"); err != nil {
 		t.Fatalf("ReconcileEffect effSucc -> succeeded failed: %v", err)

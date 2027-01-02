@@ -269,3 +269,168 @@ func TestWALReadPoolDoesNotBlockBehindActiveWriteTx(t *testing.T) {
 		t.Fatalf("expected concurrent WAL reads to finish without waiting for 250ms writer, took %v", readElapsed)
 	}
 }
+
+func TestControlReadPoolIsolatedFromSaturatedReadPool(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "C", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tsk, err := st.CreateTask(ctx, "Seed control task", "assistant", TaskStatusOpen, "cli", "", "req-ctrl-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr, err := st.CreateApproval(ctx, Approval{
+		Kind:        ApprovalKindTaskDispatch,
+		TargetAgent: "assistant",
+		Subject:     "Seed control approval",
+		PayloadJSON: `{"task_id":"` + tsk.ID + `"}`,
+		RequestID:   "req-ctrl-seed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Saturate all 4 connections of the heavy WAL read pool (readDB) plus the single writer (db).
+	writeTx, err := st.beginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin write tx: %v", err)
+	}
+	if _, err := writeTx.ExecContext(ctx, `UPDATE gate_state SET updated_by = 'writer-hold' WHERE id = 1`); err != nil {
+		_ = writeTx.Rollback()
+		t.Fatalf("hold write lock: %v", err)
+	}
+
+	readTxs := make([]interface{ Rollback() error }, 0, defaultSQLiteReadPoolConns)
+	for i := range defaultSQLiteReadPoolConns {
+		rtx, rErr := st.beginReadTx(ctx)
+		if rErr != nil {
+			_ = writeTx.Rollback()
+			for _, held := range readTxs {
+				_ = held.Rollback()
+			}
+			t.Fatalf("begin read tx %d: %v", i, rErr)
+		}
+		var one int
+		if qErr := rtx.QueryRowContext(ctx, `SELECT 1`).Scan(&one); qErr != nil {
+			_ = rtx.Rollback()
+			_ = writeTx.Rollback()
+			for _, held := range readTxs {
+				_ = held.Rollback()
+			}
+			t.Fatalf("pin read tx %d: %v", i, qErr)
+		}
+		readTxs = append(readTxs, rtx)
+	}
+
+	holdersDone := make(chan struct{})
+	go func() {
+		defer close(holdersDone)
+		time.Sleep(250 * time.Millisecond)
+		for _, rtx := range readTxs {
+			_ = rtx.Rollback()
+		}
+		_ = writeTx.Commit()
+	}()
+
+	// Control-plane reads on controlReadDB must finish well before the 250ms readDB + writer holds release.
+	start := time.Now()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if _, rErr := st.GetGateState(ctx); rErr != nil {
+				errCh <- fmt.Errorf("GetGateState[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.GetApproval(ctx, apr.ID); rErr != nil {
+				errCh <- fmt.Errorf("GetApproval[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.ListApprovals(ctx, ApprovalPending, 20); rErr != nil {
+				errCh <- fmt.Errorf("ListApprovals[%d]: %w", idx, rErr)
+				return
+			}
+			if _, rErr := st.ListTasks(ctx, 20); rErr != nil {
+				errCh <- fmt.Errorf("ListTasks[%d]: %w", idx, rErr)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	<-holdersDone
+
+	close(errCh)
+	for rErr := range errCh {
+		t.Fatal(rErr)
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("expected controlReadDB reads to finish without waiting for saturated readDB/writer, took %v", elapsed)
+	}
+}
+
+func TestOpenEnforcesWALAndFullSynchronousAndHasKBEmbeddings(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, t.TempDir(), "P", config.GateAuto, "echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	db, err := st.openDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journalMode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("expected journal_mode=wal, got %q", journalMode)
+	}
+	var syncMode int
+	if err := db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&syncMode); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if syncMode != 2 {
+		t.Fatalf("expected synchronous=2 (FULL), got %d", syncMode)
+	}
+
+	hasEmpty, err := st.HasKBEmbeddings(ctx, "default", "embed-test")
+	if err != nil || hasEmpty {
+		t.Fatalf("expected HasKBEmbeddings=false on empty table, got has=%v err=%v", hasEmpty, err)
+	}
+	note, err := st.UpsertKBNote(ctx, KBNote{
+		VaultID:       "default",
+		RelPath:       "01-Notes/demo.md",
+		ContentSHA256: "sha-demo",
+		Title:         "Demo",
+		Status:        KBStatusPublished,
+		CurationTier:  KBTierPublished,
+	}, KBNoteFTSTokens{TitleTok: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveKBEmbedding(ctx, KBEmbedding{
+		NoteID:        note.ID,
+		Model:         "embed-test",
+		ContentSHA256: note.ContentSHA256,
+		Dim:           2,
+		VectorBlob:    []byte{0, 0, 128, 63, 0, 0, 0, 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hasPresent, err := st.HasKBEmbeddings(ctx, "default", "embed-test")
+	if err != nil || !hasPresent {
+		t.Fatalf("expected HasKBEmbeddings=true after save, got has=%v err=%v", hasPresent, err)
+	}
+	hasOtherModel, err := st.HasKBEmbeddings(ctx, "default", "other-model")
+	if err != nil || hasOtherModel {
+		t.Fatalf("expected HasKBEmbeddings=false for other model, got has=%v err=%v", hasOtherModel, err)
+	}
+}

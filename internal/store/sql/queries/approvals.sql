@@ -50,7 +50,7 @@ WHERE id = ?;
 -- name: ReopenApproval :exec
 UPDATE approvals
 SET status = ?, decided_by = '', decided_at = '', updated_at = ?
-WHERE id = ?;
+WHERE id = ? AND status = 'approved';
 
 -- name: ListLegacyApprovalsWithoutFingerprint :many
 SELECT id, kind, target_agent, payload_json

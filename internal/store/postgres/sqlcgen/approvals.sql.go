@@ -254,7 +254,7 @@ func (q *Queries) ListApprovalsByStatus(ctx context.Context, arg ListApprovalsBy
 const reopenApproval = `-- name: ReopenApproval :exec
 UPDATE approvals
 SET status = $1, decided_by = '', decided_at = '', updated_at = $2
-WHERE id = $3
+WHERE id = $3 AND status = 'approved'
 `
 
 type ReopenApprovalParams struct {

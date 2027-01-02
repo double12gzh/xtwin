@@ -259,6 +259,11 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
 
+	if s.controlReadDB != nil {
+		_ = s.controlReadDB.Close()
+		s.controlReadDB = nil
+		s.controlReadQueries = nil
+	}
 	if s.readDB != nil {
 		_ = s.readDB.Close()
 		s.readDB = nil
@@ -274,7 +279,7 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 		return err
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate", s.dbPath)
+	dsn := sqliteWriteDSN(s.dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return errcode.ErrInternal.Wrap(err)
@@ -294,10 +299,18 @@ func (s *Store) Restore(ctx context.Context, srcFile string) error {
 		_ = db.Close()
 		return err
 	}
+	controlReadDB, err := openSQLiteControlReadPool(s.dbPath)
+	if err != nil {
+		_ = readDB.Close()
+		_ = db.Close()
+		return err
+	}
 	s.db = db
 	s.queries = q
 	s.readDB = readDB
 	s.readQueries = sqlcgen.New(&corruptDetectingDBTX{db: readDB, dbPath: s.dbPath})
+	s.controlReadDB = controlReadDB
+	s.controlReadQueries = sqlcgen.New(&corruptDetectingDBTX{db: controlReadDB, dbPath: s.dbPath})
 	return nil
 }
 

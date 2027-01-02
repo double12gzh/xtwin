@@ -723,6 +723,42 @@ func (s *Store) GetKBEmbeddingByHash(ctx context.Context, contentSHA256, model s
 	return emb, true, nil
 }
 
+// HasKBEmbeddings reports whether at least one cached embedding exists for the optional
+// vaultID and model without loading vector BLOB payloads into memory.
+func (s *Store) HasKBEmbeddings(ctx context.Context, vaultID, model string) (bool, error) {
+	query := `SELECT 1
+		FROM kb_embeddings e
+		JOIN kb_notes n ON n.id = e.note_id`
+	var clauses []string
+	var args []any
+	if v := strings.TrimSpace(vaultID); v != "" {
+		clauses = append(clauses, `n.vault_id = ?`)
+		args = append(args, v)
+	}
+	if m := strings.TrimSpace(model); m != "" {
+		clauses = append(clauses, `e.model = ?`)
+		args = append(args, m)
+	}
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, ` AND `)
+	}
+	query += ` LIMIT 1`
+
+	db, err := s.openReadDB()
+	if err != nil {
+		return false, err
+	}
+	var exists int
+	err = db.QueryRowContext(ctx, query, args...).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errcode.ErrInternal.Wrap(err)
+	}
+	return true, nil
+}
+
 // ListKBEmbeddings returns cached embeddings optionally filtered by vaultID and model.
 func (s *Store) ListKBEmbeddings(ctx context.Context, vaultID, model string) ([]KBEmbedding, error) {
 	query := `SELECT e.note_id, e.model, e.content_sha256, e.dim, e.vector_blob, e.indexed_at

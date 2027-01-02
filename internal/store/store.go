@@ -21,20 +21,26 @@ import (
 	"github.com/double12gzh/xtwin/pkg/errcode"
 )
 
-const defaultSQLiteReadPoolConns = 4
+const (
+	defaultSQLiteReadPoolConns        = 4
+	defaultSQLiteControlReadPoolConns = 2
+)
 
 // Store wraps an embedded SQLite database serving as XTwin's local source of truth.
-// Write transactions serialize on db (MaxOpenConns=1, _txlock=immediate), while read-only
-// snapshots execute concurrently on readDB (mode=ro, query_only=ON) under SQLite WAL mode.
+// Write transactions serialize on db (MaxOpenConns=1, _txlock=immediate), heavy KB/analytics
+// snapshots run on readDB (mode=ro, query_only=ON, 4 conns), and lightweight control-plane
+// reads run on an isolated controlReadDB pool (mode=ro, query_only=ON, 2 conns).
 type Store struct {
-	dbMu         sync.RWMutex
-	db           *sql.DB
-	queries      *sqlcgen.Queries
-	readDB       *sql.DB
-	readQueries  *sqlcgen.Queries
-	dbPath       string
-	taskIDPrefix string
-	taskNumRe    *regexp.Regexp
+	dbMu               sync.RWMutex
+	db                 *sql.DB
+	queries            *sqlcgen.Queries
+	readDB             *sql.DB
+	readQueries        *sqlcgen.Queries
+	controlReadDB      *sql.DB
+	controlReadQueries *sqlcgen.Queries
+	dbPath             string
+	taskIDPrefix       string
+	taskNumRe          *regexp.Regexp
 }
 
 type corruptDetectingDBTX struct {
@@ -136,14 +142,44 @@ func (s *Store) rq() *sqlcgen.Queries {
 	return s.q()
 }
 
+func (s *Store) crq() *sqlcgen.Queries {
+	s.dbMu.RLock()
+	crq := s.controlReadQueries
+	crdb := s.controlReadDB
+	dbPath := s.dbPath
+	s.dbMu.RUnlock()
+	if crq != nil {
+		return crq
+	}
+	if crdb != nil {
+		return sqlcgen.New(&corruptDetectingDBTX{db: crdb, dbPath: dbPath})
+	}
+	return s.rq()
+}
+
+func sqliteWriteDSN(dbPath string) string {
+	return fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
+}
+
 func openSQLiteReadPool(dbPath string) (*sql.DB, error) {
+	return openSQLiteReadPoolWithSize(dbPath, defaultSQLiteReadPoolConns)
+}
+
+func openSQLiteControlReadPool(dbPath string) (*sql.DB, error) {
+	return openSQLiteReadPoolWithSize(dbPath, defaultSQLiteControlReadPoolConns)
+}
+
+func openSQLiteReadPoolWithSize(dbPath string, maxConns int) (*sql.DB, error) {
+	if maxConns <= 0 {
+		maxConns = defaultSQLiteReadPoolConns
+	}
 	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)", dbPath)
 	rdb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
-	rdb.SetMaxOpenConns(defaultSQLiteReadPoolConns)
-	rdb.SetMaxIdleConns(defaultSQLiteReadPoolConns)
+	rdb.SetMaxOpenConns(maxConns)
+	rdb.SetMaxIdleConns(maxConns)
 	return rdb, nil
 }
 
@@ -365,7 +401,7 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 		return nil, err
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate", dbPath)
+	dsn := sqliteWriteDSN(dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
@@ -414,8 +450,27 @@ func Open(ctx context.Context, dataDir, taskIDPrefix, defaultGateMode, defaultEx
 		_ = db.Close()
 		return nil, err
 	}
+	controlReadDB, err := openSQLiteControlReadPool(dbPath)
+	if err != nil {
+		_ = readDB.Close()
+		_ = db.Close()
+		return nil, err
+	}
+	if err := retryOnSQLiteBusy(ctx, 3*time.Second, func() error {
+		if pingErr := controlReadDB.PingContext(ctx); pingErr != nil {
+			return errcode.ErrInternal.WithMsg("sqlite control read pool ping failed").Wrap(pingErr)
+		}
+		return nil
+	}); err != nil {
+		_ = controlReadDB.Close()
+		_ = readDB.Close()
+		_ = db.Close()
+		return nil, err
+	}
 	st.readDB = readDB
 	st.readQueries = sqlcgen.New(&corruptDetectingDBTX{db: readDB, dbPath: dbPath})
+	st.controlReadDB = controlReadDB
+	st.controlReadQueries = sqlcgen.New(&corruptDetectingDBTX{db: controlReadDB, dbPath: dbPath})
 	return st, nil
 }
 
@@ -427,12 +482,18 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.dbMu.Lock()
+	crdb := s.controlReadDB
 	rdb := s.readDB
 	db := s.db
 	s.dbMu.Unlock()
 	var firstErr error
+	if crdb != nil {
+		if err := crdb.Close(); err != nil {
+			firstErr = err
+		}
+	}
 	if rdb != nil {
-		if err := rdb.Close(); err != nil {
+		if err := rdb.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -575,7 +636,7 @@ func taskFromSQLC(row sqlcgen.Task) Task {
 
 // GetGateState reads the current gate configuration from SQLite.
 func (s *Store) GetGateState(ctx context.Context) (GateState, error) {
-	row, err := s.rq().GetGateState(ctx)
+	row, err := s.crq().GetGateState(ctx)
 	if err != nil {
 		return GateState{}, s.wrapSQLiteErr(err)
 	}
@@ -745,7 +806,7 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]Task, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.rq().ListTasks(ctx, int64(limit))
+	rows, err := s.crq().ListTasks(ctx, int64(limit))
 	if err != nil {
 		return nil, s.wrapSQLiteErr(err)
 	}
@@ -834,7 +895,7 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]AuditEntry, error)
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
-	rows, err := s.rq().ListAuditLogs(ctx, int64(limit))
+	rows, err := s.crq().ListAuditLogs(ctx, int64(limit))
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
@@ -883,7 +944,7 @@ func (s *Store) AdvanceCursor(ctx context.Context, key, cursorTime, cursorID str
 
 // ListCursors returns all persisted sync cursors for freshness health reporting.
 func (s *Store) ListCursors(ctx context.Context) ([]SyncCursor, error) {
-	rows, err := s.rq().ListSyncCursors(ctx)
+	rows, err := s.crq().ListSyncCursors(ctx)
 	if err != nil {
 		return nil, errcode.ErrInternal.Wrap(err)
 	}
